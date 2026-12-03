@@ -1,7 +1,7 @@
 /** One Claude Code session per review agent on a pull request. It reads the checkout and is resumed on that agent's next review. */
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,6 +12,7 @@ import type { ReviewAgent } from './registry.ts'
 const exec = promisify(execFile)
 const RUN_MS = 360_000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const AUTH_FAILURE = /authentication_error|authentication error|invalid api key|invalid x-api-key|invalid authentication|unauthorized|permission_error|please run \/login|not logged in|sign in|http 401|status 401|401 unauthorized|403 forbidden|http 403|invalid bearer/i
 
 export interface ClaudeCall { bin: string; workspace: string; sessionId?: string; prompt: string; model: string; baseURL: string; apiKey: string; signal?: AbortSignal }
 export interface ClaudeExec { (file: string, args: string[], env: NodeJS.ProcessEnv, workspace: string): Promise<string> }
@@ -45,8 +46,8 @@ export function claudePrompt(input: { number: number; head: string; base: string
     concerns,
     'Do not edit files, push, or post to GitHub.',
     'For an earlier finding in a concern, say whether it is resolved, still present, or no longer applicable, and do not repeat a resolved finding.',
-    'Reply with one JSON object and no other text: {"agents":[{"id":"","summary":"","comments":[{"path":"","line":0,"side":"RIGHT","body":""}]}]}',
-    'summary is one to four sentences in the language of the title and body. comments cite a line you actually saw; leave comments empty when nothing in that concern is material.',
+    `Reply with one JSON object and no other text: {"agents":[{"id":"${input.agents.length === 1 ? input.agents[0]!.id : '<concern id>'}","summary":"","comments":[{"path":"","line":0,"side":"RIGHT","body":""}]}]}`,
+    'id is exactly the concern id above. summary is one to four sentences in the language of the title and body. comments cite a line you actually saw; leave comments empty when nothing in that concern is material.',
     talk,
   ].filter(Boolean).join('\n')
 }
@@ -80,12 +81,19 @@ export function claudeSections(text: string, ids: readonly string[]): { id: stri
   try { agents = (JSON.parse(fenced.slice(start, end + 1)) as { agents?: typeof agents }).agents ?? [] }
   catch { agents = [] }
   const seen = new Set<string>()
+  const only = ids.length === 1 ? ids[0] : undefined
   return agents.flatMap(agent => {
-    const id = typeof agent.id === 'string' ? agent.id : ''
-    if (!ids.includes(id) || seen.has(id)) return []
+    const named = typeof agent.id === 'string' ? agent.id : ''
+    const id = ids.includes(named) ? named : only && !named.trim() ? only : ''
+    if (!id || seen.has(id)) return []
     seen.add(id)
     return [{ id, text: JSON.stringify({ summary: typeof agent.summary === 'string' ? agent.summary : '', comments: Array.isArray(agent.comments) ? agent.comments : [] }) }]
   })
+}
+
+/** Claude Code's project-directory name for a workspace. Every character that is not a letter or digit becomes a dash. */
+export function claudeProject(workspace: string): string {
+  return workspace.replace(/[^A-Za-z0-9]/g, '-')
 }
 
 /** Claude Code calls `${base}/v1/messages`, so an OpenAI-compatible `/v1` endpoint drops that suffix. */
@@ -138,35 +146,57 @@ export function providerKey(name: string, env: NodeJS.ProcessEnv = process.env):
 /** Runs one Claude Code turn in the checkout and returns its text plus the session to resume. */
 export async function runClaude(call: ClaudeCall, run: ClaudeExec = (file, args, env, workspace) => claudeExec(file, args, env, workspace, call.signal)): Promise<{ sessionId: string; text: string }> {
   const sessionId = call.sessionId && UUID.test(call.sessionId) ? call.sessionId : randomUUID()
-  const resumed = Boolean(call.sessionId && UUID.test(call.sessionId))
-  const baseURL = anthropicBase(call.baseURL)
-  const routed = { ANTHROPIC_BASE_URL: baseURL, ANTHROPIC_API_KEY: call.apiKey, ANTHROPIC_AUTH_TOKEN: call.apiKey,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: call.model, ANTHROPIC_DEFAULT_SONNET_MODEL: call.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: call.model }
-  // Claude Code applies the operator's own login from ~/.claude.json after the process environment, which would send the review model to that account.
-  const dir = join(homedir(), '.dsh', 'state', profileName(), 'review-claude')
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const settings = join(dir, `settings-${sessionId}.json`)
-  await writeFile(settings, JSON.stringify({ env: routed }), { mode: 0o600 })
-  const args = ['-p', '--output-format', 'json', '--permission-mode', 'plan', '--permission-prompts', 'none', '--disallowedTools', 'Edit,Write,NotebookEdit', '--settings', settings, '--model', call.model, '--add-dir', call.workspace, resumed ? '--resume' : '--session-id', sessionId, call.prompt]
-  const env: NodeJS.ProcessEnv = { ...process.env, ...routed }
+  // One private config directory for every review session. It is not ~/.claude, so the operator login cannot replace the provider.
+  const configDir = join(homedir(), '.dsh', 'state', profileName(), 'review-claude', 'home')
+  const resumed = Boolean(call.sessionId && call.sessionId === sessionId && existsSync(join(configDir, 'projects', claudeProject(call.workspace), `${sessionId}.jsonl`)))
+  await mkdir(configDir, { recursive: true, mode: 0o700 })
+  const args = ['--bare', '-p', '--model', call.model, '--output-format', 'json', '--permission-mode', 'plan', '--permission-prompts', 'none', '--disallowedTools', 'Edit,Write,NotebookEdit', '--add-dir', call.workspace, resumed ? '--resume' : '--session-id', sessionId, call.prompt]
+  const env = claudeEnv(call, configDir)
   let stdout = ''
   try { stdout = await run(call.bin, args, env, call.workspace) }
   catch (error) {
-    const message = error instanceof Error ? error.message : 'Claude Code review failed'
-    if (/not logged in|sign in|authentication|ANTHROPIC_API_KEY|invalid api key/i.test(message)) throw new Error('Claude Code rejected the review model credentials')
-    throw new Error(message)
-  } finally { await rm(settings, { force: true }) }
+    const recovered = textOf((error as { stdout?: unknown }).stdout)
+    if (recovered.trim()) stdout = recovered
+    else {
+      const message = error instanceof Error ? error.message : 'Claude Code review failed'
+      if (AUTH_FAILURE.test(message)) throw new Error('Claude Code rejected the review model credentials')
+      throw new Error(message)
+    }
+  }
   const result = claudeResult(stdout)
   return { sessionId: result.sessionId && UUID.test(result.sessionId) ? result.sessionId : sessionId, text: result.text }
+}
+
+/** The child environment: runtime variables only, then this provider's bearer token and Anthropic-compatible endpoint. */
+function claudeEnv(call: ClaudeCall, configDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR'] as const) {
+    const value = process.env[key]
+    if (value) env[key] = value
+  }
+  env.ANTHROPIC_AUTH_TOKEN = call.apiKey
+  env.ANTHROPIC_BASE_URL = anthropicBase(call.baseURL)
+  env.API_TIMEOUT_MS = String(RUN_MS)
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+  env.DISABLE_AUTOUPDATER = '1'
+  env.CLAUDE_CONFIG_DIR = configDir
+  return env
+}
+
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : Buffer.isBuffer(value) ? value.toString('utf8') : ''
 }
 
 async function claudeExec(file: string, args: string[], env: NodeJS.ProcessEnv, workspace: string, signal?: AbortSignal): Promise<string> {
   try {
     const { stdout } = await exec(file, args, { cwd: workspace, env, signal, timeout: RUN_MS, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGTERM' })
-    return stdout
+    return textOf(stdout)
   } catch (error) {
-    const stderr = (error as { stderr?: string }).stderr?.trim()
-    throw new Error(stderr ? `${error instanceof Error ? error.message.split('\n')[0] : 'Claude Code failed'}: ${stderr.slice(0, 500)}` : (error instanceof Error ? error.message : 'Claude Code failed'))
+    const stderr = textOf((error as { stderr?: unknown }).stderr).trim()
+    const failure = new Error(stderr ? `${error instanceof Error ? error.message.split('\n')[0] : 'Claude Code failed'}: ${stderr.slice(0, 500)}` : (error instanceof Error ? error.message : 'Claude Code failed'))
+    const stdout = textOf((error as { stdout?: unknown }).stdout)
+    if (stdout.trim()) (failure as Error & { stdout: string }).stdout = stdout
+    throw failure
   }
 }
 

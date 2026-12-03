@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
 import { implementHoldRelay, issueCheckRelay, reviewRelay, reviewSummaryRelay } from '../src/app/notices.ts'
@@ -6,7 +8,7 @@ import { judgeIntent } from '../src/app/intent.ts'
 import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, developmentAsk, implementConfirmed, intentYes, isConfirmation, isImplementationGo, mergeConfirmed, mergeRefusal } from '../src/review/confirm.ts'
 import { coverFiles, parseOwnership } from '../src/review/owners.ts'
 import { completeReview, rulesOf } from '../src/review/plugin.ts'
-import { anthropicBase, claudePrompt, claudeResult, claudeSections, discussionOf, providerRoute, reviewRepo, runClaude } from '../src/review/claude.ts'
+import { anthropicBase, claudeProject, claudePrompt, claudeResult, claudeSections, discussionOf, profileName, providerRoute, reviewRepo, runClaude } from '../src/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../src/review/format.ts'
 import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/review/registry.ts'
 import { reviewerOf } from '../src/review/reviewer.ts'
@@ -75,6 +77,7 @@ it('posts line comments on the diff and the same summary shape for every agent',
 it('lets one Claude Code session review every concern without pasting the diff', async () => {
   const prompt = claudePrompt({ number: 7, head: 'abc', base: 'def', title: '修复边界', body: '请看空列表。', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: false, discussion: '' })
   expect(prompt).toContain('git diff --stat def...HEAD')
+  expect(prompt).toContain('"id":"correctness"')
   expect(prompt).not.toContain('@@')
   const again = claudePrompt({ number: 7, head: 'fff', base: 'def', title: '修复边界', body: '', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: true, previousHead: 'abc', discussion: '请再看一眼' })
   expect(again).toContain('Continue this review')
@@ -84,29 +87,58 @@ it('lets one Claude Code session review every concern without pasting the diff',
   expect(anthropicBase('https://api.moark.com/v1')).toBe('https://api.moark.com')
   expect(providerRoute([{ config: { providers: { moark: { baseURL: 'https://api.moark.com/v1', apiKeyEnv: 'MOARK_API_KEY', api: 'openai-completions' } } } }], 'moark')?.apiKeyEnv).toBe('MOARK_API_KEY')
   const session = '11111111-1111-4111-8111-111111111111'
+  const transcript = join(homedir(), '.dsh', 'state', profileName(), 'review-claude', 'home', 'projects', claudeProject('/repo'), `${session}.jsonl`)
+  mkdirSync(join(transcript, '..'), { recursive: true })
+  writeFileSync(transcript, '{}\n')
   const calls: string[][] = []
-  const previous = process.env.ANTHROPIC_BASE_URL
+  const previous = { base: process.env.ANTHROPIC_BASE_URL, key: process.env.ANTHROPIC_API_KEY, token: process.env.ANTHROPIC_AUTH_TOKEN }
   process.env.ANTHROPIC_BASE_URL = 'https://open.bigmodel.cn/api/anthropic'
+  process.env.ANTHROPIC_API_KEY = 'unrelated-key'
+  process.env.ANTHROPIC_AUTH_TOKEN = 'unrelated-token'
   let result: Awaited<ReturnType<typeof runClaude>>
   try {
     result = await runClaude({ bin: 'claude', workspace: '/repo', sessionId: session, prompt: 'review', model: 'deepseek-v4.1-flash', baseURL: 'https://api.moark.com/v1', apiKey: 'test-key' }, async (file, args, env) => {
       calls.push([file, ...args])
       expect(env.ANTHROPIC_BASE_URL).toBe('https://api.moark.com')
-      expect(env.ANTHROPIC_API_KEY).toBe('test-key')
-      const settings = args[args.indexOf('--settings') + 1] ?? ''
-      expect(JSON.parse(readFileSync(settings, 'utf8')).env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://api.moark.com', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'deepseek-v4.1-flash' })
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBe('test-key')
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined()
+      expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBeUndefined()
+      expect(env.CLAUDE_CONFIG_DIR).toBe(join(homedir(), '.dsh', 'state', profileName(), 'review-claude', 'home'))
+      expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1')
+      expect(env.DISABLE_AUTOUPDATER).toBe('1')
+      expect(env.API_TIMEOUT_MS).toBe('360000')
+      expect(args.join('\n')).not.toContain('test-key')
       return JSON.stringify({ session_id: session, result: JSON.stringify({ agents: [{ id: 'correctness', summary: '没问题。', comments: [] }] }) })
     })
   } finally {
-    if (previous === undefined) delete process.env.ANTHROPIC_BASE_URL
-    else process.env.ANTHROPIC_BASE_URL = previous
+    rmSync(transcript, { force: true })
+    if (previous.base === undefined) delete process.env.ANTHROPIC_BASE_URL
+    else process.env.ANTHROPIC_BASE_URL = previous.base
+    if (previous.key === undefined) delete process.env.ANTHROPIC_API_KEY
+    else process.env.ANTHROPIC_API_KEY = previous.key
+    if (previous.token === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN
+    else process.env.ANTHROPIC_AUTH_TOKEN = previous.token
   }
+  expect(claudeProject('/root/.dsh/state/superagent/review-worktrees/11')).toBe('-root--dsh-state-superagent-review-worktrees-11')
   expect(result).toMatchObject({ sessionId: session })
-  expect(calls[0]).toEqual(expect.arrayContaining(['--resume', session, '--model', 'deepseek-v4.1-flash', '--permission-mode', 'plan']))
+  expect(calls[0]).toEqual(expect.arrayContaining(['--bare', '--resume', session, '--model', 'deepseek-v4.1-flash', '--permission-mode', 'plan']))
+  expect(calls[0]).not.toContain('--settings')
+  expect(calls[0]).not.toContain('sonnet')
+  const fresh = '22222222-2222-4222-8222-222222222222'
+  await runClaude({ bin: 'claude', workspace: '/repo', sessionId: fresh, prompt: 'review', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async (_file, args) => {
+    expect(args).toContain('--session-id')
+    expect(args).not.toContain('--resume')
+    expect(args[args.indexOf('--session-id') + 1]).toBe(fresh)
+    return JSON.stringify({ session_id: fresh, result: '{"agents":[{"id":"correctness","summary":"新会话。","comments":[]}]}' })
+  })
+  expect(claudeSections('{"agents":[{"id":"","summary":"范围合适。","comments":[]}]}', ['maintainability'])[0]?.text).toContain('范围合适。')
   expect(calls[0]).not.toContain('--dangerously-skip-permissions')
   expect(claudeSections(result.text, ['correctness'])[0]?.text).toContain('没问题。')
   expect(claudeResult('noise\n{"result":"hello","session_id":"s"}')).toEqual({ text: 'hello', sessionId: 's' })
   await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw new Error('invalid api key') })).rejects.toThrow('rejected the review model credentials')
+  const warned = new Error('claude exited with code 1: [claude-code:unrecognized_model]') as Error & { stdout: string }
+  warned.stdout = JSON.stringify({ session_id: session, result: JSON.stringify({ agents: [{ id: 'security', summary: '没有密钥。', comments: [] }] }) })
+  await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw warned })).resolves.toMatchObject({ text: expect.stringContaining('没有密钥。') })
   let callsToModel = 0
   const reviews = registry(async () => { callsToModel += 1; return 'unused' })
   reviews.add(agent('correctness'))
