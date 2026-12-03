@@ -1,0 +1,326 @@
+import { readFileSync } from 'node:fs'
+import { Context } from '@deepseek-ai/cordis'
+import { expect, it } from 'vitest'
+import { implementHoldRelay, issueCheckRelay, reviewRelay, reviewSummaryRelay } from '../src/app/notices.ts'
+import { judgeIntent } from '../src/app/intent.ts'
+import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, developmentAsk, implementConfirmed, intentYes, isConfirmation, isImplementationGo, mergeConfirmed, mergeRefusal } from '../src/review/confirm.ts'
+import { coverFiles, parseOwnership } from '../src/review/owners.ts'
+import { completeReview, rulesOf } from '../src/review/plugin.ts'
+import { anthropicBase, claudePrompt, claudeResult, claudeSections, discussionOf, providerRoute, reviewRepo, runClaude } from '../src/review/claude.ts'
+import { earlierReviews, type ReviewPost } from '../src/review/format.ts'
+import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/review/registry.ts'
+import { reviewerOf } from '../src/review/reviewer.ts'
+import { ReviewSettingsSchema, appliedReview } from '../src/review/settings.ts'
+
+const rule = { ownership: 'either' as const, ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS' }
+const agent = (id: string, enabled = true, model: ReviewAgent['model'] = { provider: 'moark', model: 'flash' }): ReviewAgent =>
+  ({ id, name: id, focus: `${id} only`, enabled, model })
+
+function filesOf(text: Record<string, string>): Map<string, string> { return new Map(Object.entries(text)) }
+
+it('sends the prepared model config, including defaults, into the review call', async () => {
+  const prepared = { provider: 'moark', model: 'deepseek-v4.1-flash', maxTokens: 2000, reasoningEffort: 'high' as const }
+  let streamed: Record<string, unknown> | undefined
+  const llm = { prepareCall: async (config: Record<string, unknown>) => {
+    expect(config).toMatchObject({ provider: 'moark', model: 'deepseek-v4.1-flash', maxTokens: 8000 })
+    return { config: prepared, stream: async function* (options: Record<string, unknown>) { streamed = options; yield { type: 'text-delta', text: '没有问题。' } } }
+  } }
+  await expect(completeReview(llm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'system', 'user')).resolves.toBe('没有问题。')
+  expect(streamed).toMatchObject(prepared)
+})
+
+it('reads a maintainer reply as yes only when the model ends with yes', async () => {
+  const llm = { prepareCall: async (config: Record<string, unknown>) => {
+    expect(config).toMatchObject({ maxTokens: 256 })
+    return { config, stream: async function* () {
+      yield { type: 'text-delta', text: 'no' }
+    } }
+  } }
+  await expect(judgeIntent(llm as never, { provider: 'moark', model: 'flash' }, 'implement', '可以开始写代码了')).resolves.toBe(false)
+})
+
+it('tells the main session what a review and an issue check posted', () => {
+  const review = JSON.parse(reviewRelay(7, 'abc', 'requested', [{ agentId: 'correctness', status: 'posted', text: '边界漏了。' }]).text) as { kind: string; agents: { comment: string }[] }
+  expect(review).toMatchObject({ kind: 'review_report', number: 7, head: 'abc', when: 'requested', agents: [{ agent: 'correctness', status: 'posted', comment: '边界漏了。' }] })
+  const check = JSON.parse(issueCheckRelay(4, 'partial_match', false, '请补充需求描述').text) as { kind: string }
+  expect(check).toMatchObject({ kind: 'issue_check_report', number: 4, status: 'partial_match', passed: false, comment: '请补充需求描述' })
+  const held = JSON.parse(implementHoldRelay('ticket', 10, ['guoqiangqi']).text) as { kind: string; note: string }
+  expect(held).toMatchObject({ kind: 'implement_hold', ticket: 'ticket', number: 10, people: ['guoqiangqi'] })
+  expect(held.note).toContain('确认')
+  const summary = JSON.parse(reviewSummaryRelay(7, 'abc', 'requested', '**Correctness**\n\n边界漏了。', 1).text) as { kind: string }
+  expect(summary).toMatchObject({ kind: 'review_summary', number: 7, comments: 1, comment: '**Correctness**\n\n边界漏了。' })
+})
+
+it('posts line comments on the diff and the same summary shape for every agent', async () => {
+  const patch = '@@ -1,2 +1,3 @@\n line\n-old\n+new\n'
+  const reviews = registry(async () => JSON.stringify({
+    summary: '空列表没有拦住。',
+    comments: [
+      { path: 'src/a.ts', line: 2, side: 'RIGHT', body: '新增行没有处理空列表。' },
+      { path: 'src/a.ts', line: 99, side: 'RIGHT', body: '这行不在 diff 里。' },
+      { path: 'missing.ts', line: 1, side: 'RIGHT', body: '文件不在本次改动里。' },
+    ],
+  }))
+  reviews.add(agent('correctness'))
+  const current = job([{ filename: 'src/a.ts', status: 'modified', patch }], { OWNERS: 'reviewers:\n- ada\n' })
+  const [outcome] = await reviews.schedule(current)
+  expect(outcome).toMatchObject({ status: 'posted', text: '空列表没有拦住。\n\n- `missing.ts`: 文件不在本次改动里。' })
+  expect(current.published[0]?.body.startsWith('This is by an automated agent, not a human.\n\n**correctness**\n\n空列表没有拦住。')).toBe(true)
+  expect(current.published[0]?.comments).toEqual([
+    { path: 'src/a.ts', line: 2, side: 'RIGHT', body: '**correctness**\n\n新增行没有处理空列表。' },
+    { path: 'src/a.ts', body: '**correctness**\n\n这行不在 diff 里。', subject_type: 'file' },
+  ])
+})
+
+it('lets one Claude Code session review every concern without pasting the diff', async () => {
+  const prompt = claudePrompt({ number: 7, head: 'abc', base: 'def', title: '修复边界', body: '请看空列表。', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: false, discussion: '' })
+  expect(prompt).toContain('git diff --stat def...HEAD')
+  expect(prompt).not.toContain('@@')
+  const again = claudePrompt({ number: 7, head: 'fff', base: 'def', title: '修复边界', body: '', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: true, previousHead: 'abc', discussion: '请再看一眼' })
+  expect(again).toContain('Continue this review')
+  expect(again).toContain('previously abc')
+  expect(discussionOf(['This is by an automated agent, not a human.\n\n意见 <!-- dsh-superagent-review:correctness:abc -->', '请再看一眼'])).toBe('请再看一眼')
+  expect(reviewRepo('GIT_SSH_COMMAND="ssh -i /k" git -C /repo fetch')).toEqual({ repo: '/repo', ssh: 'ssh -i /k' })
+  expect(anthropicBase('https://api.moark.com/v1')).toBe('https://api.moark.com')
+  expect(providerRoute([{ config: { providers: { moark: { baseURL: 'https://api.moark.com/v1', apiKeyEnv: 'MOARK_API_KEY', api: 'openai-completions' } } } }], 'moark')?.apiKeyEnv).toBe('MOARK_API_KEY')
+  const session = '11111111-1111-4111-8111-111111111111'
+  const calls: string[][] = []
+  const previous = process.env.ANTHROPIC_BASE_URL
+  process.env.ANTHROPIC_BASE_URL = 'https://open.bigmodel.cn/api/anthropic'
+  let result: Awaited<ReturnType<typeof runClaude>>
+  try {
+    result = await runClaude({ bin: 'claude', workspace: '/repo', sessionId: session, prompt: 'review', model: 'deepseek-v4.1-flash', baseURL: 'https://api.moark.com/v1', apiKey: 'test-key' }, async (file, args, env) => {
+      calls.push([file, ...args])
+      expect(env.ANTHROPIC_BASE_URL).toBe('https://api.moark.com')
+      expect(env.ANTHROPIC_API_KEY).toBe('test-key')
+      const settings = args[args.indexOf('--settings') + 1] ?? ''
+      expect(JSON.parse(readFileSync(settings, 'utf8')).env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://api.moark.com', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'deepseek-v4.1-flash' })
+      return JSON.stringify({ session_id: session, result: JSON.stringify({ agents: [{ id: 'correctness', summary: '没问题。', comments: [] }] }) })
+    })
+  } finally {
+    if (previous === undefined) delete process.env.ANTHROPIC_BASE_URL
+    else process.env.ANTHROPIC_BASE_URL = previous
+  }
+  expect(result).toMatchObject({ sessionId: session })
+  expect(calls[0]).toEqual(expect.arrayContaining(['--resume', session, '--model', 'deepseek-v4.1-flash', '--permission-mode', 'plan']))
+  expect(calls[0]).not.toContain('--dangerously-skip-permissions')
+  expect(claudeSections(result.text, ['correctness'])[0]?.text).toContain('没问题。')
+  expect(claudeResult('noise\n{"result":"hello","session_id":"s"}')).toEqual({ text: 'hello', sessionId: 's' })
+  await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw new Error('invalid api key') })).rejects.toThrow('rejected the review model credentials')
+  let callsToModel = 0
+  const reviews = registry(async () => { callsToModel += 1; return 'unused' })
+  reviews.add(agent('correctness'))
+  reviews.add(agent('security'))
+  const current = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  current.cursor = async agents => agents.map(item => ({ id: item.id, text: JSON.stringify({ summary: `${item.id} 没问题。`, comments: [] }) }))
+  const outcomes = await reviews.schedule(current)
+  expect(callsToModel).toBe(0)
+  expect(outcomes.map(item => item.status)).toEqual(['posted', 'posted'])
+  expect(current.published).toHaveLength(1)
+  expect(current.published[0]?.body).toContain('**correctness**')
+  expect(current.published[0]?.body).toContain('**security**')
+  const partial = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  partial.cursor = async agents => agents.map(item => item.id === 'security'
+    ? { id: item.id, error: 'Claude Code rejected the review model credentials' }
+    : { id: item.id, text: JSON.stringify({ summary: `${item.id} 没问题。`, comments: [] }) })
+  const mixed = await reviews.schedule(partial)
+  expect(mixed).toEqual(expect.arrayContaining([
+    { agentId: 'correctness', status: 'posted', text: 'correctness 没问题。' },
+    { agentId: 'security', status: 'failed', reason: 'Claude Code rejected the review model credentials' },
+  ]))
+  expect(partial.published).toHaveLength(1)
+})
+
+it('carries earlier reviews into the next review of a new commit', async () => {
+  let seen = ''
+  const reviews = registry(async (_system, user) => { seen = user; return '空列表已经补上。' })
+  reviews.add(agent('correctness'))
+  const current = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  current.history = async () => earlierReviews(
+    [{ id: 1, commit_id: 'abc111111111', body: `This is by an automated agent, not a human.\n\n**correctness**\n\n空列表没有拦住。\n\n${reviewMarker('correctness', 'abc111111111')}` }],
+    [{ pull_request_review_id: 1, path: 'src/a.ts', line: 2, body: '**correctness**\n\n新增行没有处理空列表。' }],
+  )
+  await reviews.schedule(current)
+  expect(seen).toContain('空列表没有拦住。')
+  expect(seen).toContain('src/a.ts:2')
+  expect(seen).toContain('abc111111111'.slice(0, 12))
+  expect(seen).not.toContain('dsh-superagent-review')
+})
+
+it('retries a review once when the model returns no text', async () => {
+  let calls = 0
+  const reviews = registry(async () => {
+    calls += 1
+    if (calls === 1) throw new Error('empty: the model stopped at the token limit')
+    return '没有问题。'
+  })
+  reviews.add(agent('correctness'))
+  const current = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  expect(await reviews.schedule(current)).toEqual([{ agentId: 'correctness', status: 'posted', text: '没有问题。' }])
+  expect(calls).toBe(2)
+})
+
+it('reads OWNERS people and an agents list, and MAINTAINERS mentions', () => {
+  expect(parseOwnership('reviewers:\n- ada\nagents:\n- security\n- correctness\n')).toEqual({ people: ['ada'], agents: ['security', 'correctness'] })
+  expect(parseOwnership('# Maintainers\n- Grace Hopper (@grace)\n')).toEqual({ people: ['grace'] })
+  expect(parseOwnership('agents:\n')).toEqual({ people: [], agents: [] })
+})
+
+it('uses the nearest ownership file and lets a file without agents admit every agent', () => {
+  const files = filesOf({
+    OWNERS: 'reviewers:\n- root\n',
+    'src/OWNERS': 'reviewers:\n- bob\nagents:\n- security\n',
+    MAINTAINERS: '- Ann (@ann)\n',
+  })
+  expect(coverFiles(['src/app.ts'], files, rule)).toEqual({ covered: true, people: ['bob', 'ann'], agents: undefined })
+  expect(coverFiles(['src/app.ts'], files, { ...rule, ownership: 'owners' })).toEqual({ covered: true, people: ['bob'], agents: ['security'] })
+  expect(coverFiles(['README.md'], files, { ...rule, ownership: 'owners' })).toEqual({ covered: true, people: ['root'] })
+  expect(coverFiles(['other.ts'], filesOf({}), rule)).toEqual({ covered: false, people: [] })
+})
+
+function registry(complete: (system: string, user: string) => Promise<string> = async () => 'No issue in this concern.') {
+  return new ReviewRegistry(new Context(), rulesOf({ when: 'pr_bound,head_advanced', ownership: 'either', ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS', requireOwnership: true }),
+    (_model, system, user) => complete(system, user))
+}
+
+function job(files: ReviewFile[], read: Record<string, string>, bodies: string[] = []): ReviewJob & { published: ReviewPost[] } {
+  const published: ReviewPost[] = []
+  return { when: 'pr_bound', number: 7, head: 'abc', title: '修复边界', body: '请看空列表。', files, published,
+    read: async path => read[path], markers: async () => bodies, publish: async post => { published.push(post) } }
+}
+
+it('posts one comment per enabled agent the ownership file selects, and skips the others', async () => {
+  const reviews = registry(async system => system.includes('security only') ? '这里有一个权限问题。' : '没有问题。')
+  reviews.add(agent('correctness'))
+  reviews.add(agent('security'))
+  reviews.add(agent('maintainability', false))
+  const current = job([{ filename: 'src/a.ts', status: 'modified', patch: '@@ -1 +1 @@\n-old\n+new' }],
+    { 'src/OWNERS': 'reviewers:\n- ada\nagents:\n- correctness\n- security\n- maintainability\n' })
+  const outcomes = await reviews.schedule(current)
+  expect(outcomes.map(item => item.agentId).sort()).toEqual(['correctness', 'security'])
+  expect(outcomes.every(item => item.status === 'posted')).toBe(true)
+  expect(current.published).toHaveLength(1)
+  const post = current.published[0]
+  expect(post?.body.startsWith('This is by an automated agent, not a human.\n\n**correctness**')).toBe(true)
+  expect(post?.body).toContain('**security**')
+  expect(post?.body).toContain('这里有一个权限问题。')
+  expect(post?.body).toContain(reviewMarker('correctness', 'abc'))
+  expect(post?.body).toContain(reviewMarker('security', 'abc'))
+  expect(post?.comments).toEqual([])
+})
+
+it('skips a pull request the ownership files do not cover, a disabled switch, a missing model and a comment already posted', async () => {
+  const reviews = registry()
+  reviews.add(agent('correctness', false))
+  expect(await reviews.schedule(job([{ filename: 'a.ts', status: 'added' }], {}))).toEqual([{ agentId: '*', status: 'skipped', reason: 'none-enabled' }])
+  reviews.add(agent('correctness', true))
+  expect((await reviews.schedule(job([{ filename: 'a.ts', status: 'added' }], {})))[0]).toMatchObject({ reason: 'not-covered' })
+  reviews.add(agent('security', true, null))
+  const uncovered = rulesOf({ when: 'head_advanced', ownership: 'either', ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS', requireOwnership: false })
+  const open = new ReviewRegistry(new Context(), uncovered, async () => 'ok')
+  open.add(agent('security', true, null))
+  const missing = job([{ filename: 'a.ts', status: 'added' }], {})
+  missing.when = 'head_advanced'
+  expect(await open.schedule(missing)).toEqual([{ agentId: 'security', status: 'skipped', reason: 'no-model' }])
+  expect(inheritReviewModel(agent('security', true, null), { provider: 'moark', model: 'flash' }).model).toEqual({ provider: 'moark', model: 'flash' })
+  expect(inheritReviewModel(agent('security'), { provider: 'other', model: 'other' }).model).toEqual({ provider: 'moark', model: 'flash' })
+  const mention = { human: true, addressed: 'mention', text: '@SunMao666 请评审', meta: { isPr: true, number: 7 } }
+  expect(mentionedPull(mention, 7)).toBe(true)
+  expect(mentionedPull({ ...mention, meta: { isPr: false, number: 3 }, text: '@SunMao666 看一下 #9' }, 9)).toBe(true)
+  expect(mentionedPull({ ...mention, human: false }, 7)).toBe(false)
+  expect(mentionedPull({ ...mention, addressed: undefined }, 7)).toBe(false)
+})
+
+it('reviews when the main session was asked, even if the auto-review switch is off', async () => {
+  const reviews = registry()
+  reviews.add(agent('correctness', false))
+  const asked = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  asked.when = 'requested'
+  expect(await reviews.schedule(asked)).toEqual([{ agentId: 'correctness', status: 'posted', text: 'No issue in this concern.' }])
+  const posted = registry()
+  posted.add(agent('correctness'))
+  const again = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' }, [reviewMarker('correctness', 'abc')])
+  expect(await posted.schedule(again)).toEqual([{ agentId: 'correctness', status: 'skipped', reason: 'already-posted' }])
+  expect(again.published).toEqual([])
+})
+
+it('keeps going when one agent fails and ignores an event the rule does not list', async () => {
+  const reviews = new ReviewRegistry(new Context(), rulesOf({ when: 'pr_bound', ownership: 'owners', ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS', requireOwnership: true }),
+    async (_model, system) => { if (system.includes('security only')) throw new Error('offline'); return 'Fine.' })
+  reviews.add(agent('correctness'))
+  reviews.add(agent('security'))
+  const current = job([{ filename: 'a.ts', status: 'modified', patch: '+x' }], { OWNERS: 'reviewers:\n- ada\n' })
+  const outcomes = await reviews.schedule(current)
+  expect(outcomes).toEqual(expect.arrayContaining([
+    { agentId: 'correctness', status: 'posted', text: 'Fine.' },
+    { agentId: 'security', status: 'failed', reason: 'offline' },
+  ]))
+  expect(current.published).toHaveLength(1)
+  current.when = 'head_advanced'
+  expect(await reviews.schedule(current)).toEqual([{ agentId: '*', status: 'skipped', reason: 'event' }])
+})
+
+it('refuses a reviewer model that is only half set', () => {
+  expect(reviewerOf({ id: 'security', name: 'Security', focus: 'Secrets.', enabled: true, provider: 'moark', model: 'flash' }).model).toEqual({ provider: 'moark', model: 'flash' })
+  expect(reviewerOf({ id: 'security', name: 'Security', focus: 'Secrets.', enabled: true, provider: 'moark', model: 'flash', reasoningEffort: 'high' }).model).toEqual({ provider: 'moark', model: 'flash', reasoningEffort: 'high' })
+  expect(() => reviewerOf({ id: 'security', name: 'Security', focus: 'Secrets.', enabled: false, provider: 'moark', model: '' })).toThrow(/both a provider and a model/)
+})
+
+it('uses a saved review row in place of the installed agent with the same id', () => {
+  const installed = [agent('security', false, null), agent('correctness', true)]
+  const saved = ReviewSettingsSchema.parse({ agents: [{ id: 'security', name: 'Security', focus: 'secrets only', enabled: true, provider: 'moark', model: 'flash' }] })
+  const plan = appliedReview(installed, saved)
+  expect(plan.agents).toEqual([
+    { id: 'security', name: 'Security', focus: 'secrets only', enabled: true, model: { provider: 'moark', model: 'flash' } },
+    installed[1],
+  ])
+  expect(plan.rules).toMatchObject({ when: ['pr_bound', 'head_advanced'], requireOwnership: true })
+})
+
+it('holds an issue ticket until a core person confirms, and lets the requester through when they are one', () => {
+  expect(isConfirmation('@ada 确认')).toBe(true)
+  expect(isConfirmation('先不要确认')).toBe(false)
+  expect(isConfirmation('confirmed the plan')).toBe(false)
+  const people = ['ada']
+  expect(confirmDecision({ enabled: true, isIssue: true, requester: 'guoqiangqi', people, comments: [] })).toEqual({ hold: true, reason: 'needs-core', people })
+  expect(confirmDecision({ enabled: true, isIssue: true, requester: 'Ada', people, comments: [] })).toEqual({ hold: false })
+  expect(confirmDecision({ enabled: true, isIssue: true, requester: 'guoqiangqi', people, comments: [{ actor: 'ada', text: '@bot 确认' }] })).toEqual({ hold: false })
+  expect(confirmDecision({ enabled: true, isIssue: true, requester: 'guoqiangqi', people: [], comments: [] })).toMatchObject({ hold: true, reason: 'no-core' })
+  expect(confirmDecision({ enabled: true, isIssue: false, requester: 'guoqiangqi', people, comments: [] })).toEqual({ hold: false })
+  expect(confirmDecision({ enabled: false, isIssue: true, requester: 'guoqiangqi', people, comments: [] })).toEqual({ hold: false })
+  expect(acceptConfirmed(people, 'guoqiangqi', [])).toBe(false)
+  expect(acceptConfirmed(people, 'Ada', [])).toBe(true)
+  expect(acceptConfirmed(people, 'guoqiangqi', [{ actor: 'ada', text: '确认' }])).toBe(true)
+  const opened = [{ actor: 'ada', text: '确认', origin: true }]
+  expect(developmentAsk('收到，开始处理。', false, ['ada'])).toBe('收到，开始处理。')
+  expect(developmentAsk('收到。如需立即执行代码开发，请再确认。', false, ['ada'])).toBe('收到。')
+  expect(developmentAsk('收到，开始处理。', true, ['ada'])).toBe('收到，开始处理。 如需立即执行代码开发，请 @ada 再回复一次，说明可以开始，并 @ 智能体。')
+  expect(confirmationIntent('可以开始写代码了', 'implement')).toBe('ask')
+  expect(confirmationIntent('先不要做', 'implement')).toBe('no')
+  expect(confirmationIntent('@SunMao666 启动开发', 'merge')).toBe('ask')
+  expect(intentYes('先想一下\nyes')).toBe(true)
+  expect(intentYes('yes, start')).toBe(false)
+  expect(developmentAsk('收到。', true, [])).toContain('MAINTAINERS 里的人')
+  expect(isImplementationGo('@SunMao666 启动开发')).toBe(true)
+  expect(isConfirmation('@SunMao666 启动开发')).toBe(false)
+  expect(implementConfirmed(people, [{ actor: 'ada', text: '@bot 启动开发' }], true)).toBe(true)
+  expect(implementConfirmed(people, opened, true)).toBe(false)
+  expect(implementConfirmed(people, [...opened, { actor: 'ada', text: '确认' }], true)).toBe(true)
+  expect(implementConfirmed(people, opened, false)).toBe(true)
+  const ready = '2026-12-03T08:00:00.000Z'
+  expect(mergeConfirmed(people, [{ actor: 'ada', text: '确认', at: '2026-12-03T07:00:00.000Z' }], ready)).toBeUndefined()
+  expect(mergeConfirmed(people, [{ actor: 'ada', text: '确认', at: ready }], ready)).toBe(ready)
+  expect(mergeConfirmed(people, [{ actor: 'guoqiangqi', text: '确认', at: ready }], ready)).toBeUndefined()
+  const confirmed = (number: number) => number === 7
+  expect(mergeRefusal('git merge origin/main', true, confirmed)).toBeUndefined()
+  expect(mergeRefusal('gh pr merge 7 --disable-auto', true, () => false)).toBeUndefined()
+  expect(mergeRefusal('gh pr merge 7 --auto', false, () => false)).toBeUndefined()
+  expect(mergeRefusal('gh pr merge 7 --auto', true, confirmed)).toBeUndefined()
+  expect(mergeRefusal('gh pr merge 8 --auto && gh api repos/a/b/pulls/8/merge', true, confirmed)).toMatch(/#8/)
+  expect(mergeRefusal('gh pr merge --auto', true, confirmed)).toMatch(/the pull request/)
+  expect(delegatedMerge(false, 'guoqiangqi', [], false)).toBeUndefined()
+  expect(delegatedMerge(true, 'Ada', people, false)).toBeUndefined()
+  expect(delegatedMerge(true, 'guoqiangqi', people, true)).toBeUndefined()
+  expect(delegatedMerge(true, 'guoqiangqi', people, false)).toMatch(/MAINTAINERS/)
+  expect(delegatedMerge(true, 'guoqiangqi', [], false)).toMatch(/names no account/)
+})

@@ -68,38 +68,45 @@ function SwitchRow({ label, hint, checked,
       label={label} />
   </div>
 }
-type RoleModel = Settings['eval']['model']
-export function ModelField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
+type ModelChoice = { provider: string; model: string; reasoningEffort?: string }
+/** One catalog entry shown in a model menu. */
+interface ModelOption { value: string; label: string }
+export function ModelField({ id, value, onChange }: { id: string; value: ModelChoice | null; onChange: (next: ModelChoice | null) => void }) {
   const { t, call } = usePanel()
   const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
   const [error, setError] = useState<string>()
   useEffect(() => { call('GET models').then(setCatalog, failure => setError(errorText(failure))) }, [call])
   const current = { provider: value?.provider ?? '', model: value?.model ?? '', effort: value?.reasoningEffort ?? '' }
   const set = (next: Partial<typeof current>) => {
-    const { provider, model, effort } = { ...current, ...next }
-    onChange(provider.trim() || model.trim() || effort.trim() ? { provider, model, ...effort ? { reasoningEffort: effort } : {} } : null)
+    const merged = { ...current, ...next }
+    if (next.provider !== undefined && next.provider !== current.provider) { merged.model = ''; merged.effort = '' }
+    if (next.model !== undefined && next.model !== current.model) merged.effort = ''
+    const provider = merged.provider.trim(), model = merged.model.trim(), effort = merged.effort.trim()
+    onChange(provider || model || effort ? { provider, model, ...effort ? { reasoningEffort: effort } : {} } : null)
   }
-  const models = catalog?.groups.find(group => group.id === current.provider.trim())?.models ?? []
+  const models = catalog?.groups.find(group => group.id === current.provider)?.models ?? []
+  const efforts = models.find(model => model.id === current.model)?.reasoning?.efforts ?? []
   const fallback = catalog?.default
-  const input = (name: keyof typeof current, label: string, placeholder: string) => <Field label={label}>
-    <Input list={`${id}-${name}s`} spellCheck={false} placeholder={placeholder} value={current[name]}
-      onChange={event => set({ [name]: event.target.value })} />
+  const menu = (name: string, label: string, placeholder: string, selected: string, options: readonly ModelOption[], choose: (next: string) => void, disabled = false) => <Field label={label}>
+    <select className="dt-select" aria-label={label} data-model-field={`${id}-${name}`} value={selected} disabled={disabled}
+      onChange={event => choose(event.target.value)}>
+      <option value="">{placeholder}</option>
+      {selected && !options.some(option => option.value === selected) ? <option value={selected}>{selected}</option> : null}
+      {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+    </select>
   </Field>
   return <div className="dt-model">
     <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
       ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>
     {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
     <div className="dt-grid3">
-      {input('provider', t('modelProvider'), t('modelInherit'))}{input('model', t('modelName'), t('modelInherit'))}{input('effort',
-        t('modelEffort'), t('modelEffortDefault'))}
+      {menu('provider', t('modelProvider'), t('modelInherit'), current.provider,
+        catalog?.groups.map(group => ({ value: group.id, label: group.name })) ?? [], provider => set({ provider }))}
+      {menu('model', t('modelName'), t('modelInherit'), current.model,
+        models.map(model => ({ value: model.id, label: model.name })), model => set({ model }), !current.provider)}
+      {menu('effort', t('modelEffort'), t('modelEffortDefault'), current.effort,
+        efforts.map(effort => ({ value: effort.id, label: effort.name })), effort => set({ effort }), !current.model)}
     </div>
-    <datalist id={`${id}-providers`}>{catalog?.groups.map(group => <option key={group.id}
-      value={group.id}>{group.name}</option>)}</datalist>
-    <datalist id={`${id}-models`}>{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</datalist>
-    <datalist id={`${id}-efforts`}>
-      {(models.find(model => model.id === current.model.trim())?.reasoning?.efforts ?? []).map(effort => <option key={effort.id}
-        value={effort.id}>{effort.name}</option>)}
-    </datalist>
   </div>
 }
 

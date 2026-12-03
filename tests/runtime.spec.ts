@@ -1526,7 +1526,7 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   const { sessionId } = await acceptedTicket()
   expect(guards.get(sessionId)!(bash('sleep 60'))).toBeUndefined()
   // The main Session's role says so.
-  expect(masterPrompt).toContain('Worker reports, follow_up notices, new candidates and a background job\'s end, with its output, arrive by themselves as messages')
+  expect(masterPrompt).toContain('review_report, review_summary and issue_check_report progress arrive by themselves as messages')
 })
 
 it('reads the main Session\'s preset from a registry with or without presetForSession, and takes standard\'s caps when it cannot', async () => {
@@ -1766,9 +1766,11 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
   const policy = prompt.slice(prompt.indexOf('## Policy'))
-  // Nothing follows the section, whose lines after its head are exactly the enabled rules.
-  expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
-    .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
+  // The enabled rules are one line each, then the maintainer-confirmation line. Nothing follows the section.
+  const saved = runtime.store.settings()
+  const confirmation = `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${saved.policy.maintainer.accept ? 'on' : 'off'}. Start the worker only after a MAINTAINERS person confirms: ${saved.policy.maintainer.implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${saved.policy.maintainer.merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the confirmation that accepts the ticket does not start the worker. A confirmation on the issue does not merge the pull request.`
+  expect(policy.trimEnd().split('\n').slice(2)).toEqual([...saved.policy.rules.filter(rule => rule.enabled)
+    .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`), confirmation])
   expect(prompt.indexOf('## Policy')).toBeGreaterThan(prompt.indexOf('Execution environment'))
   expect((tools.get(runtime.masterId)!.get('orchestrator_eval') as unknown as { description: string }).description).not.toMatch(/rules/)
 })

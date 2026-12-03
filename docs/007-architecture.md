@@ -317,7 +317,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
-| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
+| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay`, `followupRelay`, `reviewRelay`, `reviewSummaryRelay` and `implementHoldRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
@@ -336,11 +336,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
+| `src/app/review-dispatch.ts` | `ReviewDispatch`: loads a pull request, asks each agent through its own resumed Claude Code session and that agent's model, posts one combined review, and falls back to a summary when GitHub rejects the line comments. It relays each agent's outcome and the combined review to the main Session, and does not send an identical relay again. One head is attempted once for a cause until that head or the agent configuration changes. Automatic runs follow each agent's switch. An allowed person's @mention starts a run through the main Session even when that switch is off. The main Session does not write the review. After the saved round cap it asks a maintainer to merge or close |
+| `src/app/issue-check-dispatch.ts` | `IssueCheckDispatch`: scans an issue against the repository templates, reminds the author, updates the pass and fail labels, and relays the result and comment to the main Session. A stored result that was never relayed is sent once |
+| `src/app/issue-confirm.ts` | `IssueConfirmation`: the Policy's three maintainer switches, one before an issue becomes a ticket, one before its worker starts, and one before its pull request merges. A short 确认 counts at once. Any other reply from a named person is read by `judgeIntent` for whether it authorizes that action. When the worker stays queued for that second confirmation, the main Session is told once, and the issue acknowledgement asks for that confirmation. When the switch is off, the acknowledgement does not. An allowed person's @mention that asks to merge one pull request merges it now and does not enable auto-merge. An enabled issue check that has not passed refuses the accept |
+| `src/app/intent.ts` | `judgeIntent`: one model reading of a maintainer reply that is neither a short confirmation nor a refusal. The last line must be exactly yes |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools |
+| `src/app/tools/main.ts` | The main Session's tools, including `orchestrator_review` and `orchestrator_merge` for an allowed person's @mention |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
@@ -364,7 +368,21 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
 | `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
-| `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
+| `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed. A new binding schedules `pr_bound` |
+| `src/review/owners.ts` | OWNERS and MAINTAINERS parsing, and which changed files and review agents they select |
+| `src/review/claude.ts` | One Claude Code session per review agent on a pull request: it reads the checkout through that agent's model and provider endpoint, not the operator's Claude login, resumes that session on the agent's next review, and returns that concern's JSON |
+| `src/review/format.ts` | Each agent's summary and line comments, and the one review that combines them |
+| `src/review/registry.ts` | `ReviewRegistry`: the review rule and the registered agents; `schedule` posts one combined review, using one resumed Claude Code session per agent when the caller provides them |
+| `src/review/plugin.ts` | The review registry plugin, exported as `./review`: parses the rule and calls the configured model |
+| `src/review/reviewer.ts` | One review agent plugin, exported as `./reviewer` and inserted once per agent, with its own focus, model and auto-review switch |
+| `src/issue-check/templates.ts` | Parses GitHub issue forms and Markdown templates into the fields a scan checks |
+| `src/issue-check/scan.ts` | The deterministic scan of a title and body: the matching template and the required fields that are missing |
+| `src/issue-check/decide.ts` | The pass or fail, the reminder comment, and whether a failed check blocks acceptance |
+| `src/issue-check/comment.ts` | The check comment wording: the model reading, the program-only reminder, and the copyable template |
+| `src/issue-check/settings.ts` | The issue-check settings block: the switch, the model, the labels, and whether a failed check blocks acceptance |
+| `src/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
+| `src/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
+| `src/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
@@ -381,6 +399,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
+| `src/client/review.tsx` | The Review settings: when a pull request is reviewed, the round cap, and each agent's focus, model and auto-review switch |
+| `src/client/issue-check.tsx` | The issue-check settings: the switch, the model, the labels, and whether a failed check blocks acceptance |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
@@ -397,7 +417,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. `src/review/plugin.ts` and `src/review/reviewer.ts` are the review plugins, exported as `./review` and `./reviewer`. `src/issue-check/plugin.ts` is the issue-check plugin, exported as `./issue-check`. The bundle's `cordis.patch.yml` inserts the plugins, with Feishu disabled, each reviewer's auto-review switch off, and the issue check off until the panel turns it on.
 
 ## Tests
 
@@ -414,6 +434,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
+| `tests/review.spec.ts` | OWNERS and MAINTAINERS selection, and which review agents post, skip or fail |
+| `tests/issue-check.spec.ts` | Issue template scanning, the pass and fail reminder, and the accept block |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |

@@ -18,6 +18,7 @@ import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import { mergeRefusal } from '../review/confirm.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -83,6 +84,13 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   }
   if (name === 'job_output' && args.wait === true && (typeof args.timeout_ms === 'number' ? args.timeout_ms > 5_000 : !routed())) return NO_WAIT
   return undefined
+}
+/** Refuses a merge or auto-merge command while the Policy merge switch is on and that pull request is not confirmed. */
+function refuseMerge(store: Pick<Store, 'get' | 'settings'>, execution: { name?: string; arguments?: unknown } | undefined): string | undefined {
+  if (execution?.name !== 'bash' && execution?.name !== 'pwsh') return undefined
+  const command = (execution.arguments as { command?: unknown } | undefined)?.command
+  if (typeof command !== 'string') return undefined
+  return mergeRefusal(command, store.settings().policy.maintainer.merge, number => store.get(KV.review.merge(String(number))) !== undefined)
 }
 
 /**
@@ -245,7 +253,10 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      const merge = !master && host.store.settings().policy.maintainer.merge
+        ? '\nDo not merge this ticket\'s pull request or enable auto-merge until a person named in the repository root MAINTAINERS authorizes that merge on the pull request after the work is reported ready. A short 确认 counts. A confirmation on the issue does not count.'
+        : ''
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${merge}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
@@ -261,7 +272,7 @@ export class Sessions {
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent)) ?? refuseMerge(host.store, execution)))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -290,9 +301,10 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      return refuseMerge(store, execution)
     })]
   }
   /**

@@ -81,7 +81,7 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 ## Merging
 
-Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
+Auto-merge is governed by the **Delivery requirements** prompt. While the Policy merge switch is on, the host also refuses a merge or auto-merge command until a person named in the repository root MAINTAINERS has authorized it on that pull request after the work was reported ready. A short 确认 counts immediately; any other reply is read for that meaning. The switch is off until the panel turns it on. Withdrawing auto-merge is still allowed.
 
 By default, the Executor never enables auto-merge as the agent account: GitHub attributes the merge to whoever enabled it. Delivery requirements must name another account's CLI for merging. Without one, people merge the pull request.
 

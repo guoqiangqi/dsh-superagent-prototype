@@ -45,7 +45,10 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const owner = ctx.tickets.open().find(item => pullsOf(item, true).includes(pr.number))
   if (owner && owner.id !== ticketId) return 'PR already belongs to another active ticket'
   const follow = ticket.follows?.find(item => item.thread === `${SOURCE}:${pr.number}`)
-  if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) bind(ctx, ticketId, pr, opened)
+  if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) {
+    bind(ctx, ticketId, pr, opened)
+    ctx.reviewPull?.(pr.number, 'pr_bound')
+  }
   return undefined
 }
 /**

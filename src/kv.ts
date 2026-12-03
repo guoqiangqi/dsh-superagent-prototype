@@ -48,6 +48,25 @@ export const KV = {
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
     ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:') },
+  /** Issue confirmation asks already posted: one before accept, keyed by the trigger, and one before implementation, keyed by the ticket. */
+  review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
+    /** The implement-hold relay already given to the main Session for one ticket. */
+    held: family<string, [ticketId: string]>('implement-hold:'),
+    accept: family<{ number: number }, [triggerId: string]>('policy-accept:'),
+    /** One note that automated review has reached its round cap and a maintainer should merge or close. */
+    limit: family<{ number: number }, [number: string]>('review-limit:'),
+    /** The Claude Code session resumed for later reviews of one agent on one pull request. */
+    chat: family<{ id: string; head: string }, [number: string, agent: string]>('review-chat:'),
+    /** Progress relay ids already given to the main Session for one pull request. An identical id is not sent again. */
+    reported: family<{ report?: string; summary?: string }, [number: string]>('review-reported:'),
+    /** A maintainer confirmation on a pull request, new enough to allow that pull request to merge. */
+    merge: family<{ number: number; at: string }, [number: string]>('merge-confirm:'),
+    /** The ask already posted for the current ready report of a pull request. */
+    mergeAsk: family<{ number: number; at: string }, [number: string]>('merge-ask:') },
+  /** Issue check: the latest title-and-body result, the one maintainer notice posted after a pass, and the progress relay already sent. */
+  issueCheck: { result: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('issue-check:'),
+    notice: family<{ number: number }, [number: string]>('issue-check-notice:'),
+    relay: family<string, [number: string]>('issue-check-relay:') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

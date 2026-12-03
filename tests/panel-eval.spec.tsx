@@ -110,8 +110,10 @@ it('adds, copies, renames, disables and deletes rules in Policy without touching
   await click('启用规则：文案修改')
   const removeButtons = all('button').filter(button => button.textContent === '删除')
   await click(removeButtons.at(-1)!)
+  await click(zh.maintainerAccept)
   await click(zh.save)
   expect(server.settings.policy.rules.map(rule => [rule.name, rule.enabled])).toEqual([['文案修改', false], ['文档', true]])
+  expect(server.settings.policy.maintainer).toEqual({ accept: true, implement: false, merge: false })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/policy'])
 })
 
@@ -211,4 +213,31 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   // CI has no sender: its one cell is that of a message off the list that does not mention the agent.
   expect(field('Default branch CI · Not on the list · no mention')).toBeTruthy()
   expect(all('.dt-admission thead th').map(cell => cell.textContent)).toContain(en.admissionAddressed)
+})
+
+it('turns on one review agent from the Review settings and leaves the other two off', async () => {
+  await mount()
+  await click(find(zh['tab.settings'], '[role="tab"]'))
+  await click(find(zh['settingsGroup.review'], '.dt-settings-link'))
+  expect(text()).toContain('Correctness')
+  expect(text()).toContain('Security')
+  const switches = all('[aria-label="自动评审"]')
+  expect(switches).toHaveLength(3)
+  await click(switches[0]!)
+  await click(zh.save)
+  expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/review'])
+  expect(server.settings.review.agents.map(agent => [agent.id, agent.enabled])).toEqual([['correctness', true], ['security', false],
+    ['maintainability', false]])
+})
+
+it('saves the issue check switch from its own settings group', async () => {
+  await mount()
+  await click(find(zh['tab.settings'], '[role="tab"]'))
+  await click(find(zh['settingsGroup.check'], '.dt-settings-link'))
+  expect(text()).toContain(zh.checkPassedLabel)
+  await click(find(zh.checkEnabled, '[role="switch"]'))
+  await click(zh.save)
+  expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/issueCheck'])
+  expect(server.settings.issueCheck.enabled).toBe(true)
+  expect(server.settings.issueCheck.blockAccept).toBe(true)
 })

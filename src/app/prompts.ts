@@ -93,7 +93,9 @@ export function policySection(settings: Settings, config: PromptConfig = default
   const line = (text: string) => text.replace(/\s*\n\s*/g, ' ')
   const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction }) => `- ${line(name)} (${id}): ${line(instruction)}`)
   const part = rules.length ? 'runtime/policy' : 'runtime/policy/none'
-  return { key: part, text: fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') }) }
+  const { accept, implement, merge } = settings.policy.maintainer
+  const confirmation = `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${accept ? 'on' : 'off'}. Start the worker only after a MAINTAINERS person confirms: ${implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the confirmation that accepts the ticket does not start the worker. A confirmation on the issue does not merge the pull request.`
+  return { key: part, text: `${fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') })}\n${confirmation}` }
 }
 /**
  * Assemble a role's system prompt sections in order from fixed templates, team sections, the generated execution environment

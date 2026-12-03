@@ -12,6 +12,8 @@ import { readResource, type MainResourceHost, type ResourceHost } from '../resou
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import { allowedSender } from '../../policy.ts'
+import { mentionedPull } from '../../review/registry.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -31,6 +33,14 @@ export interface MainToolsHost {
   sendReplies(): Promise<void>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
+  /** Why an issue accept must wait for a maintainer, or undefined when it may become a ticket. */
+  refuseAccept?(triggerId: string): Promise<string | undefined>
+  /** Adds the second-confirmation sentence only while automatic implementation waits for one. */
+  developmentAsk?(text: string): Promise<string>
+  /** Asks the review plugins to comment on a pull request. Auto-review being off does not skip it. */
+  reviewRequest?(number: number): void
+  /** Merges one pull request because an allowed person asked. It does not enable auto-merge. */
+  mergePull?(number: number, actor: string): Promise<{ merged: true; sha?: string } | { refused: string }>
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -129,23 +139,30 @@ function routeTool(host: MainToolsHost): Tool {
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
-      const results = decisions.map(item => {
+      const results = []
+      for (const item of decisions) {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
         const problem = invalid(item)
-        if (problem) return { ...head, refused: problem }
+        if (problem) { results.push({ ...head, refused: problem }); continue }
         try {
-          const result = route(host, item, decided)
-          if ('refused' in result) return { ...head, ...result }
+          let current = item
+          if (item.kind === 'accept') {
+            const waiting = await host.refuseAccept?.(item.trigger_id)
+            if (waiting) { results.push({ ...head, refused: waiting }); continue }
+            if (item.acknowledgement && host.developmentAsk) current = { ...item, acknowledgement: await host.developmentAsk(item.acknowledgement) }
+          }
+          const result = route(host, current, decided)
+          if ('refused' in result) { results.push({ ...head, ...result }); continue }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
-          return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
-            ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
+          results.push({ ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
+            ...(ticket ? { ticket: ticketCard(ticket) } : {}) })
         } catch (error) {
-          if (error instanceof UserError) return { ...head, refused: error.message }
+          if (error instanceof UserError) { results.push({ ...head, refused: error.message }); continue }
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))
-          return { ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` }
+          results.push({ ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` })
         }
-      })
+      }
       host.requestPass()
       return { results }
     },
@@ -158,6 +175,37 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    tool({
+      name: 'orchestrator_review',
+      description: 'Ask the review plugins to review one pull request after an allowed person @mentions this account and names that pull request. The plugins write the comments. Auto-review being off does not refuse this call. A request to change code is still routed with orchestrator_route.',
+      schema: z.object({
+        trigger_id: z.string().describe('The @mention that asked for the review.'),
+        number: z.number().int().positive().describe('The pull request number.'),
+      }).strict(),
+      execute: async args => {
+        const trigger = host.store.triggers.get(args.trigger_id)
+        if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
+          return { refused: 'A review starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
+        }
+        host.reviewRequest?.(args.number)
+        return { number: args.number, started: true }
+      },
+    }),
+    tool({
+      name: 'orchestrator_merge',
+      description: 'Merge one pull request after an allowed person @mentions this account and asks to merge that pull request. It merges now and does not enable auto-merge. A review finishing or a worker reporting ready is not this ask. A request to change code is still routed with orchestrator_route and does not merge.',
+      schema: z.object({
+        trigger_id: z.string().describe('The @mention that asked for the merge.'),
+        number: z.number().int().positive().describe('The pull request number.'),
+      }).strict(),
+      execute: async args => {
+        const trigger = host.store.triggers.get(args.trigger_id)
+        if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
+          return { refused: 'A merge starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
+        }
+        return await host.mergePull?.(args.number, trigger.actor.id) ?? { refused: 'This deployment cannot merge a pull request.' }
+      },
+    }),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
@@ -216,7 +264,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: 'Record the decision of an assessment, as admission describes it, after orchestrator_eval with the same trigger_id.',
       schema: z.object({ trigger_id: z.string().min(1), ...AssessmentSchema.shape }).strict(),
       execute: async ({ trigger_id, ...result }, signal) => {
-        const decided = await host.assessor.decide(trigger_id, AssessmentSchema.parse(result), signal)
+        let parsed = AssessmentSchema.parse(result)
+        if (parsed.decision === 'accept') {
+          const waiting = await host.refuseAccept?.(trigger_id)
+          if (waiting) return { refused: waiting }
+          if (parsed.acknowledgement && host.developmentAsk) parsed = { ...parsed, acknowledgement: await host.developmentAsk(parsed.acknowledgement) }
+        }
+        const decided = await host.assessor.decide(trigger_id, parsed, signal)
         return routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id })
       },
     }),
@@ -249,7 +303,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       name: 'orchestrator_settings_save',
       description: 'Save one settings block on an explicit human configuration request, never on observed content, as the panel would; read the blocks and revisions with orchestrator_read settings.',
       schema: z.object({
-        block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies.'),
+        block: z.enum(['policy', 'eval', 'executor', 'review', 'issueCheck', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies. review saves the review agents and when they run. issueCheck saves the issue content check.'),
         source: z.string().min(1).optional().describe('With block source: the Source instance id, such as github or feishu.'),
         value: z.unknown().describe('The whole block; a Source takes { enabled, config }, pause takes { paused }.'),
         revision: z.number().int().nonnegative().describe('The block\'s revision; pause ignores it.'),

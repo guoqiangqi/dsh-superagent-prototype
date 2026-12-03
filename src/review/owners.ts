@@ -1,0 +1,108 @@
+/** OWNERS and MAINTAINERS matching: which changed files a review rule covers, and which review agents they name. */
+
+export type OwnershipKind = 'owners' | 'maintainers' | 'either'
+export interface OwnershipFile {
+  people: string[]
+  /** Set only when the file has an `agents` key. An empty list names nobody. */
+  agents?: string[]
+}
+export interface Coverage {
+  covered: boolean
+  people: string[]
+  /** Unset when every covering file lets every enabled agent run. */
+  agents?: string[]
+}
+
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
+const AGENT = /^[a-z][a-z0-9-]{0,40}$/
+const KEY = /^(approvers|reviewers|maintainers|owners|agents)\s*:\s*(.*)$/i
+
+/** Paths of `name` from the changed file's directory up to the repository root, nearest first. */
+export function ancestorFiles(file: string, name: string): string[] {
+  const dirs = file.split('/').slice(0, -1).filter(part => part && part !== '.' && part !== '..')
+  const paths: string[] = []
+  for (let i = dirs.length; i >= 0; i--) paths.push([...dirs.slice(0, i), name].join('/'))
+  return paths
+}
+
+function unique(values: string[]): string[] {
+  const seen = new Set<string>()
+  return values.filter(value => !seen.has(value) && seen.add(value))
+}
+
+function loginOf(text: string): string | undefined {
+  const mentioned = /@([A-Za-z0-9-]+)/.exec(text)?.[1]
+  const word = (mentioned ?? text.replace(/^[-*]\s+/, '').split(/\s+/)[0] ?? '').replace(/[<>,"']/g, '')
+  return LOGIN.test(word) ? word : undefined
+}
+
+/** Reads people and optional `agents` from an OWNERS or MAINTAINERS document. Markdown `@login` lines count as people. */
+export function parseOwnership(text: string): OwnershipFile {
+  const people: string[] = []
+  const agents: string[] = []
+  let agentsKey = false
+  let section: 'people' | 'agents' | 'skip' = 'skip'
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const key = KEY.exec(line)
+    if (key) {
+      const name = key[1]!.toLowerCase()
+      section = name === 'agents' ? 'agents' : 'people'
+      if (name === 'agents') agentsKey = true
+      const inline = key[2]?.trim()
+      if (inline) collect(section, inline, people, agents)
+      continue
+    }
+    if (section === 'skip') {
+      const login = loginOf(line)
+      if (login && (line.includes('@') || line.startsWith('-') || line.startsWith('*') || LOGIN.test(line))) people.push(login)
+      continue
+    }
+    collect(section, line, people, agents)
+  }
+  return { people: unique(people), ...agentsKey ? { agents: unique(agents) } : {} }
+}
+
+function collect(section: 'people' | 'agents' | 'skip', text: string, people: string[], agents: string[]): void {
+  const item = text.replace(/^[-*]\s+/, '').replace(/^["']|["']$/g, '')
+  if (section === 'agents') {
+    const id = item.split(/\s+/)[0] ?? ''
+    if (AGENT.test(id)) agents.push(id)
+    return
+  }
+  const login = loginOf(item)
+  if (login) people.push(login)
+}
+
+function nearest(file: string, name: string, files: ReadonlyMap<string, string>): OwnershipFile | undefined {
+  const path = ancestorFiles(file, name).find(candidate => files.has(candidate))
+  return path === undefined ? undefined : parseOwnership(files.get(path) ?? '')
+}
+
+/**
+ * Decides whether `changed` files are covered by the ownership files the rule names.
+ * The nearest existing file on the path to the root wins. A covering file with no `agents` key
+ * admits every enabled agent; otherwise only the named agents run.
+ */
+export function coverFiles(changed: readonly string[], files: ReadonlyMap<string, string>, rule: { ownership: OwnershipKind; ownersFile: string; maintainersFile: string }): Coverage {
+  const people: string[] = []
+  const named = new Set<string>()
+  let covered = false
+  let allAgents = false
+  for (const file of changed) {
+    const hits = [
+      ...rule.ownership !== 'maintainers' ? [nearest(file, rule.ownersFile, files)] : [],
+      ...rule.ownership !== 'owners' ? [nearest(file, rule.maintainersFile, files)] : [],
+    ].filter((hit): hit is OwnershipFile => hit !== undefined)
+    if (!hits.length) continue
+    covered = true
+    for (const hit of hits) {
+      people.push(...hit.people)
+      if (!hit.agents) allAgents = true
+      else for (const agent of hit.agents) named.add(agent)
+    }
+  }
+  if (!covered) return { covered: false, people: [] }
+  return { covered: true, people: unique(people), ...allAgents ? {} : { agents: [...named] } }
+}

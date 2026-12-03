@@ -151,14 +151,16 @@ describe('overrides of built-in parts', () => {
         'runtime/policy': { text: '## Policy\nRules of {version} in {mode} mode:\n{rules}' },
         'runtime/policy/none': { text: '## Policy\n{version}, {mode}: nothing to accept.' } }))
       expect(prompts.compose(edited, 'worker').endsWith(`Where you work:\n${ENVIRONMENT_LINE}\nAsk nobody for more.`)).toBe(true)
+      const confirmation = (value: ReturnType<typeof settings>) => `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${value.policy.maintainer.accept ? 'on' : 'off'}. Start the worker only after a MAINTAINERS person confirms: ${value.policy.maintainer.implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${value.policy.maintainer.merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the confirmation that accepts the ticket does not start the worker. A confirmation on the issue does not merge the pull request.`
       const policy = policySection(settings(), edited)
       expect(policy).toEqual({ key: 'runtime/policy', text: `## Policy\nRules of ${policyVersion(settings())} in ${settings().eval.mode} mode:\n`
-        + settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`).join('\n') })
+        + settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`).join('\n')
+        + `\n${confirmation(settings())}` })
       const none = SettingsSchema.parse({ policy: { rules: [] } })
-      expect(policySection(none, edited)).toEqual({ key: 'runtime/policy/none', text: `## Policy\n${policyVersion(none)}, ${none.eval.mode}: nothing to accept.` })
+      expect(policySection(none, edited)).toEqual({ key: 'runtime/policy/none', text: `## Policy\n${policyVersion(none)}, ${none.eval.mode}: nothing to accept.\n${confirmation(none)}` })
       // A rule's text that names a placeholder is not filled again.
       const named = SettingsSchema.parse({ policy: { rules: [{ id: 'x', name: 'X', enabled: true, instruction: 'Keep {mode} and $& as written.' }] } })
-      expect(policySection(named, edited).text.endsWith('- X (x): Keep {mode} and $& as written.')).toBe(true)
+      expect(policySection(named, edited).text).toContain('- X (x): Keep {mode} and $& as written.')
     })
   })
   it('refuses an unknown part and a template that drops a placeholder, and drops an override equal to the built-in text', () => {

@@ -1,0 +1,242 @@
+/** Issue template scanning and the reminder a failed check posts. */
+import { expect, it } from 'vitest'
+import { analysisOf, checkBlocksAccept, decide } from '../src/issue-check/decide.ts'
+import { parseTemplateFile, type IssueTemplate } from '../src/issue-check/templates.ts'
+import { reviewRounds } from '../src/review/registry.ts'
+
+const FORM = `name: 需求申请
+title: "[需求]: "
+body:
+  - type: markdown
+    attributes:
+      value: 说明
+  - type: textarea
+    attributes:
+      label: 需求描述
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: 优先级
+      options: ["高", "低"]
+    validations:
+      required: true
+  - type: checkboxes
+    attributes:
+      label: 确认
+      options:
+        - label: 我已检索过已有 Issue
+          required: true
+`
+const templates = (): IssueTemplate[] => [parseTemplateFile('feature.yml', FORM)!]
+
+const filled = `## 需求描述\n导出 CSV\n## 优先级\n高\n## 确认\n- [x] 我已检索过已有 Issue\n`
+
+it('records a wrong title prefix without a model, and ignores that prefix once a model accepts the template', () => {
+  const program = decide({ title: '增加导出', body: filled, templates: templates(), analysis: null, previouslyCommented: false })
+  expect(program).toMatchObject({ passed: false, status: 'partial_match' })
+  expect(program.text).toContain('### 提交内容规范性检查：未通过')
+  expect(program.text).toContain('标题请以')
+  expect(program.text).toContain('```text\n[需求]: \n```')
+  expect(program.text).toContain('<details>')
+  const model = decide({ title: '增加导出', body: filled, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [], conflicts: [],
+  }, previouslyCommented: false })
+  expect(model).toMatchObject({ passed: true, status: 'pass' })
+  expect(model.text).toBeUndefined()
+})
+
+it('reminds the author when a required section is only a placeholder, and replaces that reminder after a pass', () => {
+  const failed = decide({ title: '[需求]: 增加导出', body: filled.replace('导出 CSV', '_No response_'), templates: templates(), analysis: null, previouslyCommented: false })
+  expect(failed.passed).toBe(false)
+  expect(failed.text).toContain('### 提交内容规范性检查：未通过')
+  expect(failed.text).toContain('需求描述')
+  expect(failed.text).toContain('#### 模板完善建议：')
+  expect(failed.text).toContain('<!-- dsh-superagent-issue-check -->')
+  const passed = decide({ title: '[需求]: 增加导出', body: filled, templates: templates(), analysis: null, previouslyCommented: true })
+  expect(passed.text).toContain('### 提交内容规范性检查：通过')
+  expect(passed.text).not.toContain('当前提交内容符合要求')
+  const reviewed = decide({ title: '[需求]: 增加导出', body: filled, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [], conflicts: [],
+  }, previouslyCommented: true })
+  expect(reviewed.text).toContain('### 提交内容检查：通过')
+  expect(reviewed.text).toContain('当前提交内容符合要求，可以继续处理。')
+})
+
+it('keeps a multiline placeholder and its trailing newline in the copyable template', () => {
+  const form = `name: 缺陷
+title: "[Bug]: "
+body:
+  - type: textarea
+    attributes:
+      label: 环境
+      placeholder: |
+        - 版本：
+        - Source：GitHub（选填）
+    validations:
+      required: true
+`
+  const decision = decide({ title: '[Bug]: 启动失败', body: '', templates: [parseTemplateFile('bug.yml', form)!], analysis: null, previouslyCommented: false })
+  expect(decision.text).toContain('- Source：GitHub（选填）\n -->')
+})
+
+it('asks for a template when the title and body match none', () => {
+  const decision = decide({ title: 'hello', body: 'just text', templates: templates(), analysis: null, previouslyCommented: false })
+  expect(decision.passed).toBe(false)
+  expect(decision.text).toContain('请使用以下模板提交内容。')
+  expect(decision.text).toContain('需求申请：点击展开')
+})
+
+it('keeps a missing text field the scan found when the model names another gap', () => {
+  const decision = decide({ title: '[需求]: 增加导出', body: filled.replace('导出 CSV', ''), templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [{ label: '优先级', status: 'absent', ask: '' }], conflicts: ['步骤写已完成，结果写无法复现'],
+  }, previouslyCommented: false })
+  expect(decision.text).toContain('### 提交内容检查：未通过')
+  expect(decision.text).toContain('当前使用模板为')
+  expect(decision.text).toContain('需求描述')
+  expect(decision.text).toContain('优先级')
+  expect(decision.text).toContain('#### 前后描述不一致')
+  expect(decision.text).not.toContain('@')
+})
+
+it('lets a quoted model reading clear a text gap, and ignores an unmatched dropdown unless the model rejects it', () => {
+  const rewritten = filled.replace('## 需求描述\n导出 CSV\n', '## 背景\n导出 CSV\n')
+  const cleared = decide({ title: '[需求]: 增加导出', body: rewritten, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [{ label: '需求描述', status: 'answered', ask: '' }], conflicts: [],
+  }, previouslyCommented: false })
+  expect(cleared).toMatchObject({ passed: true, status: 'pass' })
+  const wrongChoice = filled.replace('\n高\n', '\n中\n')
+  const silent = decide({ title: '[需求]: 增加导出', body: wrongChoice, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [], conflicts: [],
+  }, previouslyCommented: false })
+  expect(silent.passed).toBe(true)
+  const rejected = decide({ title: '[需求]: 增加导出', body: wrongChoice, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [{ label: '优先级', status: 'absent', ask: '请从候选项中选择' }], conflicts: [],
+  }, previouslyCommented: false })
+  expect(rejected.text).toContain('优先级')
+  expect(decide({ title: '[需求]: 增加导出', body: wrongChoice, templates: templates(), analysis: null, previouslyCommented: false }).text).toContain('优先级')
+})
+
+it('discards a model result that says the already selected template is the wrong one', () => {
+  const decision = decide({ title: '[需求]: 增加导出', body: filled, templates: templates(), analysis: {
+    templateFit: 'wrong', templateName: '需求申请', fields: [], conflicts: [],
+  }, previouslyCommented: false })
+  expect(decision.retry).toBe(true)
+  expect(decision.text).toBeUndefined()
+})
+
+it('counts an answered field only when its quote appears in the issue', () => {
+  const quoted = analysisOf('{"template_fit":"correct","template":"需求申请","fields":[{"field":"需求描述","status":"answered","evidence":"导出 CSV"}],"conflicts":[]}', templates(), '导出 CSV')
+  expect(quoted?.fields).toEqual([{ label: '需求描述', status: 'answered', ask: '' }])
+  const bare = analysisOf('{"template_fit":"correct","template":"需求申请","fields":[{"field":"需求描述","status":"answered","evidence":"没写过"}],"conflicts":[]}', templates(), '导出 CSV')
+  expect(bare?.fields).toEqual([{ label: '需求描述', status: 'absent', ask: '' }])
+})
+
+it('passes silently when the repository has no templates and the text does not contradict itself', () => {
+  expect(decide({ title: 'hello', body: 'just text', templates: [], analysis: null, previouslyCommented: false }).text).toBeUndefined()
+})
+
+it('rejects a model template that the repository does not list', () => {
+  expect(analysisOf('{"template_fit":"correct","template":"不存在","fields":[],"conflicts":[]}', templates())).toBeNull()
+})
+
+it('blocks acceptance until a stored check has passed', () => {
+  expect(checkBlocksAccept(true, true, undefined)).toBe(true)
+  expect(checkBlocksAccept(true, true, false)).toBe(true)
+  expect(checkBlocksAccept(true, true, true)).toBe(false)
+  expect(checkBlocksAccept(false, true, false)).toBe(false)
+  expect(checkBlocksAccept(true, false, false)).toBe(false)
+})
+
+it('keeps a pipe in the fold name and escapes it in the heading', () => {
+  const form = `name: "Requirement | 需求建议"
+title: "[需求]: "
+body:
+  - type: textarea
+    attributes:
+      label: 需求描述
+    validations:
+      required: true
+`
+  const template = parseTemplateFile('feature.yml', form)!
+  const failed = decide({ title: '[需求]: 增加导出', body: '## 需求描述\n_No response_\n', templates: [template], analysis: null, previouslyCommented: false })
+  expect(failed.text).toContain('此 Issue 已使用 **Requirement \\| 需求建议** 模板')
+  expect(failed.text).toContain('#### 模板完善建议：Requirement \\| 需求建议')
+  expect(failed.text).toContain('<summary>点击展开</summary>')
+  const unmatched = decide({ title: 'hello', body: 'just text', templates: [template], analysis: null, previouslyCommented: false })
+  expect(unmatched.text).toContain('<summary>Requirement | 需求建议：点击展开</summary>')
+  expect(unmatched.text).not.toContain('Requirement \\| 需求建议：点击展开')
+})
+
+it('accepts 无 as real content and matches a heading that omits the required mark', () => {
+  const form = `name: 需求
+title: "[需求]: "
+body:
+  - type: textarea
+    attributes:
+      label: "Origin / 信息来源 (Mandatory / 必填)"
+    validations:
+      required: true
+`
+  const filled = decide({ title: '[需求]: 接入', body: '## 信息来源\n无\n', templates: [parseTemplateFile('feature.yml', form)!], analysis: null, previouslyCommented: false })
+  expect(filled.passed).toBe(true)
+  expect(filled.text).toBeUndefined()
+})
+
+it('copies a prefilled markdown value whole and checks its headings', () => {
+  const form = `name: 方案
+title: "[需求]: "
+body:
+  - type: textarea
+    attributes:
+      label: 方案
+      description: 按章节填写
+      value: |
+        ## 背景
+        请填写背景
+    validations:
+      required: true
+`
+  const decision = decide({ title: '[需求]: 接入', body: '## 方案\n还没写\n', templates: [parseTemplateFile('plan.yml', form)!], analysis: null, previouslyCommented: false })
+  expect(decision.text).toContain('缺少此必填章节')
+  expect(decision.text).toContain('背景')
+  expect(decision.text).toContain('<!-- 按章节填写 -->')
+  expect(decision.text).toContain('## 背景\n请填写背景')
+  expect(decision.text).not.toContain('### 方案')
+})
+
+it('marks every checkbox required when the preceding note says to check them all', () => {
+  const form = `name: 确认单
+title: "[需求]: "
+body:
+  - type: markdown
+    attributes:
+      value: 请全部勾选
+  - type: checkboxes
+    attributes:
+      label: 确认
+      options:
+        - label: 已阅读
+  - type: textarea
+    attributes:
+      label: 说明
+    validations:
+      required: true
+`
+  const decision = decide({ title: 'hello', body: 'just text', templates: [parseTemplateFile('check.yml', form)!], analysis: null, previouslyCommented: false })
+  expect(decision.text).toContain('- [ ] 已阅读 <!-- 必选 -->')
+})
+
+it('asks the model path to add concrete content when a text gap has no question', () => {
+  const decision = decide({ title: '[需求]: 增加导出', body: filled, templates: templates(), analysis: {
+    templateFit: 'correct', templateName: '需求申请', fields: [{ label: '需求描述', status: 'absent', ask: '' }], conflicts: [],
+  }, previouslyCommented: false })
+  expect(decision.text).toContain('请补充具体内容')
+})
+
+it('counts review comments per agent across commits', () => {
+  const bodies = ['<!-- dsh-superagent-review:correctness:aaa -->', '<!-- dsh-superagent-review:correctness:bbb -->', '<!-- dsh-superagent-review:security:aaa -->']
+  expect(reviewRounds(bodies, 'correctness')).toBe(2)
+  expect(reviewRounds(bodies, 'security')).toBe(1)
+  expect(reviewRounds(bodies, 'maintainability')).toBe(0)
+})

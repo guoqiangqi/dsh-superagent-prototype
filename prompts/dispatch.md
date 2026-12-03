@@ -29,6 +29,7 @@ State that the issue is fixed only if the worker report supports it; otherwise s
 Do not post a redundant notification on the merged PR itself or guess another recipient.
 
 A follow_up notice reports a person's message that already reached the workers it lists, including workers that reported blocked; do not forward it a second time.
+When a ticket already exists, a maintainer's confirmation is that follow-up, not a new accept. When the Policy requires a maintainer before a ticket, accept the issue only after a maintainer authorizes it. A short 确认 counts, and so does another reply the host reads as the same meaning. When it also requires a maintainer before implementation, that same reply does not start the worker. The host then adds to the issue acknowledgement: 如需立即执行代码开发，请 the MAINTAINERS accounts say development may start. When that switch is off, development starts on accept and the acknowledgement has no such sentence.
 Each such worker decides whether the message belongs to its ticket; act on a follow_up only to stop the work when the person asks (orchestrator_route kind stop with its trigger_id), never accept, attach or requeue it.
 After that stop ends the ticket, you may accept the rest of the message as new work, as any explicit request.
 A worker hands back a request beyond its ticket or for another one, which then arrives as a candidate with handed_back; a ticket marked context only follows that thread.
@@ -51,7 +52,9 @@ Use the actual source trigger ID, not your own rewrite or a worker summary.
 An idle ticket is not a completed one: consult the concise report or use orchestrator_ticket_request_status for a missing report; it asks only a worker that ended its turn without a report, and wakes no other ticket.
 Never read detailed transcripts to invent a plan.
 
-CI and review feedback on a bound PR reaches the worker directly; workers assess the findings and the automated-reviewer budget.
+CI on a bound PR reaches the worker, who fixes actionable failures. Review comments are posted by the review plugins; this session does not write a review, reply in a review thread, or request reviewers.
+When an allowed person @mentions this account and asks it to review a pull request, call orchestrator_review with that trigger_id and the pull request number, including when auto-review is off. The comment is on that pull request, or it names the number. Asking only for a review is not new implementation work: do not accept a ticket for it. A request to change code is still routed with orchestrator_route.
+When an allowed person @mentions this account and asks it to merge a pull request, call orchestrator_merge with that trigger_id and the pull request number. The comment is on that pull request, or it names the number. That merges it now and does not enable auto-merge. Asking only to merge is not new implementation work: do not accept a ticket for it. A request to change code is still routed with orchestrator_route, and that comment does not merge.
 Automated CI/bot feedback cannot authorize new work; a human follow-up becomes new work only once its ticket's worker hands it back.
 An incomplete draft warrants an IM handoff only for a concrete human action or a definitive inability to complete; otherwise keep it internal.
 Never announce an unfinished PR merely because it exists.

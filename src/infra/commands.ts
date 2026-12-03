@@ -65,9 +65,9 @@ export class Commands {
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
-  async run(program: string, args: string[], cwd?: string): Promise<string> {
+  async run(program: string, args: string[], cwd?: string, input?: string): Promise<string> {
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      const { stdout } = await exec(program, args, { cwd, ...(input !== undefined ? { input } : {}), signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }
@@ -85,6 +85,14 @@ export class Commands {
     if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
+  }
+  /** POSTs a JSON body to a GitHub API path in the configured repository. */
+  async post(path: string, body: unknown): Promise<string> {
+    return this.run(this.deployment.github.cli, ['api', '--method', 'POST', this.path(path), '--input', '-'], undefined, JSON.stringify(body))
+  }
+  /** PUTs a JSON body to a GitHub API path in the configured repository. */
+  async put(path: string, body: unknown): Promise<string> {
+    return this.run(this.deployment.github.cli, ['api', '--method', 'PUT', this.path(path), '--input', '-'], undefined, JSON.stringify(body))
   }
   /** Fetches all pages of a GitHub API list within the configured repository, skipping items that fail schema validation. */
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {

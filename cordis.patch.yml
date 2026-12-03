@@ -10,6 +10,49 @@
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch
       disabled: true
+    # Issue content check. Superagent schedules it; the panel's Issue check group saves the switch, model and labels.
+    # The plugin stays installed and does nothing until that group turns it on.
+    - id: dsh-superagent-issue-check
+      name: dsh-superagent/issue-check
+    # Review plugins. Superagent only schedules them; the main Session and workers do not review.
+    # The management panel's Review group saves each agent's focus, model and auto-review switch, and when a review runs.
+    # These entries install the three agents and the defaults the panel shows until that group is saved.
+    # An OWNERS or MAINTAINERS `agents` list restricts which of these ids run; without one, every enabled agent runs.
+    - id: dsh-superagent-review
+      name: dsh-superagent/review
+      config:
+        when: pr_bound,head_advanced
+        ownership: either
+        ownersFile: OWNERS
+        maintainersFile: MAINTAINERS
+        requireOwnership: true
+    - id: dsh-superagent-reviewer-correctness
+      name: dsh-superagent/reviewer
+      config:
+        id: correctness
+        name: Correctness
+        enabled: false
+        provider: ''
+        model: ''
+        focus: Whether the change does what it claims, including regressions, boundary conditions, error handling, and tests that should cover the new behavior. Ignore style except where it changes behavior.
+    - id: dsh-superagent-reviewer-security
+      name: dsh-superagent/reviewer
+      config:
+        id: security
+        name: Security
+        enabled: false
+        provider: ''
+        model: ''
+        focus: Secrets, injection, authorization, unsafe defaults, and untrusted input that reaches a privileged operation. Ignore formatting and naming.
+    - id: dsh-superagent-reviewer-maintainability
+      name: dsh-superagent/reviewer
+      config:
+        id: maintainability
+        name: Maintainability
+        enabled: false
+        provider: ''
+        model: ''
+        focus: Whether the change fits the owners of the touched paths, keeps interfaces stable, and avoids unrelated edits, duplication, and names that hide behavior. The OWNERS or MAINTAINERS people are the owners of those paths.
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left

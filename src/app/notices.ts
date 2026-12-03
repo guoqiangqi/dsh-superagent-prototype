@@ -1,6 +1,7 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
 import { followupOwners, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import type { ReviewOutcome } from '../review/registry.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -103,6 +104,51 @@ export function followupRelay(message: { trigger_id: string },
   tickets: readonly { ticket_id: string; title: string; state: string; context?: boolean }[]): Relay {
   return { id: `followup:${message.trigger_id}`, text: JSON.stringify({ kind: 'follow_up', ...message, delivered_to: tickets,
     note: FOLLOWUP_NOTE }) }
+}
+const REPORT_CHARS = 600
+function briefText(text: string): { text: string; chars?: number } {
+  const trimmed = text.trim()
+  return trimmed.length > REPORT_CHARS ? { text: trimmed.slice(0, REPORT_CHARS), chars: trimmed.length } : { text: trimmed }
+}
+/** Progress of one review run, for the main Session. The same outcome is one relay. */
+export function reviewRelay(number: number, head: string, when: string, outcomes: readonly ReviewOutcome[]): Relay {
+  const agents = outcomes.map(item => {
+    const comment = item.text ? briefText(item.text) : undefined
+    return { agent: item.agentId, status: item.status, ...(item.reason ? { reason: item.reason } : {}),
+      ...(comment ? { comment: comment.text, ...(comment.chars ? { chars: comment.chars } : {}) } : {}) }
+  })
+  const id = key('review-report', String(number), head, when, agents.map(item => JSON.stringify(item)).join('|'))
+  return { id, text: JSON.stringify({ kind: 'review_report', number, ...(head ? { head } : {}), when, agents,
+    note: 'Progress from the review plugins. Do not post another review or start work because of it.' }) }
+}
+/** The one review posted after the agents' comments were combined. The same text is one relay. */
+export function reviewSummaryRelay(number: number, head: string, when: string, summary: string, comments: number): Relay {
+  const shown = briefText(summary)
+  const id = key('review-summary', String(number), head, when, shown.text, String(comments))
+  return { id, text: JSON.stringify({ kind: 'review_summary', number, ...(head ? { head } : {}), when, comments,
+    comment: shown.text, ...(shown.chars ? { chars: shown.chars } : {}),
+    note: 'The combined review posted on the pull request. Do not post another review or start work because of it.' }) }
+}
+/**
+ * The worker has not started because a maintainer must confirm implementation separately from accepting the ticket.
+ * The same ticket and maintainer list is one relay.
+ */
+export function implementHoldRelay(ticketId: string, number: number, people: readonly string[]): Relay {
+  const who = people.join(' ')
+  const id = key('implement-hold', ticketId, String(number), who)
+  const note = people.length
+    ? 'The worker has not started. Reply on this issue that a MAINTAINERS person must authorize development in their own words. 确认 still counts. The confirmation that accepted the ticket does not count. Do not say the work has started.'
+    : 'The worker has not started. MAINTAINERS names no account, so say that on this issue. Do not say the work has started.'
+  return { id, text: JSON.stringify({ kind: 'implement_hold', ticket: ticketId, number, ...(people.length ? { people } : {}), note }) }
+}
+/** Progress of one issue content check, for the main Session. The same result is one relay. */
+export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string): Relay {
+  const shown = comment ? briefText(comment) : undefined
+  const id = key('issue-check-report', String(number), status, String(passed), shown?.text ?? error ?? '')
+  return { id, text: JSON.stringify({ kind: 'issue_check_report', number, status, passed,
+    ...(shown ? { comment: shown.text, ...(shown.chars ? { chars: shown.chars } : {}) } : {}),
+    ...(error ? { error } : {}),
+    note: 'Progress from the issue content check. Do not accept a ticket or restate the check because of it.' }) }
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {

@@ -229,6 +229,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
       const issue = IssueSchema.safeParse(item)
       const pr = issue.success && !!issue.data.pull_request
       if (!issue.success || !fresh(issue.data.created_at, pr ? 'pulls' : 'issues')) continue
+      if (!pr) await ctx.checkIssue?.(issue.data.number)
       await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
       nameThread(ctx, issue.data.number, issue.data.title)
       continue
@@ -349,6 +350,8 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     // `issues/<n>` also returns PRs with `pull_request` set; handle them in the PR branch below.
     isPr = !!issue.pull_request
     if (!isPr) {
+      // Check the current title and body before the trigger is received, so an accept sees the stored result.
+      await ctx.checkIssue?.(number)
       // An Issue opened by someone other than the agent since the cursor brings its body so a mention in it reaches the gate.
       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
       const { login } = ctx.deployment.github
@@ -395,6 +398,8 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
       const timestamp = Date.parse(comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? '')
       if (!Number.isFinite(timestamp) || timestamp < Date.parse(since)) continue
       if (sameName(comment.user.login, login)) continue
+      const written = comment.submitted_at ?? comment.created_at
+      if (ref.isPr && kind !== 'inline' && comment.body && written) await ctx.noteMerge?.(ref.number, comment.user.login, comment.body, written)
       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
       const trigger = commentTrigger(comment, ref, kind, login)
       if (trigger.text) await ctx.receive(trigger)
@@ -407,7 +412,11 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     if (stopped(ctx, round)) return
     try {
       const pr = await pull(ctx, round, number)
-      if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
+      if (pr.state !== 'closed' && !pr.merged) {
+        await pollChecks(ctx, round, number, pr)
+        ctx.reviewPull?.(number, 'head_advanced')
+        await ctx.askMerge?.(number)
+      }
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
 }

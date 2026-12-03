@@ -152,6 +152,7 @@ function PolicyBlock() {
   const reveal = (target: EventTarget) => { if (target instanceof Element
     && target.closest('.dt-rules')) setExpanded(new Set(policy.rules.map(rule => rule.id))) }
   const part = (id: string) => (policy.sources[id] ?? { allowed: [] }) as Part
+  const gates = { accept: policy.maintainer?.accept ?? false, implement: policy.maintainer?.implement ?? false, merge: policy.maintainer?.merge ?? false }
   const add = () => insert({ id: crypto.randomUUID(), name: '', enabled: true, instruction: '' }, policy.rules.length)
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}
     onInvalidCapture={event => reveal(event.target)}>
@@ -161,6 +162,23 @@ function PolicyBlock() {
         <LabelValue label={t('policyVersion')} value={<span className="dt-mono">{policyVersion.slice(0, 8)}</span>} /><InfoTip
           text={t('policyVersionHint')} />
       </p>
+      <Section title={t('maintainerConfirm')} hint={t('maintainerConfirmHint')}>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('maintainerAccept')}</div>
+          <Switch checked={policy.maintainer?.accept ?? false} onChange={accept => edit({ maintainer: { ...gates, accept } })}
+            label={t('maintainerAccept')} />
+        </div>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('maintainerImplement')}</div>
+          <Switch checked={policy.maintainer?.implement ?? false} onChange={implement => edit({ maintainer: { ...gates, implement } })}
+            label={t('maintainerImplement')} />
+        </div>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('maintainerMerge')}</div>
+          <Switch checked={policy.maintainer?.merge ?? false} onChange={merge => edit({ maintainer: { ...gates, merge } })}
+            label={t('maintainerMerge')} />
+        </div>
+      </Section>
       <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}
         onClick={add}>{t('addRule')}</Button>}>
         {policy.rules.length ? <ul className="dt-rules">{policy.rules.map((rule, index) => <RuleRow key={rule.id} rule={rule}

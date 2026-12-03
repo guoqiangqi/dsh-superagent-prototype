@@ -24,6 +24,14 @@ export interface SourceContextDeps {
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Schedules review plugins for a pull request. Sources do not review. */
+  reviewPull?(number: number, when: 'pr_bound' | 'head_advanced'): void
+  /** Runs the issue check before the Source receives the issue. */
+  checkIssue?(number: number): Promise<void> | void
+  /** Records a maintainer confirmation written on a pull request. */
+  noteMerge?(number: number, actor: string, text: string, at: string): Promise<void> | void
+  /** Asks a maintainer to confirm merging a pull request whose ticket has reported ready. */
+  askMerge?(number: number): Promise<void> | void
 }
 
 /**
@@ -68,5 +76,9 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)
       health.get(entry)?.set(value)
     },
+    reviewPull: (number, when) => { deps.reviewPull?.(number, when) },
+    checkIssue: number => deps.checkIssue?.(number),
+    noteMerge: (number, actor, text, at) => deps.noteMerge?.(number, actor, text, at),
+    askMerge: number => deps.askMerge?.(number),
   }
 }

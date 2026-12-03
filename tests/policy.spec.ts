@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
+import { IssueCheckSettingsSchema } from '../src/issue-check/settings.ts'
+import { ReviewSettingsSchema } from '../src/review/settings.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -226,6 +228,9 @@ describe('revalidate and version', () => {
     expect(setup({ ...base, paused: true, executor: { ...base.executor, maxWorkers: 9 }, eval: { ...base.eval, timeoutSeconds: 300 }, sources: { ...base.sources, github: { enabled: true, config: { pollSeconds: 600 } } } }).version).toBe(version)
     expect(setup({ ...base, sources: { feishu: feishuSource({ chats: [], directMessages: false }) } }).version).toBe(version)
     expect(setup({ ...base, eval: { ...base.eval, mode: 'off' } }).version).not.toBe(version)
+    expect(setup({ ...base, policy: { ...base.policy, maintainer: { accept: true, implement: false, merge: false } } }).version).not.toBe(version)
+    expect(setup({ ...base, policy: { ...base.policy, maintainer: { accept: false, implement: true, merge: false } } }).version).not.toBe(version)
+    expect(setup({ ...base, policy: { ...base.policy, maintainer: { accept: false, implement: false, merge: true } } }).version).not.toBe(version)
     expect(setup({ ...base, policy: { ...base.policy, sources: { ...base.policy.sources, github: { allowed: [], admission: {} } } } }).version).not.toBe(version)
   })
 })
@@ -240,6 +245,7 @@ describe('settings migration', () => {
     expect(saved.policy).toEqual({
       rules: [{ id: 'visual', name: 'V', enabled: true, instruction: 'x' }],
       sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' }], syncChat: CHAT, admission: {} }, github: { allowed: [{ id: 'alice' }, { id: 'carol' }], admission: {} } },
+      maintainer: { accept: false, implement: false, merge: false },
     })
     expect(saved).toMatchObject({ paused: false, executor: { model: null, maxWorkers: 2, directory: '', prepare: '', blockedCommands: [] } })
     expect(saved.sources.feishu).toEqual({ enabled: true, config: { chats: [], directMessages: true } })
@@ -252,11 +258,23 @@ describe('settings migration', () => {
     expect(migrated).toEqual({
       paused: true,
       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
-      policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
+      policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } }, maintainer: { accept: false, implement: false, merge: false } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+      review: ReviewSettingsSchema.parse({}),
+      issueCheck: IssueCheckSettingsSchema.parse({}),
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
+  })
+  it('fills an issue check and a review round cap that a saved settings object does not have yet', () => {
+    const saved = SettingsSchema.parse({})
+    const review = { ...saved.review }
+    delete (review as { maxRounds?: number }).maxRounds
+    const stored = { ...saved, review, issueCheck: undefined }
+    const parsed = SettingsSchema.parse(stored)
+    expect(parsed.review.maxRounds).toBe(3)
+    expect(parsed.issueCheck).toMatchObject({ enabled: false, blockAccept: true, passedLabel: 'issue-check-passed', failedLabel: 'issue-check-failed' })
+    expect(SettingsSchema.parse({ policy: { maintainer: { accept: true, implement: false } } }).policy.maintainer).toEqual({ accept: true, implement: false, merge: false })
   })
   it('leaves chats that were observed only while admission was off outside the Feishu Source', () => {
     const migrated = SettingsSchema.parse(migrateSettings({ allowedChats: [CHAT], members: [], admission: { mode: 'off', chats: [OBSERVED] } }))
