@@ -130,15 +130,15 @@ export function reviewSummaryRelay(number: number, head: string, when: string, s
     note: 'The combined review posted on the pull request. Do not post another review or start work because of it.' }) }
 }
 /**
- * The worker has not started because a maintainer must confirm implementation separately from accepting the ticket.
+ * The development task is not authorized because a maintainer must confirm it separately from accepting the ticket.
  * The same ticket and maintainer list is one relay.
  */
 export function implementHoldRelay(ticketId: string, number: number, people: readonly string[]): Relay {
   const who = people.join(' ')
   const id = key('implement-hold', ticketId, String(number), who)
   const note = people.length
-    ? 'The worker has not started. Reply on this issue that a MAINTAINERS person must authorize development in their own words. 确认 still counts. The confirmation that accepted the ticket does not count. Do not say the work has started.'
-    : 'The worker has not started. MAINTAINERS names no account, so say that on this issue. Do not say the work has started.'
+    ? 'The worker may talk and inspect. Code changes are not authorized. Reply on this issue that a MAINTAINERS person must authorize development in their own words. 确认 still counts. The confirmation that accepted the ticket does not count. Do not say code changes have started.'
+    : 'The worker may talk and inspect. MAINTAINERS names no account, so code changes cannot start. Say that on this issue.'
   return { id, text: JSON.stringify({ kind: 'implement_hold', ticket: ticketId, number, ...(people.length ? { people } : {}), note }) }
 }
 /** Progress of one issue content check, for the main Session. The same result is one relay. */

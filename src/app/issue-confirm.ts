@@ -1,4 +1,4 @@
-/** Policy gates: a maintainer confirms before an issue becomes a ticket, again before the worker starts, and again on the pull request before it merges. */
+/** Policy gates: a maintainer confirms before an issue becomes a ticket, again before code changes, and again on the pull request before it merges. The router starts the worker when the ticket is accepted; until development is authorized the worker may talk and inspect. */
 import type { Ticket, Trigger } from '../core/index.ts'
 import { CliError, type Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
@@ -64,7 +64,7 @@ export class IssueConfirmation {
       return developmentAsk(text, true, [])
     }
   }
-  /** True when the worker must not start yet. */
+  /** True when code changes are not authorized yet. The worker still starts and may talk and inspect. */
   async hold(ticket: Ticket): Promise<boolean> {
     const flags = this.flags()
     if (!flags.implement) return false

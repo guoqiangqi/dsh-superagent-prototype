@@ -14,7 +14,7 @@ const SYSTEM = [
 
 const ACTION: Record<ConfirmAction, string> = {
   accept: 'Action: accept this issue as a ticket.',
-  implement: 'Action: start implementing this accepted issue now.',
+  implement: 'Action: authorize the development task for this accepted issue now.',
   merge: 'Action: merge this pull request now.',
 }
 

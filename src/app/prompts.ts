@@ -94,7 +94,7 @@ export function policySection(settings: Settings, config: PromptConfig = default
   const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction }) => `- ${line(name)} (${id}): ${line(instruction)}`)
   const part = rules.length ? 'runtime/policy' : 'runtime/policy/none'
   const { accept, implement, merge } = settings.policy.maintainer
-  const confirmation = `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${accept ? 'on' : 'off'}. Start the worker only after a MAINTAINERS person confirms: ${implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the confirmation that accepts the ticket does not start the worker. A confirmation on the issue does not merge the pull request.`
+  const confirmation = `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${accept ? 'on' : 'off'}. Authorize code changes only after a MAINTAINERS person confirms: ${implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the router starts the worker when the ticket is accepted, and that start does not authorize code changes. A later confirmation does. A confirmation on the issue does not merge the pull request.`
   return { key: part, text: `${fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') })}\n${confirmation}` }
 }
 /**

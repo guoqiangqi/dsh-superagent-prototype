@@ -222,7 +222,7 @@ const TEXT = {
   maintainerConfirm: ['Maintainer 确认', 'Maintainer confirmation'],
   maintainerConfirmHint: ['三条各自开关，读仓库根目录的 MAINTAINERS。开一条不影响另外两条，也不改变 PR 评审的关注点。', 'Three switches, read from MAINTAINERS at the repository root. Turning one on leaves the others, and pull-request review, unchanged.'],
   maintainerAccept: ['接纳为工单前要确认', 'Confirm before accepting a ticket'],
-  maintainerImplement: ['自动实现前要确认', 'Confirm before automatic implementation'],
+  maintainerImplement: ['启动开发任务前要确认', 'Confirm before the development task'],
   maintainerMerge: ['合入前要确认', 'Confirm before merging a pull request'],
   addRule: ['添加规则', 'Add rule'],
   rulesEmpty: ['暂无规则，不会主动接单。', 'No rules; nothing is accepted proactively.'],

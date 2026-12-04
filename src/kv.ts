@@ -63,6 +63,8 @@ export const KV = {
   review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
     /** The implement-hold relay already given to the main Session for one ticket. */
     held: family<string, [ticketId: string]>('implement-hold:'),
+    /** The worker is up and may talk and inspect, and must not change code until development is authorized. */
+    waiting: family<true, [ticketId: string]>('development-held:'),
     accept: family<{ number: number }, [triggerId: string]>('policy-accept:'),
     /** One note that automated review has reached its round cap and a maintainer should merge or close. */
     limit: family<{ number: number }, [number: string]>('review-limit:'),

@@ -72,7 +72,7 @@ export function implementConfirmed(people: readonly string[], comments: readonly
 
 /**
  * The accept acknowledgement posted on the issue. When automatic implementation still needs its own confirmation,
- * one sentence asks for it. When that switch is off, the worker starts with the accept and that sentence is left off.
+ * one sentence asks for it. When that switch is off, development starts with the accept and that sentence is left off.
  */
 export function developmentAsk(text: string, implement: boolean, people: readonly string[]): string {
   const body = text.replace(/\s*如需立即执行代码开发[\s\S]*$/, '').trim()
