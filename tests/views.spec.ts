@@ -7,7 +7,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
-import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
+import { snapshot, threadSummary, ticketLine, ticketSummary, triggerView } from '../src/app/views/records.ts'
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
@@ -318,4 +318,17 @@ it('reads each ticket a page\'s follow-ups reached once, and nothing for a messa
   const records = { tickets: { get: vi.fn() }, threads: { get: vi.fn() }, triggers: store.triggers }
   expect(followupOwners(store.triggers.get('f3')!, records)).toEqual([])
   expect([records.tickets.get, records.threads.get].map(read => read.mock.calls.length)).toEqual([0, 0])
+})
+
+it('shows the review of the pull request a ticket follows, and not the issue it also follows', () => {
+  const host = views()
+  live('t1')
+  const ticket = store.tickets.get('t1')!
+  store.tickets.save({ ...ticket, follows: [{ thread: 'github:10', own: false }, { thread: 'github:11', own: true }] })
+  store.threads.save({ key: 'github:10', ref: { source: 'github', id: '10' }, createdAt: at, subscriptions: ['t1'], correlated: [], pending: [], meta: {} })
+  store.threads.save({ key: 'github:11', ref: { source: 'github', id: '11' }, createdAt: at, subscriptions: ['t1'], correlated: [], pending: [], meta: { isPr: true } })
+  const review = { number: 11, head: 'abc', at, state: 'running' as const, agents: [{ id: 'correctness', name: 'Correctness', status: 'running' as const }] }
+  store.set(KV.review.status('11'), review)
+  store.set(KV.review.status('10'), { ...review, number: 10, state: 'failed' })
+  expect(ticketLine(snapshot(host), store.tickets.get('t1')!).review).toEqual(review)
 })

@@ -6,7 +6,7 @@ import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
-import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
+import { claimPull, observePull, pullEndNotices, pullOf, settleMergedIssues, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
@@ -399,6 +399,46 @@ describe('github source', () => {
       read)).toMatch(/^CI running 1\/1 on PR #9 at abc1234: docs/)
     expect(ciSummary({ ...failing, checks: [check('unit', 'completed', 'success')] }, 'PR #9',
       read)).toMatch(/^CI passed 1\/1 on PR #9 at abc1234/)
+  })
+  it('links a pull request opened from an issue, and closes that issue only when the pull request merges', async () => {
+    const h = host()
+    const issue = issueTrigger({ number: 10, title: '导出', body: '请做', user: { login: 'alice' }, created_at: '2026-09-01T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/10' }, 'agent-bot')
+    h.store.triggers.save(issue)
+    h.store.tickets.save({ ...openTicket('t-issue'), execution: execution('export'), origin: { triggerId: issue.id, triggerIds: [issue.id] } })
+    const patch = vi.spyOn(h.commands, 'patch').mockResolvedValue('{}')
+    const pr = { ...agentsPull(11, 'agent/export'), body: '做了导出。' }
+    await observePull(h, pr)
+    expect(patch).toHaveBeenCalledWith('pulls/11', { body: '做了导出。\n\nFixes #10\n' })
+    patch.mockClear()
+    await observePull(h, { ...pr, body: '做了导出。\n\nFixes #10\n' })
+    expect(patch).not.toHaveBeenCalled()
+    await observePull(h, { ...endedPull(11, '2026-09-02T00:00:00Z', false), user: pr.user, head: pr.head, body: pr.body })
+    expect(patch).not.toHaveBeenCalled()
+    h.store.tickets.save({ ...openTicket('t-merge'), execution: execution('export-2'), origin: { triggerId: issue.id, triggerIds: [issue.id] } })
+    const opened = { ...agentsPull(12, 'agent/export-2'), body: 'Fixes #10\n' }
+    await observePull(h, opened)
+    expect(patch).not.toHaveBeenCalled()
+    await observePull(h, { ...endedPull(12, '2026-09-03T00:00:00Z'), user: opened.user, head: opened.head, body: opened.body })
+    expect(patch).toHaveBeenCalledWith('issues/10', { state: 'closed', state_reason: 'completed' })
+    h.store.close()
+  })
+  it('closes an origin issue when its pull request merged before the link was written', async () => {
+    const h = host()
+    const issue = issueTrigger({ number: 10, title: '导出', body: '请做', user: { login: 'alice' }, created_at: '2026-09-01T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/10' }, 'agent-bot')
+    h.store.triggers.save(issue)
+    h.store.tickets.save({ ...openTicket('t-late'), origin: { triggerId: issue.id, triggerIds: [issue.id] },
+      follows: [{ thread: 'github:11', own: true, closed: { at: '2026-12-04T01:31:39.000Z', outcome: 'merged' } }] })
+    const merged = { ...agentsPull(11, 'agent/export'), state: 'closed', merged: true, body: '做了导出。' }
+    vi.spyOn(h.commands, 'api').mockImplementation(() => Promise.resolve(merged) as never)
+    const patch = vi.spyOn(h.commands, 'patch').mockResolvedValue('{}')
+    await settleMergedIssues(h)
+    expect(patch).toHaveBeenCalledWith('pulls/11', { body: '做了导出。\n\nFixes #10\n' })
+    expect(patch).toHaveBeenCalledWith('issues/10', { state: 'closed', state_reason: 'completed' })
+    expect(h.store.get(KV.github.settled('11'))).toBe(10)
+    patch.mockClear()
+    await settleMergedIssues(h)
+    expect(patch).not.toHaveBeenCalled()
+    h.store.close()
   })
   it('binds a PR to the unique live ticket on its branch and ends tickets when the PR closes', async () => {
     const h = host()

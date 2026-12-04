@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
+import { KV } from '../kv.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
 import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
@@ -59,6 +60,8 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
  */
 export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean> {
   const ended = pr.state === 'closed' || !!pr.merged
+  // Close the issue while the ticket still follows the open pull request. A failed close is retried on the next poll.
+  if (pr.merged) await closeOriginIssues(ctx, pr)
   if (ended) closePull(ctx, pr)
   else {
     const candidates = agentPull(pr, ctx.deployment) ? ctx.tickets.open().filter(ticket => ticketBranch(ticket, pr.head.ref)) : []
@@ -66,10 +69,81 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === `${SOURCE}:${pr.number}` && item.closed)
     if (ticket && (reopened || pullsOf(ticket, true).every(number => number === pr.number))) claimPull(ctx, ticket.id, pr)
+    await linkTicketPull(ctx, pr)
   }
   ctx.threads.describe(`github:${pr.number}`, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended
 }
+const CLOSES = (issue: number) => new RegExp(`\\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\\s*:?\\s+#${issue}\\b`, 'i')
+
+/** The GitHub issue that started the ticket. A ticket that started from a pull request has none. */
+export function originIssue(ctx: Pick<SourceContext, 'triggers'>, ticket: Pick<Ticket, 'origin'>): number | undefined {
+  const trigger = ctx.triggers.get(ticket.origin.triggerId)
+  if (!trigger || trigger.source !== SOURCE || trigger.meta.isPr === true || trigger.meta.ci === true) return undefined
+  const number = Number(trigger.meta.number)
+  return Number.isInteger(number) && number > 0 ? number : undefined
+}
+
+/** Adds GitHub's closing keyword when the body does not already name the issue. Undefined when nothing should change. */
+export function linkedBody(body: string | null | undefined, issue: number): string | undefined {
+  if (CLOSES(issue).test(body ?? '')) return undefined
+  const line = `Fixes #${issue}`
+  const trimmed = body?.trim()
+  return trimmed ? `${trimmed}\n\n${line}\n` : `${line}\n`
+}
+
+/**
+ * Writes `Fixes #<issue>` onto an open pull request the ticket opened from a GitHub issue.
+ * GitHub then shows the link, and closes that issue when the pull request merges into the default branch.
+ */
+export async function linkTicketPull(ctx: SourceContext, pr: Pull): Promise<void> {
+  if (pr.state === 'closed' && !pr.merged) return
+  for (const ticket of ctx.tickets.open()) {
+    const follow = ticket.follows?.find(item => item.thread === `${SOURCE}:${pr.number}`)
+    if (!follow?.own) continue
+    const issue = originIssue(ctx, ticket)
+    if (!issue || issue === pr.number) continue
+    const body = linkedBody(pr.body, issue)
+    if (!body) continue
+    await ctx.commands.patch(`pulls/${pr.number}`, { body })
+    pr.body = body
+  }
+}
+
+/**
+ * Closes the origin issue of a ticket whose pull request already merged, and writes the link if the body never got it.
+ * The next poll skips a pair already settled.
+ */
+export async function settleMergedIssues(ctx: SourceContext, signal?: AbortSignal): Promise<void> {
+  for (const ticket of ctx.tickets.open()) {
+    const issue = originIssue(ctx, ticket)
+    if (!issue) continue
+    for (const follow of ticket.follows ?? []) {
+      if (!follow.own || follow.closed?.outcome !== 'merged') continue
+      const number = pullNumber(follow.thread)
+      if (!number || number === issue || ctx.state.get(KV.github.settled(String(number))) === issue) continue
+      const pr = await readPull(ctx, number, signal)
+      if (!pr.merged) continue
+      await linkTicketPull(ctx, pr)
+      await ctx.commands.withSignal(signal).patch(`issues/${issue}`, { state: 'closed', state_reason: 'completed' })
+      ctx.state.set(KV.github.settled(String(number)), issue)
+    }
+  }
+}
+
+/** Closes each still-open issue whose ticket opened this merged pull request. */
+async function closeOriginIssues(ctx: SourceContext, pr: Pull): Promise<void> {
+  if (!pr.merged) return
+  const issues = new Set<number>()
+  for (const ticket of ctx.tickets.open()) {
+    const follow = ticket.follows?.find(item => item.thread === `${SOURCE}:${pr.number}`)
+    if (!follow?.own || follow.closed) continue
+    const issue = originIssue(ctx, ticket)
+    if (issue && issue !== pr.number) issues.add(issue)
+  }
+  for (const issue of issues) await ctx.commands.patch(`issues/${issue}`, { state: 'closed', state_reason: 'completed' })
+}
+
 function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): void {
   ctx.atomic(() => {
     ctx.tickets.bindThread(ticketId, { source: SOURCE, id: String(pr.number) }, own)

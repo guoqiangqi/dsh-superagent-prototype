@@ -1,6 +1,9 @@
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
 import { execFile } from 'node:child_process'
-import { basename } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
@@ -87,12 +90,19 @@ export class Commands {
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }
   /** POSTs a JSON body to a GitHub API path in the configured repository. */
-  async post(path: string, body: unknown): Promise<string> {
-    return this.run(this.deployment.github.cli, ['api', '--method', 'POST', this.path(path), '--input', '-'], undefined, JSON.stringify(body))
-  }
+  async post(path: string, body: unknown): Promise<string> { return this.send('POST', path, body) }
   /** PUTs a JSON body to a GitHub API path in the configured repository. */
-  async put(path: string, body: unknown): Promise<string> {
-    return this.run(this.deployment.github.cli, ['api', '--method', 'PUT', this.path(path), '--input', '-'], undefined, JSON.stringify(body))
+  async put(path: string, body: unknown): Promise<string> { return this.send('PUT', path, body) }
+  /** PATCHes a JSON body to a GitHub API path in the configured repository. */
+  async patch(path: string, body: unknown): Promise<string> { return this.send('PATCH', path, body) }
+  /**
+   * Sends JSON from a file. `gh api --input -` can emit the request before the body reaches stdin, and GitHub then answers HTTP 400 that the request is malformed.
+   */
+  private async send(method: 'POST' | 'PUT' | 'PATCH', path: string, body: unknown): Promise<string> {
+    const file = join(tmpdir(), `dsh-gh-${randomUUID()}.json`)
+    await writeFile(file, JSON.stringify(body), { mode: 0o600 })
+    try { return await this.run(this.deployment.github.cli, ['api', '--method', method, this.path(path), '--input', file]) }
+    finally { await rm(file, { force: true }) }
   }
   /** Fetches all pages of a GitHub API list within the configured repository, skipping items that fail schema validation. */
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {

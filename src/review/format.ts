@@ -6,8 +6,8 @@ export const reviewMarker = (id: string, head: string): string => `<!-- dsh-supe
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 const COMMENT_CAP = 10
 
-/** A comment on one changed line, or on the whole file when the line is not in the diff. */
-export type ReviewComment = { path: string; body: string; line: number; side: 'LEFT' | 'RIGHT' } | { path: string; body: string; subject_type: 'file' }
+/** A comment on one changed line. GitHub's create-review call rejects a file-level comment, so a line outside the diff stays in the summary. */
+export type ReviewComment = { path: string; body: string; line: number; side: 'LEFT' | 'RIGHT' }
 export interface ReviewPost { body: string; comments: ReviewComment[]; summary: string }
 
 /** Right-side and left-side line numbers a review comment can target in a unified diff. */
@@ -69,8 +69,8 @@ function note(agent: ReviewAgent, body: string): string {
 
 /**
  * Builds the review GitHub receives. Every agent gets the same summary heading.
- * A comment whose line is in the diff is a line comment; a known file with no such line is a file comment.
- * A path outside the diff is kept in the summary.
+ * A comment whose line is in the diff is a line comment.
+ * A line outside the diff, and a path outside the diff, stay in the summary.
  */
 export function reviewPost(agent: ReviewAgent, text: string, head: string, files: readonly ReviewFile[]): ReviewPost | undefined {
   const parsed = jsonOf(text)
@@ -92,10 +92,11 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
       : typeof record.line === 'string' && /^\d+$/.test(record.line) ? Number(record.line) : 0
     const lines = commentableLines(file.patch ?? '')
     const placed = line > 0 && (side === 'LEFT' ? lines.left.has(line) : lines.right.has(line))
-    const key = placed ? `${path}:${side}:${line}` : `${path}:file`
+    if (!placed) { loose.push(`- \`${path}\`: ${body}`); continue }
+    const key = `${path}:${side}:${line}`
     if (seen.has(key)) continue
     seen.add(key)
-    comments.push(placed ? { path, line, side, body: note(agent, body) } : { path, body: note(agent, body), subject_type: 'file' })
+    comments.push({ path, line, side, body: note(agent, body) })
   }
   const summary = [summaryText, loose.join('\n')].filter(Boolean).join('\n\n').trim()
   if (!summary && !comments.length) return undefined
@@ -104,7 +105,7 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
 }
 
 function commentKey(comment: ReviewComment): string {
-  return 'line' in comment ? `${comment.path}:${comment.side}:${comment.line}` : `${comment.path}:file`
+  return `${comment.path}:${comment.side}:${comment.line}`
 }
 
 /** One pull-request review for every agent that produced a result. The same line keeps one comment. */

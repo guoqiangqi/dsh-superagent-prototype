@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
+import { reviewProgress } from '../src/app/review-dispatch.ts'
 import { implementHoldRelay, issueCheckRelay, reviewRelay, reviewSummaryRelay } from '../src/app/notices.ts'
 import { judgeIntent } from '../src/app/intent.ts'
 import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, developmentAsk, implementConfirmed, intentYes, isConfirmation, isImplementationGo, mergeConfirmed, mergeRefusal } from '../src/review/confirm.ts'
@@ -66,21 +67,22 @@ it('posts line comments on the diff and the same summary shape for every agent',
   reviews.add(agent('correctness'))
   const current = job([{ filename: 'src/a.ts', status: 'modified', patch }], { OWNERS: 'reviewers:\n- ada\n' })
   const [outcome] = await reviews.schedule(current)
-  expect(outcome).toMatchObject({ status: 'posted', text: '空列表没有拦住。\n\n- `missing.ts`: 文件不在本次改动里。' })
+  expect(outcome).toMatchObject({ status: 'posted', text: '空列表没有拦住。\n\n- `src/a.ts`: 这行不在 diff 里。\n- `missing.ts`: 文件不在本次改动里。' })
   expect(current.published[0]?.body.startsWith('This is by an automated agent, not a human.\n\n**correctness**\n\n空列表没有拦住。')).toBe(true)
   expect(current.published[0]?.comments).toEqual([
     { path: 'src/a.ts', line: 2, side: 'RIGHT', body: '**correctness**\n\n新增行没有处理空列表。' },
-    { path: 'src/a.ts', body: '**correctness**\n\n这行不在 diff 里。', subject_type: 'file' },
   ])
 })
 
 it('lets one Claude Code session review every concern without pasting the diff', async () => {
   const prompt = claudePrompt({ number: 7, head: 'abc', base: 'def', title: '修复边界', body: '请看空列表。', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: false, discussion: '' })
   expect(prompt).toContain('git diff --stat def...HEAD')
+  expect(prompt).toContain('Do not install dependencies, run the test suite, read node_modules, or inspect anything outside this checkout.')
   expect(prompt).toContain('"id":"correctness"')
   expect(prompt).not.toContain('@@')
   const again = claudePrompt({ number: 7, head: 'fff', base: 'def', title: '修复边界', body: '', agents: [{ id: 'correctness', name: 'Correctness', focus: '边界。' }], resumed: true, previousHead: 'abc', discussion: '请再看一眼' })
   expect(again).toContain('Continue this review')
+  expect(again).toContain('If the diff is already in this session, reply with the JSON now.')
   expect(again).toContain('previously abc')
   expect(discussionOf(['This is by an automated agent, not a human.\n\n意见 <!-- dsh-superagent-review:correctness:abc -->', '请再看一眼'])).toBe('请再看一眼')
   expect(reviewRepo('GIT_SSH_COMMAND="ssh -i /k" git -C /repo fetch')).toEqual({ repo: '/repo', ssh: 'ssh -i /k' })
@@ -106,7 +108,7 @@ it('lets one Claude Code session review every concern without pasting the diff',
       expect(env.CLAUDE_CONFIG_DIR).toBe(join(homedir(), '.dsh', 'state', profileName(), 'review-claude', 'home'))
       expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1')
       expect(env.DISABLE_AUTOUPDATER).toBe('1')
-      expect(env.API_TIMEOUT_MS).toBe('360000')
+      expect(env.API_TIMEOUT_MS).toBe('600000')
       expect(args.join('\n')).not.toContain('test-key')
       return JSON.stringify({ session_id: session, result: JSON.stringify({ agents: [{ id: 'correctness', summary: '没问题。', comments: [] }] }) })
     })
@@ -121,7 +123,7 @@ it('lets one Claude Code session review every concern without pasting the diff',
   }
   expect(claudeProject('/root/.dsh/state/superagent/review-worktrees/11')).toBe('-root--dsh-state-superagent-review-worktrees-11')
   expect(result).toMatchObject({ sessionId: session })
-  expect(calls[0]).toEqual(expect.arrayContaining(['--bare', '--resume', session, '--model', 'deepseek-v4.1-flash', '--permission-mode', 'plan']))
+  expect(calls[0]).toEqual(expect.arrayContaining(['--bare', '--max-turns', '12', '--resume', session, '--model', 'deepseek-v4.1-flash', '--permission-mode', 'plan']))
   expect(calls[0]).not.toContain('--settings')
   expect(calls[0]).not.toContain('sonnet')
   const fresh = '22222222-2222-4222-8222-222222222222'
@@ -135,7 +137,21 @@ it('lets one Claude Code session review every concern without pasting the diff',
   expect(calls[0]).not.toContain('--dangerously-skip-permissions')
   expect(claudeSections(result.text, ['correctness'])[0]?.text).toContain('没问题。')
   expect(claudeResult('noise\n{"result":"hello","session_id":"s"}')).toEqual({ text: 'hello', sessionId: 's' })
+  expect(claudeResult(JSON.stringify({ is_error: true, subtype: 'error_max_turns', session_id: 's', result: '{"agents":[{"id":"correctness","summary":"还在。","comments":[]}]}' })).text).toContain('还在。')
+  const recovered = await runClaude({ bin: 'claude', workspace: '/repo', sessionId: '33333333-3333-4333-8333-333333333333', prompt: 'review', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async (_file, args) => {
+    if (args[args.indexOf('--max-turns') + 1] === '1') {
+      expect(args.at(-1)).toContain('Do not call tools')
+      return JSON.stringify({ session_id: '33333333-3333-4333-8333-333333333333', result: '{"agents":[{"id":"correctness","summary":"补上了。","comments":[]}]}' })
+    }
+    expect(args).toContain('--max-turns')
+    return JSON.stringify({ session_id: '33333333-3333-4333-8333-333333333333', is_error: true, subtype: 'error_max_turns', result: '' })
+  })
+  expect(recovered.text).toContain('补上了。')
   await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw new Error('invalid api key') })).rejects.toThrow('rejected the review model credentials')
+  const timed = new Error('Command failed: claude --bare --model deepseek-v4.1-flash') as Error & { killed: boolean; stderr: string }
+  timed.killed = true
+  timed.stderr = '[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"sdk"}'
+  await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw timed })).rejects.toThrow('timed out before it returned a result')
   const warned = new Error('claude exited with code 1: [claude-code:unrecognized_model]') as Error & { stdout: string }
   warned.stdout = JSON.stringify({ session_id: session, result: JSON.stringify({ agents: [{ id: 'security', summary: '没有密钥。', comments: [] }] }) })
   await expect(runClaude({ bin: 'claude', workspace: '/repo', prompt: 'p', model: 'm', baseURL: 'https://api.example.com/v1', apiKey: 'k' }, async () => { throw warned })).resolves.toMatchObject({ text: expect.stringContaining('没有密钥。') })
@@ -355,4 +371,12 @@ it('holds an issue ticket until a core person confirms, and lets the requester t
   expect(delegatedMerge(true, 'guoqiangqi', people, true)).toBeUndefined()
   expect(delegatedMerge(true, 'guoqiangqi', people, false)).toMatch(/MAINTAINERS/)
   expect(delegatedMerge(true, 'guoqiangqi', [], false)).toMatch(/names no account/)
+})
+
+it('shows a posted review ahead of a failure, and a round cap as waiting', () => {
+  expect(reviewProgress(true, false, [{ status: 'failed' }, { status: 'posted' }])).toBe('posted')
+  expect(reviewProgress(false, true, [])).toBe('waiting')
+  expect(reviewProgress(false, false, [{ status: 'failed', reason: 'timed out' }])).toBe('failed')
+  expect(reviewProgress(false, false, [{ status: 'skipped', reason: 'already-posted' }])).toBe('posted')
+  expect(reviewProgress(false, false, [{ status: 'skipped', reason: 'not-covered' }])).toBe('skipped')
 })

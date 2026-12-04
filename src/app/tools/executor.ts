@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
-import { claimPull, pullsOf, readPull } from '../../sources/github-pull.ts'
+import { claimPull, linkTicketPull, pullsOf, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
@@ -99,6 +99,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const notification = relay ? 'orchestrator' : 'internal_only'
           return { ticket: updated, body: { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) } }
         })
+        if (pull) await linkTicketPull(host.github, pull)
         if (args.state === 'ready') {
           for (const number of pullsOf(reported.ticket, true)) await host.github.askMerge?.(number)
         }

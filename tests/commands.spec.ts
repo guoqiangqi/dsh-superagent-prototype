@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { CliError, Commands, commandError } from '../src/infra/commands.ts'
@@ -20,6 +21,20 @@ describe('account-isolated operations', () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); const run = vi.spyOn(commands,'run').mockResolvedValue('{}')
     await commands.gh(['api','some-path','-f','body=`whoami` $(touch x)'])
     expect(run).toHaveBeenCalledWith('/path/agent-gh', ['api','some-path','-f','body=`whoami` $(touch x)'])
+  })
+  it('sends a GitHub JSON body from a file instead of stdin', async () => {
+    const commands = new Commands(() => deployment, {}, new AbortController().signal)
+    const run = vi.spyOn(commands, 'run').mockImplementation(async (_program, args) => {
+      const file = String(args[args.indexOf('--input') + 1])
+      expect(readFileSync(file, 'utf8')).toBe(JSON.stringify({ event: 'COMMENT', body: 'ok' }))
+      return '{}'
+    })
+    await commands.post('pulls/11/reviews', { event: 'COMMENT', body: 'ok' })
+    const args = run.mock.calls[0]?.[1] as string[]
+    const file = String(args[args.indexOf('--input') + 1])
+    expect(args).toEqual(['api', '--method', 'POST', `repos/${REPOSITORY}/pulls/11/reviews`, '--input', file])
+    expect(file).not.toBe('-')
+    expect(existsSync(file)).toBe(false)
   })
   it('runs every command with its environment over the process environment, where undefined removes a variable', async () => {
     process.env.GH_TOKEN = 'personal'

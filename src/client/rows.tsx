@@ -1,7 +1,7 @@
 /** Shared list rows for Tickets, Threads, and Decisions, plus Source fact chips and automated-message run folding. */
 import { useState } from 'react'
 import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
-import { Icon, Tag } from './controls.tsx'
+import { Icon, Tag, type TagTone } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel } from './text.ts'
@@ -22,6 +22,7 @@ export function TicketLine({ ticket, question, onChanged, context }: {
         id: ticket.id })}>{ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
+        {ticket.review && <Tag tone={reviewTone(ticket.review.state)}>{t(`reviewState.${ticket.review.state}`)}</Tag>}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
         {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={note.text}>{note.text}</span>
@@ -43,6 +44,13 @@ export function TicketLine({ ticket, question, onChanged, context }: {
   </li>
 }
 
+export function reviewTone(state: 'running' | 'posted' | 'failed' | 'waiting' | 'skipped'): TagTone {
+  if (state === 'running') return 'info'
+  if (state === 'failed') return 'danger'
+  if (state === 'waiting') return 'warning'
+  if (state === 'posted') return 'success'
+  return 'quiet'
+}
 function ContextTag() {
   const { t } = usePanel()
   return <Tag tone="quiet" title={t('contextOnlyHint')}>{t('contextOnly')}</Tag>

@@ -6,6 +6,7 @@ import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
+import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
 import { attribute, markdown, plain, preview, readable } from './text.ts'
 
@@ -138,8 +139,23 @@ export function threadFacts(store: Store, thread: Thread) {
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
-export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
-  threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
+/** The open pull request this ticket follows, preferring the latest one. An issue thread is not a review. */
+function reviewedPull(store: Store, ticket: Ticket): number | undefined {
+  const follows = ticket.follows ?? []
+  const open = follows.filter(item => !item.closed)
+  for (const item of [...(open.length ? open : follows)].reverse()) {
+    if (store.threads.get(item.thread)?.meta.isPr !== true) continue
+    const number = Number(item.thread.slice('github:'.length))
+    if (item.thread === `github:${number}`) return number
+  }
+  return undefined
+}
+export const ticketLine = (view: Snapshot, ticket: Ticket) => {
+  const number = reviewedPull(view.store, ticket)
+  const review = number === undefined ? undefined : view.store.get(KV.review.status(String(number)))
+  return { ...ticketSummary(ticket), threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)),
+    ...review ? { review } : {} }
+}
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)
   if (label) return label

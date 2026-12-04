@@ -1,10 +1,19 @@
+/** The state shown after a run. A posted review wins; a round cap with nothing left running waits for a maintainer. */
+export function reviewProgress(posted: boolean, waiting: boolean, outcomes: readonly { status: string; reason?: string }[]): ReviewStatus['state'] {
+  if (posted || outcomes.some(item => item.status === 'posted')) return 'posted'
+  if (waiting && !outcomes.some(item => item.status === 'failed')) return 'waiting'
+  if (outcomes.some(item => item.status === 'failed')) return 'failed'
+  if (outcomes.length && outcomes.every(item => item.status === 'skipped' && item.reason === 'already-posted')) return 'posted'
+  return 'skipped'
+}
+
 /** Schedules installed review agents for a pull request. The main Session and workers do not review. */
 import type { Context } from '@deepseek-ai/cordis'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { CliError } from '../infra/commands.ts'
 import type { Commands } from '../infra/commands.ts'
-import { KV } from '../kv.ts'
+import { KV, type ReviewStatus } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { claudeBin, claudePrompt, claudeSections, discussionOf, profileRoutes, providerKey, providerRoute, reviewRepo, reviewWorktree, runClaude } from '../review/claude.ts'
 import { parseOwnership } from '../review/owners.ts'
@@ -53,6 +62,7 @@ export class ReviewDispatch {
     void this.run(review, number, when, asked, saved.maxRounds).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`review of #${number} failed: ${message}`)
+      this.note(number, '', 'failed', [{ id: '*', name: '*', status: 'failed', reason: message.slice(0, 240) }])
       this.report(number, '', when, [{ agentId: '*', status: 'failed', reason: message }])
     })
   }
@@ -68,6 +78,9 @@ export class ReviewDispatch {
       const files = await commands.pages(FileSchema, `pulls/${number}/files?per_page=100`)
       const listed = await commands.pages(ReviewSchema, `pulls/${number}/reviews?per_page=100`)
       const limited = await this.limit(commands, number, using, maxRounds, listed.map(item => item.body ?? ''))
+      const capped = using.agents.some(agent => agent.enabled) && !limited.agents.some(agent => agent.enabled)
+      const active = limited.agents.filter(agent => agent.enabled)
+      if (active.length) this.note(number, pull.head.sha, 'running', active.map(agent => ({ id: agent.id, name: agent.name, status: 'running' })))
       let combined: { summary: string; comments: number } | undefined
       const outcomes = limited.agents.some(agent => agent.enabled) ? await review.schedule({
         when, number: pull.number, head: pull.head.sha, title: pull.title ?? '', body: pull.body ?? '', files,
@@ -78,18 +91,25 @@ export class ReviewDispatch {
         publish: async post => {
           const path = `pulls/${number}/reviews`
           const body = { commit_id: pull.head.sha, event: 'COMMENT' as const, body: post.body }
+          let postedComments = post.comments.length
           try { await commands.post(path, { ...body, ...(post.comments.length ? { comments: post.comments } : {}) }) }
           catch (error) {
-            if (!(error instanceof CliError) || error.code !== 400 || !post.comments.length) throw error
+            // 400 is a malformed request; 422 is a line GitHub will not accept. Either way the summary still has to land.
+            if (!(error instanceof CliError) || (error.code !== 400 && error.code !== 422) || !post.comments.length) throw error
             await commands.post(path, body)
+            postedComments = 0
           }
-          combined = { summary: post.summary, comments: post.comments.length }
+          combined = { summary: post.summary, comments: postedComments }
         },
       }, this.signal, limited) : []
       this.remember(token)
       for (const outcome of outcomes) {
         if (outcome.status === 'failed') this.log(`review ${outcome.agentId} on #${number} failed: ${outcome.reason ?? ''}`)
       }
+      if (outcomes.length || capped || combined) this.note(number, pull.head.sha, reviewProgress(Boolean(combined), capped, outcomes), outcomes.map(outcome => ({
+        id: outcome.agentId, name: using.agents.find(agent => agent.id === outcome.agentId)?.name ?? outcome.agentId, status: outcome.status,
+        ...(outcome.reason ? { reason: outcome.reason.slice(0, 240) } : {}),
+      })))
       this.report(number, pull.head.sha, when, outcomes)
       if (combined) this.summarize(number, pull.head.sha, when, combined.summary, combined.comments)
     } finally { this.inflight.delete(token) }
@@ -163,6 +183,10 @@ export class ReviewDispatch {
     } catch (error) {
       return { id: agent.id, error: error instanceof Error ? error.message : String(error) }
     }
+  }
+  /** Records the review the Execution page shows. A later note for the same pull request replaces it. */
+  private note(number: number, head: string, state: ReviewStatus['state'], agents: ReviewStatus['agents']): void {
+    this.store.set(KV.review.status(String(number)), { number, head, at: new Date().toISOString(), state, agents })
   }
   private report(number: number, head: string, when: string, outcomes: Parameters<typeof reviewRelay>[3]): void {
     this.deliver(number, 'report', reviewRelay(number, head, when, outcomes))

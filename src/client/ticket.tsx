@@ -5,7 +5,7 @@ import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
-import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
+import { Earlier, ThreadLine, automatedRuns, reviewTone } from './rows.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
@@ -153,6 +153,19 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.review && <Section title={t('reviewOf', { number: data.review.number })} icon="review">
+      <div className="dt-row-meta"><Tag tone={reviewTone(data.review.state)}>{t(`reviewState.${data.review.state}`)}</Tag><When
+        at={data.review.at} /></div>
+      {data.review.agents.length > 0 && <ul className="dt-list">{data.review.agents.map(agent => <li key={agent.id} className="dt-row">
+        <div className="dt-row-main">
+          <div className="dt-row-title">{agent.name}</div>
+          <div className="dt-row-meta">
+            <Tag tone={reviewTone(agent.status)}>{t(`reviewAgent.${agent.status}`)}</Tag>
+            {agent.reason && <span title={agent.reason}>{agent.reason}</span>}
+          </div>
+        </div>
+      </li>)}</ul>}
+    </Section>}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>

@@ -18,6 +18,15 @@ export function family<V, A extends unknown[] = [string]>(prefix: string, format
   return Object.assign((...name: A) => `${prefix}${format(...name)}` as Key<V>, { prefix })
 }
 
+/** One pull request's review, as the Execution page reads it. */
+export interface ReviewStatus {
+  number: number
+  head: string
+  at: string
+  state: 'running' | 'posted' | 'failed' | 'waiting' | 'skipped'
+  agents: { id: string; name: string; status: 'running' | 'posted' | 'skipped' | 'failed'; reason?: string }[]
+}
+
 export const KV = {
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
@@ -47,7 +56,9 @@ export const KV = {
     cursor: family<string, [number: number]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:') },
+    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:'),
+    /** An origin issue already closed because the pull request the ticket opened has merged. */
+    settled: family<number, [number: string]>('github-issue-settled:') },
   /** Issue confirmation asks already posted: one before accept, keyed by the trigger, and one before implementation, keyed by the ticket. */
   review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
     /** The implement-hold relay already given to the main Session for one ticket. */
@@ -57,6 +68,8 @@ export const KV = {
     limit: family<{ number: number }, [number: string]>('review-limit:'),
     /** The Claude Code session resumed for later reviews of one agent on one pull request. */
     chat: family<{ id: string; head: string }, [number: string, agent: string]>('review-chat:'),
+    /** The review the Execution page shows for one pull request: running, posted, failed, waiting on a maintainer, or skipped. */
+    status: family<ReviewStatus, [number: string]>('review-status:'),
     /** Progress relay ids already given to the main Session for one pull request. An identical id is not sent again. */
     reported: family<{ report?: string; summary?: string }, [number: string]>('review-reported:'),
     /** A maintainer confirmation on a pull request, new enough to allow that pull request to merge. */
