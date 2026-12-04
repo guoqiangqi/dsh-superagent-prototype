@@ -75,6 +75,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   return ended
 }
 const CLOSES = (issue: number) => new RegExp(`\\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\\s*:?\\s+#${issue}\\b`, 'i')
+const Assignees = z.object({ assignees: z.array(z.object({ login: z.string() })).nullish() })
 
 /** The GitHub issue that started the ticket. A ticket that started from a pull request has none. */
 export function originIssue(ctx: Pick<SourceContext, 'triggers'>, ticket: Pick<Ticket, 'origin'>): number | undefined {
@@ -93,7 +94,7 @@ export function linkedBody(body: string | null | undefined, issue: number): stri
 }
 
 /**
- * Writes `Fixes #<issue>` onto an open pull request the ticket opened from a GitHub issue.
+ * Writes `Fixes #<issue>` onto a pull request the ticket opened from a GitHub issue, and adds that issue's assignees.
  * GitHub then shows the link, and closes that issue when the pull request merges into the default branch.
  */
 export async function linkTicketPull(ctx: SourceContext, pr: Pull): Promise<void> {
@@ -104,10 +105,23 @@ export async function linkTicketPull(ctx: SourceContext, pr: Pull): Promise<void
     const issue = originIssue(ctx, ticket)
     if (!issue || issue === pr.number) continue
     const body = linkedBody(pr.body, issue)
-    if (!body) continue
-    await ctx.commands.patch(`pulls/${pr.number}`, { body })
-    pr.body = body
+    if (body) {
+      await ctx.commands.patch(`pulls/${pr.number}`, { body })
+      pr.body = body
+    }
+    await copyAssignees(ctx, pr.number, issue)
   }
+}
+/** Adds the issue's assignees to the pull request, except the agent account. People already assigned are left as they are. */
+async function copyAssignees(ctx: SourceContext, pr: number, issue: number): Promise<void> {
+  const [from, onto] = await Promise.all([
+    ctx.commands.api(Assignees, `issues/${issue}`),
+    ctx.commands.api(Assignees, `issues/${pr}`),
+  ])
+  const have = new Set((onto.assignees ?? []).map(person => person.login.toLowerCase()))
+  const missing = (from.assignees ?? []).map(person => person.login)
+    .filter(login => login && !sameName(login, ctx.deployment.github.login) && !have.has(login.toLowerCase()))
+  if (missing.length) await ctx.commands.post(`issues/${pr}/assignees`, { assignees: missing })
 }
 
 /**

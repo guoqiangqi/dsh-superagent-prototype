@@ -139,6 +139,9 @@ function PolicyBlock() {
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const joinedFallback = (policy.workflow?.fallback ?? []).join(', ')
+  const [fallbackText, setFallbackText] = useState<{ raw: string; from: string }>()
+  const fallbackShown = fallbackText?.from === joinedFallback ? fallbackText.raw : joinedFallback
   const parts = sources.filter(source => source.installed && source.policy)
   const [tab, setTab] = useState<string>()
   const current = parts.find(source => source.id === tab) ?? parts[0]
@@ -177,6 +180,22 @@ function PolicyBlock() {
           <div className="dt-field-head">{t('maintainerMerge')}</div>
           <Switch checked={policy.maintainer?.merge ?? false} onChange={merge => edit({ maintainer: { ...gates, merge } })}
             label={t('maintainerMerge')} />
+        </div>
+      </Section>
+      <Section title={t('workflowTriage')} hint={t('workflowTriageHint')}>
+        <Field label={t('workflowFallback')} hint={t('workflowFallbackHint')}>
+          <Input className="dt-mono" spellCheck={false} value={fallbackShown}
+            onChange={event => {
+              const raw = event.target.value
+              const fallback = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
+              setFallbackText({ raw, from: fallback.join(', ') })
+              edit({ workflow: { ...policy.workflow, prByPath: policy.workflow?.prByPath ?? true, fallback } })
+            }} onBlur={() => setFallbackText(undefined)} />
+        </Field>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
+          <Switch checked={policy.workflow?.prByPath ?? true} onChange={prByPath => edit({ workflow: { ...policy.workflow,
+            fallback: policy.workflow?.fallback ?? [], prByPath } })} label={t('workflowPrByPath')} />
         </div>
       </Section>
       <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}

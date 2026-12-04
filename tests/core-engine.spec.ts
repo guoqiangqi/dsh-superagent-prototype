@@ -71,6 +71,24 @@ function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
   return decision
 }
 
+describe('delegation', () => {
+  it('opens one ticket for a mention and steers the next mention only to that ticket', () => {
+    const h = harness()
+    const id = h.engine.openTask(trigger('1', { text: '@agent explain' }), { kind: 'accept', title: 'Explain', scope: 'packed', reason: 'delegation' }, 'explain')
+    h.settle()
+    expect(id).toBeTruthy()
+    expect(h.repo.tickets.get(id!)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'explain' })
+    expect(h.requests).toEqual([])
+    h.engine.steer(trigger('2'), id!, 'later context')
+    h.settle()
+    const ticket = h.repo.tickets.get(id!)!
+    expect(ticket.inputs.filter(input => input.kind === 'trigger').map(input => input.kind === 'trigger' ? input.triggerId : '')).toEqual(['2'])
+    expect(ticket.inputs.find(input => input.kind === 'trigger' && input.triggerId === '2')).toMatchObject({ note: 'later context' })
+    expect(h.requests).toEqual([])
+    expect(h.engine.openTask(trigger('1'), { kind: 'accept', title: 'Again', scope: 'no', reason: 'delegation' }, 'code')).toBeUndefined()
+  })
+})
+
 describe('intake', () => {
   it('stores a trigger once and records source filtering', () => {
     const h = harness()

@@ -141,6 +141,19 @@ export function implementHoldRelay(ticketId: string, number: number, people: rea
     : 'The worker may talk and inspect. MAINTAINERS names no account, so code changes cannot start. Say that on this issue.'
   return { id, text: JSON.stringify({ kind: 'implement_hold', ticket: ticketId, number, ...(people.length ? { people } : {}), note }) }
 }
+/** One assignment, mention, close, or merge, for the main Session. The same event is one relay. */
+export function workflowRelay(number: number, event: string, fields: Record<string, string | number | boolean> = {}): Relay {
+  const stamp = ['trigger', 'actor', 'reason', 'task', 'ticket', 'login', 'issues'].map(name => String(fields[name] ?? '')).join(':')
+  const id = key('workflow', String(number), event, stamp)
+  const mention = event === 'opened' || event === 'continued'
+  const what = event === 'assigned' ? 'This is triage: the responsible person was assigned. place pull is a pull request, and place issue is an issue.'
+    : event === 'unassigned' ? 'This is triage: nobody could be assigned. No existing assignee was removed. place pull is a pull request, and place issue is an issue.'
+    : event === 'assign_failed' ? 'This is triage: a person was found, and GitHub did not accept the assignment. place pull is a pull request, and place issue is an issue.'
+    : mention ? 'This is the mention that opened or continued the ticket.'
+    : 'This is the action named by the event.'
+  return { id, text: JSON.stringify({ kind: 'workflow_report', number, event, ...fields,
+    note: `Write one session line for this event and quote said. ${what} Do not post a comment or start work because of it.` }) }
+}
 /** Progress of one issue content check, for the main Session. The same result is one relay. */
 export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string): Relay {
   const shown = comment ? briefText(comment) : undefined
@@ -151,11 +164,12 @@ export function issueCheckRelay(number: number, status: string, passed: boolean,
     note: 'Progress from the issue content check. Do not accept a ticket or restate the check because of it.' }) }
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
-export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
+export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string, posted = false): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
-    ...summary, read: `ticket/${ticket.id}/result` }
+    ...summary, read: `ticket/${ticket.id}/result`,
+    ...posted ? { posted: true, note: 'Already posted as a quote reply to that comment. Do not post another.' } : {} }
   return { id: `report:${id}`, text: JSON.stringify(report) }
 }
 /**
@@ -164,12 +178,12 @@ export function resultRelay(ticket: Ticket, state: string, text: string, replyTo
  * routine `progress` reports without `answers` stay internal.
  * @returns The steering `Relay`, or `undefined` when the report is not relayed to the main Session.
  */
-export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>): Relay | undefined {
+export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>, posted = false): Relay | undefined {
   const asked = report.question ? ticket.attention : undefined
   if (asked) {
     return { id: `attention:${ticket.id}:${asked.id}`,
       text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result` }) }
   }
   if (report.state === 'progress' && !report.answers) return undefined
-  return resultRelay(ticket, report.state, report.summary, report.answers)
+  return resultRelay(ticket, report.state, report.summary, report.answers, posted)
 }

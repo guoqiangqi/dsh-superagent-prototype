@@ -62,6 +62,16 @@ describe('account-isolated operations', () => {
     await expect(new Commands(() => deployment, {}, new AbortController().signal).pages(z.unknown(),
       '../../someone/else/issues')).rejects.toThrow()
   })
+  it('quotes the issue comment a reply answers', async () => {
+    const commands = new Commands(() => deployment, {}, new AbortController().signal); vi.spyOn(commands,'pages').mockResolvedValue([])
+    const gh = vi.spyOn(commands,'gh')
+      .mockResolvedValueOnce({ id: 5, body: '@alice 设计实现方案', user: { login: 'alice' } })
+      .mockResolvedValueOnce({})
+    await send(commands, { ...reply, channel: githubChannel(8, `https://github.com/${REPOSITORY}/issues/8#issuecomment-5`) })
+    const posted = String(gh.mock.calls[1]?.[0])
+    expect(posted).toContain('> @alice 设计实现方案')
+    expect(posted).toContain('Done')
+  })
   it('routes review-comment replies to the root review comment', async () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); vi.spyOn(commands,'pages').mockResolvedValue([])
     const gh = vi.spyOn(commands,'gh').mockResolvedValueOnce({ id: 7, in_reply_to_id: 3 }).mockResolvedValueOnce({})

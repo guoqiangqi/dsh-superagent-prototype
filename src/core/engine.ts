@@ -1,8 +1,9 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
-import type { Candidate, Repositories } from './ports.ts'
+import type { ChannelRef, Decision, DelegationTask, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import { key } from './ids.ts'
+import type { AssessmentOutcome, Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -46,6 +47,26 @@ export class Engine {
    * Triggers that arrive while an Eval of that Thread runs wait together for the next one.
    */
   receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
+  /**
+   * Opens one ticket for a mention the caller already authorized, and does not deliver that mention to any other ticket.
+   * @returns the ticket id, or undefined when this mention already opened one.
+   */
+  openTask(trigger: Trigger, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, task: DelegationTask): string | undefined {
+    return this.repo.atomic(() => this.evals.openTask(trigger, outcome, task))
+  }
+  /** Delivers a mention to one live ticket, with `note` as the context packed for this request, and to no other ticket. */
+  steer(trigger: Trigger, ticketId: string, note?: string): void {
+    this.repo.atomic(() => {
+      const stored = { ...trigger, at: isoTime(trigger.at) }
+      if (this.repo.triggers.get(stored.id)) return
+      this.repo.triggers.save(stored)
+      const ticket = this.repo.tickets.get(ticketId)
+      if (!ticket || !liveTicket(ticket)) return
+      this.tickets.addInput(ticket, { id: key('input', ticketId, 'trigger', stored.id), kind: 'trigger', triggerId: stored.id,
+        at: stored.at, human: true, ...note ? { note } : {} })
+      this.repo.triggers.saveDisposition(stored.id, { fanout: [ticketId], at: stored.at })
+    })
+  }
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).

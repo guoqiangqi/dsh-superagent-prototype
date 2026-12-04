@@ -36,7 +36,7 @@ export interface MainToolsHost {
   /** Why an issue accept must wait for a maintainer, or undefined when it may become a ticket. */
   refuseAccept?(triggerId: string): Promise<string | undefined>
   /** Adds the second-confirmation sentence only while automatic implementation waits for one. */
-  developmentAsk?(text: string): Promise<string>
+  developmentAsk?(text: string, triggerId?: string): Promise<string>
   /** Asks the review plugins to comment on a pull request. Auto-review being off does not skip it. */
   reviewRequest?(number: number): void
   /** Merges one pull request because an allowed person asked. It does not enable auto-merge. */
@@ -149,7 +149,7 @@ function routeTool(host: MainToolsHost): Tool {
           if (item.kind === 'accept') {
             const waiting = await host.refuseAccept?.(item.trigger_id)
             if (waiting) { results.push({ ...head, refused: waiting }); continue }
-            if (item.acknowledgement && host.developmentAsk) current = { ...item, acknowledgement: await host.developmentAsk(item.acknowledgement) }
+            if (item.acknowledgement && host.developmentAsk) current = { ...item, acknowledgement: await host.developmentAsk(item.acknowledgement, item.trigger_id) }
           }
           const result = route(host, current, decided)
           if ('refused' in result) { results.push({ ...head, ...result }); continue }
@@ -268,7 +268,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (parsed.decision === 'accept') {
           const waiting = await host.refuseAccept?.(trigger_id)
           if (waiting) return { refused: waiting }
-          if (parsed.acknowledgement && host.developmentAsk) parsed = { ...parsed, acknowledgement: await host.developmentAsk(parsed.acknowledgement) }
+          if (parsed.acknowledgement && host.developmentAsk) parsed = { ...parsed, acknowledgement: await host.developmentAsk(parsed.acknowledgement, trigger_id) }
         }
         const decided = await host.assessor.decide(trigger_id, parsed, signal)
         return routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id })

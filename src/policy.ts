@@ -88,6 +88,12 @@ export const PolicyConfigSchema = z.object({
     /** A pull request stays unmerged until a MAINTAINERS person confirms on that pull request. */
     merge: z.boolean().default(false),
   }).default({ accept: false, implement: false, merge: false }),
+  /** Who owns an issue or pull request when MAINTAINERS names no module owner. */
+  workflow: z.object({
+    fallback: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
+    /** A pull request matches module paths before labels. An issue always matches labels. */
+    prByPath: z.boolean().default(true),
+  }).default({ fallback: [], prByPath: true }),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
@@ -231,6 +237,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       const rulesOn = (rules: string[] | undefined) => (rules ?? []).every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id))
       // Explicit follow-ups remain valid; inferred follow-ups require auto mode and enabled matched rules.
       if (basis.via === 'followup') return mandate.strength === 'explicit' || (mode === 'auto' && rulesOn(basis.rules))
+      if (basis.via === 'delegation') return true
       // A bot's candidate holds only while the bot remains on its Source's bot list and passes the observation checks below.
       if (basis.via === 'bot' && !listedBot(settings, mandate.actor)) return false
       // An admission-table Mandate holds while the sender's current cell still grants at least the original strength.

@@ -8,7 +8,7 @@ import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, settleMergedIssues, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
-import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
+import { apply as applyGithub, githubKind, pollFailure, pollRound, pollTicketPulls } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
@@ -405,10 +405,22 @@ describe('github source', () => {
     const issue = issueTrigger({ number: 10, title: '导出', body: '请做', user: { login: 'alice' }, created_at: '2026-09-01T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/10' }, 'agent-bot')
     h.store.triggers.save(issue)
     h.store.tickets.save({ ...openTicket('t-issue'), execution: execution('export'), origin: { triggerId: issue.id, triggerIds: [issue.id] } })
+    const assigned = new Map<number, { login: string }[]>()
+    vi.spyOn(h.commands, 'api').mockImplementation((async (_schema: unknown, path?: string) => {
+      if (path === 'issues/10') return { assignees: [{ login: 'owner' }, { login: 'agent-bot' }] }
+      const number = /^issues\/(\d+)$/.exec(path ?? '')
+      return number ? { assignees: assigned.get(Number(number[1])) ?? [] } : {}
+    }) as never)
+    const post = vi.spyOn(h.commands, 'post').mockImplementation((async (path: string, body: { assignees?: string[] }) => {
+      const number = /^issues\/(\d+)\/assignees$/.exec(path)
+      if (number && body.assignees) assigned.set(Number(number[1]), body.assignees.map(login => ({ login })))
+      return '{}'
+    }) as never)
     const patch = vi.spyOn(h.commands, 'patch').mockResolvedValue('{}')
     const pr = { ...agentsPull(11, 'agent/export'), body: '做了导出。' }
     await observePull(h, pr)
     expect(patch).toHaveBeenCalledWith('pulls/11', { body: '做了导出。\n\nFixes #10\n' })
+    expect(post).toHaveBeenCalledWith('issues/11/assignees', { assignees: ['owner'] })
     patch.mockClear()
     await observePull(h, { ...pr, body: '做了导出。\n\nFixes #10\n' })
     expect(patch).not.toHaveBeenCalled()
@@ -438,6 +450,23 @@ describe('github source', () => {
     patch.mockClear()
     await settleMergedIssues(h)
     expect(patch).not.toHaveBeenCalled()
+    h.store.close()
+  })
+  it('polls CI for a triaged pull request that no ticket follows', async () => {
+    const h = host()
+    h.store.set(KV.workflow.owner('8'), { login: 'owner', sha: 'abc' })
+    const checks = [{ name: 'lint', status: 'completed', conclusion: 'success' }]
+    github(h, {
+      'pulls/8': { title: 'Outside', state: 'open', html_url: 'https://github.com/acme/widgets/pull/8', user: { login: 'outsider', type: 'User' },
+        head: { sha: 'abc', ref: 'out', repo: { full_name: 'acme/widgets' } }, body: '' },
+      'commits/abc/check-runs': () => ({ check_runs: checks }),
+    })
+    await pollTicketPulls(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    checks[0] = { name: 'lint', status: 'completed', conclusion: 'failure' }
+    await pollTicketPulls(h)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    expect(h.receive.mock.calls[0]![0]).toMatchObject({ meta: { ci: true, number: 8, isPr: true } })
     h.store.close()
   })
   it('binds a PR to the unique live ticket on its branch and ends tickets when the PR closes', async () => {
@@ -901,6 +930,21 @@ describe('github source', () => {
     // An Issue has only its conversation; the comments are read since the notification cursor.
     const since = encodeURIComponent('2026-09-08T00:00:00.000Z')
     expect(reads.filter(path => path.includes('/comments'))).toEqual([`issues/12/comments?per_page=100&since=${since}`])
+    h.store.close()
+  })
+  it('gives one mention to the delegate and leaves the issue body and other comments on GitHub', async () => {
+    const delegated: Trigger[] = []
+    const h = host({ delegate: async trigger => { delegated.push(trigger) } })
+    const url = 'https://github.com/acme/widgets/issues/12'
+    const mention: GithubComment = { id: 5, body: '@agent-bot 解释一下', user: { login: 'alice', type: 'User' },
+      html_url: `${url}#issuecomment-5`, created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z' }
+    const talk: GithubComment = { id: 6, body: '这里还有个边界', user: { login: 'alice', type: 'User' },
+      html_url: `${url}#issuecomment-6`, created_at: '2026-09-09T00:00:01Z', updated_at: '2026-09-09T00:00:01Z' }
+    notify(h, [issue(12, { body: '@agent-bot 请看' })], { 12: [mention, talk] })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(delegated.map(item => item.text)).toEqual(['@agent-bot 解释一下'])
+    expect(delegated[0]).toMatchObject({ meta: { number: 12, isPr: false }, addressed: 'mention' })
     h.store.close()
   })
   it('keeps one body Trigger for an Issue that a later poll reads again', async () => {

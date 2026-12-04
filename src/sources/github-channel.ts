@@ -14,6 +14,24 @@ const CommentSchema = z.looseObject({
 const gone = (error: unknown): boolean => error instanceof CliError
   && (error.code === 410 || (error.code === 403 && /locked/i.test(error.message)))
 const missing = (error: unknown): boolean => error instanceof CliError && (error.code === 404 || error.code === 410)
+const DISCLOSURE = 'This is by an automated agent, not a human.'
+/** The comment a targeted reply quotes, cut so a long discussion does not bury the answer. */
+export function quotedRequest(request: string): string {
+  const text = request.trim()
+  if (!text) return ''
+  const cut = text.length > 800 ? `${text.slice(0, 800)}…` : text
+  return cut.split('\n').map(line => `> ${line}`).join('\n')
+}
+/** Puts the request being answered above the answer, after the agent disclosure when that line is already first. */
+export function withQuotedRequest(answer: string, request: string): string {
+  const quote = quotedRequest(request)
+  if (!quote || answer.includes(quote)) return answer
+  if (answer.startsWith(DISCLOSURE)) {
+    const rest = answer.slice(DISCLOSURE.length).replace(/^\n+/, '')
+    return `${DISCLOSURE}\n\n${quote}\n\n${rest}`
+  }
+  return `${quote}\n\n${answer}`
+}
 /** Posts a comment or review-thread reply with an embedded HTML marker so retries do not create duplicate comments. */
 export async function sendGithub(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const { commands } = host
@@ -31,12 +49,17 @@ export async function sendGithub(host: Pick<SourceContext, 'commands'>, message:
       rootId = source ? source.in_reply_to_id ?? source.id : undefined
     }
     const path = rootId === undefined ? `issues/${number}/comments` : `pulls/${number}/comments`
+    const commentId = rootId === undefined ? /#issuecomment-(\d+)/.exec(message.channel.address.url ?? '')?.[1] : undefined
+    const quoted = commentId
+      ? await commands.api(CommentSchema, `issues/comments/${commentId}`).catch((error: unknown) => { if (missing(error)) return undefined; throw error })
+      : undefined
+    const text = quoted?.body ? withQuotedRequest(message.text, quoted.body) : message.text
     const marker = `<!-- dsh-superagent:${message.id} -->`
     const mine = (comment: z.infer<typeof CommentSchema>) => sameName(comment.user?.login ?? '', github.login)
       && (rootId === undefined || comment.in_reply_to_id === rootId) && (comment.body ?? '').includes(marker)
     if ((await commands.pages(CommentSchema, path)).some(mine)) return 'sent'
     const target = rootId === undefined ? path : `${path}/${rootId}/replies`
-    await commands.api(z.unknown(), target, '--method', 'POST', '-f', `body=${message.text}\n\n${marker}`)
+    await commands.api(z.unknown(), target, '--method', 'POST', '-f', `body=${text}\n\n${marker}`)
     return 'sent'
   } catch (error) {
     if (gone(error)) return 'gone'

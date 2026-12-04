@@ -2,6 +2,14 @@
 import { checkFields, fieldKey, sectionForms, type IssueField, type IssueTemplate } from './templates.ts'
 
 const PLACEHOLDERS = ['', '_No response_', 'No response']
+/** A whole answer that names no fact. A sentence that merely contains one of these words still counts. */
+const UNANSWERED = /^(?:无|没有|暂无|未知|不详|待定|略|none|n\/?a|null|nil|tbd|todo|-+|\/)$/i
+
+/** True when `value` is only a refusal to answer, such as 无 or N/A, after trailing punctuation is removed. */
+export function unanswered(value: string): boolean {
+  const key = value.replace(/\s+/g, '').replace(/[。．.！!？?，,、；;：:]+$/g, '')
+  return UNANSWERED.test(key)
+}
 export interface IssueSection { label: string; text: string; checks: { label: string; checked: boolean }[] }
 export interface FieldGap { label: string; reason: string }
 export interface Scan {
@@ -110,6 +118,7 @@ function blank(value: string, field: IssueField): boolean {
   const key = compact(value)
   if (field.kind === 'dropdown' && field.options.some(option => compact(option) === key)) return false
   if (key && field.value && compact(field.value) === key) return false
+  if (unanswered(value)) return true
   return [field.placeholder ?? '', ...PLACEHOLDERS].some(item => compact(item) === key)
 }
 

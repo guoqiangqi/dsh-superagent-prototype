@@ -59,6 +59,8 @@ export const KV = {
     ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:'),
     /** An origin issue already closed because the pull request the ticket opened has merged. */
     settled: family<number, [number: string]>('github-issue-settled:') },
+  /** Triage: the owner already chosen for an issue or pull request, and the head last reviewed. */
+  workflow: { owner: family<{ login: string; sha?: string }, [number: string]>('workflow-owner:') },
   /** Issue confirmation asks already posted: one before accept, keyed by the trigger, and one before implementation, keyed by the ticket. */
   review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
     /** The implement-hold relay already given to the main Session for one ticket. */

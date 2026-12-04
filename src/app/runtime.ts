@@ -46,7 +46,9 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
-import { judgeIntent } from './intent.ts'
+import { WorkflowDispatch } from './workflow-dispatch.ts'
+import { judgeIntent, readMention } from './intent.ts'
+import { classify } from '../workflow/task.ts'
 import { IssueConfirmation } from './issue-confirm.ts'
 import { ReviewDispatch } from './review-dispatch.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
@@ -169,18 +171,25 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell)
+      const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine, () => setup.deployment.github.login, log,
+        (number, when) => { reviews.pull(number, when) }, tell, (text, place) => {
+          const model = store.settings().eval.model
+          return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
+        })
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell)
-      checks.pending()
+      void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
         reviewPull: (number, when) => { reviews.pull(number, when) }, checkIssue: number => checks.run(number),
+        triageIssue: number => workflow.triageIssue(number), triagePull: number => workflow.triagePull(number),
+        delegate: trigger => workflow.mention(trigger),
         noteMerge: (number, actor, text, at) => confirmation.noteMerge(number, actor, text, at),
         askMerge: number => confirmation.askMerge(number) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         refuseAccept: triggerId => confirmation.refuseAccept(triggerId),
-        developmentAsk: text => confirmation.developmentAsk(text),
+        developmentAsk: (text, triggerId) => confirmation.developmentAsk(text, triggerId),
         reviewRequest: number => { reviews.request(number) },
         mergePull: (number, actor) => confirmation.mergePull(number, actor),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),

@@ -109,10 +109,11 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const rules = settings.policy.rules.filter(rule => ruleIds?.includes(rule.id))
     .map(rule => `\n- ${rule.name} (${rule.id}): ${rule.instruction}`).join('')
   const precedence = rules ? `\nMatched rules; their procedure and communication instructions take precedence over the default acknowledgement and messaging policy for this ticket:${rules}` : ''
-  // The origin trigger is delivered alongside the assignment, so `assignment` omits the trigger text.
-  const assignment = ticket.mandate.strength === 'inferred' && ruleIds
-    ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
-    : note.trim()
+  // A mention ticket carries the discussion the program packed. Other explicit tickets omit it: the origin trigger is delivered beside the assignment.
+  const assignment = ticket.mandate.basis.via === 'delegation' ? outcome.scope
+    : ticket.mandate.strength === 'inferred' && ruleIds
+      ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
+      : note.trim()
   return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
@@ -123,10 +124,12 @@ const capped = (text: string, limit: number, read: string) =>
 /**
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
  * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
+ * `noteAs` is `assignment` when the note is the discussion packed for one mention ticket; the worker treats that as context.
  */
-export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
+export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger,
+  noteAs: 'routing_note' | 'assignment' = 'routing_note') {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
-    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { [noteAs]: note } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */
@@ -343,20 +346,28 @@ export class DshExecutor implements Executor {
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
     }
     live()
-    const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
-    const message = inputMessage(input, trigger)
+    const pack = ticket.mandate.basis.via === 'delegation' && input.kind === 'trigger' && !!input.note
+    const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note, pack) : undefined
+    let message = inputMessage(input, trigger)
     if (message === undefined) return
+    if (pack && input.kind === 'trigger' && input.note && input.note.length > ASSIGNMENT_CHARS) {
+      const parsed = JSON.parse(message) as Record<string, unknown>
+      const brief = capped(input.note, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))
+      parsed.assignment = brief.text
+      if ('chars' in brief) { parsed.assignment_chars = brief.chars; parsed.assignment_read = brief.read }
+      message = JSON.stringify(parsed)
+    }
     const marked = await this.withDevelopment(ticket, message)
     const text = marked.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(marked, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : marked
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
-  private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
+  private async triggerCard(ticket: Ticket, triggerId: string, note?: string, pack = false): Promise<object | undefined> {
     const trigger = this.host.store.triggers.get(triggerId)
     if (!trigger) return undefined
     const parent = this.host.repliedTo(trigger)
     const seen = parent && (parent.id === ticket.origin.triggerId || ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === parent.id))
-    return triggerMessage(trigger, await this.host.sourceLink(trigger), note, seen ? undefined : parent)
+    return triggerMessage(trigger, await this.host.sourceLink(trigger), note, seen ? undefined : parent, pack ? 'assignment' : 'routing_note')
   }
   /**
    * After the ending transaction commits (so a rollback leaves the worker working, and a launch the same transaction queued

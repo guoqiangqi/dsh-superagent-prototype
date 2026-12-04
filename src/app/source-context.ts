@@ -28,6 +28,9 @@ export interface SourceContextDeps {
   reviewPull?(number: number, when: 'pr_bound' | 'head_advanced'): void
   /** Runs the issue check before the Source receives the issue. */
   checkIssue?(number: number): Promise<void> | void
+  triageIssue?(number: number): Promise<void> | void
+  triagePull?(number: number): Promise<void> | void
+  delegate?(trigger: Trigger): Promise<void> | void
   /** Records a maintainer confirmation written on a pull request. */
   noteMerge?(number: number, actor: string, text: string, at: string): Promise<void> | void
   /** Asks a maintainer to confirm merging a pull request whose ticket has reported ready. */
@@ -78,6 +81,9 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     },
     reviewPull: (number, when) => { deps.reviewPull?.(number, when) },
     checkIssue: number => deps.checkIssue?.(number),
+    ...deps.triageIssue ? { triageIssue: (number: number) => deps.triageIssue!(number) } : {},
+    ...deps.triagePull ? { triagePull: (number: number) => deps.triagePull!(number) } : {},
+    ...deps.delegate ? { delegate: (trigger: Trigger) => deps.delegate!(trigger) } : {},
     noteMerge: (number, actor, text, at) => deps.noteMerge?.(number, actor, text, at),
     askMerge: number => deps.askMerge?.(number),
   }

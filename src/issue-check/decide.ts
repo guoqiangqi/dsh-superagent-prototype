@@ -1,7 +1,7 @@
 /** Turns a scan and an optional model reading into the label and the one reminder comment. */
 import { z } from 'zod'
 import { conflictComment, insufficientComment, issuesComment, passedComment, programComment, switchComment, unmatchedComment } from './comment.ts'
-import { scanIssue, scanTemplate, type FieldGap, type Scan } from './scan.ts'
+import { scanIssue, scanTemplate, unanswered, type FieldGap, type Scan } from './scan.ts'
 import { checkFields, fieldKey, type IssueField, type IssueTemplate } from './templates.ts'
 
 export const CHECK_MARKER = '<!-- dsh-superagent-issue-check -->'
@@ -58,7 +58,8 @@ export function analysisOf(text: string, templates: readonly IssueTemplate[], is
     const label = field.field.trim()
     if (!label) continue
     const supported = field.status === 'answered' || field.status === 'partial'
-    add(label, supported && quoted(issue, field.evidence) ? 'answered' : 'absent', field.ask.trim())
+    const evidence = field.evidence.trim()
+    add(label, supported && quoted(issue, evidence) && !unanswered(evidence) ? 'answered' : 'absent', field.ask.trim())
   }
   for (const label of parsed.data.missing) add(label, 'absent', '')
   return { templateFit: parsed.data.template_fit, templateName, fields,

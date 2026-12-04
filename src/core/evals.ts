@@ -1,8 +1,8 @@
 /** Evals: the Thread-level assessments of queued Triggers, and the Decisions they end with. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { liveTicket, threadKey } from './model.ts'
-import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
+import { isoTime, liveTicket, threadKey } from './model.ts'
+import type { Decision, DecisionKind, DelegationTask, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -301,6 +301,21 @@ export class Evals extends EnginePart {
       return decision
     }
     return this.accept(thread, evaluation, outcome)
+  }
+  /**
+   * Opens one ticket for a mention the caller already authorized.
+   * The mention is not fanned out and is not queued for Eval. A trigger already stored opens nothing.
+   */
+  openTask(trigger: Trigger, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, task: DelegationTask): string | undefined {
+    const stored = { ...trigger, at: isoTime(trigger.at) }
+    if (this.repo.triggers.get(stored.id)) return undefined
+    this.repo.triggers.save(stored)
+    const thread = this.thread(stored.threads[0]!)
+    const at = this.now()
+    const basis: MandateBasis = { via: 'delegation', task, source: stored.source, addressed: 'mention' }
+    const evaluation: Evaluation = { id: key('eval', thread.key, 'task', stored.id), threadKey: thread.key, triggerIds: [stored.id],
+      primary: stored.id, strength: 'explicit', actor: stored.actor, basis, policyVersion: this.policy().version, startedAt: at, deadline: at }
+    return this.accept(thread, evaluation, outcome).ticketId
   }
   /** Record an accept with the Mandate the Eval gives, and have Tickets create its ticket. */
   private accept(thread: Thread, evaluation: Evaluation, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Decision {

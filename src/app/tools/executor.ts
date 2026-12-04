@@ -90,16 +90,25 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const reported = host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
+          const delegation = current.mandate.basis.via === 'delegation'
+          const answerTo = args.reply_to_trigger_id
+            ?? (delegation && args.state !== 'progress' && args.human_action == null ? current.origin.triggerId : undefined)
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+            ...(answerTo ? { answers: answerTo } : {}) }
           const updated = host.engine.report(ticketId, report)
-          const relay = reportRelay(updated, report)
+          const relay = reportRelay(updated, report, delegation && !!answerTo)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
-          return { ticket: updated, body: { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) } }
+          return { ticket: updated, answerTo, body: { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) } }
         })
         if (pull) await linkTicketPull(host.github, pull)
+        if (current.mandate.basis.via === 'delegation' && reported.answerTo) {
+          const disclosure = 'This is by an automated agent, not a human.'
+          const text = args.summary.startsWith(disclosure) ? args.summary : `${disclosure}\n\n${args.summary}`
+          const reply = host.engine.reply({ purpose: 'answer', ticketId, triggerId: reported.answerTo, text })
+          if (reply.status !== 'sent') await host.sendReplies()
+        }
         if (args.state === 'ready') {
           for (const number of pullsOf(reported.ticket, true)) await host.github.askMerge?.(number)
         }

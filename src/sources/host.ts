@@ -73,6 +73,11 @@ export interface SourceContext {
    * Absent when no dispatcher is installed. A failure is logged and does not fail the poll.
    */
   checkIssue?(number: number): Promise<void> | void
+  /** Assigns the module owner after a passing check, or for a pull request. Absent when no dispatcher is installed. */
+  triageIssue?(number: number): Promise<void> | void
+  triagePull?(number: number): Promise<void> | void
+  /** Routes one mention to a single ticket or a close, merge, or refusal. Other comments are not delivered. */
+  delegate?(trigger: Trigger): Promise<void> | void
   /**
    * Records a maintainer confirmation on a pull request. Absent when no gate is installed.
    * `at` is when the comment or review was written.

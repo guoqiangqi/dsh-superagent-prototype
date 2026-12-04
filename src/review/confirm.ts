@@ -2,7 +2,9 @@
 import { sameName } from '../infra/text.ts'
 
 const CONFIRM = /^(确认|同意|confirm|approved|lgtm)(?:$|[^A-Za-z0-9])/i
-const START = /^(?:启动开发|开始开发|执行代码开发|立即执行(?:代码开发)?)(?:$|[^A-Za-z0-9])/
+/** Words that ask to start implementation. Mention routing matches the same words, anywhere in the comment. */
+export const IMPLEMENT_START = /启动开发|开始开发|执行代码开发|立即执行(?:代码开发)?/
+const START = new RegExp(`^(?:${IMPLEMENT_START.source})(?:$|[^A-Za-z0-9])`)
 const REFUSAL = /^(?:不要|先不要|先别|先不|别|不用|取消|停止|先等等|等一下)/
 export type ConfirmAction = 'accept' | 'implement' | 'merge'
 

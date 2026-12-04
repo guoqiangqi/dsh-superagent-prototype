@@ -168,7 +168,7 @@ body:
   expect(unmatched.text).not.toContain('Requirement \\| 需求建议：点击展开')
 })
 
-it('accepts 无 as real content and matches a heading that omits the required mark', () => {
+it('rejects a required section that only says there is no answer, and keeps a sentence that uses the same word', () => {
   const form = `name: 需求
 title: "[需求]: "
 body:
@@ -178,9 +178,15 @@ body:
     validations:
       required: true
 `
-  const filled = decide({ title: '[需求]: 接入', body: '## 信息来源\n无\n', templates: [parseTemplateFile('feature.yml', form)!], analysis: null, previouslyCommented: false })
-  expect(filled.passed).toBe(true)
-  expect(filled.text).toBeUndefined()
+  const template = parseTemplateFile('feature.yml', form)!
+  const empty = decide({ title: '[需求]: 接入', body: '## 信息来源\n无\n', templates: [template], analysis: null, previouslyCommented: false })
+  expect(empty.passed).toBe(false)
+  expect(empty.text).toContain('信息来源')
+  expect(empty.text).toContain('此必填章节为空或仅含占位内容')
+  const told = decide({ title: '[需求]: 接入', body: '## 信息来源\n目前没有外部用户提出，是维护者自己的需求\n', templates: [template], analysis: null, previouslyCommented: false })
+  expect(told.passed).toBe(true)
+  const quoted = analysisOf('{"template_fit":"correct","template":"需求","fields":[{"field":"Origin / 信息来源 (Mandatory / 必填)","status":"answered","evidence":"无"}],"conflicts":[]}', [template], '无')
+  expect(quoted?.fields[0]?.status).toBe('absent')
 })
 
 it('copies a prefilled markdown value whole and checks its headings', () => {

@@ -5,7 +5,7 @@ import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
-import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
+import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, mentions, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
@@ -48,13 +48,13 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
-      hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
+      hint: { zh: '打开后扫描新 Issue，做规范检查并按模块指派负责人。从打开时开始，不读以前的。Issue 正文不会因此成为工单。', en: 'Scans new Issues, checks them, and assigns the module owner. Starts when switched on; earlier ones are not read. An Issue body does not become a ticket because of this.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests in the repository' },
-      hint: { zh: '打开后，没有 @ 智能体的新 PR 也会收到，由策略的接收表决定是否成为候选。', en: 'New pull requests that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates.' } },
+      hint: { zh: '打开后扫描新 PR，按模块指派负责人并自动评审，之后同步这条 PR 的 CI。PR 正文不会因此成为工单。', en: 'Scans new pull requests, assigns the module owner, reviews them, and then polls their CI. A pull request body does not become a ticket because of this.' } },
     { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
-      hint: { zh: '打开后，Issue 和 PR 上没有 @ 智能体的评论和代码评论也会收到，由策略的接收表决定是否成为候选。', en: 'Comments and review comments on Issues and PRs that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates.' } },
+      hint: { zh: '打开后额外扫描仓库里的评论。没有 @ 智能体的评论不进工单。@ 从通知进来，这个开关关着也能收到。', en: 'Also scans comments across the repository. A comment that does not mention the agent enters no ticket. A mention still arrives through notifications while this is off.' } },
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
-      hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } }],
+      hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到。这不管各条 PR 的 CI；PR 的 CI 在分诊之后单独同步。', en: 'Failures of the default branch\'s CI, and its recovery, are received. This is not a pull request\'s CI; that is polled after triage.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
@@ -229,8 +229,9 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
       const issue = IssueSchema.safeParse(item)
       const pr = issue.success && !!issue.data.pull_request
       if (!issue.success || !fresh(issue.data.created_at, pr ? 'pulls' : 'issues')) continue
-      if (!pr) await ctx.checkIssue?.(issue.data.number)
-      await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
+      if (!pr) { await ctx.checkIssue?.(issue.data.number); await ctx.triageIssue?.(issue.data.number) }
+      else await ctx.triagePull?.(issue.data.number)
+      if (!ctx.delegate) await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
       nameThread(ctx, issue.data.number, issue.data.title)
       continue
     }
@@ -238,8 +239,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
     if (!number || !fresh(item.updated_at ?? item.created_at, 'comments')) continue
     const isPr = id === 'review-comments' || /\/pull\//.test(item.html_url ?? '')
     const ref = { number, isPr, ...item.html_url ? { url: item.html_url } : {} }
-    const trigger = commentTrigger(item, ref, id === 'comments' ? 'conversation' : 'inline', login)
-    if (trigger.text) await ctx.receive(trigger)
+    await takeComment(ctx, item, ref, id === 'comments' ? 'conversation' : 'inline', login)
   }
   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? '')).filter(Number.isFinite))
   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
@@ -272,8 +272,8 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
   ctx.state.set(KV.github.branchCi, { branch, failures: now, revision })
 }
 /**
- * One polling round: notifications, then observed repository streams, then the PRs of open tickets with their CI, then
- * subscribed Threads. Each step and each Issue, PR, or Thread fails independently so all steps run before the round fails.
+ * One polling round: notifications, then observed repository streams, then CI for open tickets' PRs and for pull requests
+ * already triaged, then subscribed Threads. Each step and each Issue, PR, or Thread fails independently so all steps run before the round fails.
  * Other read failures (including 404) fail the round toward the error threshold, whereas deleted (410) or abandoned
  * (24h+) threads are recorded only on the thread and in health detail.
  * @returns the polling interval requested by GitHub, in seconds.
@@ -352,11 +352,13 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     if (!isPr) {
       // Check the current title and body before the trigger is received, so an accept sees the stored result.
       await ctx.checkIssue?.(number)
+      await ctx.triageIssue?.(number)
       // An Issue opened by someone other than the agent since the cursor brings its body so a mention in it reaches the gate.
       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
+      // With delegation installed, the body does not become a ticket: a later mention does.
       const { login } = ctx.deployment.github
       const opened = Date.parse(issue.created_at) >= Date.parse(since) && !sameName(issue.user.login, login)
-      if (opened) await ctx.receive(issueTrigger(issue, login))
+      if (opened && !ctx.delegate) await ctx.receive(issueTrigger(issue, login))
       await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round)
       nameThread(ctx, number, issue.title)
     }
@@ -365,7 +367,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     const pr = await pull(ctx, round, number)
     // Emit a PR description trigger for PRs opened since the cursor; its ID is the same as the one produced by the repository PR stream.
     const { login } = ctx.deployment.github
-    if (pr.created_at && Date.parse(pr.created_at) >= Date.parse(since) && !sameName(pr.user.login, login)) {
+    if (!ctx.delegate && pr.created_at && Date.parse(pr.created_at) >= Date.parse(since) && !sameName(pr.user.login, login)) {
       const opened = { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at, html_url: pr.html_url }
       await ctx.receive(pullTrigger(opened, login))
     }
@@ -379,10 +381,20 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
 function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
   let read = round.pulls.get(number)
   if (!read) {
-    read = readPull(ctx, number, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
+    read = readPull(ctx, number, round.signal).then(async pr => { await observePull(ctx, pr); await ctx.triagePull?.(pr.number); return pr })
     round.pulls.set(number, read)
   }
   return read
+}
+/** A mention is delegated to one ticket. Any other comment stays on GitHub when delegation is installed. */
+async function takeComment(ctx: SourceContext, comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', login: string): Promise<void> {
+  const written = comment.submitted_at ?? comment.created_at
+  if (ref.isPr && kind !== 'inline' && comment.body && written) await ctx.noteMerge?.(ref.number, comment.user.login, comment.body, written)
+  const trigger = commentTrigger(comment, ref, kind, login)
+  if (!trigger.text) return
+  if (ctx.delegate && mentions(comment.body ?? '', login)) { await ctx.delegate(trigger); return }
+  if (ctx.delegate) return
+  await ctx.receive(trigger)
 }
 async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, round: Round): Promise<void> {
   const commands = ctx.commands.withSignal(round.signal)
@@ -398,11 +410,7 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
       const timestamp = Date.parse(comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? '')
       if (!Number.isFinite(timestamp) || timestamp < Date.parse(since)) continue
       if (sameName(comment.user.login, login)) continue
-      const written = comment.submitted_at ?? comment.created_at
-      if (ref.isPr && kind !== 'inline' && comment.body && written) await ctx.noteMerge?.(ref.number, comment.user.login, comment.body, written)
-      // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
-      const trigger = commentTrigger(comment, ref, kind, login)
-      if (trigger.text) await ctx.receive(trigger)
+      await takeComment(ctx, comment, ref, kind, login)
     }
   }
 }
@@ -420,6 +428,23 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
       }
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
+  const followed = new Set(numbers)
+  for (const number of triagedPulls(ctx)) {
+    if (followed.has(number) || stopped(ctx, round)) continue
+    try {
+      const pr = await pull(ctx, round, number)
+      if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
+    } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
+  }
+}
+/** Pull requests triage has already recorded. A saved head distinguishes them from issues, which have no sha. */
+function triagedPulls(ctx: SourceContext): number[] {
+  const prefix = KV.workflow.owner.prefix
+  return ctx.state.keys(KV.workflow.owner).flatMap(name => {
+    const number = Number(name.slice(prefix.length))
+    const saved = Number.isInteger(number) && number > 0 ? ctx.state.get(KV.workflow.owner(String(number))) : undefined
+    return saved?.sha ? [number] : []
+  })
 }
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {

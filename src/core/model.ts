@@ -120,7 +120,12 @@ export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
   | { via: 'listed'; addressed?: 'mention' | 'direct'; observation?: { mode?: AcceptMode }; authority?: string }
   /** A message of a bot on its Source's bot list: an inferred candidate at most, never an explicit request or a stop. */
   | { via: 'bot'; addressed?: 'mention' | 'direct'; observation: { mode: AcceptMode } }
+  /** One task a mention opened. The program checked the author or assignee before this existed. */
+  | { via: 'delegation'; task: DelegationTask; addressed: 'mention' }
 )
+
+/** A ticket opened by a mention: an explanation, a design, or a code change. */
+export type DelegationTask = 'explain' | 'design' | 'code'
 
 /** Immutable authorization produced by an accept decision; execution is bounded by it and it never changes. */
 export interface Mandate {

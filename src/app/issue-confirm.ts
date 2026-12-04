@@ -56,16 +56,24 @@ export class IssueConfirmation {
    * The acknowledgement to post on the issue. The extra sentence is added only while automatic implementation
    * still waits for its own confirmation.
    */
-  async developmentAsk(text: string): Promise<string> {
-    if (!this.flags().implement) return developmentAsk(text, false, [])
+  async developmentAsk(text: string, triggerId?: string): Promise<string> {
+    if (!this.flags().implement || this.skipsDevelopmentAsk(triggerId)) return developmentAsk(text, false, [])
     try { return developmentAsk(text, true, await this.maintainers()) }
     catch (error) {
       this.log(`implementation ask failed: ${error instanceof Error ? error.message : String(error)}`)
       return developmentAsk(text, true, [])
     }
   }
+  /** A pull-request mention, or one a ticket already handed back, is not an issue accept waiting to start development. */
+  private skipsDevelopmentAsk(triggerId?: string): boolean {
+    if (!triggerId) return false
+    const trigger = this.store.triggers.get(triggerId)
+    if (trigger?.meta.isPr === true) return true
+    return (this.store.triggers.disposition(triggerId)?.handbacks?.length ?? 0) > 0
+  }
   /** True when code changes are not authorized yet. The worker still starts and may talk and inspect. */
   async hold(ticket: Ticket): Promise<boolean> {
+    if (ticket.mandate.basis.via === 'delegation') return ticket.mandate.basis.task !== 'code'
     const flags = this.flags()
     if (!flags.implement) return false
     const origin = this.store.triggers.get(ticket.origin.triggerId)
@@ -131,7 +139,7 @@ export class IssueConfirmation {
    * Does nothing while the switch is off, or while the pull request's ticket has not reported ready.
    */
   async askMerge(number: number): Promise<void> {
-    if (!this.flags().merge) return
+    if (!this.flags().merge || this.delegationOnly(number)) return
     const readyAt = this.readyAt(number)
     if (!readyAt) return
     const key = KV.review.merge(String(number))
@@ -220,11 +228,20 @@ export class IssueConfirmation {
   private async post(number: number, text: string, marker: string): Promise<void> {
     await this.commands().api(`issues/${number}/comments`, '--method', 'POST', '-f', `body=${DISCLOSURE}\n\n${text}\n\n${marker}`)
   }
-  /** When an open ticket that follows this pull request last reported ready. */
-  private readyAt(number: number): string | undefined {
+  /** True when every open ticket following this pull request was opened by a GitHub mention. Those tickets do not use the merge switch. */
+  private delegationOnly(number: number): boolean {
+    const followers = this.followers(number)
+    return followers.length > 0 && followers.every(ticket => ticket.mandate.basis.via === 'delegation')
+  }
+  /** Open tickets that still follow this pull request. */
+  private followers(number: number): Ticket[] {
     const thread = `github:${number}`
-    const times = this.store.tickets.open().flatMap(ticket => {
-      if (!ticket.follows?.some(item => item.thread === thread && !item.closed)) return []
+    return this.store.tickets.open().filter(ticket => ticket.follows?.some(item => item.thread === thread && !item.closed))
+  }
+  /** When an open ticket that follows this pull request, other than a mention ticket, last reported ready. */
+  private readyAt(number: number): string | undefined {
+    const times = this.followers(number).flatMap(ticket => {
+      if (ticket.mandate.basis.via === 'delegation') return []
       const report = ticket.assignments.at(-1)?.report
       return report?.state === 'ready' ? [report.at] : []
     })
