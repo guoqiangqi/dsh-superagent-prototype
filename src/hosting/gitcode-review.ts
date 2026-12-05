@@ -96,22 +96,23 @@ export async function gitcodeFile(client: GitcodeClient, path: string, ref?: str
   } catch (error) { if (error instanceof GitcodeError && error.status === 404) return undefined; throw error }
 }
 /** The line-comment body GitCode shows on the file line, the same place a GitHub review comment uses. */
-export function lineAnchor(comment: ReviewComment): Record<string, string | number> {
+export function lineAnchor(comment: ReviewComment, commitId?: string): Record<string, string | number> {
   return { body: comment.body, path: comment.path, line: comment.line, position: comment.line,
-    ...(comment.side === 'LEFT' ? { old_line: comment.line } : { new_line: comment.line }) }
+    ...(comment.side === 'LEFT' ? { old_line: comment.line } : { new_line: comment.line }),
+    ...(commitId ? { commit_id: commitId } : {}) }
 }
 /**
  * Posts the review summary, then each line comment on its file line.
  * A line the file-line form rejects is retried at its place in the diff. A rejected line leaves the summary in place.
  */
-export async function publishGitcodeReview(client: GitcodeClient, number: number, body: string, comments: readonly ReviewComment[], files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
+export async function publishGitcodeReview(client: GitcodeClient, number: number, body: string, comments: readonly ReviewComment[], files: readonly ReviewFile[], signal?: AbortSignal, commitId?: string): Promise<number> {
   await client.json('POST', `pulls/${number}/comments`, { body }, signal)
   let posted = 0
   for (const comment of comments) {
     const patch = files.find(file => file.filename === comment.path)?.patch
     const position = patch ? diffPosition(patch, comment.line, comment.side) : undefined
     try {
-      await client.json('POST', `pulls/${number}/comments`, lineAnchor(comment), signal)
+      await client.json('POST', `pulls/${number}/comments`, lineAnchor(comment, commitId), signal)
       posted += 1
     } catch (error) {
       if (!(error instanceof GitcodeError) || (error.status !== 400 && error.status !== 422) || !position) {
@@ -119,7 +120,7 @@ export async function publishGitcodeReview(client: GitcodeClient, number: number
         throw error
       }
       try {
-        await client.json('POST', `pulls/${number}/comments`, { body: comment.body, path: comment.path, position }, signal)
+        await client.json('POST', `pulls/${number}/comments`, { body: comment.body, path: comment.path, position, ...(commitId ? { commit_id: commitId } : {}) }, signal)
         posted += 1
       } catch (again) { if (!(again instanceof GitcodeError) || (again.status !== 400 && again.status !== 422)) throw again }
     }

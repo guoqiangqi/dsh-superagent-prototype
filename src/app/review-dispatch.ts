@@ -18,7 +18,7 @@ import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { claudeBin, claudePrompt, claudeSections, discussionOf, profileRoutes, providerKey, providerRoute, runClaude } from '../review/claude.ts'
 import { parseOwnership } from '../review/owners.ts'
 import { inheritReviewModel, reviewRounds, type ReviewAgent, type ReviewCause, type ReviewModel, type ReviewPlan, type ReviewRegistry, type ReviewWhen } from '../review/registry.ts'
-import { reviewRelay, reviewSummaryRelay } from './notices.ts'
+import { reviewRelay, reviewSummaryRelay, workflowRelay } from './notices.ts'
 import { appliedReview } from '../review/settings.ts'
 import { clientOf } from '../sources/gitcode-channel.ts'
 import type { Store } from './store.ts'
@@ -108,7 +108,8 @@ export class ReviewDispatch {
         id: outcome.agentId, name: using.agents.find(agent => agent.id === outcome.agentId)?.name ?? outcome.agentId, status: outcome.status,
         ...(outcome.reason ? { reason: outcome.reason.slice(0, 240) } : {}),
       })), source)
-      this.report(number, pull.head, when, outcomes, source)
+      const failed = outcomes.some(outcome => outcome.status === 'failed')
+      if (!combined || failed) this.report(number, pull.head, when, outcomes, source)
       if (combined) this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
     } finally { this.inflight.delete(token) }
   }
@@ -143,6 +144,8 @@ export class ReviewDispatch {
       : `自动评审已经进行了 ${maxRounds} 轮，仍未合入。请仓库的 MAINTAINERS 决定合入或关闭这条 PR。`
     await forge.comment(number, `This is by an automated agent, not a human.\n\n${line}`, true, this.signal)
     this.store.set(record, { number })
+    const relay = workflowRelay(number, 'review_limit', { place: 'pull', rounds: maxRounds, ...(people.length ? { login: people.join(',') } : {}) }, forge.source)
+    this.tell?.(relay.id, relay.text)
   }
   /** One checkout per pull request. The three agent sessions resume independently on the next head. */
   private enqueue<T>(lane: string, task: () => Promise<T>): Promise<T> {

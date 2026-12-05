@@ -257,7 +257,7 @@ export function contextFor(task: DelegationTask, input: TaskContext, agent: stri
             ? `You may change the repository. Open a pull request that contains Fixes #${input.number}. The responsible person stays the assignee.`
             : 'You may change the repository. Update this pull request. Merging it closes a linked issue; closing it without merging does not.'
       : 'Answer and inspect only. Do not edit files, commit, or open a pull request. The reply is the explanation itself.',
-    'Report the explanation or the result with reply_to_trigger_id set to this request. Do not say that a ticket was opened.',
+    'Report the explanation or the result with reply_to_trigger_id set to this request. Do not say that a ticket was opened. Reply in the same language as the request, and keep the reply user-facing: do not include internal tool names, ticket bookkeeping errors, or orchestrator internals.',
     `Request: ${input.request}`,
     ...input.replyTo ? [`This request replies to ${input.comments.find(item => item.id === input.replyTo)?.actor ?? `#${input.replyTo}`}.`] : [],
     'Answer this request by itself with reply_to_trigger_id. Another mention is another request and gets its own reply.',

@@ -36,7 +36,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         text: AcknowledgementSchema.describe(`At most ${IM_WORDS} words; Markdown is supported.`),
       }).strict(),
       execute: async args => {
-        const reply = host.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: args.trigger_id, text: args.text })
+        const trigger = host.store.triggers.get(args.trigger_id)
+        const isCodeHost = trigger?.source === 'github' || trigger?.source === 'gitcode'
+        const disclosure = 'This is by an automated agent, not a human.'
+        const text = isCodeHost && !args.text.startsWith(disclosure) ? `${disclosure}\n\n${args.text}` : args.text
+        const reply = host.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: args.trigger_id, text })
         if (reply.status !== 'sent') await host.sendReplies()
         return { trigger_id: args.trigger_id, acknowledgement: host.store.replyStatus(reply.id)!, reused: reply.reused }
       },

@@ -572,4 +572,23 @@ it('does not crash linkGitcodePull when GitCode rejects PR assignee privileges',
   await expect(linkGitcodePull(ctx, client, ticket, 1, 'bot')).resolves.toBeUndefined()
 })
 
+it('skips PATCH on already-closed GitCode issues and attaches commit_id to review line comments', async () => {
+  const calls: { method: string; path: string; body: string }[] = []
+  const client = new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'secret-token', fetch: (async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname
+    const method = init?.method ?? 'GET'
+    calls.push({ method, path, body: String(init?.body ?? '') })
+    if (path.endsWith('/issues/3') && method === 'GET') return json({ number: 3, title: 'T', state: 'closed', user: { login: 'u' } })
+    return json({})
+  }) as typeof globalThis.fetch })
+  const forge = new GitcodeForge(client, 'bot')
+  await forge.closeIssue(3, 'completed')
+  expect(calls.some(call => call.method === 'PATCH')).toBe(false)
+  const count = await forge.publishReview(9, 'deadbeef', { body: 'summary', summary: 'summary', comments: [{ path: 'a.ts', line: 2, side: 'RIGHT', body: 'check' }] },
+    [{ filename: 'a.ts', status: 'modified', patch: '@@ -1,2 +1,3 @@\n line\n+added\n line' }])
+  expect(count).toBe(1)
+  const lineCall = calls.find(call => call.method === 'POST' && call.body.includes('"path":"a.ts"'))
+  expect(JSON.parse(lineCall?.body ?? '{}')).toMatchObject({ path: 'a.ts', line: 2, commit_id: 'deadbeef' })
+})
+
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })

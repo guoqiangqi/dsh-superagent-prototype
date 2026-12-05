@@ -150,10 +150,12 @@ export function workflowRelay(number: number, event: string, fields: Record<stri
   const what = event === 'assigned' ? 'This is triage: the responsible person was assigned. place pull is a pull request, and place issue is an issue.'
     : event === 'unassigned' ? 'This is triage: nobody could be assigned. No existing assignee was removed. place pull is a pull request, and place issue is an issue.'
     : event === 'assign_failed' ? `This is triage: a person was found, and ${host} did not accept the assignment. place pull is a pull request, and place issue is an issue.`
+    : event === 'review_limit' ? 'Automatic review reached its round limit; a maintainer must decide whether to merge or close this pull request.'
     : mention ? 'This is the mention that opened or continued the ticket.'
     : 'This is the action named by the event.'
+  const quote = typeof fields.said === 'string' && fields.said.trim() ? ' and quote said' : ''
   return { id, text: JSON.stringify({ kind: 'workflow_report', ...(source === 'gitcode' ? { source } : {}), number, event, ...fields,
-    note: `Write one session line for this event and quote said. ${what} Do not post a comment or start work because of it.` }) }
+    note: `Write one session line for this event${quote}. ${what} Do not post a comment or start work because of it.` }) }
 }
 /** Progress of one issue content check, for the main Session. The same result is one relay. */
 export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string, source = 'github'): Relay {

@@ -141,7 +141,7 @@ export class WorkflowDispatch {
       const text = assigned.length
         ? `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`
         : chosen.length
-          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派，稍后会再试。`
+          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。如需继续，请由仓库维护者或管理员账号 @ 智能体介入。`
           : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条${pull ? ' PR' : ' issue'}还不能分配。`
       await this.reply(number, text, MARKER, '', source, pull)
       this.progress(number, assigned.length ? 'assigned' : chosen.length ? 'assign_failed' : 'unassigned', { place: pull ? 'pull' : 'issue', ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}) }, source)
@@ -223,9 +223,18 @@ export class WorkflowDispatch {
     const parsed = await forge.merge(number)
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
     if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
-    for (const issue of this.linked(body)) await forge.closeIssue(issue, 'completed')
-    await this.reply(number, `已按 @${actor} 的要求合入这条 PR。关联的 issue 一并关闭。`, undefined, said, forge.source, true)
-    this.progress(number, 'merged', { actor, trigger, said }, forge.source)
+    const closed: number[] = []
+    for (const issue of this.linked(body)) {
+      try {
+        await forge.closeIssue(issue, 'completed')
+        closed.push(issue)
+      } catch (error) {
+        this.log(`close linked issue #${issue} after merging #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const suffix = closed.length ? '关联的 issue 一并关闭。' : ''
+    await this.reply(number, `已按 @${actor} 的要求合入这条 PR。${suffix}`, undefined, said, forge.source, true)
+    this.progress(number, 'merged', { actor, trigger, said, ...(closed.length ? { issues: closed.join(',') } : {}) }, forge.source)
   }
   private said(text: string): string { return text.replace(/\s+/g, ' ').trim().slice(0, 180) }
   private async actionOf(text: string, place: 'issue' | 'pull'): Promise<MentionAction | undefined> {
@@ -252,7 +261,13 @@ export class WorkflowDispatch {
     return [...text.matchAll(/#(\d+)/g)].map(match => Number(match[1]))
   }
   private refusal(action: MentionAction, assignees: readonly string[]): string {
-    const who = assignees.map(person => `@${person}`).join(' ') || '负责人'
+    const who = assignees.map(person => `@${person}`).join(' ')
+    if (!who) {
+      if (action === 'assign') return '当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以添加负责人。'
+      if (action === 'explain' || action === 'close') return '当前没有已指派的负责人。只有创建者、负责人或管理员账号可以 @ 智能体做这件事。'
+      if (action === 'code' || action === 'design') return `当前没有已指派的负责人。只有负责人或管理员账号可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
+      return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入或拒绝；外部提交者不能处理自己的 PR。'
+    }
     if (action === 'assign') return `只有 ${who} 可以添加负责人。`
     if (action === 'explain' || action === 'close') return `只有创建者或 ${who} 可以 @ 智能体做这件事。`
     if (action === 'code' || action === 'design') return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
@@ -272,8 +287,13 @@ export class WorkflowDispatch {
         added.push(login)
       } catch (error) { this.log(`add assignee ${login} on #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
     }
-    if (!added.length) { await this.reply(number, `${forge.hostLabel} 没有接受这次添加负责人。`, undefined, said, forge.source, pull); return }
+    if (!added.length) {
+      await this.reply(number, `${forge.hostLabel} 没有接受这次添加负责人。`, undefined, said, forge.source, pull)
+      this.progress(number, 'assign_failed', { login: names.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said }, forge.source)
+      return
+    }
     await this.reply(number, `已把 ${added.map(login => `@${login}`).join('、')} 加为负责人。`, undefined, said, forge.source, pull)
+    this.progress(number, 'assigned', { login: added.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said }, forge.source)
   }
   /** Repository MAINTAINERS people only. Fallback accounts only become responsible once the platform actually accepts them as assignees (or if listed as admins). */
   private async ownerNames(forge: Forge): Promise<string[]> {

@@ -172,8 +172,9 @@ export class GitcodeForge implements Forge {
   async closeIssue(number: number, _reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
     try {
       const item = await this.load(number, false, signal)
+      if (item.state === 'closed') return
       await this.client.form('PATCH', `issues/${number}`, { title: item.title, state: 'close' }, signal)
-    } catch (error) { if (!(error instanceof GitcodeError) || error.status !== 422) throw error }
+    } catch (error) { if (!(error instanceof GitcodeError) || (error.status !== 422 && error.status !== 400)) throw error }
   }
   async closePull(number: number, signal?: AbortSignal): Promise<void> {
     await this.client.json('PATCH', `pulls/${number}`, { state: 'closed' }, signal)
@@ -227,8 +228,8 @@ export class GitcodeForge implements Forge {
     )
     return { markers, history, discussion: markers }
   }
-  async publishReview(number: number, _headSha: string, post: ReviewPost, files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
-    return publishGitcodeReview(this.client, number, post.body, post.comments, files, signal)
+  async publishReview(number: number, headSha: string, post: ReviewPost, files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
+    return publishGitcodeReview(this.client, number, post.body, post.comments, files, signal, headSha)
   }
   async prepareReviewWorktree(stateDir: string, number: number, headSha: string, _prepareCmd: string, signal?: AbortSignal): Promise<string> {
     if (!this.owner || !this.repo || !this.token) throw new Error('GitCode review checkout requires repository and token')
