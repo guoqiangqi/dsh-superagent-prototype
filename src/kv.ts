@@ -61,6 +61,14 @@ export const KV = {
     settled: family<number, [number: string]>('github-issue-settled:') },
   /** Triage: the owner already chosen for an issue or pull request, and the head last reviewed. */
   workflow: { owner: family<{ login: string; sha?: string }, [number: string]>('workflow-owner:') },
+  /**
+   * GitCode Source: poll cursor, per-issue read cursor, the owner already chosen, and the latest issue-check result.
+   * These stay off the GitHub keys so issue 12 on one host is not issue 12 on the other.
+   */
+  gitcode: { since: record<string>('gitcode-since'),
+    cursor: family<string, [number: string]>('gitcode-cursor:'),
+    owner: family<{ login: string; sha?: string }, [number: string]>('gitcode-owner:'),
+    check: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('gitcode-check:') },
   /** Issue confirmation asks already posted: one before accept, keyed by the trigger, and one before implementation, keyed by the ticket. */
   review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
     /** The implement-hold relay already given to the main Session for one ticket. */

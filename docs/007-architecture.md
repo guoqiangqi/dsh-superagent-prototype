@@ -385,6 +385,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
 | `src/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
 | `src/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
+| `src/hosting/forge.ts` | The repository operations shared by a mention: load, comment, assign, close and merge. GitHub stays on `gh`; GitCode implements the same operations |
+| `src/hosting/gitcode-api.ts` | `GitcodeClient` and `GitcodeError`: the GitCode v5 HTTP API. The token is a header, not part of the URL or an error |
+| `src/hosting/gitcode-forge.ts` | `GitcodeForge`: those operations on one GitCode repository, including issue updates that repeat the title |
+| `src/sources/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads new issues, new pull requests and comments since the cursor, and calls the same check, triage and mention hooks. The first poll only stores the cursor |
+| `src/sources/gitcode-trigger.ts` | A GitCode comment as a Trigger on thread `gitcode:<number>` |
+| `src/sources/gitcode-channel.ts` | The GitCode Channel: one issue comment per outbound message, skipped when its marker is already present |
+| `src/sources/gitcode-check.ts` | The template scan of one GitCode issue. It stores `gitcode-check` and does not call the GitHub issue-check labels |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone`. A reply to an issue comment quotes that comment |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
@@ -419,7 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. `src/review/plugin.ts` and `src/review/reviewer.ts` are the review plugins, exported as `./review` and `./reviewer`. `src/issue-check/plugin.ts` is the issue-check plugin, exported as `./issue-check`. The bundle's `cordis.patch.yml` inserts the plugins, with Feishu disabled, each reviewer's auto-review switch off, and the issue check off until the panel turns it on.
+`src/sources/github.ts`, `src/sources/gitcode.ts` and `src/sources/feishu.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitcode-watch` and `./feishu-watch`. `src/review/plugin.ts` and `src/review/reviewer.ts` are the review plugins, exported as `./review` and `./reviewer`. `src/issue-check/plugin.ts` is the issue-check plugin, exported as `./issue-check`. The bundle's `cordis.patch.yml` inserts the plugins, with Feishu disabled, each reviewer's auto-review switch off, and the issue check off until the panel turns it on.
 
 ## Tests
 
@@ -429,6 +436,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/workflow.spec.ts` | Module owners, mention routing, who may ask, the context packed into a ticket, and the dispatcher that assigns, opens one ticket, and closes or merges |
+| `tests/gitcode.spec.ts` | The GitCode HTTP client, the forge operations, a mention that stays off the GitHub CLI, and a poll that delegates one mention |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |

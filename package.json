@@ -15,6 +15,7 @@
     },
     "./client": "./lib/client.js",
     "./github-watch": "./lib/github-watch.js",
+    "./gitcode-watch": "./lib/gitcode-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./review": "./lib/review.js",
     "./reviewer": "./lib/reviewer.js",

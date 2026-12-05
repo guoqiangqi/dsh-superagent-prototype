@@ -33,7 +33,10 @@ import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
+import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { clientOf } from '../sources/gitcode-channel.ts'
+import { checkGitcode } from '../sources/gitcode-check.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -171,18 +174,28 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell)
+      const gitcodeForge = (): GitcodeForge | undefined => {
+        const client = clientOf(store.settings().sources.gitcode?.config)
+        const login = store.settings().sources.gitcode?.config.login
+        return client ? new GitcodeForge(client, typeof login === 'string' ? login : '') : undefined
+      }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine, () => setup.deployment.github.login, log,
         (number, when) => { reviews.pull(number, when) }, tell, (text, place) => {
           const model = store.settings().eval.model
           return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
-        })
+        }, gitcodeForge)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
-        reviewPull: (number, when) => { reviews.pull(number, when) }, checkIssue: number => checks.run(number),
-        triageIssue: number => workflow.triageIssue(number), triagePull: number => workflow.triagePull(number),
+        reviewPull: (number, when) => { reviews.pull(number, when) },
+        checkIssue: (number, source) => {
+          if (source !== 'gitcode') return checks.run(number)
+          const client = clientOf(store.settings().sources.gitcode?.config)
+          return client ? checkGitcode(store, client, number, store.settings()) : undefined
+        },
+        triageIssue: (number, source) => workflow.triageIssue(number, source), triagePull: (number, source) => workflow.triagePull(number, source),
         delegate: trigger => workflow.mention(trigger),
         noteMerge: (number, actor, text, at) => confirmation.noteMerge(number, actor, text, at),
         askMerge: number => confirmation.askMerge(number) }

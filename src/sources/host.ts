@@ -72,10 +72,13 @@ export interface SourceContext {
    * Runs the issue-check plugin for an issue before its trigger is received.
    * Absent when no dispatcher is installed. A failure is logged and does not fail the poll.
    */
-  checkIssue?(number: number): Promise<void> | void
-  /** Assigns the module owner after a passing check, or for a pull request. Absent when no dispatcher is installed. */
-  triageIssue?(number: number): Promise<void> | void
-  triagePull?(number: number): Promise<void> | void
+  checkIssue?(number: number, source?: string): Promise<void> | void
+  /**
+   * Assigns the module owner after a passing check, or for a pull request. Absent when no dispatcher is installed.
+   * `source` selects the host. Omitted means GitHub, so a GitHub poll stays on the GitHub API.
+   */
+  triageIssue?(number: number, source?: string): Promise<void> | void
+  triagePull?(number: number, source?: string): Promise<void> | void
   /** Routes one mention to a single ticket or a close, merge, or refusal. Other comments are not delivered. */
   delegate?(trigger: Trigger): Promise<void> | void
   /**

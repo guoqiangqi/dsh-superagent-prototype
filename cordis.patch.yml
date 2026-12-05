@@ -6,6 +6,9 @@
       name: dsh-superagent
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
+    # GitCode source. The panel turns it on; an empty repository or token does not poll.
+    - id: dsh-superagent-gitcode
+      name: dsh-superagent/gitcode-watch
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch
