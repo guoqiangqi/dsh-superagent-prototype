@@ -139,6 +139,25 @@ export async function readGithub(commands: Commands, resource: string): Promise<
   return { messages, ...tally.skipped ? { skipped: tally.skipped } : {},
     ...listed.length === 20 ? { next_resource: `github/${kind}/${number}/${section}/${Number(page) + 1}` } : {} }
 }
+/** Review summaries and line comments on a pull request. The line's path is in the text, because the assessment card shows the text. */
+async function reviewNotes(commands: Commands, number: number): Promise<ContextMessage[]> {
+  const comments = await commands.pages(CommentSchema, `pulls/${number}/comments?per_page=100`)
+  const reviews = await commands.pages(CommentSchema, `pulls/${number}/reviews?per_page=100`)
+  const byId = new Map(comments.map(comment => [comment.id, comment.html_url ?? String(comment.id)]))
+  const lines = comments.flatMap(item => {
+    const text = [reviewPlace(item), item.body ?? ''].filter(Boolean).join('\n\n')
+    if (!text.trim()) return []
+    const message = githubMessage(item, text, item.html_url ?? String(item.id))
+    const parent = item.in_reply_to_id ? byId.get(item.in_reply_to_id) : undefined
+    return [{ ...message, ...parent ? { reply_to: parent } : {} }]
+  })
+  const summaries = reviews.flatMap(item => {
+    const text = reviewText(item)
+    if (!text.trim()) return []
+    return [githubMessage({ ...item, created_at: item.submitted_at ?? item.created_at }, text, item.html_url ?? String(item.id))]
+  })
+  return [...lines, ...summaries]
+}
 /** Reads one page of an Issue or PR conversation (with the Issue/PR description first on page 1), using comment URLs as message IDs. */
 async function conversationPage(commands: Commands, number: number, page: number) {
   const messages: ContextMessage[] = []
@@ -153,25 +172,31 @@ async function conversationPage(commands: Commands, number: number, page: number
   return { messages, next_resource: listed.length === 100 ? String(page + 1) : null, ...tally.skipped ? { skipped: tally.skipped } : {} }
 }
 /**
- * Context reader for a GitHub Trigger: reads the review thread for an inline review comment (whose first comment is its
- * root and parent), or the Issue/PR conversation by page otherwise (whose first page is its root and parent).
+ * Context reader for a GitHub Trigger.
+ * An assessment reads the issue or pull request itself, its conversation, and, for a pull request, the review comments.
+ * `parent` of an inline comment is still the root of that review thread.
+ * A default-branch CI run has no conversation; the trigger text is its context.
  */
 export const githubThreadContext: ThreadContext<unknown> = {
   messageId: trigger => trigger.url ?? '',
   read: async (commands, trigger, part, cursor) => {
-    // The default branch's CI has no conversation; its Trigger is its context.
     if (typeof trigger.meta.branch === 'string') {
       const message = { id: trigger.url ?? trigger.id, from: 'CI', at: trigger.at, text: trigger.text, bot: true as const }
       return { messages: [message], body: { status: 'branch_ci', messages: [message] }, status: 'branch_ci' }
     }
     const number = Number(trigger.meta.number)
-    if (trigger.meta.kind === 'inline' && typeof trigger.meta.commentId === 'number') {
-      const thread = await reviewThread(commands, number, trigger.meta.commentId)
-      const messages = threadMessages(thread, item => item.html_url ?? String(item.id))
-      const read = part === 'thread' ? messages : messages.slice(0, 1)
-      return { messages: read, body: { status: 'review_thread', messages: read }, status: 'review_thread' }
+    const inline = trigger.meta.kind === 'inline' && typeof trigger.meta.commentId === 'number'
+    if (inline && part !== 'thread') {
+      const thread = await reviewThread(commands, number, trigger.meta.commentId as number)
+      const messages = threadMessages(thread, item => item.html_url ?? String(item.id)).slice(0, 1)
+      return { messages, body: { status: 'review_thread', messages }, status: 'review_thread' }
     }
-    const body = await conversationPage(commands, number, Number(cursor ?? '1'))
+    const page = Number(cursor ?? '1') || 1
+    const body = await conversationPage(commands, number, page)
+    if (page === 1 && (trigger.meta.isPr === true || inline || trigger.meta.kind === 'review')) {
+      const seen = new Set(body.messages.map(message => message.id))
+      body.messages.push(...(await reviewNotes(commands, number)).filter(message => !seen.has(message.id)))
+    }
     return { messages: body.messages, next: body.next_resource ?? undefined, body }
   },
 }

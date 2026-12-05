@@ -1,5 +1,6 @@
 /** Policy gates: a maintainer confirms before an issue becomes a ticket, again before code changes, and again on the pull request before it merges. The router starts the worker when the ticket is accepted; until development is authorized the worker may talk and inspect. */
 import type { Ticket, Trigger } from '../core/index.ts'
+import type { Forge } from '../hosting/forge.ts'
 import { CliError, type Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
@@ -25,7 +26,8 @@ export class IssueConfirmation {
   constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'triggers' | 'settings' | 'tickets'>,
     private readonly commands: () => Commands, private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void,
-    private readonly judge?: (action: ConfirmAction, text: string) => Promise<boolean>) {}
+    private readonly judge?: (action: ConfirmAction, text: string) => Promise<boolean>,
+    private readonly gitcode?: () => Forge | undefined) {}
   /**
    * Why an accept must wait, or undefined when the trigger may become a ticket.
    * A maintainer who wrote the issue, or whose confirmation is already on it, does not wait.
@@ -101,7 +103,8 @@ export class IssueConfirmation {
    * Merges one pull request because an allowed person @mentioned the agent and asked for it.
    * This does not enable auto-merge. While the merge switch is on, the sender must be a maintainer.
    */
-  async mergePull(number: number, actor: string): Promise<{ merged: true; sha?: string } | { refused: string }> {
+  async mergePull(number: number, actor: string, source = 'github'): Promise<{ merged: true; sha?: string } | { refused: string }> {
+    if (source === 'gitcode') return this.mergeGitcode(number, actor)
     const key = KV.review.merge(String(number))
     try {
       if (this.flags().merge) {
@@ -119,17 +122,37 @@ export class IssueConfirmation {
       return { refused: error instanceof Error ? error.message : String(error) }
     }
   }
+  /** Merges a GitCode pull request with that source's token. A GitCode number is not sent to GitHub. */
+  private async mergeGitcode(number: number, actor: string): Promise<{ merged: true; sha?: string } | { refused: string }> {
+    const forge = this.gitcode?.()
+    if (!forge) return { refused: 'GitCode is not configured' }
+    const key = KV.gitcode.merge(String(number))
+    try {
+      if (this.flags().merge) {
+        const refusal = delegatedMerge(true, actor, await this.peopleOf('gitcode'), this.store.get(key) !== undefined)
+        if (refusal) return { refused: refusal }
+      }
+      const parsed = await forge.merge(number)
+      if (parsed.merged === false) return { refused: parsed.message || 'GitCode did not merge the pull request' }
+      this.store.set(key, { number, at: new Date().toISOString() })
+      try { await forge.comment(number, `${DISCLOSURE}\n\n应 @${actor} 的委托合入这条 PR。\n\n<!-- dsh-superagent-delegated-merge:${number} -->`) }
+      catch (error) { this.log(`merge note for GitCode #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      return { merged: true }
+    } catch (error) {
+      return { refused: error instanceof Error ? error.message : String(error) }
+    }
+  }
   /**
    * Records a maintainer confirmation written on the pull request at or after the ready report.
    * A comment from before that report, and any confirmation on the issue, does not allow the merge.
    */
-  async noteMerge(number: number, actor: string, text: string, at: string): Promise<void> {
+  async noteMerge(number: number, actor: string, text: string, at: string, source = 'github'): Promise<void> {
     if (!this.flags().merge) return
-    const readyAt = this.readyAt(number)
+    const readyAt = this.readyAt(number, source)
     if (!readyAt || at < readyAt) return
     try {
-      if (!isMaintainer(await this.maintainers(), actor) || !await this.mergeIntent(text)) return
-      this.store.set(KV.review.merge(String(number)), { number, at })
+      if (!isMaintainer(await this.peopleOf(source), actor) || !await this.mergeIntent(text)) return
+      this.store.set(this.mergeRecord(source, number), { number, at })
     } catch (error) {
       this.log(`merge confirmation for #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -138,26 +161,26 @@ export class IssueConfirmation {
    * Asks once per ready report when the merge switch is on and nobody has confirmed since that report.
    * Does nothing while the switch is off, or while the pull request's ticket has not reported ready.
    */
-  async askMerge(number: number): Promise<void> {
-    if (!this.flags().merge || this.delegationOnly(number)) return
-    const readyAt = this.readyAt(number)
+  async askMerge(number: number, source = 'github'): Promise<void> {
+    if (!this.flags().merge || this.delegationOnly(number, source)) return
+    const readyAt = this.readyAt(number, source)
     if (!readyAt) return
-    const key = KV.review.merge(String(number))
+    const key = this.mergeRecord(source, number)
     const confirmed = this.store.get(key)
     if (confirmed && confirmed.at >= readyAt) return
     if (confirmed) this.store.delete(key)
-    const asked = KV.review.mergeAsk(String(number))
+    const asked = this.mergeAskRecord(source, number)
     if ((this.store.get(asked)?.at ?? '') >= readyAt) return
     try {
-      const people = await this.maintainers()
-      const comments = await this.pullComments(number)
+      const people = await this.peopleOf(source)
+      const comments = await this.spokenOf(number, source)
       const at = mergeConfirmed(people, comments, readyAt) ?? await this.judgedMerge(people, comments, readyAt)
       if (at) { this.store.set(key, { number, at }); return }
       const who = people.map(person => `@${person}`).join(' ')
       const text = people.length
         ? `合入这条 PR 之前，需要 MAINTAINERS 里的人确认。请 ${who} 在这条 PR 上说明可以合入。回复「确认」也可以。Issue 上的确认不算。`
         : '仓库根目录的 MAINTAINERS 里没有人员账号，所以这条 PR 先不合入。'
-      await this.post(number, text, `<!-- dsh-superagent-merge:${number} -->`)
+      await this.postOn(number, text, `<!-- dsh-superagent-merge:${number} -->`, source)
       this.store.set(asked, { number, at: new Date().toISOString() })
     } catch (error) {
       this.log(`merge confirmation for #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -229,23 +252,46 @@ export class IssueConfirmation {
     await this.commands().api(`issues/${number}/comments`, '--method', 'POST', '-f', `body=${DISCLOSURE}\n\n${text}\n\n${marker}`)
   }
   /** True when every open ticket following this pull request was opened by a GitHub mention. Those tickets do not use the merge switch. */
-  private delegationOnly(number: number): boolean {
-    const followers = this.followers(number)
+  private delegationOnly(number: number, source = 'github'): boolean {
+    const followers = this.followers(number, source)
     return followers.length > 0 && followers.every(ticket => ticket.mandate.basis.via === 'delegation')
   }
-  /** Open tickets that still follow this pull request. */
-  private followers(number: number): Ticket[] {
-    const thread = `github:${number}`
+  /** Open tickets that still follow this pull request on `source`. GitCode number 9 is not GitHub number 9. */
+  private followers(number: number, source = 'github'): Ticket[] {
+    const thread = `${source === 'gitcode' ? 'gitcode' : 'github'}:${number}`
     return this.store.tickets.open().filter(ticket => ticket.follows?.some(item => item.thread === thread && !item.closed))
   }
   /** When an open ticket that follows this pull request, other than a mention ticket, last reported ready. */
-  private readyAt(number: number): string | undefined {
-    const times = this.followers(number).flatMap(ticket => {
+  private readyAt(number: number, source = 'github'): string | undefined {
+    const times = this.followers(number, source).flatMap(ticket => {
       if (ticket.mandate.basis.via === 'delegation') return []
       const report = ticket.assignments.at(-1)?.report
       return report?.state === 'ready' ? [report.at] : []
     })
     return times.sort().at(-1)
+  }
+  private mergeRecord(source: string, number: number) {
+    return source === 'gitcode' ? KV.gitcode.merge(String(number)) : KV.review.merge(String(number))
+  }
+  private mergeAskRecord(source: string, number: number) {
+    return source === 'gitcode' ? KV.gitcode.mergeAsk(String(number)) : KV.review.mergeAsk(String(number))
+  }
+  /** People named in that host's MAINTAINERS. A GitCode pull request does not read the GitHub file. */
+  private async peopleOf(source: string): Promise<string[]> {
+    if (source !== 'gitcode') return this.maintainers()
+    const forge = this.gitcode?.()
+    return parseOwnership(forge ? await forge.maintainers() : '').people
+  }
+  /** Comments on that host's pull request. A GitCode comment is not a confirmation of the GitHub pull request. */
+  private async spokenOf(number: number, source: string): Promise<{ actor: string; text: string; at: string }[]> {
+    if (source !== 'gitcode') return this.pullComments(number)
+    const forge = this.gitcode?.()
+    if (!forge) return []
+    return (await forge.comments(number, true)).flatMap(comment => comment.at ? [{ actor: comment.actor, text: comment.text, at: comment.at }] : [])
+  }
+  private async postOn(number: number, text: string, marker: string, source: string): Promise<void> {
+    if (source !== 'gitcode') { await this.post(number, text, marker); return }
+    await this.gitcode?.()?.comment(number, `${DISCLOSURE}\n\n${text}\n\n${marker}`)
   }
   private async pullComments(number: number): Promise<{ actor: string; text: string; at: string }[]> {
     const commands = this.commands()

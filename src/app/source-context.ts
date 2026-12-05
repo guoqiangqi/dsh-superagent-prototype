@@ -25,16 +25,16 @@ export interface SourceContextDeps {
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
   /** Schedules review plugins for a pull request. Sources do not review. */
-  reviewPull?(number: number, when: 'pr_bound' | 'head_advanced'): void
+  reviewPull?(number: number, when: 'pr_bound' | 'head_advanced', source?: string): void
   /** Runs the issue check before the Source receives the issue. */
   checkIssue?(number: number, source?: string): Promise<void> | void
   triageIssue?(number: number, source?: string): Promise<void> | void
   triagePull?(number: number, source?: string): Promise<void> | void
   delegate?(trigger: Trigger): Promise<void> | void
   /** Records a maintainer confirmation written on a pull request. */
-  noteMerge?(number: number, actor: string, text: string, at: string): Promise<void> | void
+  noteMerge?(number: number, actor: string, text: string, at: string, source?: string): Promise<void> | void
   /** Asks a maintainer to confirm merging a pull request whose ticket has reported ready. */
-  askMerge?(number: number): Promise<void> | void
+  askMerge?(number: number, source?: string): Promise<void> | void
 }
 
 /**
@@ -79,12 +79,12 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)
       health.get(entry)?.set(value)
     },
-    reviewPull: (number, when) => { deps.reviewPull?.(number, when) },
+    reviewPull: (number, when, source) => { deps.reviewPull?.(number, when, source) },
     checkIssue: (number, source) => deps.checkIssue?.(number, source),
     ...deps.triageIssue ? { triageIssue: (number: number, source?: string) => deps.triageIssue!(number, source) } : {},
     ...deps.triagePull ? { triagePull: (number: number, source?: string) => deps.triagePull!(number, source) } : {},
     ...deps.delegate ? { delegate: (trigger: Trigger) => deps.delegate!(trigger) } : {},
-    noteMerge: (number, actor, text, at) => deps.noteMerge?.(number, actor, text, at),
-    askMerge: number => deps.askMerge?.(number),
+    noteMerge: (number, actor, text, at, source) => deps.noteMerge?.(number, actor, text, at, source),
+    askMerge: (number, source) => deps.askMerge?.(number, source),
   }
 }

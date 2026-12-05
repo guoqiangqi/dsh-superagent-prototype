@@ -140,19 +140,21 @@ export function threadFacts(store: Store, thread: Thread) {
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 /** The open pull request this ticket follows, preferring the latest one. An issue thread is not a review. */
-function reviewedPull(store: Store, ticket: Ticket): number | undefined {
+function reviewedPull(store: Store, ticket: Ticket): { source: string; number: number } | undefined {
   const follows = ticket.follows ?? []
   const open = follows.filter(item => !item.closed)
   for (const item of [...(open.length ? open : follows)].reverse()) {
     if (store.threads.get(item.thread)?.meta.isPr !== true) continue
-    const number = Number(item.thread.slice('github:'.length))
-    if (item.thread === `github:${number}`) return number
+    const source = item.thread.startsWith('gitcode:') ? 'gitcode' : 'github'
+    const number = Number(item.thread.slice(source === 'gitcode' ? 'gitcode:'.length : 'github:'.length))
+    if (item.thread === `${source}:${number}`) return { source, number }
   }
   return undefined
 }
 export const ticketLine = (view: Snapshot, ticket: Ticket) => {
-  const number = reviewedPull(view.store, ticket)
-  const review = number === undefined ? undefined : view.store.get(KV.review.status(String(number)))
+  const followed = reviewedPull(view.store, ticket)
+  const review = followed === undefined ? undefined
+    : view.store.get(followed.source === 'gitcode' ? KV.gitcode.reviewStatus(String(followed.number)) : KV.review.status(String(followed.number)))
   return { ...ticketSummary(ticket), threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)),
     ...review ? { review } : {} }
 }

@@ -38,9 +38,9 @@ export interface MainToolsHost {
   /** Adds the second-confirmation sentence only while automatic implementation waits for one. */
   developmentAsk?(text: string, triggerId?: string): Promise<string>
   /** Asks the review plugins to comment on a pull request. Auto-review being off does not skip it. */
-  reviewRequest?(number: number): void
+  reviewRequest?(number: number, source?: string): void
   /** Merges one pull request because an allowed person asked. It does not enable auto-merge. */
-  mergePull?(number: number, actor: string): Promise<{ merged: true; sha?: string } | { refused: string }>
+  mergePull?(number: number, actor: string, source?: string): Promise<{ merged: true; sha?: string } | { refused: string }>
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -187,7 +187,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
           return { refused: 'A review starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
         }
-        host.reviewRequest?.(args.number)
+        host.reviewRequest?.(args.number, trigger.source === 'gitcode' ? 'gitcode' : 'github')
         return { number: args.number, started: true }
       },
     }),
@@ -203,7 +203,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
           return { refused: 'A merge starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
         }
-        return await host.mergePull?.(args.number, trigger.actor.id) ?? { refused: 'This deployment cannot merge a pull request.' }
+        const source = trigger.source === 'gitcode' ? 'gitcode' : 'github'
+        return await host.mergePull?.(args.number, trigger.actor.id, source) ?? { refused: 'This deployment cannot merge a pull request.' }
       },
     }),
     tool({

@@ -20,10 +20,15 @@ export interface TaskContext {
   body: string
   author: string
   assignees: readonly string[]
+  labels?: readonly string[]
+  /** Files a pull request changes. An issue has none. */
+  paths?: readonly string[]
   check?: { passed: boolean; status: string }
   comments: readonly DiscussionComment[]
   request: string
   replyTo?: number
+  /** `gitcode` writes the pull request with the gitcode command. Omitted means GitHub. */
+  host?: string
 }
 
 const CODE = new RegExp(`代码开发|${IMPLEMENT_START.source}|开始改|按讨论\\s*(?:开始)?\\s*(?:改|开发|写)|写代码|改代码|start development|\\bimplement\\b`, 'i')
@@ -161,23 +166,32 @@ export function contextFor(task: DelegationTask, input: TaskContext, agent: stri
   const lines = [
     `Task: ${task}.`,
     task === 'code'
-      ? input.place === 'issue'
-        ? `You may change the repository. Open a pull request that contains Fixes #${input.number}. The responsible person stays the assignee.`
-        : 'You may change the repository. Update this pull request. Merging it closes a linked issue; closing it without merging does not.'
+      ? input.host === 'gitcode'
+        ? input.place === 'issue'
+          ? `You may change the GitCode repository. Create a branch whose last path segment is $DSH_SUPERAGENT_NAME, commit as the Delivery requirements name or as $DSH_SUPERAGENT_GITCODE_ACCOUNT, then run gitcode push and gitcode pr create --issue ${input.number}. The body contains Fixes #${input.number}. Do not use gh. The responsible person stays the assignee.`
+          : 'You may change the GitCode repository. Push with gitcode push. Do not use gh. Merging this pull request closes a linked issue; closing it without merging does not.'
+        : input.place === 'issue'
+          ? `You may change the repository. Open a pull request that contains Fixes #${input.number}. The responsible person stays the assignee.`
+          : 'You may change the repository. Update this pull request. Merging it closes a linked issue; closing it without merging does not.'
       : 'Answer and inspect only. Do not edit files, commit, or open a pull request. The reply is the explanation itself.',
     'Report the explanation or the result with reply_to_trigger_id set to this request. Do not say that a ticket was opened.',
     `Request: ${input.request}`,
+    ...input.replyTo ? [`This request replies to ${input.comments.find(item => item.id === input.replyTo)?.actor ?? `#${input.replyTo}`}.`] : [],
     'Answer this request by itself with reply_to_trigger_id. Another mention is another request and gets its own reply.',
     `${input.place} #${input.number}: ${input.title}`,
     `Author: ${input.author}`,
     `Assignees: ${input.assignees.join(', ') || '(none)'}`,
+    `Labels: ${(input.labels ?? []).join(', ') || '(none)'}`,
+    ...input.place === 'pull' ? ['Changed files:', ...(input.paths?.length ? input.paths.map(path => `- ${path}`) : ['(none)'])] : [],
     `Check: ${check}`,
     'Body:',
     input.body || '(empty)',
     'Discussion:',
-    ...humans.map(comment => `- ${comment.actor}: ${comment.text}`),
+    ...humans.map(comment => {
+      const answered = comment.replyTo ? input.comments.find(item => item.id === comment.replyTo) : undefined
+      const reply = answered ? ` replying to ${answered.actor}` : ''
+      return `- ${comment.actor}${reply}: ${comment.text}`
+    }),
   ]
-  const scope = lines.join('\n')
-  const capped = scope.length > 8000 ? `${scope.slice(0, 8000)}\nRead the rest on ${input.place} #${input.number}.` : scope
-  return { title: `${task} #${input.number}: ${input.title}`.slice(0, 120), scope: capped }
+  return { title: `${task} #${input.number}: ${input.title}`.slice(0, 120), scope: lines.join('\n') }
 }

@@ -19,6 +19,11 @@ interface RawComment {
   body?: string | null
   user?: Person | null
   in_reply_to_id?: number | string | null
+  created_at?: string
+  updated_at?: string
+  path?: string | null
+  line?: number | null
+  reply?: RawComment[]
 }
 
 /** Turns GitCode's open/opened and close/closed into the two states the workflow checks. */
@@ -52,11 +57,19 @@ function itemOf(raw: RawItem, number: number): ForgeItem {
   }
 }
 function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
-  return rows.flatMap(row => {
-    if (!row.user?.login || !row.body) return []
-    const reply = row.in_reply_to_id
-    return [{ id: commentId(row.id), actor: row.user.login, text: row.body, ...reply ? { replyTo: commentId(reply) } : {} }]
+  const seen = new Set<number>()
+  const walk = (list: readonly RawComment[], parent?: number): ForgeComment[] => list.flatMap(row => {
+    const id = commentId(row.id)
+    const reply = row.in_reply_to_id ?? parent
+    const at = row.updated_at ?? row.created_at
+    const where = row.path ? `${row.path}${row.line != null ? `:${row.line}` : ''}\n` : ''
+    const own = row.user?.login && row.body && !seen.has(id)
+      ? [{ id, actor: row.user.login, text: `${where}${row.body}`, ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
+      : []
+    if (own.length) seen.add(id)
+    return [...own, ...walk(row.reply ?? [], id)]
   })
+  return walk(rows)
 }
 
 /**
@@ -71,7 +84,7 @@ export class GitcodeForge implements Forge {
   }
   async comments(number: number, pull: boolean): Promise<ForgeComment[]> {
     const issue = await this.client.list(`issues/${number}/comments`)
-    const extra = pull ? await this.client.list(`pulls/${number}/comments`, { comment_type: 'pr_comment' }) : []
+    const extra = pull ? await this.client.list(`pulls/${number}/comments`) : []
     return commentsOf([...(issue as RawComment[]), ...(extra as RawComment[])])
   }
   async changedPaths(number: number): Promise<string[]> {

@@ -5,6 +5,15 @@ import { scanIssue, scanTemplate, unanswered, type FieldGap, type Scan } from '.
 import { checkFields, fieldKey, type IssueField, type IssueTemplate } from './templates.ts'
 
 export const CHECK_MARKER = '<!-- dsh-superagent-issue-check -->'
+/** The user text both hosts send to the check model. A field list is included only for required fields. */
+export function issueCheckPrompt(title: string, body: string, templates: readonly IssueTemplate[]): string {
+  const listed = templates.map(template => {
+    const fields = template.fields.filter(field => field.required || field.requiredOptions.length)
+      .map(field => `- ${field.label}${field.description ? `: ${field.description}` : ''}`).join('\n')
+    return fields ? `${template.name}\n${fields}` : template.name
+  }).join('\n\n')
+  return [`Title: ${title}`, body, 'Templates:', listed || '(none)'].join('\n\n')
+}
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 export type CheckStatus = 'pass' | 'partial_match' | 'no_match' | 'template_error'
 /** One field as the model reviewed it. `answered` already survived the evidence check. */

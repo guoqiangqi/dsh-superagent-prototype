@@ -67,7 +67,7 @@ export interface SourceContext {
    * Asks the review plugins to review pull request `number`. Absent when no dispatcher is installed.
    * `pr_bound` is a new binding; `head_advanced` is a later commit on a pull request a ticket already follows.
    */
-  reviewPull?(number: number, when: 'pr_bound' | 'head_advanced'): void
+  reviewPull?(number: number, when: 'pr_bound' | 'head_advanced', source?: string): void
   /**
    * Runs the issue-check plugin for an issue before its trigger is received.
    * Absent when no dispatcher is installed. A failure is logged and does not fail the poll.
@@ -85,8 +85,8 @@ export interface SourceContext {
    * Records a maintainer confirmation on a pull request. Absent when no gate is installed.
    * `at` is when the comment or review was written.
    */
-  noteMerge?(number: number, actor: string, text: string, at: string): Promise<void> | void
-  /** Asks a maintainer to confirm a merge, once the ticket has reported ready. Absent when no gate is installed. */
-  askMerge?(number: number): Promise<void> | void
+  noteMerge?(number: number, actor: string, text: string, at: string, source?: string): Promise<void> | void
+  /** Asks a maintainer to confirm a merge, once the ticket has reported ready. Absent when no gate is installed. `source` defaults to GitHub. */
+  askMerge?(number: number, source?: string): Promise<void> | void
 }
 export const sourceContext = (host: SourceHost, kind: { kind: string; health: readonly string[] }): SourceContext => host.context(kind)

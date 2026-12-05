@@ -88,6 +88,7 @@ it('packs the human discussion into an explanation and a code ticket', () => {
   expect(explain.scope).toContain('Do not edit')
   expect(explain.scope).toContain('The reply is the explanation itself.')
   expect(explain.scope).toContain('Use the existing client.')
+  expect(explain.scope).toContain('replies to author')
   expect(explain.scope).toContain('Another point.')
   expect(explain.scope).not.toContain('Fixes #12')
 })

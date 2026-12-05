@@ -373,19 +373,29 @@ describe('github source', () => {
     expect(trigger.text).toBe('src/render.ts:43\n   const title = view.title\n   const margin = 12\n+  const padding = 8\n\nUse the theme token')
     expect(trigger.meta).toMatchObject({ path: 'src/render.ts', line: 43, inReplyTo: 4, commentId: 5, kind: 'inline' })
   })
-  it('gives an assessment of a review comment the earlier comments of its review thread', async () => {
+  it('gives an assessment of a review comment the pull request and the earlier comments of its review thread', async () => {
     const h = host()
     const comment = (id: number, reply?: number) => ({ id, body: `comment ${id}`, user: { login: 'carol', type: 'User' }, path: 'src/render.ts',
       line: 43, html_url: `https://github.com/acme/widgets/pull/9#discussion_r${id}`, created_at: `2026-09-09T00:00:0${id}Z`,
       ...reply ? { in_reply_to_id: reply } : {} })
-    vi.spyOn(h.commands, 'pages').mockResolvedValue([comment(1), comment(2, 1), comment(3), comment(4, 1)])
+    const notes = [comment(1), comment(2, 1), comment(3), comment(4, 1)]
+    vi.spyOn(h.commands, 'api').mockImplementation((async (...args: unknown[]) => {
+      const path = String(args[1] ?? args[0])
+      if (path.includes('comments')) return []
+      return { number: 9, title: 'Fix the margin', body: 'Use the token.', user: { login: 'carol', type: 'User' }, state: 'open',
+        html_url: 'https://github.com/acme/widgets/pull/9', created_at: '2026-09-08T00:00:00Z' }
+    }) as Commands['api'])
+    vi.spyOn(h.commands, 'pages').mockImplementation(async (_schema, path) => String(path).includes('/reviews') ? [] : notes)
     const trigger = commentTrigger(comment(4, 1), { number: 9, isPr: true }, 'inline', 'agent-bot')
     const context = h.sources.threadContext(trigger)!
     const thread = await context.read(h.commands, 'thread')
-    expect(thread).toMatchObject({ status: 'review_thread' })
-    expect(thread.messages.map(message => message.id)).toEqual([1, 2, 4].map(id => `https://github.com/acme/widgets/pull/9#discussion_r${id}`))
-    expect(context.messageId).toBe(thread.messages[2]!.id)
-    expect((await context.read(h.commands, 'parent')).messages.map(message => message.id)).toEqual([thread.messages[0]!.id])
+    expect(thread.messages.map(message => message.id)).toEqual(['https://github.com/acme/widgets/pull/9',
+      ...[1, 2, 3, 4].map(id => `https://github.com/acme/widgets/pull/9#discussion_r${id}`)])
+    expect(thread.messages[0]?.text).toContain('Use the token.')
+    expect(thread.messages[2]?.text).toContain('src/render.ts:43')
+    expect(thread.messages[2]?.reply_to).toBe('https://github.com/acme/widgets/pull/9#discussion_r1')
+    expect(context.messageId).toBe(thread.messages[4]!.id)
+    expect((await context.read(h.commands, 'parent')).messages.map(message => message.id)).toEqual([`https://github.com/acme/widgets/pull/9#discussion_r1`])
     h.store.close()
   })
   it('starts a CI Trigger\'s text with what failed or still runs, so its preview says it', () => {

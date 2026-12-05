@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { CliError, type Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
-import { CHECK_MARKER, analysisOf, decide, type Analysis } from '../issue-check/decide.ts'
+import { CHECK_MARKER, analysisOf, decide, issueCheckPrompt, type Analysis } from '../issue-check/decide.ts'
 import type { IssueCheck } from '../issue-check/plugin.ts'
 import type { IssueCheckSettings } from '../issue-check/settings.ts'
 import { parseTemplateFile, type IssueTemplate } from '../issue-check/templates.ts'
@@ -119,12 +119,7 @@ export class IssueCheckDispatch {
     if (!config.provider || !config.model) return null
     const checker = this.ctx.get('superagentIssueCheck') as IssueCheck | undefined
     if (!checker) return null
-    const listed = templates.map(template => {
-      const fields = template.fields.filter(field => field.required || field.requiredOptions.length)
-        .map(field => `- ${field.label}${field.description ? `: ${field.description}` : ''}`).join('\n')
-      return fields ? `${template.name}\n${fields}` : template.name
-    }).join('\n\n')
-    try { return analysisOf(await checker.analyze({ provider: config.provider, model: config.model }, [`Title: ${title}`, body, 'Templates:', listed || '(none)'].join('\n\n'), this.signal), templates, `${title}\n${body}`) }
+    try { return analysisOf(await checker.analyze({ provider: config.provider, model: config.model }, issueCheckPrompt(title, body, templates), this.signal), templates, `${title}\n${body}`) }
     catch (error) { this.log(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
   }
   private async labels(commands: Commands, number: number, add: string, remove: string): Promise<void> {

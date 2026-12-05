@@ -12,7 +12,7 @@ export interface ForgeItem {
   head?: { sha: string }
 }
 /** One human comment, with a numeric id so a reply can point at it. */
-export interface ForgeComment { id: number; actor: string; text: string; replyTo?: number }
+export interface ForgeComment { id: number; actor: string; text: string; replyTo?: number; at?: string }
 /** Result of asking the host to merge a pull request. `unreadable` means the body was not JSON. */
 export interface ForgeMerge { merged?: boolean; message?: string; unreadable?: boolean }
 /**

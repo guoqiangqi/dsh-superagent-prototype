@@ -261,8 +261,8 @@ async function claudeExec(file: string, args: string[], env: NodeJS.ProcessEnv, 
 }
 
 /** Checks out one commit into a detached worktree. A later review of the same pull request reuses the directory. */
-export async function reviewWorktree(repo: string, dir: string, sha: string, ssh?: string, signal?: AbortSignal): Promise<void> {
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...(ssh ? { GIT_SSH_COMMAND: ssh } : {}) }
+export async function reviewWorktree(repo: string, dir: string, sha: string, ssh?: string, signal?: AbortSignal, envExtra?: NodeJS.ProcessEnv): Promise<void> {
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...(ssh ? { GIT_SSH_COMMAND: ssh } : {}), ...envExtra }
   await git(['-C', repo, 'fetch', '--no-tags', 'origin', sha], env, signal)
   if (existsSync(join(dir, '.git'))) await git(['-C', dir, 'checkout', '--detach', '--force', sha], env, signal)
   else {
@@ -275,6 +275,7 @@ async function git(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal)
   try { await exec('git', args, { env, timeout: 120_000, signal }) }
   catch (error) {
     const stderr = (error as { stderr?: string }).stderr?.trim()
-    throw new Error(stderr ? `git ${args[2] ?? args[0]} failed: ${stderr.slice(0, 500)}` : (error instanceof Error ? error.message : 'git failed'))
+    const cleaned = stderr?.replace(/bearer\s+\S+/gi, 'bearer')
+    throw new Error(cleaned ? `git ${args[2] ?? args[0]} failed: ${cleaned.slice(0, 500)}` : (error instanceof Error ? error.message : 'git failed'))
   }
 }

@@ -7,7 +7,9 @@ import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 import { cursorAt, pause, pollThreads } from './poll.ts'
 import { clientOf, gitcodeLink, sendGitcode } from './gitcode-channel.ts'
-import { gitcodeCommentTrigger, gitcodePage, SOURCE, type GitcodeNote } from './gitcode-trigger.ts'
+import { gitcodeThreadContext } from './gitcode-read.ts'
+import { adoptGitcodePull } from './gitcode-pr.ts'
+import { gitcodeBranchCiTrigger, gitcodeCiTrigger, gitcodeCommentTrigger, gitcodePage, SOURCE, type GitcodeNote } from './gitcode-trigger.ts'
 
 const GitcodeConfigSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
@@ -18,6 +20,7 @@ const GitcodeConfigSchema = z.object({
   observeIssues: z.boolean().default(false),
   observePulls: z.boolean().default(false),
   observeComments: z.boolean().default(false),
+  observeCi: z.boolean().default(false),
 }).strict()
 export type GitcodeConfig = z.infer<typeof GitcodeConfigSchema>
 const ready = (config: GitcodeConfig): boolean => !!(config.repository && config.token && config.login)
@@ -31,6 +34,8 @@ interface RawIssue {
   html_url?: string
   created_at?: string
   updated_at?: string
+  head?: { sha?: string; ref?: string }
+  pipeline_status?: string
 }
 interface RawComment {
   id?: number | string
@@ -39,6 +44,8 @@ interface RawComment {
   created_at?: string
   updated_at?: string
   html_url?: string
+  path?: string | null
+  comment_type?: string
   target?: { issue?: { number?: number; nubmer?: number } }
 }
 
@@ -60,17 +67,24 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new issues' },
       hint: { zh: '打开后做规范检查并按模块指派负责人。Issue 正文不会因此成为工单。', en: 'Checks new issues and assigns the module owner. An issue body does not become a ticket because of this.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests' },
-      hint: { zh: '打开后按模块指派负责人。PR 正文不会因此成为工单。自动评审仍只走 GitHub。', en: 'Assigns the module owner. A pull request body does not become a ticket. Automated review still runs only for GitHub.' } },
+      hint: { zh: '打开后按模块指派负责人并自动评审，之后同步这条 PR 的流水线。PR 正文不会因此成为工单。', en: 'Assigns the module owner, reviews the pull request, and then polls its pipeline. A pull request body does not become a ticket.' } },
     { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments' },
       hint: { zh: '没有 @ 智能体的评论不进工单。@ 不依赖这个开关。', en: 'A comment that does not mention the agent enters no ticket. A mention does not need this switch.' } },
+    { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的流水线', en: 'Receive the default branch pipeline' },
+      hint: { zh: '打开后，默认分支最新提交上的流水线状态变化会收到。各条 PR 的流水线在分诊之后单独同步。', en: 'A change in the pipeline status on the default branch\'s latest commit is received. A pull request\'s pipeline is polled after triage.' } },
   ],
   scope: ({ meta }, config) => {
-    if (meta.kind === 'conversation') return { listened: true, observed: config.observeComments, row: 'comments' }
-    if (meta.isPr === true) return { listened: true, observed: config.observePulls, row: 'pulls' }
-    return { listened: true, observed: config.observeIssues, row: 'issues' }
+    const comment = meta.kind === 'conversation' || meta.kind === 'inline' || meta.kind === 'review'
+    const row = comment ? 'comments'
+      : meta.ci === true ? (typeof meta.branch === 'string' ? 'ci' : undefined)
+      : meta.isPr === true ? 'pulls' : 'issues'
+    const observed = row === 'comments' ? config.observeComments : row === 'pulls' ? config.observePulls
+      : row === 'issues' ? config.observeIssues : row === 'ci' ? config.observeCi : false
+    return { listened: true, observed, ...row ? { row } : {} }
   },
   health: ['gitcode'],
   channel: { send: sendGitcode, link: (address, links) => gitcodeLink(address, links) },
+  threadContext: gitcodeThreadContext,
   find: query => {
     const number = (/^#?(\d+)$/.exec(query.trim()) ?? /gitcode\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/.exec(query))?.[1]
     return { threads: number ? [`${SOURCE}:${number}`] : [], terms: [] }
@@ -80,11 +94,22 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的 GitCode 账号', en: 'GitCode accounts that may originate work' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] }],
     explicit: { zh: '名单里的账号在 Issue 或评论里 @ 智能体的账号。', en: 'An account on the list mentions the agent in an issue or a comment.' },
+    rows(stored) {
+      const config = GitcodeConfigSchema.partial().parse(stored)
+      const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
+      const row = (id: 'issues' | 'pulls' | 'comments', label: { zh: string; en: string }, observed: boolean | undefined) =>
+        ({ id, label, note: note(observed), cells: { listedUnaddressed: !!observed, unlistedAddressed: true, unlistedUnaddressed: !!observed } })
+      return [row('issues', { zh: '新 Issue', en: 'New Issues' }, config.observeIssues),
+        row('pulls', { zh: '新 PR', en: 'New pull requests' }, config.observePulls),
+        row('comments', { zh: '评论', en: 'Comments' }, config.observeComments),
+        { id: 'ci', label: { zh: '默认分支的流水线', en: 'Default branch pipeline' }, note: config.observeCi ? { zh: '接收', en: 'Received' } : { zh: '不接收', en: 'Not received' },
+          cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: !!config.observeCi } }]
+    },
   },
   environment: {
     variables: [
       { key: 'DSH_SUPERAGENT_GITCODE_REPOSITORY', description: { zh: '这个来源监听的 GitCode 仓库，owner/name', en: 'The GitCode repository this source watches, as owner/name' } },
-      { key: 'DSH_SUPERAGENT_GITCODE_ACCOUNT', description: { zh: '智能体的 GitCode 账号', en: 'The agent\'s GitCode account' } },
+      { key: 'DSH_SUPERAGENT_GITCODE_ACCOUNT', description: { zh: '智能体的 GitCode 账号。GitCode 工单用这个账号提交，并用 gitcode 推送和开 PR，不用 gh', en: 'The agent\'s GitCode account. A GitCode ticket commits as this account and uses gitcode to push and open the pull request, not gh' } },
       { key: 'DSH_SUPERAGENT_GITCODE_NUMBER', description: { zh: '这条工单对应的 GitCode Issue 或 PR 编号；不是从 GitCode 来的时为空', en: 'Number of the GitCode issue or pull request for this ticket; empty otherwise' } },
     ],
     values: ({ config, trigger }) => {
@@ -142,6 +167,8 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
   const seen = new Set<string>()
   if (config.observeIssues) await readIssues(ctx, config, since, signal)
   if (config.observePulls) await readPulls(ctx, config, since, signal)
+  await syncKnownPulls(ctx, config, signal)
+  if (config.observeCi) await readDefaultPipeline(ctx, config, signal)
   await readComments(ctx, config, since, signal, seen)
   await pollThreads(ctx, SOURCE, () => signal.aborted || !ctx.config(SOURCE), async thread => {
     const number = Number(thread.ref.id)
@@ -174,10 +201,79 @@ async function readPulls(ctx: SourceContext, config: GitcodeConfig, since: strin
   const pulls = await client.list('pulls', { state: 'open', sort: 'updated', direction: 'asc', since }) as RawIssue[]
   for (const pull of pulls) {
     if (signal.aborted) return
-    if (!pull.number || !pull.created_at || Date.parse(pull.created_at) < Date.parse(since)) continue
+    if (!pull.number) continue
+    await adoptGitcodePull(ctx, client, pull, config.login, config.repository)
+    const created = !!pull.created_at && Date.parse(pull.created_at) >= Date.parse(since)
+    const known = !!ctx.state.get(KV.gitcode.owner(String(pull.number)))?.sha
+    if (!created && !known) continue
     describeThread(ctx, config, pull.number, true, pull.title ?? '', pull.html_url)
     await ctx.triagePull?.(pull.number, SOURCE)
+    await syncPipeline(ctx, pull)
   }
+}
+/** Pull requests a ticket follows, and ones triage already recorded, even when this page did not list them. */
+async function syncKnownPulls(ctx: SourceContext, config: GitcodeConfig, signal: AbortSignal): Promise<void> {
+  const client = clientOf(config)
+  if (!client || signal.aborted) return
+  const numbers = new Set<number>()
+  const followed = new Set<number>()
+  for (const ticket of ctx.tickets.open()) {
+    for (const item of ticket.follows ?? []) {
+      const match = /^gitcode:(\d+)$/.exec(item.thread)
+      if (match && !item.closed) { numbers.add(Number(match[1])); followed.add(Number(match[1])) }
+    }
+  }
+  const prefix = KV.gitcode.owner.prefix
+  for (const name of ctx.state.keys(KV.gitcode.owner)) {
+    const number = name.slice(prefix.length)
+    if (ctx.state.get(KV.gitcode.owner(number))?.sha) numbers.add(Number(number))
+  }
+  for (const number of numbers) {
+    if (signal.aborted) return
+    if (!number) continue
+    const pull = await client.get<RawIssue>(`pulls/${number}`)
+    await adoptGitcodePull(ctx, client, { ...pull, number }, config.login, config.repository)
+    await ctx.triagePull?.(number, SOURCE)
+    await syncPipeline(ctx, { ...pull, number })
+    if (!followed.has(number)) continue
+    const state = (pull.state ?? '').toLowerCase()
+    if (state === 'closed' || state === 'close' || state === 'merged') continue
+    ctx.reviewPull?.(number, 'head_advanced', SOURCE)
+    await ctx.askMerge?.(number, SOURCE)
+  }
+}
+/** A later pipeline status becomes a trigger. The first reading only stores the baseline. */
+async function syncPipeline(ctx: SourceContext, pull: RawIssue): Promise<void> {
+  const number = pull.number ?? 0
+  if (!number) return
+  const status = pull.pipeline_status ?? ''
+  const head = pull.head?.sha ?? ''
+  if (!status && !head) return
+  const fingerprint = `${head}:${status}`
+  const key = KV.gitcode.ci(String(number))
+  const previous = ctx.state.get(key)
+  if (previous?.fingerprint === fingerprint) return
+  const revision = previous ? previous.revision + 1 : 0
+  if (previous) await ctx.receive(gitcodeCiTrigger(number, revision, `PR #${number} pipeline is ${status || 'unchanged'}.`, pull.html_url, pull.user?.login))
+  ctx.state.set(key, { fingerprint, revision })
+}
+/** Default-branch pipeline, when GitCode reports one on the latest commit. A commit with no status is not invented. */
+async function readDefaultPipeline(ctx: SourceContext, config: GitcodeConfig, signal: AbortSignal): Promise<void> {
+  const client = clientOf(config)
+  if (!client || signal.aborted) return
+  const repo = await client.get<{ default_branch?: string }>('')
+  const branch = repo.default_branch || 'master'
+  const commits = await client.get<{ sha?: string; pipeline_status?: string; status?: unknown }[]>(`commits?sha=${encodeURIComponent(branch)}&per_page=1`)
+  const commit = Array.isArray(commits) ? commits[0] : undefined
+  const status = commit?.pipeline_status || (typeof commit?.status === 'string' ? commit.status : '')
+  if (!commit?.sha || !status) return
+  const fingerprint = `${commit.sha}:${status}`
+  const key = KV.gitcode.ci('default')
+  const previous = ctx.state.get(key)
+  if (previous?.fingerprint === fingerprint) return
+  const revision = previous ? previous.revision + 1 : 0
+  if (previous) await ctx.receive(gitcodeBranchCiTrigger(branch, commit.sha, revision, `Default branch ${branch} pipeline is ${status}.`))
+  ctx.state.set(key, { fingerprint, revision })
 }
 async function readComments(ctx: SourceContext, config: GitcodeConfig, since: string, signal: AbortSignal, seen: Set<string>): Promise<void> {
   const client = clientOf(config)
@@ -215,7 +311,9 @@ async function oneComment(ctx: SourceContext, config: GitcodeConfig, comment: Ra
   if (!comment.body || !comment.user?.login || !at || Date.parse(at) < Date.parse(since)) return
   if (sameName(comment.user.login, config.login)) return
   const note: GitcodeNote = { id: comment.id ?? 0, body: comment.body, login: comment.user.login, at, ...comment.html_url ? { url: comment.html_url } : {} }
-  const trigger = gitcodeCommentTrigger(note, number, pr, config.login, author)
+  const inline = !!comment.path || comment.comment_type === 'diff_comment'
+  if (pr && !inline) await ctx.noteMerge?.(number, comment.user.login, comment.body, at, SOURCE)
+  const trigger = gitcodeCommentTrigger(note, number, pr, config.login, author, inline ? 'inline' : 'conversation')
   if (ctx.delegate && trigger.addressed === 'mention') { await ctx.delegate(trigger); return }
   if (ctx.delegate || !config.observeComments) return
   await ctx.receive(trigger)

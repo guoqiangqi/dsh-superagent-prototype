@@ -37,6 +37,9 @@ import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { clientOf } from '../sources/gitcode-channel.ts'
 import { checkGitcode } from '../sources/gitcode-check.ts'
+import { CHECK_MARKER } from '../issue-check/decide.ts'
+import { issueCheckRelay } from './notices.ts'
+import type { IssueCheck } from '../issue-check/plugin.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -139,7 +142,13 @@ export class Runtime extends Service implements SourceHost {
         const model = store.settings().eval.model
         return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : Promise.resolve(false)
       }
-      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge)
+      const gitcodeForge = (): GitcodeForge | undefined => {
+        const saved = store.settings().sources.gitcode?.config
+        const client = clientOf(saved)
+        const login = saved?.login
+        return client ? new GitcodeForge(client, typeof login === 'string' ? login : '') : undefined
+      }
+      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, gitcodeForge)
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         confirmIssue: ticket => confirmation.hold(ticket),
@@ -174,13 +183,8 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell)
-      const gitcodeForge = (): GitcodeForge | undefined => {
-        const client = clientOf(store.settings().sources.gitcode?.config)
-        const login = store.settings().sources.gitcode?.config.login
-        return client ? new GitcodeForge(client, typeof login === 'string' ? login : '') : undefined
-      }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine, () => setup.deployment.github.login, log,
-        (number, when) => { reviews.pull(number, when) }, tell, (text, place) => {
+        (number, when, source) => { reviews.pull(number, when, source) }, tell, (text, place) => {
           const model = store.settings().eval.model
           return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
         }, gitcodeForge)
@@ -189,22 +193,38 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
-        reviewPull: (number, when) => { reviews.pull(number, when) },
+        reviewPull: (number, when, source) => { reviews.pull(number, when, source) },
         checkIssue: (number, source) => {
           if (source !== 'gitcode') return checks.run(number)
           const client = clientOf(store.settings().sources.gitcode?.config)
-          return client ? checkGitcode(store, client, number, store.settings()) : undefined
+          if (!client) return undefined
+          const config = store.settings().issueCheck
+          const checker = config.provider && config.model ? ctx.get('superagentIssueCheck') as IssueCheck | undefined : undefined
+          const reader = checker && config.provider && config.model
+            ? { analyze: (user: string, signal?: AbortSignal) => checker.analyze({ provider: config.provider, model: config.model }, user, signal) }
+            : undefined
+          return checkGitcode(store, client, number, store.settings(), reader, runtime.lifetime, message => log(message)).then(outcome => {
+            if (!outcome) return
+            const shown = outcome.comment?.replace('This is by an automated agent, not a human.', '').replace(CHECK_MARKER, '').trim()
+            const relay = issueCheckRelay(number, outcome.status, outcome.passed, shown, outcome.error)
+            const record = KV.gitcode.checkRelay(String(number))
+            const sent = store.get(record)
+            if (sent === relay.id || (outcome.replay && sent)) return
+            store.set(record, relay.id)
+            tell(relay.id, relay.text)
+          })
         },
         triageIssue: (number, source) => workflow.triageIssue(number, source), triagePull: (number, source) => workflow.triagePull(number, source),
         delegate: trigger => workflow.mention(trigger),
-        noteMerge: (number, actor, text, at) => confirmation.noteMerge(number, actor, text, at),
-        askMerge: number => confirmation.askMerge(number) }
+        noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
+        askMerge: (number, source) => confirmation.askMerge(number, source) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+        get gitcode() { return runtime.context({ kind: 'gitcode', health: ['gitcode'] }) },
         refuseAccept: triggerId => confirmation.refuseAccept(triggerId),
         developmentAsk: (text, triggerId) => confirmation.developmentAsk(text, triggerId),
-        reviewRequest: number => { reviews.request(number) },
-        mergePull: (number, actor) => confirmation.mergePull(number, actor),
+        reviewRequest: (number, source) => { reviews.request(number, source) },
+        mergePull: (number, actor, source) => confirmation.mergePull(number, actor, source),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()

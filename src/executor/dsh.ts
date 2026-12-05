@@ -9,6 +9,7 @@ import { KV } from '../kv.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
+import { gitcodeAccount, prepareGitcodeCheckout, refreshGitcodeCheckout } from '../hosting/gitcode-workspace.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
@@ -256,6 +257,20 @@ export class DshExecutor implements Executor {
   private async prepareDirectory(ticket: Ticket): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
+    const origin = this.host.store.triggers.get(ticket.origin.triggerId)
+    if (origin?.source === 'gitcode') {
+      const target = gitcodeAccount(this.host.store.settings().sources.gitcode?.config)
+      if (!target) throw new PrepareFailed('GitCode workspace needs a repository, account and token in the GitCode source')
+      const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+      await prepareGitcodeCheckout({ directory, stateDir: this.host.machine.stateDir, ...target, signal })
+        .catch(async (error: unknown) => {
+          await rmdir(directory).catch(() => { /* Absent, or holding the checkout, which the output explains. */ })
+          const message = error instanceof Error ? error.message : String(error)
+          throw new PrepareFailed(`The GitCode checkout failed: ${message.replace(/bearer\s+\S+/gi, 'bearer')}`)
+        })
+      await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+      return
+    }
     const command = this.host.store.settings().executor.prepare.trim()
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
@@ -468,6 +483,10 @@ export class DshExecutor implements Executor {
       if (!current()) return
     }
     if (!current()) return
+    if (source?.source === 'gitcode') {
+      const target = gitcodeAccount(this.host.store.settings().sources.gitcode?.config)
+      if (target) await refreshGitcodeCheckout(workspace, this.host.machine.stateDir, target.token, target.login, this.host.lifetime)
+    }
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
     if (!current()) return

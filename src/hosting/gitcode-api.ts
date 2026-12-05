@@ -44,7 +44,8 @@ export class GitcodeClient {
   }
   private async send<T>(method: string, path: string, body?: { json?: unknown; form?: Record<string, string> }): Promise<T> {
     const { owner, repo, token, base = BASE, fetch: call = fetch } = this.target
-    const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${path.replace(/^\//, '')}`
+    const suffix = path.replace(/^\//, '')
+    const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}${suffix ? `/${suffix}` : ''}`
     const headers: Record<string, string> = { Accept: 'application/json', Authorization: `Bearer ${token}`, 'PRIVATE-TOKEN': token }
     let payload: string | undefined
     if (body?.json !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body.json) }

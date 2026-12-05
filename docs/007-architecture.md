@@ -388,12 +388,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/hosting/forge.ts` | The repository operations shared by a mention: load, comment, assign, close and merge. GitHub stays on `gh`; GitCode implements the same operations |
 | `src/hosting/gitcode-api.ts` | `GitcodeClient` and `GitcodeError`: the GitCode v5 HTTP API. The token is a header, not part of the URL or an error |
 | `src/hosting/gitcode-forge.ts` | `GitcodeForge`: those operations on one GitCode repository, including issue updates that repeat the title |
-| `src/sources/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads new issues, new pull requests and comments since the cursor, and calls the same check, triage and mention hooks. The first poll only stores the cursor |
-| `src/sources/gitcode-trigger.ts` | A GitCode comment as a Trigger on thread `gitcode:<number>` |
-| `src/sources/gitcode-channel.ts` | The GitCode Channel: one issue comment per outbound message, skipped when its marker is already present |
-| `src/sources/gitcode-check.ts` | The template scan of one GitCode issue. It stores `gitcode-check` and does not call the GitHub issue-check labels |
+| `src/hosting/gitcode-review.ts` | Loads one GitCode pull request into the shared review scheduler: files, earlier comments, a bare checkout authenticated by a header, a summary comment, and line comments on the file line |
+| `src/hosting/gitcode-workspace.ts` | The checkout for a GitCode ticket: clones that repository, and installs `gitcode` so push and opening a pull request use the GitCode account. The token stays in an auth file, not the remote URL |
+| `src/sources/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads issues, updated pull requests and comments since the cursor, then the same check, triage, review and pipeline hooks GitHub uses. The first poll only stores the cursor |
+| `src/sources/gitcode-pr.ts` | Binds a pull request the GitCode account opened, when the branch's last segment is the ticket name and the ticket follows no other open pull request, writes `Fixes #<issue>`, copies assignees, and closes that issue after the merge |
+| `src/sources/gitcode-trigger.ts` | A GitCode comment, pipeline change, or default-branch pipeline as a Trigger on thread `gitcode:<number>` |
+| `src/sources/gitcode-channel.ts` | The GitCode Channel: a conversation reply quotes the comment; a review discussion reply stays in that discussion. A marker already present skips the post |
+| `src/sources/gitcode-read.ts` | The issue or pull request an assessment reads: its description, conversation, and, for a pull request, the review comments, including the file and line |
+| `src/sources/gitcode-check.ts` | The same issue check GitHub runs: template scan, the configured model, one comment, and the pass or fail label, stored on `gitcode-check` |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone`. A reply to an issue comment quotes that comment |
-| `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
+| `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an issue or pull request's description, conversation, and review comments |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |

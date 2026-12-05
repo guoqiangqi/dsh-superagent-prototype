@@ -68,7 +68,21 @@ export const KV = {
   gitcode: { since: record<string>('gitcode-since'),
     cursor: family<string, [number: string]>('gitcode-cursor:'),
     owner: family<{ login: string; sha?: string }, [number: string]>('gitcode-owner:'),
-    check: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('gitcode-check:') },
+    check: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('gitcode-check:'),
+    /** The issue-check progress relay already sent for one GitCode issue. */
+    checkRelay: family<string, [number: string]>('gitcode-check-relay:'),
+    /** Pipeline status already reported for one pull request. The first observation is only a baseline. */
+    ci: family<{ fingerprint: string; revision: number }, [number: string]>('gitcode-ci:'),
+    /** Review state for one GitCode pull request. Separate from `review-status` so the same number on GitHub is a different pull request. */
+    reviewStatus: family<ReviewStatus, [number: string]>('gitcode-review-status:'),
+    reviewChat: family<{ id: string; head: string }, [number: string, agent: string]>('gitcode-review-chat:'),
+    reviewLimit: family<{ number: number }, [number: string]>('gitcode-review-limit:'),
+    reviewReported: family<{ report?: string; summary?: string }, [number: string]>('gitcode-review-reported:'),
+    /** A maintainer confirmation on a GitCode pull request. Separate from the GitHub merge record of the same number. */
+    merge: family<{ number: number; at: string }, [number: string]>('gitcode-merge:'),
+    mergeAsk: family<{ number: number; at: string }, [number: string]>('gitcode-merge-ask:'),
+    /** An origin issue already closed because the pull request the ticket opened has merged. */
+    settled: family<number, [number: string]>('gitcode-issue-settled:') },
   /** Issue confirmation asks already posted: one before accept, keyed by the trigger, and one before implementation, keyed by the ticket. */
   review: { confirm: family<{ number: number }, [ticketId: string]>('review-confirm:'),
     /** The implement-hold relay already given to the main Session for one ticket. */

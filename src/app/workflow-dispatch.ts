@@ -24,7 +24,7 @@ const Item = z.object({
 })
 const Comment = z.object({
   id: z.number(), body: z.string().nullish(), user: Person.nullish(),
-  in_reply_to_id: z.number().nullish(),
+  in_reply_to_id: z.number().nullish(), path: z.string().nullish(), line: z.number().nullish(),
 })
 const File = z.object({ filename: z.string() })
 
@@ -40,7 +40,7 @@ export class WorkflowDispatch {
   constructor(private readonly commands: () => Commands, private readonly store: Pick<Store, 'get' | 'set' | 'threads' | 'tickets'>,
     private readonly settings: () => Settings, private readonly engine: Pick<Engine, 'openTask' | 'steer'>,
     private readonly agent: () => string, private readonly log: (message: string) => void,
-    private readonly reviewPull?: (number: number, when: 'pr_bound' | 'head_advanced') => void,
+    private readonly reviewPull?: (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => void,
     private readonly tell?: (id: string, text: string) => void,
     private readonly read?: (text: string, place: 'issue' | 'pull') => Promise<MentionAction | undefined>,
     private readonly gitcode?: () => Forge | undefined) {}
@@ -136,7 +136,7 @@ export class WorkflowDispatch {
       this.progress(number, 'assigned', { login, place: pull ? 'pull' : 'issue' })
     }
     const followed = this.store.tickets.open().some(ticket => ticket.follows?.some(item => item.thread === `${source}:${number}`))
-    if (source === 'github' && !followed && pull && sha && saved?.sha !== sha) this.reviewPull?.(number, saved?.sha ? 'head_advanced' : 'pr_bound')
+    if (!followed && pull && sha && saved?.sha !== sha) this.reviewPull?.(number, saved?.sha ? 'head_advanced' : 'pr_bound', source)
     this.store.set(this.ownerKey(number, source), { login, ...sha ? { sha } : {} })
     return login && !saved?.login ? login : undefined
   }
@@ -168,8 +168,10 @@ export class WorkflowDispatch {
       : await this.githubComments(item)
     const check = this.store.get(this.checkKey(item.number, source))
     const replyTo = typeof trigger.meta.inReplyTo === 'number' ? trigger.meta.inReplyTo : undefined
+    const paths = item.head ? await this.paths(item.number, source) : undefined
     return { place: item.head ? 'pull' : 'issue', number: item.number, title: item.title, body: item.body ?? '',
       author: item.user.login, assignees: (item.assignees ?? []).map(person => person.login),
+      labels: (item.labels ?? []).map(label => label.name), ...paths ? { paths } : {}, host: source,
       ...check ? { check: { passed: check.passed, status: check.status } } : {}, comments: discussion, request: trigger.text, ...replyTo ? { replyTo } : {} }
   }
   private async closeIssue(number: number, place: 'issue' | 'pull', body: string, said: string, actor: string, trigger: string, source = 'github'): Promise<void> {
@@ -278,8 +280,11 @@ export class WorkflowDispatch {
   private async githubComments(item: z.infer<typeof Item>): Promise<DiscussionComment[]> {
     const paths = [`issues/${item.number}/comments?per_page=100`, ...item.head ? [`pulls/${item.number}/comments?per_page=100`, `pulls/${item.number}/reviews?per_page=100`] : []]
     const comments = (await Promise.all(paths.map(path => this.commands().pages(Comment, path)))).flat()
-    return comments.flatMap(comment => comment.user && comment.body
-      ? [{ id: comment.id, actor: comment.user.login, text: comment.body, ...comment.in_reply_to_id ? { replyTo: comment.in_reply_to_id } : {} }] : [])
+    return comments.flatMap(comment => {
+      if (!comment.user || !comment.body) return []
+      const where = comment.path ? `${comment.path}${comment.line != null ? `:${comment.line}` : ''}\n` : ''
+      return [{ id: comment.id, actor: comment.user.login, text: `${where}${comment.body}`, ...comment.in_reply_to_id ? { replyTo: comment.in_reply_to_id } : {} }]
+    })
   }
   private async githubMerge(number: number): Promise<{ merged?: boolean; message?: string; unreadable?: boolean }> {
     const raw = await this.commands().put(`pulls/${number}/merge`, {})

@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
+import { claimGitcodeReport } from '../../sources/gitcode-pr.ts'
 import { claimPull, linkTicketPull, pullsOf, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -12,11 +13,13 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
-  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
+  /** GitCode Source context. A GitCode ticket reports its pull request here, not on GitHub. */
+  readonly gitcode?: SourceContext
   sendReplies(): Promise<void>
 }
 
@@ -79,13 +82,20 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         summary: z.string().min(1),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
+        pr_number: z.number().int().positive().nullish().describe('The ticket\'s pull request on its own host: its source pull request, or one that account opened from a branch whose last path segment is DSH_SUPERAGENT_NAME.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        const origin = host.store.triggers.get(current.origin.triggerId)
+        const onGitcode = origin?.source === 'gitcode'
+        if (args.pr_number != null && onGitcode) {
+          if (!host.gitcode) throw new Error('GitCode source is not available')
+          const refused = await claimGitcodeReport(host.gitcode, ticketId, args.pr_number)
+          if (refused) throw new Error(refused)
+        }
+        const pull = args.pr_number != null && !onGitcode ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         const reported = host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
@@ -111,6 +121,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         }
         if (args.state === 'ready') {
           for (const number of pullsOf(reported.ticket, true)) await host.github.askMerge?.(number)
+          for (const item of reported.ticket.follows ?? []) {
+            const match = !item.closed ? /^gitcode:(\d+)$/.exec(item.thread) : undefined
+            if (match) await host.gitcode?.askMerge?.(Number(match[1]), 'gitcode')
+          }
         }
         return reported.body
       },
