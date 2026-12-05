@@ -379,6 +379,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/review/reviewer.ts` | One review agent plugin, exported as `./reviewer` and inserted once per agent, with its own focus, model and auto-review switch |
 | `src/issue-check/templates.ts` | Parses GitHub issue forms and Markdown templates into the fields a scan checks |
 | `src/issue-check/scan.ts` | The deterministic scan of a title and body: the matching template and the required fields that are missing. A required section whose whole answer is a non-answer, such as 无 or N/A, counts as empty |
+| `src/issue-check/segment.ts` | Splits an issue Markdown body into numbered block segments (`S1..Sn`) for model citation and conflict verification |
 | `src/issue-check/decide.ts` | The pass or fail, the reminder comment, and whether a failed check blocks acceptance |
 | `src/issue-check/comment.ts` | The check comment wording: the model reading, the program-only reminder, and the copyable template |
 | `src/issue-check/settings.ts` | The issue-check settings block: the switch, the model, the labels, and whether a failed check blocks acceptance |

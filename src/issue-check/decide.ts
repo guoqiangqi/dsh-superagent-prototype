@@ -1,7 +1,7 @@
 /** Turns a scan and an optional model reading into the label and the one reminder comment, aligned with CommunityGovAgent. */
 import { z } from 'zod'
 import { conflictComment, insufficientComment, issuesComment, passedComment, programComment, switchComment, unmatchedComment } from './comment.ts'
-import { scanIssue, scanTemplate, unanswered, type FieldGap, type Scan } from './scan.ts'
+import { scanIssue, scanTemplate, sectionsOf, unanswered, type FieldGap, type Scan } from './scan.ts'
 import { segmentBody, type BodySegment } from './segment.ts'
 import { checkFields, fieldKey, type IssueField, type IssueTemplate } from './templates.ts'
 
@@ -187,6 +187,59 @@ export function analysisOf(text: string, templates: readonly IssueTemplate[], is
   const reason = plain(parsed.data.reason ?? '', 500)
   const maintainer = parsed.data.maintainer ? plain(parsed.data.maintainer, 500) || null : null
   return { templateFit: fit, templateName: named ? templateName : '', ...(reason ? { reason } : {}), ...(maintainer ? { maintainer } : {}), fields, conflicts }
+}
+
+export interface AssessmentSnapshot {
+  template: string
+  sections: Record<string, string>
+  fields: Record<string, { label: string; status: 'answered' | 'absent'; ask: string }>
+}
+
+function requiredSectionTexts(template: IssueTemplate, body: string): Record<string, string> {
+  const byKey = new Map(sectionsOf(body).map(section => [fieldKey(section.label), section.text.replace(/\s+/g, ' ').trim()]))
+  const out: Record<string, string> = {}
+  for (const field of checkFields(template)) {
+    if (field.kind !== 'text' || !field.required) continue
+    const key = fieldKey(field.label)
+    out[key] = byKey.get(key) ?? ''
+  }
+  return out
+}
+
+/** Captures normalized required-section texts and field verdicts so unchanged sections stay stable across edits. */
+export function buildSnapshot(template: IssueTemplate | undefined, body: string, analysis: Analysis | null): AssessmentSnapshot | undefined {
+  if (!template || !analysis || analysis.templateFit !== 'correct' || analysis.templateName !== template.name) return undefined
+  const sections = requiredSectionTexts(template, body)
+  const fields: AssessmentSnapshot['fields'] = {}
+  for (const field of analysis.fields) {
+    const key = fieldKey(field.label)
+    if (!(key in sections)) continue
+    fields[key] = { label: field.label, status: field.status, ask: field.ask }
+  }
+  return { template: template.name, sections, fields }
+}
+
+/** Carries forward previously confirmed verdicts on required sections whose text did not change. */
+export function overlaySnapshot(analysis: Analysis | null, snapshot: AssessmentSnapshot | undefined, templates: readonly IssueTemplate[], body: string): Analysis | null {
+  if (!analysis || !snapshot || analysis.templateFit !== 'correct' || analysis.templateName !== snapshot.template) return analysis
+  const template = templates.find(item => item.name === snapshot.template)
+  if (!template) return analysis
+  const current = requiredSectionTexts(template, body)
+  const fields = [...analysis.fields]
+  const index = new Map(fields.map((item, pos) => [fieldKey(item.label), pos]))
+  for (const [key, prior] of Object.entries(snapshot.fields)) {
+    if (current[key] !== snapshot.sections[key]) continue
+    const pos = index.get(key)
+    if (prior.status === 'answered' && current[key]) {
+      const carried: FieldReview = { label: prior.label, status: 'answered', ask: '' }
+      if (pos !== undefined) fields[pos] = carried
+      else { index.set(key, fields.length); fields.push(carried) }
+    } else if (prior.status === 'absent' && pos === undefined) {
+      index.set(key, fields.length)
+      fields.push({ label: prior.label, status: 'absent', ask: prior.ask })
+    }
+  }
+  return { ...analysis, fields }
 }
 
 export interface CheckInput {

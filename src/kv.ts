@@ -4,6 +4,7 @@
  */
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
+import type { AssessmentSnapshot } from './issue-check/decide.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 
@@ -69,7 +70,7 @@ export const KV = {
     cursor: family<string, [number: string]>('gitcode-cursor:'),
     stream: family<{ since: string; started: Record<string, string> }, [stream: string]>('gitcode-stream:'),
     owner: family<{ login: string; sha?: string }, [number: string]>('gitcode-owner:'),
-    check: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('gitcode-check:'),
+    check: family<{ fingerprint: string; passed: boolean; status: string; snapshot?: AssessmentSnapshot }, [number: string]>('gitcode-check:'),
     /** The issue-check progress relay already sent for one GitCode issue. */
     checkRelay: family<string, [number: string]>('gitcode-check-relay:'),
     /** Pipeline status already reported for one pull request. The first observation is only a baseline. */
@@ -104,7 +105,7 @@ export const KV = {
     /** The ask already posted for the current ready report of a pull request. */
     mergeAsk: family<{ number: number; at: string }, [number: string]>('merge-ask:') },
   /** Issue check: the latest title-and-body result, the one maintainer notice posted after a pass, and the progress relay already sent. */
-  issueCheck: { result: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('issue-check:'),
+  issueCheck: { result: family<{ fingerprint: string; passed: boolean; status: string; snapshot?: AssessmentSnapshot }, [number: string]>('issue-check:'),
     notice: family<{ number: number }, [number: string]>('issue-check-notice:'),
     relay: family<string, [number: string]>('issue-check-relay:') },
   /**

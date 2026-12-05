@@ -158,11 +158,12 @@ export function workflowRelay(number: number, event: string, fields: Record<stri
     note: `Write one session line for this event${quote}. ${what} Do not post a comment or start work because of it.` }) }
 }
 /** Progress of one issue content check, for the main Session. The same result is one relay. */
-export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string, source = 'github'): Relay {
+export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string, source = 'github', maintainer?: string): Relay {
   const shown = comment ? briefText(comment) : undefined
-  const id = key('issue-check-report', ...(source === 'gitcode' ? [source] : []), String(number), status, String(passed), shown?.text ?? error ?? '')
+  const id = key('issue-check-report', ...(source === 'gitcode' ? [source] : []), String(number), status, String(passed), shown?.text ?? error ?? '', maintainer ?? '')
   return { id, text: JSON.stringify({ kind: 'issue_check_report', ...(source === 'gitcode' ? { source } : {}), number, status, passed,
     ...(shown ? { comment: shown.text, ...(shown.chars ? { chars: shown.chars } : {}) } : {}),
+    ...(maintainer ? { maintainer } : {}),
     ...(error ? { error } : {}),
     note: 'Progress from the issue content check. Do not accept a ticket or restate the check because of it.' }) }
 }

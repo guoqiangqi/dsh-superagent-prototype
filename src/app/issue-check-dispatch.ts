@@ -5,7 +5,7 @@ import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
-import { CHECK_MARKER, analysisOf, decide, issueCheckPrompt, type Analysis } from '../issue-check/decide.ts'
+import { CHECK_MARKER, analysisOf, buildSnapshot, decide, issueCheckPrompt, overlaySnapshot, type Analysis } from '../issue-check/decide.ts'
 import type { IssueCheck } from '../issue-check/plugin.ts'
 import type { IssueCheckSettings } from '../issue-check/settings.ts'
 import { parseTemplateFile, type IssueTemplate } from '../issue-check/templates.ts'
@@ -96,17 +96,19 @@ export class IssueCheckDispatch {
     const templates = await this.templates(forge)
     const comments = await forge.comments(number, false, this.signal)
     const previouslyCommented = comments.some(comment => comment.text.includes(CHECK_MARKER))
-    let analysis = await this.analysis(config, title, body, templates)
+    let analysis = overlaySnapshot(await this.analysis(config, title, body, templates), prior?.snapshot, templates, body)
     let decision = decide({ title, body, templates, analysis, previouslyCommented })
     if (decision.retry) {
-      analysis = await this.analysis(config, title, body, templates)
+      analysis = overlaySnapshot(await this.analysis(config, title, body, templates), prior?.snapshot, templates, body)
       decision = analysis ? decide({ title, body, templates, analysis, previouslyCommented }) : decision
     }
     if (decision.retry) throw new Error('the model called the selected template wrong and named that same template')
     await forge.setLabels(number, decision.passed ? config.passedLabel : config.failedLabel, decision.passed ? config.failedLabel : config.passedLabel, this.signal)
     if (decision.text) await this.publish(forge, number, comments, decision.text)
-    this.store.set(resultKey, { fingerprint, passed: decision.passed, status: decision.status })
-    this.report(number, decision.status, decision.passed, decision.text, undefined, false, forge.source)
+    const activeTemplate = analysis?.templateName ? templates.find(item => item.name === analysis.templateName) : undefined
+    const snapshot = buildSnapshot(activeTemplate, body, analysis)
+    this.store.set(resultKey, { fingerprint, passed: decision.passed, status: decision.status, ...(snapshot ? { snapshot } : {}) })
+    this.report(number, decision.status, decision.passed, decision.text, undefined, false, forge.source, analysis?.maintainer ?? undefined)
   }
   private async templates(forge: Forge): Promise<IssueTemplate[]> {
     const dirs = forge.source === 'gitcode' ? ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE'] : ['.github/ISSUE_TEMPLATE']
@@ -155,9 +157,9 @@ export class IssueCheckDispatch {
   }
   private resultFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.check : KV.issueCheck.result }
   private relayFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.checkRelay : KV.issueCheck.relay }
-  private report(number: number, status: string, passed: boolean, comment?: string, error?: string, replay = false, source: ForgeSource = 'github'): void {
+  private report(number: number, status: string, passed: boolean, comment?: string, error?: string, replay = false, source: ForgeSource = 'github', maintainer?: string): void {
     const shown = comment?.replace(DISCLOSURE, '').replace(CHECK_MARKER, '').trim()
-    const relay = issueCheckRelay(number, status, passed, shown, error, source)
+    const relay = issueCheckRelay(number, status, passed, shown, error, source, maintainer)
     const record = this.relayFamily(source)(String(number))
     const sent = this.store.get(record)
     if (sent === relay.id || (replay && sent)) return

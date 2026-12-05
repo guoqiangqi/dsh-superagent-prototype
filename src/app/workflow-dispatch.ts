@@ -126,13 +126,17 @@ export class WorkflowDispatch {
       ? existingResponsible
       : resolveOwners({ modules, labels, paths, fallback, agent: account, prByPath: pull && prByPath, semanticModules, rootMaintainers, fallbackToRoot })
     const assigned: string[] = []
+    let lastAssignError = ''
     if (!saved?.login && chosen.length) {
       for (const candidate of chosen) {
         if (assignees.some(person => sameName(person.login, candidate))) { assigned.push(candidate); continue }
         try {
           await forge.addAssignee(number, candidate, pull)
           assigned.push(candidate)
-        } catch (error) { this.log(`assign #${number} to ${candidate} failed: ${error instanceof Error ? error.message : String(error)}`) }
+        } catch (error) {
+          lastAssignError = error instanceof Error ? error.message : String(error)
+          this.log(`assign #${number} to ${candidate} failed: ${lastAssignError}`)
+        }
       }
     }
     const login = saved?.login || assigned[0] || ''
@@ -144,7 +148,11 @@ export class WorkflowDispatch {
           ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。如需继续，请由仓库维护者或管理员账号 @ 智能体介入。`
           : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条${pull ? ' PR' : ' issue'}还不能分配。`
       await this.reply(number, text, MARKER, '', source, pull)
-      this.progress(number, assigned.length ? 'assigned' : chosen.length ? 'assign_failed' : 'unassigned', { place: pull ? 'pull' : 'issue', ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}) }, source)
+      this.progress(number, assigned.length ? 'assigned' : chosen.length ? 'assign_failed' : 'unassigned', {
+        place: pull ? 'pull' : 'issue',
+        ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}),
+        ...(!assigned.length && lastAssignError ? { reason: lastAssignError.slice(0, 200) } : {}),
+      }, source)
     } else if (assigned.length && !saved.login) {
       await this.reply(number, `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`, MARKER, '', source, pull)
       this.progress(number, 'assigned', { login: assigned.join(','), place: pull ? 'pull' : 'issue' }, source)
@@ -281,15 +289,19 @@ export class WorkflowDispatch {
       return
     }
     const added: string[] = []
+    let lastError = ''
     for (const login of names) {
       try {
         await forge.addAssignee(number, login, pull)
         added.push(login)
-      } catch (error) { this.log(`add assignee ${login} on #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error)
+        this.log(`add assignee ${login} on #${number} failed: ${lastError}`)
+      }
     }
     if (!added.length) {
       await this.reply(number, `${forge.hostLabel} 没有接受这次添加负责人。`, undefined, said, forge.source, pull)
-      this.progress(number, 'assign_failed', { login: names.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said }, forge.source)
+      this.progress(number, 'assign_failed', { login: names.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said, ...(lastError ? { reason: lastError.slice(0, 200) } : {}) }, forge.source)
       return
     }
     await this.reply(number, `已把 ${added.map(login => `@${login}`).join('、')} 加为负责人。`, undefined, said, forge.source, pull)

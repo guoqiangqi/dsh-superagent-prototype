@@ -5,7 +5,8 @@ import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { ForgeRegistry, type Forge } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
-import { analysisOf, checkBlocksAccept, decide, issueCheckPrompt } from '../src/issue-check/decide.ts'
+import { analysisOf, buildSnapshot, checkBlocksAccept, decide, issueCheckPrompt, overlaySnapshot } from '../src/issue-check/decide.ts'
+import { issueCheckRelay } from '../src/app/notices.ts'
 import { segmentBody } from '../src/issue-check/segment.ts'
 import { parseTemplateFile, type IssueTemplate } from '../src/issue-check/templates.ts'
 import { reviewRounds } from '../src/review/registry.ts'
@@ -353,4 +354,19 @@ body:
   }, previouslyCommented: false })
   expect(sw.text).toContain('正文描述的是崩溃缺陷，建议改用缺陷报告模板')
   expect(sw.text).toContain('说明触发条件与实际报错')
+})
+
+it('preserves unchanged answered sections via AssessmentSnapshot and relays maintainer suggestions', () => {
+  const [tmpl] = templates()
+  const firstBody = '## 需求描述\n导出 CSV\n## 优先级\n'
+  const firstAnalysis = { templateFit: 'correct' as const, templateName: '需求申请', fields: [{ label: '需求描述', status: 'answered' as const, ask: '' }], conflicts: [] }
+  const snapshot = buildSnapshot(tmpl, firstBody, firstAnalysis)
+  expect(snapshot?.sections).toMatchObject({ 需求描述: '导出 CSV' })
+  // Author edits 优先级 only; even if model flips 需求描述 to absent, overlaySnapshot keeps it answered.
+  const secondBody = '## 需求描述\n导出 CSV\n## 优先级\n高'
+  const flipped = { templateFit: 'correct' as const, templateName: '需求申请', fields: [{ label: '需求描述', status: 'absent' as const, ask: '再写详细点' }], conflicts: [] }
+  const overlaid = overlaySnapshot(flipped, snapshot, [tmpl!], secondBody)
+  expect(overlaid?.fields.find(f => f.label === '需求描述')?.status).toBe('answered')
+  const relay = JSON.parse(issueCheckRelay(9, 'no_match', true, undefined, undefined, 'gitcode', '建议新增文档反馈模板').text) as Record<string, unknown>
+  expect(relay).toMatchObject({ kind: 'issue_check_report', source: 'gitcode', number: 9, maintainer: '建议新增文档反馈模板' })
 })
