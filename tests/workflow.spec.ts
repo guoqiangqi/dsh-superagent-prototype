@@ -2,6 +2,8 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { Store } from '../src/app/store.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
@@ -479,5 +481,203 @@ describe('workflow dispatch', () => {
     // 3. External fork PR code modification includes graceful degradation instruction.
     const forkContext = contextFor('code', { place: 'pull', number: 21, title: 'Fix', body: '', author: 'outsider', assignees: ['owner'], comments: [], request: '@SunMao666 修改代码', externalFork: true }, 'SunMao666')
     expect(forkContext.scope).toContain('external fork without maintainer push permission')
+  })
+
+  it.each(['github', 'gitcode'] as const)('verifies the full end-to-end workflow lifecycle on %s', async source => {
+    const store = new Store(join(mkdtempSync(join(tmpdir(), `wf-e2e-${source}-`)), 'db'))
+    stores.push(store)
+    const prefs = { fallback: ['fb-owner'], prByPath: true, requireCiForMerge: true, fallbackToRoot: false }
+    const current = (): Settings => SettingsSchema.parse({
+      issueCheck: { enabled: true, blockAccept: true, passedLabel: 'issue-passed', failedLabel: 'needs-more-info' },
+      policy: { workflow: prefs },
+    })
+    store.saveSettings(current())
+
+    const maintainersDoc = [
+      '- root-lead',
+      '',
+      '## Modules',
+      '- inference | @alice @bob | paths: src/inference | labels: inference',
+      '- docs | @carol | paths: docs | labels: docs',
+    ].join('\n')
+
+    const items = new Map<string, ForgeItem>()
+    const commentsByItem = new Map<string, { id: number; actor: string; text: string; at: string }[]>()
+    const filesByPull = new Map<number, string[]>()
+    const closedIssues: { number: number; reason?: string }[] = []
+    const closedPulls: number[] = []
+    const mergedPulls: number[] = []
+    const reviewsTriggered: { number: number; when: string; source?: string }[] = []
+    let nextCommentId = 1
+    let ciState: 'failure' | 'pending' | 'success' = 'failure'
+    let hasMaintainers = true
+    const keyOf = (n: number, pull: boolean) => `${pull ? 'pull' : 'issue'}:${n}`
+    const ensureComments = (n: number, pull: boolean) => {
+      const k = keyOf(n, pull)
+      if (!commentsByItem.has(k)) commentsByItem.set(k, [])
+      return commentsByItem.get(k)!
+    }
+
+    const forge: Forge = {
+      source, hostLabel: source === 'gitcode' ? 'GitCode' : 'GitHub', repository: 'acme/demo', login: 'SunMao666',
+      load: async (n, pull) => {
+        const found = items.get(keyOf(n, pull))
+        if (!found) throw new Error(`missing ${keyOf(n, pull)}`)
+        return { ...found, labels: [...found.labels], assignees: [...found.assignees] }
+      },
+      comments: async (n, pull) => [...ensureComments(n, pull)],
+      changedPaths: async n => filesByPull.get(n) ?? [],
+      maintainers: async () => hasMaintainers ? maintainersDoc : '',
+      readFile: async path => path.endsWith('bug.md') ? '---\nname: Bug\n---\n## 问题描述\n\n## 复现步骤\n' : undefined,
+      listDirectory: async dir => dir.includes('ISSUE_TEMPLATE') ? [{ name: 'bug.md', path: `${dir}/bug.md`, type: 'file' }] : [],
+      comment: async (n, body, pull = false) => {
+        ensureComments(n, pull).push({ id: nextCommentId++, actor: 'SunMao666', text: body, at: new Date().toISOString() })
+      },
+      updateComment: async (id, body, pull = false) => {
+        for (const list of commentsByItem.values()) {
+          const hit = list.find(item => item.id === id)
+          if (hit) { hit.text = body; return }
+        }
+        void pull
+      },
+      addAssignee: async (n, login, pull) => {
+        const found = items.get(keyOf(n, pull))!
+        if (!found.assignees.some(p => p.login.toLowerCase() === login.toLowerCase())) found.assignees.push({ login })
+      },
+      setLabels: async (n, add, remove) => {
+        const found = items.get(keyOf(n, false))!
+        found.labels = found.labels.filter(l => l.name !== remove)
+        if (!found.labels.some(l => l.name === add)) found.labels.push({ name: add })
+      },
+      closeIssue: async (n, reason) => {
+        const found = items.get(keyOf(n, false))
+        if (found) found.state = 'closed'
+        closedIssues.push({ number: n, ...(reason ? { reason } : {}) })
+      },
+      closePull: async n => {
+        const found = items.get(keyOf(n, true))
+        if (found) found.state = 'closed'
+        closedPulls.push(n)
+      },
+      merge: async n => {
+        const found = items.get(keyOf(n, true))
+        if (found) found.state = 'closed'
+        mergedPulls.push(n)
+        return { merged: true, sha: 'merged-sha' }
+      },
+      checkStatus: async () => ({ state: ciState, detail: ciState === 'success' ? undefined : `ci-${ciState}` }),
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+    const forges = new ForgeRegistry({ [source]: () => forge })
+    const started: Ticket[] = []
+    const steered: { ticketId: string; text: string }[] = []
+    let engine: Engine
+    const executor = {
+      start: (ticket: Ticket) => { started.push(ticket); engine.assignmentStarted(ticket.id, ticket.assignments.at(-1)!.id) },
+      deliver: (ticket: Ticket) => { steered.push({ ticketId: ticket.id, text: 'delivered' }) },
+      stop: () => {},
+    }
+    engine = new Engine({
+      repo: store, scope: { scope: () => ({ listened: true, observed: false }) },
+      policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'delegated' }), revalidate: () => true, admitsInferred: () => false }),
+      assessor: { request: () => {} }, executor, outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, current(), '/tmp/dsh-work') }),
+    })
+    const checks = new IssueCheckDispatch(new Context(), () => ({}) as Commands, store, current, new AbortController().signal, () => {}, undefined, forges)
+    const workflow = new WorkflowDispatch(() => ({}) as Commands, store, current, engine, () => 'SunMao666', () => {},
+      (n, when, src) => { reviewsTriggered.push({ number: n, when, source: src }) }, undefined, undefined, undefined, forges)
+    const trig = (id: string, number: number, actor: string, text: string, isPr = false): Trigger => {
+      const threadId = source === 'gitcode' ? `${isPr ? 'pull' : 'issue'}:${number}` : String(number)
+      return {
+        id, source, threads: [{ source, id: threadId }], actor: { source, id: actor }, human: true, at: '2026-09-09T00:00:00.000Z', text,
+        channel: { source, thread: `${source}:${threadId}`, address: { number: String(number), ...(isPr ? { isPr: 'true' } : {}) } },
+        meta: { number, isPr },
+      }
+    }
+
+    // Stage 1: Developer submits an incomplete Issue #10 -> check fails -> label & reminder posted -> triage skips.
+    items.set(keyOf(10, false), { number: 10, title: 'hi', body: 'broken', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] })
+    await checks.run(10, false, source)
+    await workflow.triageIssue(10, source)
+    expect(items.get(keyOf(10, false))!.labels.map(l => l.name)).toContain('needs-more-info')
+    expect(items.get(keyOf(10, false))!.assignees).toEqual([])
+    // Mention before check passes is refused for explain, but allowed for close!
+    await workflow.mention(trig('e-blocked', 10, 'dev', '@SunMao666 解释一下'))
+    expect(started).toHaveLength(0)
+
+    // Stage 2: Developer edits Issue #10 to complete template (with module field, no labels) -> check passes -> triage assigns ALL module maintainers (@alice & @bob).
+    items.get(keyOf(10, false))!.title = 'Inference crash on empty batch'
+    items.get(keyOf(10, false))!.body = '所属模块: inference\n\n## 问题描述\nCalling run() with an empty batch throws TypeError.\n\n## 复现步骤\n1. Run inference with [].\n2. Observe crash.'
+    await checks.run(10, false, source)
+    await workflow.triageIssue(10, source)
+    expect(items.get(keyOf(10, false))!.labels.map(l => l.name)).toContain('issue-passed')
+    expect(items.get(keyOf(10, false))!.labels.map(l => l.name)).not.toContain('needs-more-info')
+    expect(items.get(keyOf(10, false))!.assignees.map(p => p.login)).toEqual(['alice', 'bob'])
+    expect(ensureComments(10, false).some(c => c.text.includes('@alice @bob'))).toBe(true)
+
+    // Stage 3: Discussion & Design permissions + Reassign.
+    // Issue creator may explain, may NOT design or code.
+    await workflow.mention(trig('e-ok', 10, 'dev', '@SunMao666 分析一下原因'))
+    expect(started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'explain' })
+    const countAfterExplain = started.length
+    await workflow.mention(trig('c-denied', 10, 'dev', '@SunMao666 启动开发'))
+    expect(started).toHaveLength(countAfterExplain)
+    // Maintainer may design and reassign.
+    await workflow.mention(trig('d-ok', 10, 'alice', '@SunMao666 出个方案'))
+    expect(started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'design' })
+    await workflow.mention(trig('reassign', 10, 'alice', '@SunMao666 转派给 @carol'))
+    expect(items.get(keyOf(10, false))!.assignees.map(p => p.login)).toContain('carol')
+
+    // Stage 4: Code development ticket + PR reuse via ticket.follows.
+    await workflow.mention(trig('code-ok', 10, 'bob', '@SunMao666 启动开发'))
+    const codeTicket = started.at(-1)!
+    expect(codeTicket.mandate.basis).toMatchObject({ via: 'delegation', task: 'code' })
+    // Simulate PR #10 (same number as Issue #10 — tests GitCode Issue/PR separation too!) bound to codeTicket.
+    const prThreadKey = source === 'gitcode' ? 'gitcode:pull:10' : 'github:10'
+    const storedCode = store.tickets.get(codeTicket.id)!
+    storedCode.follows = [{ thread: prThreadKey, own: true }]
+    store.tickets.save(storedCode)
+    items.set(keyOf(10, true), { number: 10, title: 'Fix empty batch', body: 'Fixes #10', state: 'open', user: { login: 'SunMao666' }, labels: [], assignees: [{ login: 'alice' }, { login: 'bob' }], head: { sha: 'sha-pr10' }, headRepo: 'acme/demo', pullRequest: true })
+    // PR-stage @superagent code modification reuses the open codeTicket instead of opening a duplicate.
+    const beforePrCode = started.length
+    await workflow.mention(trig('pr-mod', 10, 'alice', '@SunMao666 改代码加个单测', true))
+    expect(started).toHaveLength(beforePrCode)
+    expect(steered.some(s => s.ticketId === codeTicket.id)).toBe(true)
+
+    // Stage 4b: Direct external cross-module PR #30 -> assigns ALL maintainers across BOTH hit modules + triggers auto review.
+    items.set(keyOf(30, true), { number: 30, title: 'Cross-module PR', body: 'Fixes #10', state: 'open', user: { login: 'external' }, labels: [], assignees: [], head: { sha: 'sha-30' }, headRepo: 'external/demo', maintainerCanModify: false, pullRequest: true })
+    filesByPull.set(30, ['src/inference/a.ts', 'docs/readme.md'])
+    await workflow.triagePull(30, source)
+    expect(items.get(keyOf(30, true))!.assignees.map(p => p.login)).toEqual(['alice', 'bob', 'carol'])
+    expect(reviewsTriggered).toContainEqual({ number: 30, when: 'pr_bound', source })
+
+    // Stage 5: External PR creator can reject their own PR (without closing Issue #10), cannot merge.
+    await workflow.mention(trig('ext-merge', 30, 'external', '@SunMao666 合入', true))
+    expect(mergedPulls).toEqual([])
+    await workflow.mention(trig('ext-reject', 30, 'external', '@SunMao666 拒绝', true))
+    expect(closedPulls).toEqual([30])
+    expect(closedIssues).toEqual([]) // Linked issue #10 stays open!
+
+    // Stage 5b: Responsible maintainer merges PR #10 -> blocked on failing/pending CI -> succeeds on passing CI and closes Issue #10!
+    await workflow.mention(trig('merge-fail', 10, 'alice', '@SunMao666 合入', true))
+    expect(mergedPulls).toEqual([])
+    ciState = 'pending'
+    await workflow.mention(trig('merge-pend', 10, 'alice', '@SunMao666 合入', true))
+    expect(mergedPulls).toEqual([])
+    ciState = 'success'
+    await workflow.mention(trig('merge-ok', 10, 'alice', '@SunMao666 合入', true))
+    expect(mergedPulls).toEqual([10])
+    expect(closedIssues).toEqual([{ number: 10, reason: 'completed' }])
+
+    // Stage 6: Fallback rule when repo has no MAINTAINERS file.
+    hasMaintainers = false
+    items.set(keyOf(40, false), { number: 40, title: 'No maintainers repo', body: 'body', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] })
+    store.set(source === 'gitcode' ? KV.gitcode.check('40') : KV.issueCheck.result('40'), { fingerprint: 'ok', passed: true, status: 'passed' })
+    await workflow.triageIssue(40, source)
+    expect(items.get(keyOf(40, false))!.assignees.map(p => p.login)).toEqual(['fb-owner'])
   })
 })
