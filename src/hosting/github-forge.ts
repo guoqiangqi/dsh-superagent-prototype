@@ -6,7 +6,7 @@ import { CliError, type Commands } from '../infra/commands.ts'
 import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
-import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 const Person = z.object({ login: z.string() })
 const ItemSchema = z.object({
@@ -162,7 +162,7 @@ export class GithubForge implements Forge {
     try { return await this.call(signal).api(`contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw') }
     catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
   }
-  async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<CorpusItem[]> {
+  async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<ForgeListPage> {
     const perPage = Math.min(100, Math.max(10, options.perPage ?? 100))
     const page = Math.max(1, options.page ?? 1)
     const sort = options.sort ?? 'updated'
@@ -187,21 +187,22 @@ export class GithubForge implements Forge {
       ...(options.since ? { since: options.since } : {}),
     })
     const rows = await this.call(signal).api(z.array(Row), `issues?${params.toString()}`)
-    return rows.map(row => ({
+    const items = rows.map(row => ({
       number: row.number,
       pull: Boolean(row.pull_request),
       title: row.title,
       body: row.body ?? '',
-      state: row.pull_request?.merged_at ? 'merged' : row.state === 'open' ? 'open' : 'closed',
+      state: row.pull_request?.merged_at ? 'merged' as const : row.state === 'open' ? 'open' as const : 'closed' as const,
       author: row.user?.login ?? '',
       labels: row.labels.map(label => label.name),
       ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
       ...(row.html_url ? { url: row.html_url } : {}),
     }))
+    return { items, hasMore: rows.length >= perPage }
   }
   async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
-    const rows = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)
-    return rows.slice(0, limit)
+    const { items } = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)
+    return items.slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

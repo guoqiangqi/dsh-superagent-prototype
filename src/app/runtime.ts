@@ -330,7 +330,7 @@ export class Runtime extends Service implements SourceHost {
     this.passes.start()
     this.effects.start()
     if (this.store.settings().dedup.enabled) {
-      void this.dedup.syncNow().catch(error => this.ctx.logger.warn('dsh-superagent corpus sync failed: %s', String(error)))
+      this.dedup.startBackgroundSync()
     }
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
@@ -362,6 +362,7 @@ export class Runtime extends Service implements SourceHost {
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
+      try { this.dedup.close() } catch { /* ignore */ }
       try { this.corpus.close() } catch { /* ignore */ }
       try { this.store.close() } finally {
         const unreleased = (error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',

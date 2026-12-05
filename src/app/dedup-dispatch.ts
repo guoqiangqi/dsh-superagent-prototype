@@ -37,6 +37,7 @@ export class DedupDispatch {
   private readonly corpus: CorpusStore
   private readonly sync: CorpusSync
   private readonly ownsCorpus: boolean
+  private backfillTimer?: ReturnType<typeof setInterval>
 
   constructor(
     private readonly ctx: Context,
@@ -111,8 +112,41 @@ export class DedupDispatch {
     return this.syncNow(source)
   }
 
-  /** Closes the underlying SQLite corpus store if owned by this dispatcher. */
+  /**
+   * Starts incremental startup sync (reusing persisted SQLite corpus & watermark without rebuilding)
+   * and schedules a low-frequency background backfill timer that automatically stops once all repos finish backfill.
+   */
+  startBackgroundSync(intervalMs = 120_000): void {
+    const step = async () => {
+      if (this.signal.aborted || !this.settings().dedup.enabled) return
+      const limit = this.settings().dedup.lookbackLimit
+      let allDone = true
+      for (const s of this.forges.available()) {
+        const forge = this.forges.get(s)
+        if (!forge || (!forge.listPage && !forge.listRecent)) continue
+        const done = await this.sync.ensureFresh(forge, limit, this.signal, false)
+        if (!done) allDone = false
+      }
+      if (allDone && this.backfillTimer) {
+        clearInterval(this.backfillTimer)
+        this.backfillTimer = undefined
+      }
+    }
+    void step().then(() => {
+      if (this.signal.aborted || this.backfillTimer) return
+      const pending = this.corpus.status().some(s => !s.backfillDone)
+      if (!pending) return
+      this.backfillTimer = setInterval(() => { void step() }, intervalMs)
+      this.backfillTimer.unref?.()
+    })
+  }
+
+  /** Closes the underlying SQLite corpus store if owned by this dispatcher and stops background timers. */
   close(): void {
+    if (this.backfillTimer) {
+      clearInterval(this.backfillTimer)
+      this.backfillTimer = undefined
+    }
     if (this.ownsCorpus) this.corpus.close()
   }
 

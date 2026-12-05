@@ -1,7 +1,10 @@
 /** Tests for shared src/analysis retrieval, intake-dedup decision guardrails, and DedupDispatch across GitHub & GitCode. */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
-import { CorpusStore } from '../src/analysis/corpus.ts'
+import { CorpusStore, toUtcIso } from '../src/analysis/corpus.ts'
 import { extractSignals, tokenize } from '../src/analysis/normalize.ts'
 import { retrieveCandidates, type CorpusItem } from '../src/analysis/retrieve.ts'
 import { CorpusSync } from '../src/analysis/sync.ts'
@@ -282,8 +285,17 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       listDirectory: async () => [],
       listPage: async opts => {
         calls.push(opts)
-        if (opts.since) return [{ number: 201, pull: false, state: 'open', author: 'c', labels: [], title: 'Incremental 201', body: 'New', updatedAt: '2026-12-05T12:00:00Z' }]
-        return opts.page === 1 ? page1 : opts.page === 2 ? page2 : []
+        if (opts.since) {
+          return {
+            items: [{ number: 201, pull: false, state: 'open', author: 'c', labels: [], title: 'Incremental 201', body: 'New', updatedAt: '2026-12-05T20:00:00+08:00' }],
+            hasMore: false,
+          }
+        }
+        return opts.page === 1
+          ? { items: page1, hasMore: true }
+          : opts.page === 2
+            ? { items: page2, hasMore: false }
+            : { items: [], hasMore: false }
       },
       comment: async () => {},
       updateComment: async () => {},
@@ -305,10 +317,84 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
     expect(store.getSyncState('github', 'acme/big').backfillDone).toBe(true)
     expect(store.pullsMissingPaths('github', 'acme/big')).toEqual([])
 
-    // Second forced sync uses incremental `since` watermark rather than re-pulling page 1 desc
+    // Second forced sync uses incremental `since` watermark (UTC-normalized) rather than re-pulling page 1 desc
     await sync.ensureFresh(forge, 500, undefined, true)
     expect(calls.some(c => Boolean(c.since) && c.direction === 'asc')).toBe(true)
     expect(store.count('github', 'acme/big')).toBe(102)
+    expect(store.getSyncState('github', 'acme/big').watermark).toBe(toUtcIso('2026-12-05T20:00:00+08:00'))
     store.close()
+  })
+
+  it('persists across restarts (incremental sync + resumable backfill), preserves cursor on API error, and prunes only closed items', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'corpus-restart-'))
+    const dbPath = join(dir, 'corpus.sqlite')
+    try {
+      const calls: ForgeListPageOptions[] = []
+      let failNext = false
+      const makeForge = (): Forge => ({
+        source: 'gitcode', hostLabel: 'GitCode', repository: 'acme/repo', login: 'bot',
+        load: async () => { throw new Error('unused') },
+        comments: async () => [],
+        changedPaths: async () => [],
+        maintainers: async () => '',
+        readFile: async () => undefined,
+        listDirectory: async () => [],
+        listPage: async opts => {
+          calls.push(opts)
+          if (failNext) throw new Error('429 rate limited')
+          if (opts.since) return { items: [], hasMore: false }
+          // Simulate 4 pages where each page has only 52 items (e.g. 50 issues + 2 pulls) but `hasMore` accurately reflects pagination
+          if (opts.page === 1) return { items: [{ number: 40, pull: false, state: 'open', author: 'a', labels: [], title: 'Open 40', body: 'a', updatedAt: '2026-12-05T10:00:00+08:00' }], hasMore: true }
+          if (opts.page === 2) return { items: [{ number: 30, pull: false, state: 'closed', author: 'a', labels: [], title: 'Closed 30', body: 'b', updatedAt: '2026-12-04T10:00:00+08:00' }], hasMore: true }
+          if (opts.page === 3) return { items: [{ number: 20, pull: false, state: 'closed', author: 'a', labels: [], title: 'Closed 20', body: 'c', updatedAt: '2026-12-03T10:00:00+08:00' }], hasMore: true }
+          if (opts.page === 4) return { items: [{ number: 10, pull: false, state: 'closed', author: 'a', labels: [], title: 'Closed 10', body: 'd', updatedAt: '2026-12-02T10:00:00+08:00' }], hasMore: false }
+          return { items: [], hasMore: false }
+        },
+        comment: async () => {},
+        updateComment: async () => {},
+        addAssignee: async () => {},
+        setLabels: async () => {},
+        closeIssue: async () => {},
+        closePull: async () => {},
+        merge: async () => ({ merged: true }),
+        loadOpenPull: async () => undefined,
+        pullFiles: async () => [],
+        reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+        publishReview: async () => 0,
+        prepareReviewWorktree: async () => '/tmp',
+      })
+
+      // Boot 1: cold start pulls page 1 + backfill pages 2 & 3 (2-page budget), stops with backfillPage = 4, backfillDone = false
+      const store1 = new CorpusStore(dbPath)
+      const sync1 = new CorpusSync(store1)
+      await sync1.ensureFresh(makeForge(), 10, undefined, false)
+      expect(store1.getSyncState('gitcode', 'acme/repo')).toMatchObject({ backfillPage: 4, backfillDone: false })
+      store1.close()
+
+      // Boot 2: transient API failure must NOT mark backfillDone = true
+      const store2 = new CorpusStore(dbPath)
+      const sync2 = new CorpusSync(store2)
+      failNext = true
+      await sync2.ensureFresh(makeForge(), 10, undefined, false)
+      expect(store2.getSyncState('gitcode', 'acme/repo').backfillDone).toBe(false)
+
+      // Boot 3 (recovery): resumes incrementally with `since` + backfill page 4 (never re-pulls desc page 1!), then prunes to maxItems=3 keeping open #40
+      failNext = false
+      calls.length = 0
+      await sync2.ensureFresh(makeForge(), 10, undefined, false)
+      expect(calls.some(c => c.page === 1 && !c.since)).toBe(false)
+      expect(calls.some(c => Boolean(c.since) && c.direction === 'asc')).toBe(true)
+      expect(calls.some(c => c.page === 4 && !c.since)).toBe(true)
+      expect(store2.getSyncState('gitcode', 'acme/repo').backfillDone).toBe(true)
+      expect(store2.count('gitcode', 'acme/repo')).toBe(4)
+
+      // Pruning to maxItems=3 evicts oldest closed item #10 while retaining open #40
+      expect(store2.prune('gitcode', 'acme/repo', 3)).toBe(1)
+      expect(store2.count('gitcode', 'acme/repo')).toBe(3)
+      expect(store2.searchHybrid('gitcode', 'acme/repo', { number: 99, pull: false, state: 'open', author: 'u', labels: [], title: 'Open 40', body: 'a' }).some(h => h.item.number === 40)).toBe(true)
+      store2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

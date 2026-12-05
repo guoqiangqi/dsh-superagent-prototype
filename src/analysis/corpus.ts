@@ -1,4 +1,4 @@
-/** Production-grade persistent SQLite corpus store (FTS5 + structured signal inverted index + metrics) for Issue/PR analysis plugins. */
+/** Production-grade persistent SQLite corpus store (FTS5 rowid-bound + signal inverted index + metrics) for Issue/PR analysis plugins. */
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -40,6 +40,7 @@ export interface DedupMetricDelta {
 }
 
 interface StoredRow {
+  rowid: number
   number: number
   kind: 'issue' | 'pull'
   state: 'open' | 'closed' | 'merged'
@@ -53,6 +54,14 @@ interface StoredRow {
 }
 
 const RRF_K = 60
+const CORPUS_SCHEMA_VERSION = 2
+
+/** Normalizes any valid ISO timestamp (including +08:00 local offsets from GitCode) to canonical UTC ISO-8601. */
+export function toUtcIso(value: string | null | undefined): string | null {
+  if (!value) return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+}
 
 /** Sanitizes and builds an FTS5 OR query from extracted tokens (English words + CJK bigrams). */
 function buildFtsQuery(tokens: readonly string[], limit = 24): string {
@@ -68,7 +77,7 @@ function buildFtsQuery(tokens: readonly string[], limit = 24): string {
   return unique.join(' OR ')
 }
 
-function rowToItem(row: StoredRow): CorpusItem {
+function rowToItem(row: Omit<StoredRow, 'rowid'>): CorpusItem {
   let labels: string[] = []
   let paths: string[] = []
   try { labels = JSON.parse(row.labels_json) } catch { labels = [] }
@@ -89,8 +98,9 @@ function rowToItem(row: StoredRow): CorpusItem {
 
 /**
  * Isolated SQLite-backed corpus index (`corpus.sqlite`, WAL mode) shared across analysis plugins.
- * Combines FTS5 BM25 full-text search (with CJK bigram tokens) and B-Tree inverted indexes for
- * file paths, error fingerprints, and `#number` cross-references, fused via Reciprocal Rank Fusion (RRF).
+ * - Binds `corpus_fts.rowid` directly to `corpus_item.rowid` so FTS5 deletes/updates are O(log N) instead of full-table scans.
+ * - Persists across restarts so startup performs incremental `since` updates rather than rebuilding from scratch.
+ * - Combines FTS5 BM25 full-text recall and B-Tree inverted indexes for file paths, error fingerprints, and `#number` refs via RRF.
  */
 export class CorpusStore {
   private readonly db: DatabaseSync
@@ -168,14 +178,58 @@ export class CorpusStore {
         PRIMARY KEY (source, repo)
       );
     `)
+
+    const currentVersion = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+    if (currentVersion < CORPUS_SCHEMA_VERSION) {
+      this.migrateToV2()
+      this.db.exec(`PRAGMA user_version = ${CORPUS_SCHEMA_VERSION}`)
+    }
   }
 
-  /** Batch upserts Issues/PRs into the corpus, preserving existing cached `changedPaths` if omitted in the new payload. */
+  /**
+   * Locally aligns `corpus_fts.rowid` with `corpus_item.rowid` and normalizes stored timestamps to UTC
+   * without re-fetching any data from remote APIs.
+   */
+  private migrateToV2(): void {
+    const rows = this.db.prepare(
+      'SELECT rowid, source, repo, kind, number, title, body, paths_json, updated_at FROM corpus_item',
+    ).all() as { rowid: number; source: string; repo: string; kind: string; number: number; title: string; body: string; paths_json: string; updated_at: string | null }[]
+    const syncRows = this.db.prepare('SELECT source, repo, watermark FROM corpus_sync').all() as { source: string; repo: string; watermark: string | null }[]
+
+    this.db.exec('BEGIN')
+    try {
+      this.db.exec('DELETE FROM corpus_fts')
+      const insFts = this.db.prepare(
+        'INSERT INTO corpus_fts (rowid, source, repo, kind, number, title_tokens, body_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      const updTs = this.db.prepare('UPDATE corpus_item SET updated_at = ? WHERE rowid = ?')
+      for (const row of rows) {
+        let paths: string[] = []
+        try { paths = JSON.parse(row.paths_json) } catch { paths = [] }
+        const titleTokens = extractSignals(row.title, '').tokens
+        const fullSig = extractSignals(row.title, row.body, paths)
+        insFts.run(row.rowid, row.source, row.repo, row.kind, row.number, titleTokens.join(' '), fullSig.tokens.join(' '))
+        const utc = toUtcIso(row.updated_at)
+        if (utc && utc !== row.updated_at) updTs.run(utc, row.rowid)
+      }
+      const updWatermark = this.db.prepare('UPDATE corpus_sync SET watermark = ? WHERE source = ? AND repo = ?')
+      for (const s of syncRows) {
+        const utc = toUtcIso(s.watermark)
+        if (utc && utc !== s.watermark) updWatermark.run(utc, s.source, s.repo)
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  /** Batch upserts Issues/PRs into the corpus using O(log N) rowid-bound FTS5 updates, preserving cached `changedPaths`. */
   upsert(source: string, repo: string, items: readonly CorpusItem[]): number {
     if (this.closed || !items.length) return 0
     const now = new Date().toISOString()
-    const selectPaths = this.db.prepare(
-      'SELECT paths_json FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
+    const selectExisting = this.db.prepare(
+      'SELECT rowid, paths_json FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
     )
     const upsertItem = this.db.prepare(`
       INSERT INTO corpus_item (source, repo, kind, number, state, title, body, author, labels_json, paths_json, updated_at, url, indexed_at)
@@ -191,34 +245,38 @@ export class CorpusStore {
         url = COALESCE(excluded.url, corpus_item.url),
         indexed_at = excluded.indexed_at
     `)
-    const delFts = this.db.prepare('DELETE FROM corpus_fts WHERE source = ? AND repo = ? AND kind = ? AND number = ?')
-    const insFts = this.db.prepare('INSERT INTO corpus_fts (source, repo, kind, number, title_tokens, body_tokens) VALUES (?, ?, ?, ?, ?, ?)')
+    const delFtsByRowid = this.db.prepare('DELETE FROM corpus_fts WHERE rowid = ?')
+    const insFts = this.db.prepare(
+      'INSERT INTO corpus_fts (rowid, source, repo, kind, number, title_tokens, body_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
     const delSig = this.db.prepare('DELETE FROM corpus_signal WHERE source = ? AND repo = ? AND kind = ? AND number = ?')
-    const insSig = this.db.prepare('INSERT INTO corpus_signal (source, repo, kind, number, sig_type, sig_value) VALUES (?, ?, ?, ?, ?, ?)')
+    const insSig = this.db.prepare(
+      'INSERT INTO corpus_signal (source, repo, kind, number, sig_type, sig_value) VALUES (?, ?, ?, ?, ?, ?)',
+    )
 
     this.db.exec('BEGIN')
     try {
       for (const item of items) {
         if (!item.number || item.number <= 0) continue
         const kind = item.pull ? 'pull' : 'issue'
+        const existing = selectExisting.get(source, repo, kind, item.number) as { rowid: number; paths_json: string } | undefined
         let paths = item.changedPaths ?? []
-        if (!paths.length) {
-          const existing = selectPaths.get(source, repo, kind, item.number) as { paths_json?: string } | undefined
-          if (existing?.paths_json) {
-            try { paths = JSON.parse(existing.paths_json) } catch { paths = [] }
-          }
+        if (!paths.length && existing?.paths_json) {
+          try { paths = JSON.parse(existing.paths_json) } catch { paths = [] }
         }
         const cleanedBody = cleanSummary(item.body, 4000)
-        upsertItem.run(
+        const updatedUtc = toUtcIso(item.updatedAt)
+        const result = upsertItem.run(
           source, repo, kind, item.number, item.state, item.title, cleanedBody,
           item.author, JSON.stringify(item.labels ?? []), JSON.stringify(paths),
-          item.updatedAt ?? null, item.url ?? null, now,
+          updatedUtc, item.url ?? null, now,
         )
+        const rowid = existing ? existing.rowid : Number(result.lastInsertRowid)
 
         const titleTokens = extractSignals(item.title, '').tokens
         const fullSig = extractSignals(item.title, cleanedBody, paths)
-        delFts.run(source, repo, kind, item.number)
-        insFts.run(source, repo, kind, item.number, titleTokens.join(' '), fullSig.tokens.join(' '))
+        if (existing) delFtsByRowid.run(rowid)
+        insFts.run(rowid, source, repo, kind, item.number, titleTokens.join(' '), fullSig.tokens.join(' '))
 
         delSig.run(source, repo, kind, item.number)
         for (const p of fullSig.paths) insSig.run(source, repo, kind, item.number, 'path', p)
@@ -233,11 +291,46 @@ export class CorpusStore {
     }
   }
 
+  /**
+   * Prunes the oldest closed/merged items when a repository exceeds `maxItems`.
+   * All `open` items are always retained so active issues/PRs are never evicted.
+   */
+  prune(source: string, repo: string, maxItems: number): number {
+    if (this.closed) return 0
+    const total = this.count(source, repo)
+    const excess = total - maxItems
+    if (excess <= 0) return 0
+    const victims = this.db.prepare(`
+      SELECT rowid, kind, number FROM corpus_item
+      WHERE source = ? AND repo = ? AND state != 'open'
+      ORDER BY COALESCE(updated_at, '') ASC, number ASC
+      LIMIT ?
+    `).all(source, repo, excess) as { rowid: number; kind: string; number: number }[]
+    if (!victims.length) return 0
+
+    const delItem = this.db.prepare('DELETE FROM corpus_item WHERE rowid = ?')
+    const delFts = this.db.prepare('DELETE FROM corpus_fts WHERE rowid = ?')
+    const delSig = this.db.prepare('DELETE FROM corpus_signal WHERE source = ? AND repo = ? AND kind = ? AND number = ?')
+    this.db.exec('BEGIN')
+    try {
+      for (const v of victims) {
+        delFts.run(v.rowid)
+        delSig.run(source, repo, v.kind, v.number)
+        delItem.run(v.rowid)
+      }
+      this.db.exec('COMMIT')
+      return victims.length
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   /** Caches PR changed file paths into an existing corpus row and refreshes its `path` inverted index. */
   updatePaths(source: string, repo: string, number: number, paths: readonly string[]): void {
     if (this.closed || !paths.length) return
     const row = this.db.prepare(
-      "SELECT * FROM corpus_item WHERE source = ? AND repo = ? AND kind = 'pull' AND number = ?",
+      "SELECT rowid, number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = 'pull' AND number = ?",
     ).get(source, repo, number) as StoredRow | undefined
     if (!row) return
     const item = rowToItem(row)
@@ -310,7 +403,6 @@ export class CorpusStore {
     bumpSignal('path', targetSig.paths.slice(0, 25), 3)
     bumpSignal('error', targetSig.errors.slice(0, 10), 4)
     bumpSignal('ref', targetSig.refs.filter(n => n !== target.number).map(String), 4)
-    // Also catch candidates whose text directly mentions `target.number` or whom `target` directly mentions.
     bumpSignal('ref', [String(target.number)], 5)
     for (const refNum of targetSig.refs) {
       if (refNum === target.number) continue
@@ -331,7 +423,6 @@ export class CorpusStore {
 
     if (!rrfScores.size) return []
 
-    // Fetch full items for top fused candidates and compute composite explainable score
     const topKeys = [...rrfScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, 40)
     const selectItem = this.db.prepare(
       'SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
@@ -339,11 +430,10 @@ export class CorpusStore {
     const scored: ScoredCandidate[] = []
     for (const [k, rrf] of topKeys) {
       const [kind, numStr] = k.split(':')
-      const row = selectItem.get(source, repo, kind!, Number(numStr)) as StoredRow | undefined
+      const row = selectItem.get(source, repo, kind!, Number(numStr)) as Omit<StoredRow, 'rowid'> | undefined
       if (!row) continue
       const item = rowToItem(row)
       const pair = scorePair(target, targetSig, item)
-      // Blend RRF boost lightly so strong FTS5/signal rank breaks ties without inflating unrelated items.
       const blended = Math.min(1, Number((pair.score + Math.min(0.08, rrf * 2.5)).toFixed(4)))
       if (blended >= minScore) scored.push({ item, score: blended, reasons: pair.reasons })
     }
@@ -378,7 +468,7 @@ export class CorpusStore {
     if (this.closed) return
     const current = this.getSyncState(source, repo)
     const next = {
-      watermark: patch.watermark !== undefined ? patch.watermark : current.watermark,
+      watermark: patch.watermark !== undefined ? toUtcIso(patch.watermark) : current.watermark,
       backfillPage: patch.backfillPage !== undefined ? patch.backfillPage : current.backfillPage,
       backfillDone: patch.backfillDone !== undefined ? patch.backfillDone : current.backfillDone,
       lastSyncAt: patch.lastSyncAt !== undefined ? patch.lastSyncAt : current.lastSyncAt,
@@ -441,13 +531,17 @@ export class CorpusStore {
     this.db.exec('BEGIN')
     try {
       if (source && repo) {
+        const ids = this.db.prepare('SELECT rowid FROM corpus_item WHERE source = ? AND repo = ?').all(source, repo) as { rowid: number }[]
+        const delFts = this.db.prepare('DELETE FROM corpus_fts WHERE rowid = ?')
+        for (const r of ids) delFts.run(r.rowid)
         this.db.prepare('DELETE FROM corpus_item WHERE source = ? AND repo = ?').run(source, repo)
-        this.db.prepare('DELETE FROM corpus_fts WHERE source = ? AND repo = ?').run(source, repo)
         this.db.prepare('DELETE FROM corpus_signal WHERE source = ? AND repo = ?').run(source, repo)
         this.db.prepare('DELETE FROM corpus_sync WHERE source = ? AND repo = ?').run(source, repo)
       } else if (source) {
+        const ids = this.db.prepare('SELECT rowid FROM corpus_item WHERE source = ?').all(source) as { rowid: number }[]
+        const delFts = this.db.prepare('DELETE FROM corpus_fts WHERE rowid = ?')
+        for (const r of ids) delFts.run(r.rowid)
         this.db.prepare('DELETE FROM corpus_item WHERE source = ?').run(source)
-        this.db.prepare('DELETE FROM corpus_fts WHERE source = ?').run(source)
         this.db.prepare('DELETE FROM corpus_signal WHERE source = ?').run(source)
         this.db.prepare('DELETE FROM corpus_sync WHERE source = ?').run(source)
       } else {

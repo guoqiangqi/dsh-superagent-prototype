@@ -6,7 +6,7 @@ import { reviewWorktree } from '../plugins/review/claude.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
-import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 interface Person { login?: string }
 interface RawItem {
@@ -203,7 +203,7 @@ export class GitcodeForge implements Forge {
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     return gitcodeFile(this.client, path, ref, signal)
   }
-  async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<CorpusItem[]> {
+  async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<ForgeListPage> {
     const perPage = Math.min(100, Math.max(10, Math.ceil((options.perPage ?? 100) / 2)))
     const page = Math.max(1, options.page ?? 1)
     const sort = options.sort ?? 'updated'
@@ -218,10 +218,13 @@ export class GitcodeForge implements Forge {
     })
     const query = params.toString()
     type ExtendedRaw = RawItem & { updated_at?: string; html_url?: string }
-    const [issues, pulls] = await Promise.all([
-      this.client.get<ExtendedRaw[]>(`issues?${query}`, signal).catch(() => []),
-      this.client.get<ExtendedRaw[]>(`pulls?${query}`, signal).catch(() => []),
+    // Do not swallow transient API/rate-limit errors so CorpusSync preserves its cursor and retries cleanly.
+    const [issuesRaw, pullsRaw] = await Promise.all([
+      this.client.get<ExtendedRaw[]>(`issues?${query}`, signal),
+      this.client.get<ExtendedRaw[]>(`pulls?${query}`, signal),
     ])
+    const issues = Array.isArray(issuesRaw) ? issuesRaw : []
+    const pulls = Array.isArray(pullsRaw) ? pullsRaw : []
     const toItem = (raw: ExtendedRaw, pull: boolean): CorpusItem => {
       const normalized = gitcodeState(raw.state)
       const state = pull && (raw.state ?? '').toLowerCase() === 'merged' ? 'merged' : normalized === 'open' ? 'open' : 'closed'
@@ -237,14 +240,15 @@ export class GitcodeForge implements Forge {
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }
     }
-    return [
-      ...(Array.isArray(issues) ? issues.map(row => toItem(row, false)) : []),
-      ...(Array.isArray(pulls) ? pulls.map(row => toItem(row, true)) : []),
+    const items = [
+      ...issues.map(row => toItem(row, false)),
+      ...pulls.map(row => toItem(row, true)),
     ].filter(item => item.number > 0)
+    return { items, hasMore: issues.length >= perPage || pulls.length >= perPage }
   }
   async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
-    const rows = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)
-    return rows.slice(0, limit)
+    const { items } = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)
+    return items.slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

@@ -94,6 +94,12 @@ export interface ForgeListPageOptions {
   direction?: 'asc' | 'desc'
 }
 
+export interface ForgeListPage {
+  items: CorpusItem[]
+  /** True when the remote host likely has additional pages beyond this one. */
+  hasMore: boolean
+}
+
 /**
  * Provider-neutral repository operations for one code host (`github` or `gitcode`).
  * Dispatchers, checkers, reviewers, and confirmation gates depend only on this interface.
@@ -121,7 +127,7 @@ export interface Forge {
   /** Optional recent open & closed issues and pull requests for cross-item analysis plugins (dedup, clustering, etc.). */
   listRecent?(limit: number, signal?: AbortSignal): Promise<CorpusItem[]>
   /** Optional paginated & incremental issue/PR listing for persistent local corpus synchronization. */
-  listPage?(options: ForgeListPageOptions, signal?: AbortSignal): Promise<CorpusItem[]>
+  listPage?(options: ForgeListPageOptions, signal?: AbortSignal): Promise<ForgeListPage>
   loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined>
   pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]>
   reviewHistory(number: number, signal?: AbortSignal): Promise<ForgeReviewHistory>
