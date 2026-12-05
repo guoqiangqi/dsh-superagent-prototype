@@ -397,7 +397,6 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/gitcode-trigger.ts` | A GitCode comment, pipeline change, or default-branch pipeline as a Trigger on thread `gitcode:<number>` |
 | `src/sources/gitcode-channel.ts` | The GitCode Channel: a conversation reply quotes the comment; a review discussion reply stays in that discussion. A marker already present skips the post |
 | `src/sources/gitcode-read.ts` | The issue or pull request an assessment reads: its description, conversation, and, for a pull request, the review comments, including the file and line |
-| `src/sources/gitcode-check.ts` | The same issue check GitHub runs: template scan, the configured model, one comment, and the pass or fail label, stored on `gitcode-check` |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone`. A reply to an issue comment quotes that comment |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an issue or pull request's description, conversation, and review comments |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |

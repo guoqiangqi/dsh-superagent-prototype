@@ -22,7 +22,8 @@ import { diffPosition, gitcodeGitEnv, publishGitcodeReview } from '../src/hostin
 import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote, refreshGitcodeCheckout } from '../src/hosting/gitcode-workspace.ts'
 import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, linkGitcodePull, ticketForBranch } from '../src/sources/gitcode-pr.ts'
 import { contextFor } from '../src/workflow/task.ts'
-import { checkGitcode } from '../src/sources/gitcode-check.ts'
+import { Context } from '@deepseek-ai/cordis'
+import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
 import { gitcodeKind, pollRound, type GitcodeConfig } from '../src/sources/gitcode.ts'
@@ -175,7 +176,7 @@ it('numbers a GitCode line comment by its place in the diff', () => {
   expect(diffPosition(patch, 9, 'RIGHT')).toBeUndefined()
 })
 
-it('asks the same check model GitHub uses, and stores a scan when no model is configured', async () => {
+it('asks the same check model GitHub uses via IssueCheckDispatch, and stores a scan when no model is configured', async () => {
   const store = new Map<string, unknown>()
   const asked: string[] = []
   const fetch = (async (url: string, init?: RequestInit) => {
@@ -186,18 +187,24 @@ it('asks the same check model GitHub uses, and stores a scan when no model is co
     return json({})
   }) as typeof globalThis.fetch
   const client = new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'secret', fetch })
-  const settings = SettingsSchema.parse({ issueCheck: { enabled: true, provider: 'moark', model: 'deepseek-v4.1-flash' } })
-  const reader = { analyze: async (user: string) => { asked.push(user); return 'not a model answer' } }
-  const outcome = await checkGitcode({ get: key => store.get(String(key)) as never, set: (key, value) => { store.set(String(key), value) } },
-    client, 3, settings, reader)
+  const forge = new GitcodeForge(client, 'bot')
+  const ctx = new Context()
+  ctx.reflect.provide('superagentIssueCheck', { analyze: async (_model: unknown, user: string) => { asked.push(user); return 'not a model answer' } })
+  let current = SettingsSchema.parse({ issueCheck: { enabled: true, provider: 'moark', model: 'deepseek-v4.1-flash' } })
+  const dispatch = new IssueCheckDispatch(
+    ctx, () => ({}) as Commands,
+    { get: k => store.get(String(k)) as never, set: (k, v) => { store.set(String(k), v) }, keys: () => [] },
+    () => current, new AbortController().signal, () => {}, undefined, new ForgeRegistry({ gitcode: () => forge }),
+  )
+  await dispatch.run(3, false, 'gitcode')
   expect(JSON.parse(asked[0] ?? '{}')).toMatchObject({ mode: 'conflicts', issue: { title: 'Need a gate' } })
-  expect(outcome?.passed).toBe(true)
   expect(store.get(String(KV.gitcode.check('3')))).toMatchObject({ passed: true })
-  const scan = SettingsSchema.parse({ issueCheck: { enabled: true } })
+  current = SettingsSchema.parse({ issueCheck: { enabled: true } })
   asked.length = 0
   store.clear()
-  await checkGitcode({ get: key => store.get(String(key)) as never, set: (key, value) => { store.set(String(key), value) } }, client, 3, scan)
+  await dispatch.run(3, false, 'gitcode')
   expect(asked).toEqual([])
+  expect(store.get(String(KV.gitcode.check('3')))).toMatchObject({ passed: true })
 })
 
 it('calls the GitCode paths for a pull request and an issue', async () => {
