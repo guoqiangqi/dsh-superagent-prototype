@@ -18,9 +18,9 @@ import { agentVariables, verifyDirectory, verifyEnvironment, workerBin, workerGi
 import { GitcodeClient } from '../src/hosting/gitcode-api.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
 import { commentId, GitcodeForge, gitcodeState } from '../src/hosting/gitcode-forge.ts'
-import { diffPosition, publishGitcodeReview } from '../src/hosting/gitcode-review.ts'
+import { diffPosition, gitcodeGitEnv, publishGitcodeReview } from '../src/hosting/gitcode-review.ts'
 import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote, refreshGitcodeCheckout } from '../src/hosting/gitcode-workspace.ts'
-import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, ticketForBranch } from '../src/sources/gitcode-pr.ts'
+import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, linkGitcodePull, ticketForBranch } from '../src/sources/gitcode-pr.ts'
 import { contextFor } from '../src/workflow/task.ts'
 import { checkGitcode } from '../src/sources/gitcode-check.ts'
 import { KV } from '../src/kv.ts'
@@ -537,6 +537,39 @@ it('enforces IssueConfirmation accept and merge gates on GitCode via ForgeRegist
   const ok = await confirm.mergePull(8, 'lead', 'gitcode')
   expect('merged' in ok && ok.merged).toBe(true)
   expect(merged).toBe(true)
+})
+
+it('uses HTTP Basic auth for GitCode git env and raw JSON arrays for setLabels', async () => {
+  const env = gitcodeGitEnv('secret-token')
+  expect(env.GIT_CONFIG_KEY_0).toBe('http.extraHeader')
+  expect(env.GIT_CONFIG_VALUE_0).toBe(`Authorization: Basic ${Buffer.from('oauth2:secret-token').toString('base64')}`)
+  expect(env.GIT_CONFIG_VALUE_0).not.toContain('secret-token')
+  const posts: { url: string; body: string }[] = []
+  const client = new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'secret-token', fetch: (async (url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST') posts.push({ url: String(url), body: String(init?.body ?? '') })
+    return json([])
+  }) as typeof globalThis.fetch })
+  const forge = new GitcodeForge(client, 'bot')
+  await forge.setLabels(3, 'issue-check-passed', 'issue-check-failed')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]?.url).toContain('/issues/3/labels')
+  expect(JSON.parse(posts[0]?.body ?? 'null')).toEqual(['issue-check-passed'])
+})
+
+it('does not crash linkGitcodePull when GitCode rejects PR assignee privileges', async () => {
+  const client = new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'secret-token', fetch: (async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/pulls/1') && (init?.method ?? 'GET') === 'GET') return json({ number: 1, body: 'Fixes #3', assignees: [] })
+    if (path.endsWith('/issues/3') && (init?.method ?? 'GET') === 'GET') return json({ number: 3, title: 'T', body: 'B', state: 'open', user: { login: 'u' }, labels: [], assignees: [{ login: 'dev1' }] })
+    if (path.endsWith('/pulls/1/assignees')) return new Response(JSON.stringify({ error_code: 400, error_message: 'The user must have matching operation privileges' }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+    return json({})
+  }) as typeof globalThis.fetch })
+  const ticket = { id: 't1', origin: { triggerId: 'trig1' } } as Ticket
+  const ctx = {
+    triggers: { get: () => ({ meta: { number: 3 } }) },
+    tickets: { open: () => [] },
+  } as unknown as Parameters<typeof linkGitcodePull>[0]
+  await expect(linkGitcodePull(ctx, client, ticket, 1, 'bot')).resolves.toBeUndefined()
 })
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })

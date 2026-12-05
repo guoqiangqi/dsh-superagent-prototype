@@ -166,8 +166,12 @@ export async function linkGitcodePull(ctx: SourceContext, client: GitcodeClient,
   const have = new Set((current.assignees ?? []).flatMap(person => person.login ? [person.login.toLowerCase()] : []))
   for (const login of people) {
     if (!login || sameName(login, agent) || have.has(login.toLowerCase())) continue
-    await forge.addAssignee(number, login, true)
-    have.add(login.toLowerCase())
+    try {
+      await forge.addAssignee(number, login, true)
+      have.add(login.toLowerCase())
+    } catch {
+      /* Best effort: GitCode may reject PR assignee privileges even when issue assignee succeeded. */
+    }
   }
 }
 

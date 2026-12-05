@@ -143,13 +143,14 @@ export async function gitcodeMirror(stateDir: string, owner: string, repo: strin
 }
 /** Git config that sends the token on HTTPS without putting it in the remote URL or the process arguments. */
 export function gitcodeGitEnv(token: string): NodeJS.ProcessEnv {
+  const basic = Buffer.from(`oauth2:${token}`).toString('base64')
   return { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: bearer ${token}` }
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}` }
 }
 async function git(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
   try { await exec('git', args, { env, timeout: 120_000, signal }) }
   catch (error) {
     const stderr = (error as { stderr?: string }).stderr?.trim()
-    throw new Error(stderr ? `git failed: ${stderr.replace(/bearer\s+\S+/gi, 'bearer').slice(0, 500)}` : 'git failed')
+    throw new Error(stderr ? `git failed: ${stderr.replace(/(bearer|basic)\s+\S+/gi, '$1').slice(0, 500)}` : 'git failed')
   }
 }

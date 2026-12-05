@@ -160,11 +160,11 @@ export class GitcodeForge implements Forge {
     }
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
-    try { await this.client.json('POST', `issues/${number}/labels`, { labels: [add] }, signal) }
+    try { await this.client.json('POST', `issues/${number}/labels`, [add], signal) }
     catch (error) {
       if (!(error instanceof GitcodeError) || (error.status !== 404 && error.status !== 422)) throw error
       await this.client.json('POST', 'labels', { name: add, color: 'ededed' }, signal)
-      await this.client.json('POST', `issues/${number}/labels`, { labels: [add] }, signal)
+      await this.client.json('POST', `issues/${number}/labels`, [add], signal)
     }
     try { await this.client.remove(`issues/${number}/labels/${encodeURIComponent(remove)}`, signal) }
     catch (error) { if (!(error instanceof GitcodeError) || error.status !== 404) throw error }

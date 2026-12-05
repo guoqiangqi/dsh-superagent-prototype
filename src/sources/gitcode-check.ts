@@ -80,12 +80,12 @@ function decode(file: Listed): string {
 }
 /** Adds the pass or fail label and removes the other. A missing label API does not fail the check. */
 async function labels(client: GitcodeClient, number: number, add: string, remove: string): Promise<void> {
-  try { await client.json('POST', `issues/${number}/labels`, { labels: [add] }) }
+  try { await client.json('POST', `issues/${number}/labels`, [add]) }
   catch (error) {
     if (!(error instanceof GitcodeError) || (error.status !== 404 && error.status !== 422)) return
     try {
       await client.json('POST', 'labels', { name: add, color: 'ededed' })
-      await client.json('POST', `issues/${number}/labels`, { labels: [add] })
+      await client.json('POST', `issues/${number}/labels`, [add])
     } catch { /* The comment and the stored result still record the decision. */ }
   }
   try { await client.remove(`issues/${number}/labels/${encodeURIComponent(remove)}`) }
