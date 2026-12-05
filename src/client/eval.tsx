@@ -87,9 +87,10 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
       {sync.health?.state === 'ready' && sync.health.at && <LabelValue label={t('syncDone')} value={when(sync.health.at, t('lang'))} />}
       {sync.health?.state === 'error' && <span className="dt-error dt-clamp">{sync.health.detail}</span>}
     </div>}
-    {policy.rows ? <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
-      explicit={localized(t, policy.explicit)}
-      onChange={admission => onChange({ ...part, admission })} />
+    {policy.rows && source.id !== 'github' && source.id !== 'gitcode'
+      ? <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
+        explicit={localized(t, policy.explicit)}
+        onChange={admission => onChange({ ...part, admission })} />
       : <div className="dt-field"><span className="dt-field-head">{t('explicitRequest')}</span><span>{localized(t,
         policy.explicit)}</span></div>}
   </div>
@@ -139,9 +140,21 @@ function PolicyBlock() {
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const joinedFallback = (policy.workflow?.fallback ?? []).join(', ')
-  const [fallbackText, setFallbackText] = useState<{ raw: string; from: string }>()
-  const fallbackShown = fallbackText?.from === joinedFallback ? fallbackText.raw : joinedFallback
+  const workflow = {
+    fallback: {
+      github: Array.isArray(policy.workflow?.fallback) ? policy.workflow.fallback : (policy.workflow?.fallback?.github ?? []),
+      gitcode: Array.isArray(policy.workflow?.fallback) ? [] : (policy.workflow?.fallback?.gitcode ?? []),
+    },
+    prByPath: policy.workflow?.prByPath ?? true,
+    requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
+    fallbackToRoot: policy.workflow?.fallbackToRoot ?? false,
+  }
+  const joinedGithubFallback = workflow.fallback.github.join(', ')
+  const joinedGitcodeFallback = workflow.fallback.gitcode.join(', ')
+  const [githubFallbackText, setGithubFallbackText] = useState<{ raw: string; from: string }>()
+  const [gitcodeFallbackText, setGitcodeFallbackText] = useState<{ raw: string; from: string }>()
+  const githubFallbackShown = githubFallbackText?.from === joinedGithubFallback ? githubFallbackText.raw : joinedGithubFallback
+  const gitcodeFallbackShown = gitcodeFallbackText?.from === joinedGitcodeFallback ? gitcodeFallbackText.raw : joinedGitcodeFallback
   const parts = sources.filter(source => source.installed && source.policy)
   const [tab, setTab] = useState<string>()
   const current = parts.find(source => source.id === tab) ?? parts[0]
@@ -155,7 +168,6 @@ function PolicyBlock() {
   const reveal = (target: EventTarget) => { if (target instanceof Element
     && target.closest('.dt-rules')) setExpanded(new Set(policy.rules.map(rule => rule.id))) }
   const part = (id: string) => (policy.sources[id] ?? { allowed: [] }) as Part
-  const gates = { accept: policy.maintainer?.accept ?? false, implement: policy.maintainer?.implement ?? false, merge: policy.maintainer?.merge ?? false }
   const add = () => insert({ id: crypto.randomUUID(), name: '', enabled: true, instruction: '' }, policy.rules.length)
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}
     onInvalidCapture={event => reveal(event.target)}>
@@ -165,50 +177,38 @@ function PolicyBlock() {
         <LabelValue label={t('policyVersion')} value={<span className="dt-mono">{policyVersion.slice(0, 8)}</span>} /><InfoTip
           text={t('policyVersionHint')} />
       </p>
-      <Section title={t('maintainerConfirm')} hint={t('maintainerConfirmHint')}>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('maintainerAccept')}</div>
-          <Switch checked={policy.maintainer?.accept ?? false} onChange={accept => edit({ maintainer: { ...gates, accept } })}
-            label={t('maintainerAccept')} />
-        </div>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('maintainerImplement')}</div>
-          <Switch checked={policy.maintainer?.implement ?? false} onChange={implement => edit({ maintainer: { ...gates, implement } })}
-            label={t('maintainerImplement')} />
-        </div>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('maintainerMerge')}</div>
-          <Switch checked={policy.maintainer?.merge ?? false} onChange={merge => edit({ maintainer: { ...gates, merge } })}
-            label={t('maintainerMerge')} />
-        </div>
-      </Section>
       <Section title={t('workflowTriage')} hint={t('workflowTriageHint')}>
-        <Field label={t('workflowFallback')} hint={t('workflowFallbackHint')}>
-          <Input className="dt-mono" spellCheck={false} value={fallbackShown}
+        <Field label={t('workflowFallbackGithub')} hint={t('workflowFallbackGithubHint')}>
+          <Input className="dt-mono" spellCheck={false} value={githubFallbackShown}
             onChange={event => {
               const raw = event.target.value
-              const fallback = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
-              setFallbackText({ raw, from: fallback.join(', ') })
-              edit({ workflow: { prByPath: policy.workflow?.prByPath ?? true, requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
-                fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, fallback } })
-            }} onBlur={() => setFallbackText(undefined)} />
+              const github = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
+              setGithubFallbackText({ raw, from: github.join(', ') })
+              edit({ workflow: { ...workflow, fallback: { ...workflow.fallback, github } } })
+            }} onBlur={() => setGithubFallbackText(undefined)} />
+        </Field>
+        <Field label={t('workflowFallbackGitcode')} hint={t('workflowFallbackGitcodeHint')}>
+          <Input className="dt-mono" spellCheck={false} value={gitcodeFallbackShown}
+            onChange={event => {
+              const raw = event.target.value
+              const gitcode = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
+              setGitcodeFallbackText({ raw, from: gitcode.join(', ') })
+              edit({ workflow: { ...workflow, fallback: { ...workflow.fallback, gitcode } } })
+            }} onBlur={() => setGitcodeFallbackText(undefined)} />
         </Field>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
-          <Switch checked={policy.workflow?.prByPath ?? true} onChange={prByPath => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
-            requireCiForMerge: policy.workflow?.requireCiForMerge ?? true, fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, prByPath } })}
+          <Switch checked={workflow.prByPath} onChange={prByPath => edit({ workflow: { ...workflow, prByPath } })}
             label={t('workflowPrByPath')} />
         </div>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('workflowFallbackToRoot')}<InfoTip text={t('workflowFallbackToRootHint')} /></div>
-          <Switch checked={policy.workflow?.fallbackToRoot ?? false} onChange={fallbackToRoot => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
-            prByPath: policy.workflow?.prByPath ?? true, requireCiForMerge: policy.workflow?.requireCiForMerge ?? true, fallbackToRoot } })}
+          <Switch checked={workflow.fallbackToRoot} onChange={fallbackToRoot => edit({ workflow: { ...workflow, fallbackToRoot } })}
             label={t('workflowFallbackToRoot')} />
         </div>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('workflowRequireCiForMerge')}<InfoTip text={t('workflowRequireCiForMergeHint')} /></div>
-          <Switch checked={policy.workflow?.requireCiForMerge ?? true} onChange={requireCiForMerge => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
-            prByPath: policy.workflow?.prByPath ?? true, fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, requireCiForMerge } })}
+          <Switch checked={workflow.requireCiForMerge} onChange={requireCiForMerge => edit({ workflow: { ...workflow, requireCiForMerge } })}
             label={t('workflowRequireCiForMerge')} />
         </div>
       </Section>

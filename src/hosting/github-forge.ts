@@ -98,7 +98,13 @@ export class GithubForge implements Forge {
     await this.call(signal).api(`issues/comments/${commentId}`, '--method', 'PATCH', '-f', `body=${body}`)
   }
   async addAssignee(number: number, login: string, _pull: boolean, signal?: AbortSignal): Promise<void> {
-    await this.call(signal).post(`issues/${number}/assignees`, { assignees: [login] })
+    const raw = await this.call(signal).post(`issues/${number}/assignees`, { assignees: [login] })
+    if (!raw?.trim()) return
+    let parsed: { assignees?: { login?: string }[] } | undefined
+    try { parsed = JSON.parse(raw) as { assignees?: { login?: string }[] } } catch { return }
+    if (Array.isArray(parsed?.assignees) && !parsed.assignees.some(person => person.login?.toLowerCase() === login.toLowerCase())) {
+      throw new Error(`GitHub did not assign @${login} to #${number} (the account may lack repository triage/write access)`)
+    }
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
     const commands = this.call(signal)

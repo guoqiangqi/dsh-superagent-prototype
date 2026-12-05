@@ -202,10 +202,12 @@ export function classify(text: string, place: 'issue' | 'pull'): MentionAction |
 
 /**
  * Whether `actor` may take `action`.
+ * - Admin (`admin = true`, from `policy.sources.<source>.allowed`): may intervene and run any action at any stage.
  * - Issue: author or assignee (or a MAINTAINERS person when untriaged) may explain, close, or assign; only an assignee may design or change code.
  * - Pull request: author may reject (close their own PR without closing linked issue); responsible assignee (or MAINTAINERS person for close/reject/assign) may take all PR actions; external author cannot merge or change code via self-assignment.
  */
-export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: string, author: string, assignees: readonly string[], owners: readonly string[]): boolean {
+export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: string, author: string, assignees: readonly string[], owners: readonly string[], admin = false): boolean {
+  if (admin) return true
   const named = (login: string) => sameName(actor, login)
   const isAuthor = named(author)
   const isMaintainer = owners.some(named)

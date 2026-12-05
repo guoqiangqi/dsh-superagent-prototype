@@ -3,7 +3,7 @@ import type { Engine, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
 import { KV } from '../kv.ts'
-import type { Settings } from '../policy.ts'
+import { allowedSender, workflowFallback, type Settings } from '../policy.ts'
 import { checkBlocksAccept } from '../issue-check/decide.ts'
 import { parseOwnership } from '../review/owners.ts'
 import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, resolveOwners, withoutModulesSection, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
@@ -62,8 +62,9 @@ export class WorkflowDispatch {
     const action = await this.actionOf(trigger.text, place)
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
+    const admin = Boolean(allowedSender(this.settings(), { source, id: actor }))
     if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。可以说解释、方案，或由负责人要求代码开发、转派、关闭、合入或拒绝。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
-    const exemptFromCheck = action === 'close' || action === 'reject' || action === 'assign'
+    const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign'
     if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
       await this.reply(number, '规范检查还没通过，通过之后再 @ 智能体。', undefined, said, source, false)
       this.progress(number, 'refused', { reason: 'check', actor, trigger: trigger.id, said }, source)
@@ -77,7 +78,7 @@ export class WorkflowDispatch {
     const item = addedAssignees.length ? { ...loaded, assignees: [...people, ...addedAssignees] } : loaded
     const names = await this.ownerNames(forge)
     const assignees = (item.assignees ?? []).map(person => person.login)
-    if (!allowed(action, place, actor, item.user.login, assignees, names)) {
+    if (!allowed(action, place, actor, item.user.login, assignees, names, admin)) {
       await this.reply(number, this.refusal(action, assignees), undefined, said, source, pull)
       this.progress(number, 'refused', { reason: 'permission', action, actor, trigger: trigger.id, said }, source)
       return
@@ -105,13 +106,14 @@ export class WorkflowDispatch {
     const maintainersText = await forge.maintainers()
     const modules = parseModules(maintainersText)
     const rootMaintainers = parseOwnership(withoutModulesSection(maintainersText)).people
-    const names = [...rootMaintainers, ...modules.flatMap(mod => mod.people), ...this.settings().policy.workflow.fallback]
+    const fallback = workflowFallback(this.settings(), source)
+    const names = [...rootMaintainers, ...modules.flatMap(mod => mod.people), ...fallback]
     const assignees = item.assignees ?? []
     const existingResponsible = assignees.map(person => person.login).filter(login => !sameName(login, account)
       && (!sameName(login, item.user.login) || names.some(name => sameName(name, login))))
     const labels = (item.labels ?? []).map(label => label.name)
     const paths = pull ? await forge.changedPaths(number) : []
-    const { fallback, prByPath, fallbackToRoot } = this.settings().policy.workflow
+    const { prByPath, fallbackToRoot } = this.settings().policy.workflow
     let semanticModules: string[] = []
     if (!existingResponsible.length && !pull && modules.length && !labels.some(label => modules.some(mod => [mod.name, ...mod.labels].some(name => sameName(name, label))))) {
       semanticModules = matchModulesByText(modules, item.title, item.body ?? '')
@@ -273,10 +275,11 @@ export class WorkflowDispatch {
     if (!added.length) { await this.reply(number, `${forge.hostLabel} 没有接受这次添加负责人。`, undefined, said, forge.source, pull); return }
     await this.reply(number, `已把 ${added.map(login => `@${login}`).join('、')} 加为负责人。`, undefined, said, forge.source, pull)
   }
+  /** Repository MAINTAINERS people only. Fallback accounts only become responsible once the platform actually accepts them as assignees (or if listed as admins). */
   private async ownerNames(forge: Forge): Promise<string[]> {
     const text = await forge.maintainers()
     const modules: ModuleOwner[] = parseModules(text)
-    return [...parseOwnership(text).people, ...modules.flatMap(mod => mod.people), ...this.settings().policy.workflow.fallback]
+    return [...parseOwnership(withoutModulesSection(text)).people, ...modules.flatMap(mod => mod.people)]
   }
   private async reply(number: number, text: string, marker = '<!-- dsh-superagent-delegation -->', request = '', source = 'github', pull = false): Promise<void> {
     const body = `${withQuotedRequest(`${DISCLOSURE}\n\n${text}`, request)}\n\n${marker}`

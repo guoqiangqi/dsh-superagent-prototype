@@ -123,13 +123,14 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
       bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/) }).strict()).optional(),
     }).strict(),
     fields: [
-      { key: 'allowed', type: 'rows', label: { zh: '能发起工作的 GitCode 账号', en: 'GitCode accounts that may originate work' },
+      { key: 'allowed', type: 'rows', label: { zh: '终极介入 / 管理员 GitCode 账号', en: 'Admin / override GitCode accounts' },
+        hint: { zh: '名单里的账号拥有最高介入权限，任何阶段（含规范检查未通过、未分诊或非当前负责人）均可通过 @ 智能体直接介入、建单、转派、关闭、合入或拒绝。', en: 'Accounts on this list have full override authority and may @mention the agent at any stage (even before check/triage or without being assigned) to direct, open tickets, reassign, close, merge, or reject.' },
         columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] },
       { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
-        hint: { zh: '名单里的机器人账号的评论在来源收到时成为推断的候选；它们不能发起明确的请求，也不能停止工单。', en: 'Comments from listed bot accounts become inferred candidates when received; they never make explicit requests or stop tickets.' },
+        hint: { zh: '名单里的机器人账号的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'Comments from listed bot accounts become inferred candidates when received (when mentioning the agent or with Receive comments in the repository on); they never make explicit requests or stop tickets.' },
         columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] },
     ],
-    explicit: { zh: '名单里的账号在 Issue 或评论里 @ 智能体的账号。', en: 'An account on the list mentions the agent in an issue or a comment.' },
+    explicit: { zh: '名单里的管理员账号在任意 Issue/PR 评论中 @ 智能体即可直接介入。', en: 'An admin account on this list mentions the agent in any issue or PR comment to intervene directly.' },
     rows(stored) {
       const config = GitcodeConfigSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
@@ -481,6 +482,11 @@ async function oneComment(ctx: SourceContext, config: GitcodeConfig, comment: Ra
   const inline = !!comment.path || comment.comment_type === 'diff_comment'
   if (pr && !inline) await ctx.noteMerge?.(number, comment.user.login, comment.body, at, SOURCE)
   const trigger = gitcodeCommentTrigger(note, number, pr, config.login, author, inline ? 'inline' : 'conversation')
+  if (!trigger.human) {
+    if (!subscribed && !config.observeComments && trigger.addressed !== 'mention') return
+    await ctx.receive(trigger)
+    return
+  }
   if (ctx.delegate && trigger.addressed === 'mention') { await ctx.delegate(trigger); return }
   if (ctx.delegate) return
   if (!subscribed && !config.observeComments && trigger.addressed !== 'mention') return

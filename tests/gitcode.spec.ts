@@ -420,6 +420,37 @@ it('captures PR inline diff comments and nested replies during pollRound', async
   expect(delegated[0]?.threads[0]).toEqual({ source: 'gitcode', id: 'pull:7' })
 })
 
+it('routes bot comments on GitCode to ctx.receive (for Policy machineGate) instead of ctx.delegate', async () => {
+  const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
+    observeIssues: false, observePulls: false, observeComments: true, observeCi: false }
+  const rows = new Map<string, unknown>([[KV.gitcode.since, '2026-09-09T00:00:00.000Z']])
+  const delegated: Trigger[] = []
+  const received: Trigger[] = []
+  const ctx = {
+    state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
+    report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
+    delegate: async (trigger: Trigger) => { delegated.push(trigger) },
+    receive: async (trigger: Trigger) => { received.push(trigger) },
+  } as unknown as SourceContext
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/issues/comments')) {
+      return json([
+        { id: 101, body: 'Dependency update available', user: { login: 'dependabot[bot]', type: 'Bot' }, created_at: '2026-09-09T00:00:10.000Z', target: { issue: { number: 5 } } },
+        { id: 102, body: 'Human chat without mention', user: { login: 'alice' }, created_at: '2026-09-09T00:00:11.000Z', target: { issue: { number: 5 } } },
+      ])
+    }
+    return json([])
+  }) as typeof globalThis.fetch
+  try {
+    await pollRound(ctx, config, new AbortController().signal)
+  } finally { globalThis.fetch = previous }
+  expect(delegated).toEqual([])
+  expect(received).toHaveLength(1)
+  expect(received[0]).toMatchObject({ human: false, actor: { source: 'gitcode', id: 'dependabot[bot]' } })
+})
+
 it('reads GitCode resources via readGitcode (issues, pulls, comments, thread, checks)', async () => {
   const previous = globalThis.fetch
   globalThis.fetch = (async (url: string) => {

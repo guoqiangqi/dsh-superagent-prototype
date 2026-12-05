@@ -71,12 +71,13 @@ export const githubKind: SourceKind<GithubConfig> = {
   policy: {
     schema: z.object({ allowed: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+$/) }).strict()).default([]),
       bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/) }).strict()).optional() }).strict(),
-    fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的 GitHub 账号', en: 'GitHub accounts that may originate work' },
+    fields: [{ key: 'allowed', type: 'rows', label: { zh: '终极介入 / 管理员 GitHub 账号', en: 'Admin / override GitHub accounts' },
+      hint: { zh: '名单里的账号拥有最高介入权限，任何阶段（含规范检查未通过、未分诊或非当前负责人）均可通过 @ 智能体直接介入、建单、转派、关闭、合入或拒绝。', en: 'Accounts on this list have full override authority and may @mention the agent at any stage (even before check/triage or without being assigned) to direct, open tickets, reassign, close, merge, or reject.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+' }] },
     { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
       hint: { zh: '名单里的机器人账号（例如 dependabot[bot]）的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'A comment of a bot account on this list, such as dependabot[bot], becomes an inferred candidate for an assessment when the Source receives it: when it mentions the agent, or with Receive comments in the repository on. Such a comment never makes an explicit request or stops a ticket; other bots\' comments are not admitted.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] }],
-    explicit: { zh: '名单里的账号在 Issue 或评论里 @ 智能体的账号。', en: 'An account on the list mentions the agent\'s account in an Issue or a comment.' },
+    explicit: { zh: '名单里的管理员账号在任意 Issue/PR 评论中 @ 智能体即可直接介入。', en: 'An admin account on this list mentions the agent in any issue or PR comment to intervene directly.' },
     rows(stored) {
       const config = GithubConfigSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
@@ -389,12 +390,13 @@ function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
   }
   return read
 }
-/** A mention is delegated to one ticket. Any other comment stays on GitHub when delegation is installed. */
+/** Human @mentions delegate to workflow; listed bot comments go to Policy's machineGate via receive; other human comments stay silent. */
 async function takeComment(ctx: SourceContext, comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', login: string): Promise<void> {
   const written = comment.submitted_at ?? comment.created_at
   if (ref.isPr && kind !== 'inline' && comment.body && written) await ctx.noteMerge?.(ref.number, comment.user.login, comment.body, written)
   const trigger = commentTrigger(comment, ref, kind, login)
   if (!trigger.text) return
+  if (!trigger.human) { await ctx.receive(trigger); return }
   if (ctx.delegate && mentions(comment.body ?? '', login)) { await ctx.delegate(trigger); return }
   if (ctx.delegate) return
   await ctx.receive(trigger)

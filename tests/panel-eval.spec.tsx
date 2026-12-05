@@ -66,8 +66,8 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   expect(all('.dt-lv').map(item => item.textContent)[0]).toBe('策略版本 abcdef12')
   expect(text()).toContain('名单内的人 @ 机器人或私聊机器人，总是明确的请求')
   await click(find(zh['source.github'], '.dt-subtab'))
-  expect(text()).toContain('能发起工作的 GitHub 账号')
-  expect(text()).toContain('名单里的账号在 Issue 或评论里 @ 智能体的账号。')
+  expect(text()).toContain('终极介入 / 管理员 GitHub 账号')
+  expect(text()).toContain('名单里的管理员账号在任意 Issue/PR 评论中 @ 智能体即可直接介入。')
   // A saved account shows as its id; only a row being added is a field.
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['alice'])
 })
@@ -110,10 +110,10 @@ it('adds, copies, renames, disables and deletes rules in Policy without touching
   await click('启用规则：文案修改')
   const removeButtons = all('button').filter(button => button.textContent === '删除')
   await click(removeButtons.at(-1)!)
-  await click(zh.maintainerAccept)
+  await click(zh.workflowFallbackToRoot)
   await click(zh.save)
   expect(server.settings.policy.rules.map(rule => [rule.name, rule.enabled])).toEqual([['文案修改', false], ['文档', true]])
-  expect(server.settings.policy.maintainer).toEqual({ accept: true, implement: false, merge: false })
+  expect(server.settings.policy.workflow.fallbackToRoot).toBe(true)
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/policy'])
 })
 
@@ -180,19 +180,16 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await type(bot.querySelector<HTMLInputElement>('input[aria-label="App ID 或 open_id"]')!, 'cli_reviewer')
   await type(bot.querySelector<HTMLInputElement>('input[aria-label="名字"]')!, '评审机器人')
   await click(find(zh['source.github'], '.dt-subtab'))
-  expect(lists()).toEqual(['能发起工作的 GitHub 账号', '评论可以成为候选的机器人'])
+  expect(lists()).toEqual(['终极介入 / 管理员 GitHub 账号', '评论可以成为候选的机器人'])
   await type((await add('评论可以成为候选的机器人')).querySelector<HTMLInputElement>('input[aria-label="账号"]')!, 'dependabot[bot]')
-  // Until the GitHub Source receives the repository's Issues, pull requests, comments or CI, only messages that mention the agent arrive.
-  const rows = () => all('.dt-admission tbody tr').map(row => [row.querySelector('.dt-admission-scope')!.firstChild?.textContent,
-    row.querySelector('.dt-admission-scope small')?.textContent, row.querySelectorAll('select').length])
-  expect(rows()).toEqual([['新 Issue', '仅 @', 1], ['新 PR', '仅 @', 1], ['评论', '仅 @', 1], ['默认分支的 CI', '不接收', 0]])
-  expect(field<HTMLSelectElement>('新 Issue · 名单外 · 点名智能体').value).toBe('ignore')
+  // GitHub no longer renders the obsolete proactive admission table; Feishu keeps its admission table.
+  expect(all('.dt-admission tbody tr')).toHaveLength(0)
   await click(zh.save)
   expect(server.settings.policy.sources.feishu!.bots).toEqual([{ id: 'cli_reviewer', name: '评审机器人' }])
   expect(server.settings.policy.sources.github!.bots).toEqual([{ id: 'dependabot[bot]' }])
 })
 
-it('shows the GitHub Source\'s switches for what it receives across the repository, and the admission rows they open, in English', async () => {
+it('shows the GitHub Source\'s switches for what it receives across the repository and hides the obsolete GitHub admission table in English', async () => {
   server.settings.sources.github = { ...server.settings.sources.github!, config: { ...server.settings.sources.github!.config,
     observeIssues: true, observeCi: true } }
   await mount(en)
@@ -207,12 +204,8 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   expect(server.settings.sources.github!.config).toMatchObject({ observeIssues: true, observeComments: true, observeCi: true })
   await click(find(en['term.eval'], '.dt-settings-link'))
   await click(find(en['source.github'], '.dt-subtab'))
-  const rows = all('.dt-admission tbody tr').map(row => [row.querySelector('.dt-admission-scope')!.firstChild?.textContent,
-    row.querySelectorAll('select').length])
-  expect(rows).toEqual([['New Issues', 3], ['New pull requests', 1], ['Comments', 3], ['Default branch CI', 1]])
-  // CI has no sender: its one cell is that of a message off the list that does not mention the agent.
-  expect(field('Default branch CI · Not on the list · no mention')).toBeTruthy()
-  expect(all('.dt-admission thead th').map(cell => cell.textContent)).toContain(en.admissionAddressed)
+  expect(text()).toContain('Admin / override GitHub accounts')
+  expect(all('.dt-admission tbody tr')).toHaveLength(0)
 })
 
 it('turns on one review agent from the Review settings and leaves the other two off', async () => {

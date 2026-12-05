@@ -138,11 +138,26 @@ export class GitcodeForge implements Forge {
     await this.client.form('PATCH', `issues/comments/${encodeURIComponent(String(commentIdValue))}`, { body }, signal)
   }
   async addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void> {
-    if (pull) { await this.client.json('POST', `pulls/${number}/assignees`, { assignees: login }, signal); return }
+    if (pull) {
+      const res = await this.client.json<RawItem | undefined>('POST', `pulls/${number}/assignees`, { assignees: login }, signal)
+      if (res && (Array.isArray(res.assignees) || res.assignee !== undefined)) {
+        const list = people(res)
+        if (!list.some(person => person.login.toLowerCase() === login.toLowerCase())) {
+          throw new Error(`GitCode did not assign @${login} to PR #${number} (the account may lack repository access)`)
+        }
+      }
+      return
+    }
     const item = await this.load(number, false, signal)
     const existing = item.assignees.map(person => person.login)
     const merged = existing.some(name => name.toLowerCase() === login.toLowerCase()) ? existing : [...existing, login]
-    await this.client.form('PATCH', `issues/${number}`, { title: item.title, assignee: merged.join(',') }, signal)
+    const res = await this.client.form<RawItem | undefined>('PATCH', `issues/${number}`, { title: item.title, assignee: merged.join(',') }, signal)
+    if (res && (Array.isArray(res.assignees) || res.assignee !== undefined)) {
+      const list = people(res)
+      if (!list.some(person => person.login.toLowerCase() === login.toLowerCase())) {
+        throw new Error(`GitCode did not assign @${login} to issue #${number} (the account may lack repository access)`)
+      }
+    }
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
     try { await this.client.json('POST', `issues/${number}/labels`, { labels: [add] }, signal) }

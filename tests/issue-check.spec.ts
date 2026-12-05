@@ -1,5 +1,10 @@
 /** Issue template scanning and the reminder a failed check posts. */
+import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
+import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
+import { ForgeRegistry, type Forge } from '../src/hosting/forge.ts'
+import type { Commands } from '../src/infra/commands.ts'
+import { SettingsSchema } from '../src/policy.ts'
 import { analysisOf, checkBlocksAccept, decide } from '../src/issue-check/decide.ts'
 import { parseTemplateFile, type IssueTemplate } from '../src/issue-check/templates.ts'
 import { reviewRounds } from '../src/review/registry.ts'
@@ -245,4 +250,37 @@ it('counts review comments per agent across commits', () => {
   expect(reviewRounds(bodies, 'correctness')).toBe(2)
   expect(reviewRounds(bodies, 'security')).toBe(1)
   expect(reviewRounds(bodies, 'maintainability')).toBe(0)
+})
+
+it('inherits the DSH default model in IssueCheckDispatch when provider and model are empty', async () => {
+  const ctx = new Context()
+  const called: { provider: string; model: string }[] = []
+  ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+  ctx.reflect.provide('superagentIssueCheck', {
+    analyze: async (model: { provider: string; model: string }) => {
+      called.push(model)
+      return JSON.stringify({ template_fit: 'correct', template_name: 'Bug', fields: [], conflicts: [] })
+    },
+  })
+  const kv = new Map<string, unknown>()
+  const forge: Forge = {
+    source: 'github', hostLabel: 'GitHub', repository: 'acme/demo', login: 'bot',
+    load: async () => ({ number: 1, title: '[Bug]: crash', body: '## 问题描述\nboom', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] }),
+    comments: async () => [], changedPaths: async () => [], maintainers: async () => '',
+    readFile: async () => '---\nname: Bug\n---\n## 问题描述\n',
+    listDirectory: async () => [{ name: 'bug.md', path: '.github/ISSUE_TEMPLATE/bug.md', type: 'file' }],
+    comment: async () => {}, updateComment: async () => {}, addAssignee: async () => {}, setLabels: async () => {},
+    closeIssue: async () => {}, closePull: async () => {}, merge: async () => ({ merged: true }),
+    loadOpenPull: async () => undefined, pullFiles: async () => [],
+    reviewHistory: async () => ({ markers: [], history: '', discussion: [] }), publishReview: async () => 0,
+    prepareReviewWorktree: async () => '/tmp',
+  }
+  const dispatch = new IssueCheckDispatch(
+    ctx, () => ({}) as Commands,
+    { get: k => kv.get(String(k)) as never, set: (k, v) => { kv.set(String(k), v) }, keys: () => [] },
+    () => SettingsSchema.parse({ issueCheck: { enabled: true, provider: '', model: '' } }),
+    new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge }),
+  )
+  await dispatch.run(1, false, 'github')
+  expect(called).toEqual([{ provider: 'moark', model: 'deepseek-v4.1-flash' }])
 })

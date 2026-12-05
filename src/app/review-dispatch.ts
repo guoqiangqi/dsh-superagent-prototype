@@ -112,15 +112,19 @@ export class ReviewDispatch {
       if (combined) this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
     } finally { this.inflight.delete(token) }
   }
-  /** A reviewer left on the DSH default uses the deployment's current default model. */
+  /** A reviewer left on the DSH default uses the deployment's current default model, falling back to eval/executor role models. */
   private async inherit(plan: ReviewPlan): Promise<ReviewPlan> {
     if (!plan.agents.some(agent => agent.enabled && !agent.model)) return plan
     let fallback: ReviewModel | null = null
     try {
-      const selected = (await this.ctx.sessionController.modelCatalog()).default
+      const selected = (await this.ctx.sessionController?.modelCatalog?.())?.default
       if (selected?.provider && selected.model) fallback = { provider: selected.provider, model: selected.model,
         ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}) }
     } catch (error) { this.log(`review default model is unavailable: ${error instanceof Error ? error.message : String(error)}`) }
+    if (!fallback) {
+      const role = this.settings().eval.model ?? this.settings().executor.model
+      if (role) fallback = { provider: role.provider, model: role.model, ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}) }
+    }
     return { ...plan, agents: plan.agents.map(agent => inheritReviewModel(agent, fallback)) }
   }
   private async limit(forge: Forge, number: number, plan: ReviewPlan, maxRounds: number, bodies: readonly string[]): Promise<ReviewPlan> {

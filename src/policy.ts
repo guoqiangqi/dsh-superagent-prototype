@@ -78,26 +78,30 @@ export const AdmissionRowSchema: z.ZodType<AdmissionRow> = z.object({ listedUnad
 export const AdmissionTableSchema = z.record(z.string(), AdmissionRowSchema)
 export const SourcePolicySchema = z.object({ allowed: z.array(AllowedSchema).default([]), admission: AdmissionTableSchema.default({}) }).catchall(z.unknown())
 export type SourcePolicy = z.infer<typeof SourcePolicySchema>
+const FallbackListSchema = z.array(z.string().trim().min(1).max(100)).max(20).default([])
+const WorkflowFallbackSchema = z.preprocess(
+  value => Array.isArray(value) ? { github: value, gitcode: [] } : value,
+  z.object({ github: FallbackListSchema, gitcode: FallbackListSchema }).strict(),
+).default({ github: [], gitcode: [] })
 export const PolicyConfigSchema = z.object({
   rules: z.array(RuleSchema).refine(rules => new Set(rules.map(rule => rule.id)).size === rules.length, 'Duplicate rule IDs').default(DEFAULT_RULES),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourcePolicySchema).default({}),
-  /** Three independent maintainer gates. None of them selects pull-request reviewers. */
+  /** Legacy maintainer confirmation switches kept in schema for stored-settings compatibility; superseded by role permissions + requireCiForMerge. */
   maintainer: z.object({
     accept: z.boolean().default(false),
     implement: z.boolean().default(false),
-    /** A pull request stays unmerged until a MAINTAINERS person confirms on that pull request. */
     merge: z.boolean().default(false),
   }).default({ accept: false, implement: false, merge: false }),
-  /** Who owns an issue or pull request when MAINTAINERS names no module owner, and workflow merge/triage switches. */
+  /** Per-host fallback owners when MAINTAINERS names no module owner, plus workflow triage/merge switches. */
   workflow: z.object({
-    fallback: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
+    fallback: WorkflowFallbackSchema,
     /** A pull request matches module paths before labels. An issue matches labels, then template/semantic modules. */
     prByPath: z.boolean().default(true),
     /** Require passing CI checks before `@superagent` merges a pull request. */
     requireCiForMerge: z.boolean().default(true),
     /** Fall back to root-level MAINTAINERS entries before panel fallback owners when no module matches. */
     fallbackToRoot: z.boolean().default(false),
-  }).default({ fallback: [], prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
+  }).default({ fallback: { github: [], gitcode: [] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
@@ -141,6 +145,10 @@ export function policyVersion(settings: Settings): string {
 }
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
   return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
+}
+/** Per-host fallback owners configured on `policy.workflow.fallback`. */
+export function workflowFallback(settings: Settings, source: string): string[] {
+  return source === 'gitcode' ? settings.policy.workflow.fallback.gitcode : settings.policy.workflow.fallback.github
 }
 /** Look up `actor` in the Source's `bots` policy list (validated by the Source's kind), whose messages are admitted as inferred candidates at most. */
 export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {

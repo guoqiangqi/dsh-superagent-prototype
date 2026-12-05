@@ -127,11 +127,23 @@ export class IssueCheckDispatch {
     }
     return []
   }
+  private async resolveModel(config: IssueCheckSettings): Promise<{ provider: string; model: string } | null> {
+    if (config.provider && config.model) return { provider: config.provider, model: config.model }
+    try {
+      const selected = (await this.ctx.sessionController?.modelCatalog?.())?.default
+      if (selected?.provider && selected.model) return { provider: selected.provider, model: selected.model }
+    } catch (error) {
+      this.log(`issue check default model is unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const role = this.settings().eval.model ?? this.settings().executor.model
+    return role ? { provider: role.provider, model: role.model } : null
+  }
   private async analysis(config: IssueCheckSettings, title: string, body: string, templates: readonly IssueTemplate[]): Promise<Analysis | null> {
-    if (!config.provider || !config.model) return null
     const checker = this.ctx.get('superagentIssueCheck') as IssueCheck | undefined
     if (!checker) return null
-    try { return analysisOf(await checker.analyze({ provider: config.provider, model: config.model }, issueCheckPrompt(title, body, templates), this.signal), templates, `${title}\n${body}`) }
+    const model = await this.resolveModel(config)
+    if (!model) return null
+    try { return analysisOf(await checker.analyze(model, issueCheckPrompt(title, body, templates), this.signal), templates, `${title}\n${body}`) }
     catch (error) { this.log(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
   }
   private async publish(forge: Forge, number: number, comments: readonly ForgeComment[], text: string): Promise<void> {

@@ -486,7 +486,7 @@ describe('workflow dispatch', () => {
   it.each(['github', 'gitcode'] as const)('verifies the full end-to-end workflow lifecycle on %s', async source => {
     const store = new Store(join(mkdtempSync(join(tmpdir(), `wf-e2e-${source}-`)), 'db'))
     stores.push(store)
-    const prefs = { fallback: ['fb-owner'], prByPath: true, requireCiForMerge: true, fallbackToRoot: false }
+    const prefs = { fallback: { github: ['gh-fb'], gitcode: ['gc-fb'] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false }
     const current = (): Settings => SettingsSchema.parse({
       issueCheck: { enabled: true, blockAccept: true, passedLabel: 'issue-passed', failedLabel: 'needs-more-info' },
       policy: { workflow: prefs },
@@ -673,11 +673,67 @@ describe('workflow dispatch', () => {
     expect(mergedPulls).toEqual([10])
     expect(closedIssues).toEqual([{ number: 10, reason: 'completed' }])
 
-    // Stage 6: Fallback rule when repo has no MAINTAINERS file.
+    // Stage 6: Fallback rule when repo has no MAINTAINERS file (per-host fallback!).
     hasMaintainers = false
     items.set(keyOf(40, false), { number: 40, title: 'No maintainers repo', body: 'body', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] })
     store.set(source === 'gitcode' ? KV.gitcode.check('40') : KV.issueCheck.result('40'), { fingerprint: 'ok', passed: true, status: 'passed' })
     await workflow.triageIssue(40, source)
-    expect(items.get(keyOf(40, false))!.assignees.map(p => p.login)).toEqual(['fb-owner'])
+    expect(items.get(keyOf(40, false))!.assignees.map(p => p.login)).toEqual([source === 'gitcode' ? 'gc-fb' : 'gh-fb'])
+  })
+
+  it('supports admin override at any stage, per-host fallback, and denies planned assignee when platform assign fails', async () => {
+    const store = new Store(join(mkdtempSync(join(tmpdir(), 'wf-admin-')), 'db'))
+    stores.push(store)
+    const current = (): Settings => SettingsSchema.parse({
+      issueCheck: { enabled: true, blockAccept: true },
+      policy: {
+        sources: { github: { allowed: [{ id: 'boss' }] } },
+        workflow: { fallback: { github: ['planned-fb'], gitcode: ['gc-fb'] }, prByPath: true, requireCiForMerge: false, fallbackToRoot: false },
+      },
+    })
+    store.saveSettings(current())
+    const items = new Map<number, ForgeItem>([
+      [50, { number: 50, title: 'PR', body: '', state: 'open', user: { login: 'outsider' }, labels: [], assignees: [], head: { sha: 's1' }, pullRequest: true }],
+      [51, { number: 51, title: 'Unchecked', body: 'x', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] }],
+    ])
+    let merged = 0
+    const forge: Forge = {
+      source: 'github', hostLabel: 'GitHub', repository: 'acme/demo', login: 'SunMao666',
+      load: async n => ({ ...items.get(n)!, assignees: [...items.get(n)!.assignees] }),
+      comments: async () => [],
+      changedPaths: async () => [],
+      maintainers: async () => '',
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      comment: async () => {},
+      updateComment: async () => {},
+      addAssignee: async () => { throw new Error('GitHub rejected assignee') },
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async n => { merged = n; return { merged: true } },
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+    const started: Ticket[] = []
+    let engine: Engine
+    const executor = { start: (ticket: Ticket) => { started.push(ticket); engine.assignmentStarted(ticket.id, ticket.assignments.at(-1)!.id) }, deliver: () => {}, stop: () => {} }
+    engine = new Engine({ repo: store, scope: { scope: () => ({ listened: true, observed: false }) },
+      policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'delegated' }), revalidate: () => true, admitsInferred: () => false }),
+      assessor: { request: () => {} }, executor, outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, current(), '/tmp/dsh-work') }) })
+    const workflow = new WorkflowDispatch(() => ({}) as Commands, store, current, engine, () => 'SunMao666', () => {}, undefined, undefined, undefined, undefined, new ForgeRegistry({ github: () => forge }))
+    // Planned fallback owner failed to be assigned on GitHub -> MUST NOT be able to merge PR #50.
+    await workflow.triagePull(50, 'github')
+    await workflow.mention(mention('fb-merge', 50, 'planned-fb', '@SunMao666 合入', true))
+    expect(merged).toBe(0)
+    // Admin account ('boss' in policy.sources.github.allowed) CAN merge PR #50 and CAN start code work on unchecked issue #51!
+    await workflow.mention(mention('admin-merge', 50, 'boss', '@SunMao666 合入', true))
+    expect(merged).toBe(50)
+    await workflow.mention(mention('admin-code', 51, 'boss', '@SunMao666 启动开发', false))
+    expect(started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'code' })
   })
 })
