@@ -21,6 +21,8 @@ export interface IssueField {
 }
 export interface IssueTemplate {
   name: string
+  /** Purpose description of the template (YAML `description` or Markdown frontmatter `about`). */
+  description?: string
   /** Title prefix, including its trailing space when the form has one. Empty when the template sets none. */
   title: string
   fields: IssueField[]
@@ -200,12 +202,13 @@ export function parseTemplateFile(filename: string, source: string): IssueTempla
     markdown = text.slice(end + 4)
   } else document = parse(text)
   if (!document || typeof document !== 'object') return undefined
-  const row = document as { name?: unknown; title?: unknown; body?: unknown }
+  const row = document as { name?: unknown; description?: unknown; about?: unknown; title?: unknown; body?: unknown }
   const name = textOf(row.name) || filename.replace(/\.(ya?ml|md)$/i, '')
+  const description = textOf(row.description) || textOf(row.about)
   const form = formFields(row.body)
   const fields = form.length ? form : markdownFields(markdown)
   if (!name || !fields.length) return undefined
   const title = kept(row.title) ?? ''
   const body = !form.length ? kept(markdown) : undefined
-  return { name, title, fields, ...body ? { markdown: body } : {} }
+  return { name, ...description ? { description } : {}, title, fields, ...body ? { markdown: body } : {} }
 }

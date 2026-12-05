@@ -5,7 +5,8 @@ import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { ForgeRegistry, type Forge } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
-import { analysisOf, checkBlocksAccept, decide } from '../src/issue-check/decide.ts'
+import { analysisOf, checkBlocksAccept, decide, issueCheckPrompt } from '../src/issue-check/decide.ts'
+import { segmentBody } from '../src/issue-check/segment.ts'
 import { parseTemplateFile, type IssueTemplate } from '../src/issue-check/templates.ts'
 import { reviewRounds } from '../src/review/registry.ts'
 
@@ -283,4 +284,73 @@ it('inherits the DSH default model in IssueCheckDispatch when provider and model
   )
   await dispatch.run(1, false, 'github')
   expect(called).toEqual([{ provider: 'moark', model: 'deepseek-v4.1-flash' }])
+})
+
+it('builds CommunityGovAgent-aligned segmented JSON payload and parses segment-id evidence, structured conflicts, and reasons', () => {
+  const form = `name: 缺陷报告
+description: 提交程序缺陷和复现步骤
+title: "[Bug]: "
+body:
+  - type: textarea
+    attributes:
+      label: 问题描述
+      description: 说明触发条件与实际报错
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: 严重程度
+      options: ["高", "低"]
+    validations:
+      required: true
+`
+  const tmpl = parseTemplateFile('bug.yml', form)!
+  expect(tmpl.description).toBe('提交程序缺陷和复现步骤')
+  const body = '## 背景\n点击导出后报错 500。\n\n```sh\nnpm test\n```\n\n- 步骤一\n- 步骤二'
+  const segs = segmentBody(body)
+  expect(segs.map(s => [s.id, s.kind])).toEqual([['S1', 'heading'], ['S2', 'paragraph'], ['S3', 'code'], ['S4', 'list']])
+  const payload = JSON.parse(issueCheckPrompt('导出失败', body, [tmpl])) as Record<string, unknown>
+  expect(payload).toMatchObject({ mode: 'review', current_template: null, program_status: 'no_match' })
+  expect((payload.templates as { description: string }[])[0]?.description).toBe('提交程序缺陷和复现步骤')
+  const parsed = analysisOf(JSON.stringify({
+    template_fit: 'correct',
+    template: '缺陷报告',
+    reason: '正文已在背景中说明报错',
+    maintainer: null,
+    fields: [
+      { field: '问题描述', status: 'answered', evidence: ['S2'], ask: '' },
+      { field: '严重程度', status: 'absent', evidence: [], ask: '请选择问题严重程度' },
+    ],
+    conflicts: [
+      { kind: 'step_result', left: 'S2', right: 'S4', note: '参见 https://example.com/a此处前后矛盾' },
+      { kind: 'step_result', left: 'S2', right: 'S2', note: '同片段应被忽略' },
+    ],
+  }), [tmpl], body)
+  expect(parsed).toMatchObject({
+    templateFit: 'correct',
+    templateName: '缺陷报告',
+    reason: '正文已在背景中说明报错',
+    fields: [
+      { label: '问题描述', status: 'answered', ask: '' },
+      { label: '严重程度', status: 'absent', ask: '请选择问题严重程度' },
+    ],
+    conflicts: ['参见 此处前后矛盾'],
+  })
+  // Even when scan.template is undefined, fit='correct' uses the model's template and reports its gaps/conflicts.
+  const decision = decide({ title: '导出失败', body, templates: [tmpl], analysis: parsed, previouslyCommented: false })
+  expect(decision.passed).toBe(false)
+  expect(decision.status).toBe('partial_match')
+  expect(decision.text).toContain('当前使用模板为 **缺陷报告**')
+  expect(decision.text).toContain('请选择问题严重程度')
+  expect(decision.text).toContain('此处前后矛盾')
+  // Propagates model reason into insufficient_info and switch comments.
+  const insuf = decide({ title: 'hi', body: 'hi', templates: [tmpl], analysis: {
+    templateFit: 'insufficient_info', templateName: '', reason: '未说明是缺陷还是需求', fields: [], conflicts: [],
+  }, previouslyCommented: false })
+  expect(insuf.text).toContain('未说明是缺陷还是需求')
+  const sw = decide({ title: 'hi', body: '想要新功能', templates: [tmpl], analysis: {
+    templateFit: 'wrong', templateName: '缺陷报告', reason: '正文描述的是崩溃缺陷，建议改用缺陷报告模板', fields: [{ label: '问题描述', status: 'absent', ask: '' }], conflicts: [],
+  }, previouslyCommented: false })
+  expect(sw.text).toContain('正文描述的是崩溃缺陷，建议改用缺陷报告模板')
+  expect(sw.text).toContain('说明触发条件与实际报错')
 })

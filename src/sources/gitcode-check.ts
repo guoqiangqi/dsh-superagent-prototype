@@ -44,7 +44,7 @@ export async function checkGitcode(store: CheckStore, client: GitcodeClient, num
 }
 async function readModel(reader: CheckReader | undefined, title: string, body: string, templates: readonly IssueTemplate[], signal?: AbortSignal, log?: (message: string) => void): Promise<Analysis | null> {
   if (!reader) return null
-  try { return analysisOf(await reader.analyze(issueCheckPrompt(title, body, templates), signal), templates, `${title}\n${body}`) }
+  try { return analysisOf(await reader.analyze(issueCheckPrompt(title, body, templates), signal), templates, body) }
   catch (error) { log?.(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
 }
 /** Replaces the latest check comment when nothing newer has been written; otherwise posts a new one. */

@@ -190,8 +190,7 @@ it('asks the same check model GitHub uses, and stores a scan when no model is co
   const reader = { analyze: async (user: string) => { asked.push(user); return 'not a model answer' } }
   const outcome = await checkGitcode({ get: key => store.get(String(key)) as never, set: (key, value) => { store.set(String(key), value) } },
     client, 3, settings, reader)
-  expect(asked[0]).toContain('Title: Need a gate')
-  expect(asked[0]).toContain('Templates:')
+  expect(JSON.parse(asked[0] ?? '{}')).toMatchObject({ mode: 'conflicts', issue: { title: 'Need a gate' } })
   expect(outcome?.passed).toBe(true)
   expect(store.get(String(KV.gitcode.check('3')))).toMatchObject({ passed: true })
   const scan = SettingsSchema.parse({ issueCheck: { enabled: true } })

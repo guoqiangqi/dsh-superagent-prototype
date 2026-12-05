@@ -143,7 +143,7 @@ export class IssueCheckDispatch {
     if (!checker) return null
     const model = await this.resolveModel(config)
     if (!model) return null
-    try { return analysisOf(await checker.analyze(model, issueCheckPrompt(title, body, templates), this.signal), templates, `${title}\n${body}`) }
+    try { return analysisOf(await checker.analyze(model, issueCheckPrompt(title, body, templates), this.signal), templates, body) }
     catch (error) { this.log(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
   }
   private async publish(forge: Forge, number: number, comments: readonly ForgeComment[], text: string): Promise<void> {
