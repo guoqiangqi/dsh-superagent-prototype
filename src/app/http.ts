@@ -9,6 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import type { DedupDispatch } from './dedup-dispatch.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -38,6 +39,7 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
+  readonly dedup?: Pick<DedupDispatch, 'corpusStatus' | 'syncNow' | 'reindex'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -212,6 +214,9 @@ function routes(runtime: HttpHost): Routes {
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
     'GET models': () => runtime.models(),
+    'GET dedup/corpus': () => ({ items: runtime.dedup?.corpusStatus() ?? [] }),
+    'POST dedup/corpus/sync': async () => ({ items: await (runtime.dedup?.syncNow() ?? Promise.resolve([])) }),
+    'POST dedup/corpus/reindex': async () => ({ items: await (runtime.dedup?.reindex() ?? Promise.resolve([])) }),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {
       const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative() }).parse(await promptBody(input))

@@ -86,6 +86,14 @@ export interface ForgeReviewHistory {
   discussion: string[]
 }
 
+export interface ForgeListPageOptions {
+  page?: number
+  perPage?: number
+  since?: string
+  sort?: 'updated' | 'created'
+  direction?: 'asc' | 'desc'
+}
+
 /**
  * Provider-neutral repository operations for one code host (`github` or `gitcode`).
  * Dispatchers, checkers, reviewers, and confirmation gates depend only on this interface.
@@ -112,6 +120,8 @@ export interface Forge {
   listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]>
   /** Optional recent open & closed issues and pull requests for cross-item analysis plugins (dedup, clustering, etc.). */
   listRecent?(limit: number, signal?: AbortSignal): Promise<CorpusItem[]>
+  /** Optional paginated & incremental issue/PR listing for persistent local corpus synchronization. */
+  listPage?(options: ForgeListPageOptions, signal?: AbortSignal): Promise<CorpusItem[]>
   loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined>
   pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]>
   reviewHistory(number: number, signal?: AbortSignal): Promise<ForgeReviewHistory>

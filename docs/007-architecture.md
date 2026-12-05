@@ -387,6 +387,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/plugins/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
 | `src/analysis/normalize.ts` | Shared text normalization, bilingual tokenization, path/error/reference extraction, and summary helpers for analysis plugins |
 | `src/analysis/retrieve.ts` | Shared multi-signal candidate retrieval (lexical, path overlap, error fingerprint, shared references) for Issue/PR analysis |
+| `src/analysis/corpus.ts` | Persistent SQLite (`corpus.sqlite`) FTS5 + structured signal inverted index, RRF hybrid recall, and dedup metrics |
+| `src/analysis/sync.ts` | Incremental `since` watermark sync, rate-limited background pagination backfill, write-through, and PR `changedPaths` enrichment |
 | `src/analysis/judge.ts` | Shared structured LLM judge helpers (model inheritance, JSON extraction, completion call) for analysis plugins |
 | `src/plugins/intake-dedup/settings.ts` | The intake-dedup settings block: enable switch, model, auto-close/consolidate policies, lookback limit, duplicate label |
 | `src/plugins/intake-dedup/comment.ts` | Standardized comments for duplicate, consolidated (source & target), and related Issues/PRs |

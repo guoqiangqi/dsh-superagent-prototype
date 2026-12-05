@@ -6,7 +6,7 @@ import { CliError, type Commands } from '../infra/commands.ts'
 import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
-import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 const Person = z.object({ login: z.string() })
 const ItemSchema = z.object({
@@ -162,8 +162,11 @@ export class GithubForge implements Forge {
     try { return await this.call(signal).api(`contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw') }
     catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
   }
-  async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
-    const perPage = Math.min(100, Math.max(10, limit))
+  async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<CorpusItem[]> {
+    const perPage = Math.min(100, Math.max(10, options.perPage ?? 100))
+    const page = Math.max(1, options.page ?? 1)
+    const sort = options.sort ?? 'updated'
+    const direction = options.direction ?? 'desc'
     const Row = z.object({
       number: z.number(),
       title: z.string().default(''),
@@ -175,8 +178,16 @@ export class GithubForge implements Forge {
       updated_at: z.string().optional(),
       html_url: z.string().optional(),
     })
-    const rows = await this.call(signal).api(z.array(Row), `issues?state=all&sort=updated&direction=desc&per_page=${perPage}`)
-    return rows.slice(0, limit).map(row => ({
+    const params = new URLSearchParams({
+      state: 'all',
+      sort,
+      direction,
+      per_page: String(perPage),
+      page: String(page),
+      ...(options.since ? { since: options.since } : {}),
+    })
+    const rows = await this.call(signal).api(z.array(Row), `issues?${params.toString()}`)
+    return rows.map(row => ({
       number: row.number,
       pull: Boolean(row.pull_request),
       title: row.title,
@@ -187,6 +198,10 @@ export class GithubForge implements Forge {
       ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
       ...(row.html_url ? { url: row.html_url } : {}),
     }))
+  }
+  async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
+    const rows = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)
+    return rows.slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

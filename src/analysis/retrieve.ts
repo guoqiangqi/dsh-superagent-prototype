@@ -51,7 +51,7 @@ function lexSim(a: readonly string[], b: readonly string[]): number {
   return jaccard(a, b) * 0.5 + overlapRatio(a, b) * 0.5
 }
 
-function scorePair(target: CorpusItem, targetSig: ExtractedSignals, cand: CorpusItem): ScoredCandidate {
+export function scorePair(target: CorpusItem, targetSig: ExtractedSignals, cand: CorpusItem): ScoredCandidate {
   const candSig = extractSignals(cand.title, cand.body, cand.changedPaths)
   const titleLex = lexSim(extractSignals(target.title, '').tokens, extractSignals(cand.title, '').tokens)
   const bodyLex = lexSim(targetSig.tokens, candSig.tokens)

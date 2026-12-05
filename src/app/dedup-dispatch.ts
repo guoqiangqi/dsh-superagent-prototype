@@ -1,21 +1,22 @@
 /** Schedules the intake-dedup plugin before Issue Check / Triage and before PR Triage / Review across GitHub and GitCode. */
 import type { Context } from '@deepseek-ai/cordis'
+import { CorpusStore, type CorpusStatusEntry } from '../analysis/corpus.ts'
 import { resolveAnalysisModel } from '../analysis/judge.ts'
-import { retrieveCandidates, type CorpusItem } from '../analysis/retrieve.ts'
+import type { CorpusItem } from '../analysis/retrieve.ts'
+import { CorpusSync, filterChangedPaths } from '../analysis/sync.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
-import { DEDUP_MARKER } from '../plugins/intake-dedup/comment.ts'
-import { decideDedup, dedupPrompt, parseDedupJudgment, type DedupVerdict } from '../plugins/intake-dedup/decide.ts'
+import { DEDUP_MARKER, duplicateComment, relatedComment } from '../plugins/intake-dedup/comment.ts'
+import { decideDedup, dedupPrompt, parseDedupJudgment, type DedupDecision, type DedupVerdict } from '../plugins/intake-dedup/decide.ts'
 import type { IntakeDedup } from '../plugins/intake-dedup/plugin.ts'
 import type { DedupSettings } from '../plugins/intake-dedup/settings.ts'
 import { dedupRelay } from './notices.ts'
 import type { Store } from './store.ts'
 
 const OVERRIDE_LABEL = 'dedup-override'
-const CORPUS_TTL_MS = 60_000
 
 export interface DedupRunOutcome {
   verdict: DedupVerdict
@@ -24,14 +25,18 @@ export interface DedupRunOutcome {
 }
 
 /**
- * Runs pre-intake duplicate & relation analysis for one GitHub or GitCode Issue or PR.
- * Uses coarse multi-signal retrieval (`src/analysis/retrieve.ts`) first, calling the LLM only when candidates match.
- * Returns `{ blocked: true }` when the item was closed or marked duplicate and should not enter downstream checks/review.
+ * Production-grade pre-intake duplicate & relation dispatcher for GitHub and GitCode Issues/PRs.
+ * - Uses persistent SQLite `CorpusStore` (FTS5 BM25 + signal inverted index + RRF) and incremental `CorpusSync`.
+ * - Serializes evaluations per repository to prevent concurrent duplicate pairs from closing each other.
+ * - Performs live target verification before closing or consolidating, and tracks reopen metrics.
  */
 export class DedupDispatch {
   private readonly running = new Set<string>()
-  private readonly corpusCache = new Map<string, { at: number; items: CorpusItem[] }>()
+  private readonly repoChains = new Map<string, Promise<unknown>>()
   private readonly forges: ForgeRegistry
+  private readonly corpus: CorpusStore
+  private readonly sync: CorpusSync
+  private readonly ownsCorpus: boolean
 
   constructor(
     private readonly ctx: Context,
@@ -42,8 +47,12 @@ export class DedupDispatch {
     private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void,
     forges?: ForgeRegistry,
+    corpus?: CorpusStore,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+    this.ownsCorpus = !corpus
+    this.corpus = corpus ?? new CorpusStore(':memory:')
+    this.sync = new CorpusSync(this.corpus, log)
   }
 
   /** Evaluates Issue or PR `number` on `source`. Fails open (`blocked: false`) when disabled or on transient error. */
@@ -53,13 +62,58 @@ export class DedupDispatch {
     const lockKey = `${source}:${pull ? 'pull' : 'issue'}:${number}`
     if (this.running.has(lockKey)) return { verdict: 'accept', blocked: false }
     const forge = this.forges.get(source)
-    if (!forge || !forge.listRecent) return { verdict: 'accept', blocked: false }
+    if (!forge || (!forge.listPage && !forge.listRecent)) return { verdict: 'accept', blocked: false }
     this.running.add(lockKey)
-    try { return await this.once(forge, number, pull, config) }
-    catch (error) {
-      this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
-      return { verdict: 'accept', blocked: false }
-    } finally { this.running.delete(lockKey) }
+
+    // Serialize per (source, repository) so concurrent duplicate items in one poll batch never mutually close each other.
+    const chainKey = `${forge.source}:${forge.repository}`
+    const prev = this.repoChains.get(chainKey) ?? Promise.resolve()
+    const next = prev.catch(() => undefined).then(async () => {
+      try { return await this.once(forge, number, pull, config) }
+      catch (error) {
+        this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+        return { verdict: 'accept' as const, blocked: false }
+      } finally {
+        this.running.delete(lockKey)
+      }
+    })
+    this.repoChains.set(chainKey, next)
+    next.finally(() => { if (this.repoChains.get(chainKey) === next) this.repoChains.delete(chainKey) })
+    return next
+  }
+
+  /** Returns local corpus sync progress and dedup effectiveness metrics across all indexed repositories. */
+  corpusStatus(): CorpusStatusEntry[] {
+    return this.corpus.status()
+  }
+
+  /** Triggers an immediate incremental sync + backfill step for the given source or all configured sources. */
+  async syncNow(source?: ForgeSource): Promise<CorpusStatusEntry[]> {
+    const limit = this.settings().dedup.lookbackLimit
+    const sources: ForgeSource[] = source ? [source] : this.forges.available()
+    for (const s of sources) {
+      const forge = this.forges.get(s)
+      if (forge && (forge.listPage || forge.listRecent)) {
+        await this.sync.ensureFresh(forge, limit, this.signal, true)
+      }
+    }
+    return this.corpus.status()
+  }
+
+  /** Resets indexed items and sync cursors (preserving historical metrics) and triggers a fresh sync. */
+  async reindex(source?: ForgeSource): Promise<CorpusStatusEntry[]> {
+    if (source) {
+      const forge = this.forges.get(source)
+      this.corpus.reset(source, forge?.repository)
+    } else {
+      this.corpus.reset()
+    }
+    return this.syncNow(source)
+  }
+
+  /** Closes the underlying SQLite corpus store if owned by this dispatcher. */
+  close(): void {
+    if (this.ownsCorpus) this.corpus.close()
   }
 
   private async once(forge: Forge, number: number, pull: boolean, config: DedupSettings): Promise<DedupRunOutcome> {
@@ -71,20 +125,34 @@ export class DedupDispatch {
     const key = this.recordKey(forge.source, pull, number)
     const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}`
     const prior = this.store.get(key)
+    const reopenedAfterClose = Boolean(prior?.closed)
     if (prior?.fingerprint === fingerprint) {
+      // If previously closed by dedup and now reopened by a human without editing body/title, record reopen metric once.
+      if (reopenedAfterClose && prior.blocked) {
+        this.corpus.recordMetric(forge.source, forge.repository, { reopened: 1 })
+        this.store.set(key, { ...prior, blocked: false })
+        return { verdict: prior.verdict as DedupVerdict, blocked: false, ...(prior.target ? { target: prior.target } : {}) }
+      }
       return { verdict: prior.verdict as DedupVerdict, blocked: prior.blocked, ...(prior.target ? { target: prior.target } : {}) }
     }
-    // If we already closed this item once and a human reopened it, do not auto-close it again.
-    const reopenedAfterClose = Boolean(prior?.closed)
+    if (reopenedAfterClose) {
+      this.corpus.recordMetric(forge.source, forge.repository, { reopened: 1 })
+    }
 
-    const paths = pull ? await forge.changedPaths(number, this.signal).catch(() => []) : []
+    const rawPaths = pull ? await forge.changedPaths(number, this.signal).catch(() => []) : []
+    const paths = filterChangedPaths(rawPaths)
     const current: CorpusItem = {
       number, pull, title: item.title, body: item.body ?? '', state: 'open',
       author: item.user.login, labels, ...(paths.length ? { changedPaths: paths } : {}),
     }
-    const corpus = await this.recentCorpus(forge, config.lookbackLimit)
-    const candidates = retrieveCandidates(current, corpus)
+
+    // Write-through current item & ensure local SQLite corpus is synced before hybrid recall.
+    this.sync.upsertItem(forge, current)
+    await this.sync.ensureFresh(forge, config.lookbackLimit, this.signal)
+
+    const candidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
     if (!candidates.length) {
+      this.corpus.recordMetric(forge.source, forge.repository, { evaluated: 1 })
       this.store.set(key, { fingerprint, verdict: 'accept', blocked: false })
       return { verdict: 'accept', blocked: false }
     }
@@ -101,7 +169,12 @@ export class DedupDispatch {
     const effectiveConfig: DedupSettings = reopenedAfterClose
       ? { ...config, autoCloseDuplicateIssue: false, autoConsolidateIssue: false, autoCloseDuplicatePull: false }
       : config
-    const decision = decideDedup({ current, candidates, judgment, settings: effectiveConfig })
+    let decision = decideDedup({ current, candidates, judgment, settings: effectiveConfig })
+
+    // Live target verification before mutating/closing so stale local index entries never cause wrong closes or comments.
+    if (decision.target && (decision.verdict === 'duplicate' || decision.verdict === 'consolidate')) {
+      decision = await this.verifyLiveTarget(forge, current, decision, effectiveConfig)
+    }
 
     if (decision.addDuplicateLabel && !pull) {
       await forge.setLabels(number, config.duplicateLabel, '', this.signal).catch(err =>
@@ -118,7 +191,17 @@ export class DedupDispatch {
     if (decision.closeCurrent) {
       if (pull) await forge.closePull(number, this.signal)
       else await forge.closeIssue(number, 'not_planned', this.signal)
+      // Update local corpus state immediately so subsequent items see this one is already closed.
+      this.sync.upsertItem(forge, { ...current, state: 'closed' })
     }
+
+    this.corpus.recordMetric(forge.source, forge.repository, {
+      evaluated: 1,
+      ...(decision.verdict === 'duplicate' ? { duplicate: 1 } : {}),
+      ...(decision.verdict === 'consolidate' ? { consolidated: 1 } : {}),
+      ...(decision.verdict === 'related' ? { related: 1 } : {}),
+      ...(decision.closeCurrent ? { closed: 1 } : {}),
+    })
 
     const targetNumber = decision.target?.number
     this.store.set(key, {
@@ -138,13 +221,60 @@ export class DedupDispatch {
     return { verdict: decision.verdict, blocked: decision.blocked, ...(targetNumber ? { target: targetNumber } : {}) }
   }
 
-  private async recentCorpus(forge: Forge, limit: number): Promise<CorpusItem[]> {
-    const cacheKey = `${forge.source}:${forge.repository}:${limit}`
-    const cached = this.corpusCache.get(cacheKey)
-    if (cached && Date.now() - cached.at < CORPUS_TTL_MS) return cached.items
-    const items = await forge.listRecent!(limit, this.signal)
-    this.corpusCache.set(cacheKey, { at: Date.now(), items })
-    return items
+  /**
+   * Re-checks the chosen target item against the live Forge before executing a duplicate/consolidate action.
+   * - If the target disappeared or cannot be loaded, safely falls back to `accept`.
+   * - If `consolidate` was chosen but the target is no longer open, downgrades to `duplicate` (without target comment) or `related`.
+   */
+  private async verifyLiveTarget(
+    forge: Forge,
+    current: CorpusItem,
+    decision: DedupDecision,
+    settings: DedupSettings,
+  ): Promise<DedupDecision> {
+    const target = decision.target!
+    let live
+    try {
+      live = await forge.load(target.number, target.pull, this.signal)
+    } catch {
+      return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
+    }
+    const liveState = live.state === 'open' ? 'open' : 'closed'
+    const refreshedTarget: CorpusItem = {
+      ...target,
+      title: live.title || target.title,
+      body: live.body ?? target.body,
+      state: liveState,
+      labels: (live.labels ?? []).map(l => l.name),
+    }
+    this.sync.upsertItem(forge, refreshedTarget)
+
+    if (decision.verdict === 'consolidate' && liveState !== 'open') {
+      if (!current.pull && settings.autoCloseDuplicateIssue) {
+        return {
+          verdict: 'duplicate',
+          confidence: decision.confidence,
+          blocked: true,
+          closeCurrent: true,
+          addDuplicateLabel: true,
+          target: refreshedTarget,
+          related: [refreshedTarget],
+          comment: duplicateComment({ pull: current.pull, target: refreshedTarget, reason: decision.reason, closed: true }),
+          reason: decision.reason,
+        }
+      }
+      return {
+        verdict: 'related',
+        confidence: decision.confidence,
+        blocked: false,
+        closeCurrent: false,
+        addDuplicateLabel: false,
+        related: [refreshedTarget],
+        comment: relatedComment({ pull: current.pull, items: [{ item: refreshedTarget }], reason: decision.reason }),
+        reason: decision.reason,
+      }
+    }
+    return { ...decision, target: refreshedTarget }
   }
 
   private async publishComment(forge: Forge, number: number, pull: boolean, comments: readonly ForgeComment[], text: string): Promise<void> {

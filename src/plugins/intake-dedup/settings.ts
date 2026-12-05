@@ -18,8 +18,8 @@ export const DedupSettingsSchema = z.object({
   autoConsolidateIssue: z.boolean().default(false),
   /** Automatically close high-confidence duplicate PRs; when false, marks duplicate and skips auto-review without closing. */
   autoCloseDuplicatePull: z.boolean().default(false),
-  /** How many recent repository Issues/PRs to scan during coarse retrieval. */
-  lookbackLimit: z.number().int().min(20).max(200).default(100),
+  /** Maximum historical repository Issues/PRs indexed in the local corpus for hybrid retrieval. */
+  lookbackLimit: z.number().int().min(20).max(5000).default(500),
   /** Label added to duplicate or consolidated items. */
   duplicateLabel: Label.default('duplicate'),
 }).strict()

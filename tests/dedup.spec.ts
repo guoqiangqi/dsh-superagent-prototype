@@ -1,10 +1,12 @@
 /** Tests for shared src/analysis retrieval, intake-dedup decision guardrails, and DedupDispatch across GitHub & GitCode. */
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
+import { CorpusStore } from '../src/analysis/corpus.ts'
 import { extractSignals, tokenize } from '../src/analysis/normalize.ts'
 import { retrieveCandidates, type CorpusItem } from '../src/analysis/retrieve.ts'
+import { CorpusSync } from '../src/analysis/sync.ts'
 import { DedupDispatch } from '../src/app/dedup-dispatch.ts'
-import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
+import { ForgeRegistry, type Forge, type ForgeItem, type ForgeListPageOptions } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { decideDedup, parseDedupJudgment } from '../src/plugins/intake-dedup/decide.ts'
@@ -133,6 +135,9 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
     const closedPulls: number[] = []
     const relays: Record<string, unknown>[] = []
     const items = new Map<string, ForgeItem>([
+      ['issue:10', { number: 10, title: CORPUS[0]!.title, body: CORPUS[0]!.body, state: 'open', user: { login: 'alice' }, labels: [{ name: 'bug' }], assignees: [] }],
+      ['issue:11', { number: 11, title: CORPUS[1]!.title, body: CORPUS[1]!.body, state: 'open', user: { login: 'bob' }, labels: [{ name: 'docs' }], assignees: [] }],
+      ['pull:12', { number: 12, title: CORPUS[2]!.title, body: CORPUS[2]!.body, state: 'open', user: { login: 'carol' }, labels: [], assignees: [], pullRequest: true }],
       ['issue:20', { number: 20, title: 'README 缺少查看运行状态说明', body: 'README.md Setup 一节没有说明怎么查看服务运行状态。', state: 'open', user: { login: 'eve' }, labels: [], assignees: [] }],
       ['issue:21', { number: 21, title: 'Completely unique quantum cache question', body: 'Nothing matches this topic.', state: 'open', user: { login: 'eve' }, labels: [], assignees: [] }],
       ['pull:25', { number: 25, title: 'fix gitcode clone auth', body: 'Fixes #10', state: 'open', user: { login: 'frank' }, labels: [], assignees: [], head: { sha: 'sha1' }, pullRequest: true }],
@@ -206,5 +211,104 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
     expect(prRes).toEqual({ verdict: 'duplicate', blocked: true, target: 12 })
     expect(prH.closedPulls).toEqual([])
     expect(prH.posted[0]?.body).toContain('暂缓自动评审')
+  })
+
+  it('downgrades consolidate to duplicate when live target verification finds target already closed, and records reopen metric', async () => {
+    const h = harness('github', JSON.stringify({
+      verdict: 'consolidate', confidence: 'high', target: 11, related: [], reason: '同需求含增量信息', incremental_summary: '补充退出码说明',
+    }), { autoConsolidateIssue: true })
+    // Simulate #11 having been closed on the live host after local indexing
+    h.items.get('issue:11')!.state = 'closed'
+    const res = await h.dispatch.run(20, false, 'github')
+    expect(res).toEqual({ verdict: 'duplicate', blocked: true, target: 11 })
+    // Must NOT post a consolidation comment onto the closed target #11
+    expect(h.posted.some(p => p.number === 11)).toBe(false)
+    expect(h.closedIssues).toEqual([20])
+
+    // Reopening #20 increments reopened metric and unblocks without re-closing
+    const reopened = await h.dispatch.run(20, false, 'github')
+    expect(reopened.blocked).toBe(false)
+    const status = h.dispatch.corpusStatus()
+    expect(status[0]?.metrics.reopened).toBe(1)
+    expect(status[0]?.metrics.closed).toBe(1)
+  })
+})
+
+describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync', () => {
+  it('recalls Chinese/English duplicates via FTS5 BM25 and PRs via cached changedPaths inverted index', () => {
+    const store = new CorpusStore(':memory:')
+    store.upsert('github', 'acme/demo', CORPUS)
+    expect(store.count('github', 'acme/demo')).toBe(CORPUS.length)
+
+    // FTS5 Chinese bigram recall
+    const queryIssue: CorpusItem = {
+      number: 99, pull: false, state: 'open', author: 'user', labels: [],
+      title: 'README 缺少运行状态说明', body: '建议补充 status 命令和退出码说明',
+    }
+    const issueHits = store.searchHybrid('github', 'acme/demo', queryIssue)
+    expect(issueHits[0]?.item.number).toBe(11)
+
+    // Upserting PR #12 without changedPaths preserves previously cached paths
+    store.upsert('github', 'acme/demo', [{ ...CORPUS[2]!, changedPaths: undefined }])
+    const queryPr: CorpusItem = {
+      number: 100, pull: true, state: 'open', author: 'dev', labels: [],
+      title: 'unrelated wording refactor', body: 'adjust helper', changedPaths: ['src/hosting/gitcode-review.ts'],
+    }
+    const prHits = store.searchHybrid('github', 'acme/demo', queryPr)
+    expect(prHits.some(h => h.item.number === 12 && h.item.pull)).toBe(true)
+    store.close()
+  })
+
+  it('performs cold-start page 1, incremental since watermark sync, background backfill, and PR path enrichment', async () => {
+    const store = new CorpusStore(':memory:')
+    const sync = new CorpusSync(store)
+    const calls: ForgeListPageOptions[] = []
+    const page1: CorpusItem[] = Array.from({ length: 100 }, (_, i) => ({
+      number: 200 - i, pull: i === 0, state: 'open', author: 'a', labels: [],
+      title: `Item ${200 - i}`, body: `Details for item ${200 - i}`,
+      updatedAt: `2026-12-05T10:${String(i % 60).padStart(2, '0')}:00Z`,
+    }))
+    const page2: CorpusItem[] = [{
+      number: 100, pull: false, state: 'closed', author: 'b', labels: [],
+      title: 'Older item 100', body: 'Historical bug', updatedAt: '2026-11-01T00:00:00Z',
+    }]
+    const forge: Forge = {
+      source: 'github', hostLabel: 'GitHub', repository: 'acme/big', login: 'bot',
+      load: async () => { throw new Error('unused') },
+      comments: async () => [],
+      changedPaths: async () => ['src/core/engine.ts', 'pnpm-lock.yaml'],
+      maintainers: async () => '',
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      listPage: async opts => {
+        calls.push(opts)
+        if (opts.since) return [{ number: 201, pull: false, state: 'open', author: 'c', labels: [], title: 'Incremental 201', body: 'New', updatedAt: '2026-12-05T12:00:00Z' }]
+        return opts.page === 1 ? page1 : opts.page === 2 ? page2 : []
+      },
+      comment: async () => {},
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+
+    // Cold start fetches page 1 + steps backfill page 2 and enriches open PR #200 paths (filtering pnpm-lock.yaml)
+    await sync.ensureFresh(forge, 500, undefined, true)
+    expect(store.count('github', 'acme/big')).toBe(101)
+    expect(store.getSyncState('github', 'acme/big').backfillDone).toBe(true)
+    expect(store.pullsMissingPaths('github', 'acme/big')).toEqual([])
+
+    // Second forced sync uses incremental `since` watermark rather than re-pulling page 1 desc
+    await sync.ensureFresh(forge, 500, undefined, true)
+    expect(calls.some(c => Boolean(c.since) && c.direction === 'asc')).toBe(true)
+    expect(store.count('github', 'acme/big')).toBe(102)
+    store.close()
   })
 })
