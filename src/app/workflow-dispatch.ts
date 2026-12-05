@@ -6,7 +6,7 @@ import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { checkBlocksAccept } from '../issue-check/decide.ts'
 import { parseOwnership } from '../review/owners.ts'
-import { allowed, classify, contextFor, namedAssignees, parseModules, resolveOwner, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
+import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, resolveOwners, withoutModulesSection, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
 import { workflowRelay } from './notices.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
@@ -31,7 +31,8 @@ export class WorkflowDispatch {
     private readonly tell?: (id: string, text: string) => void,
     private readonly read?: (text: string, place: 'issue' | 'pull') => Promise<MentionAction | undefined>,
     gitcode?: () => Forge | undefined,
-    forges?: ForgeRegistry) {
+    forges?: ForgeRegistry,
+    private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -41,10 +42,10 @@ export class WorkflowDispatch {
   async triageIssue(number: number, source = 'github'): Promise<void> {
     await this.assignIssue(number, source)
   }
-  private async assignIssue(number: number, source = 'github'): Promise<string | undefined> {
+  private async assignIssue(number: number, source = 'github'): Promise<string[]> {
     const { issueCheck } = this.settings()
     const result = this.store.get(this.checkKey(number, source))
-    if (issueCheck.enabled && !result?.passed) return undefined
+    if (issueCheck.enabled && !result?.passed) return []
     return this.assign(number, false, source)
   }
   /** Assigns a pull request from its changed paths or labels, then reviews a new head. */
@@ -61,18 +62,19 @@ export class WorkflowDispatch {
     const action = await this.actionOf(trigger.text, place)
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
-    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。可以说解释、方案，或由负责人要求代码开发、关闭、合入或拒绝。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
-    if (place === 'issue' && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
+    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。可以说解释、方案，或由负责人要求代码开发、转派、关闭、合入或拒绝。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
+    const exemptFromCheck = action === 'close' || action === 'reject' || action === 'assign'
+    if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
       await this.reply(number, '规范检查还没通过，通过之后再 @ 智能体。', undefined, said, source, false)
       this.progress(number, 'refused', { reason: 'check', actor, trigger: trigger.id, said }, source)
       return
     }
-    const assigned = pull ? await this.assign(number, true, source) : await this.assignIssue(number, source)
+    const assigned = exemptFromCheck ? [] : pull ? await this.assign(number, true, source) : await this.assignIssue(number, source)
     const forge = this.forges.require(source)
     const loaded = await forge.load(number, pull)
     const people = loaded.assignees ?? []
-    const item = assigned && !people.some(person => sameName(person.login, assigned))
-      ? { ...loaded, assignees: [...people, { login: assigned }] } : loaded
+    const addedAssignees = assigned.filter(login => !people.some(person => sameName(person.login, login))).map(login => ({ login }))
+    const item = addedAssignees.length ? { ...loaded, assignees: [...people, ...addedAssignees] } : loaded
     const names = await this.ownerNames(forge)
     const assignees = (item.assignees ?? []).map(person => person.login)
     if (!allowed(action, place, actor, item.user.login, assignees, names)) {
@@ -91,47 +93,65 @@ export class WorkflowDispatch {
     if (action === 'assign') { await this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull); return }
     await this.delegate(forge, trigger, action, item)
   }
-  private async assign(number: number, pull: boolean, source = 'github'): Promise<string | undefined> {
+  private async assign(number: number, pull: boolean, source = 'github'): Promise<string[]> {
     const key = this.ownerKey(number, pull, source)
     const saved = this.store.get(key)
     const forge = this.forges.require(source)
     const item = await forge.load(number, pull)
-    if (item.state && item.state !== 'open') return undefined
+    if (item.state && item.state !== 'open') return []
     const sha = item.head?.sha
     const account = this.account(forge)
-    if (saved?.login && (!pull || saved.sha === sha)) return undefined
-    const names = await this.ownerNames(forge)
+    if (saved?.login && (!pull || saved.sha === sha)) return []
+    const maintainersText = await forge.maintainers()
+    const modules = parseModules(maintainersText)
+    const rootMaintainers = parseOwnership(withoutModulesSection(maintainersText)).people
+    const names = [...rootMaintainers, ...modules.flatMap(mod => mod.people), ...this.settings().policy.workflow.fallback]
     const assignees = item.assignees ?? []
-    const responsible = assignees.map(person => person.login).find(login => !sameName(login, account)
+    const existingResponsible = assignees.map(person => person.login).filter(login => !sameName(login, account)
       && (!sameName(login, item.user.login) || names.some(name => sameName(name, login))))
     const labels = (item.labels ?? []).map(label => label.name)
     const paths = pull ? await forge.changedPaths(number) : []
-    const { fallback, prByPath } = this.settings().policy.workflow
-    const chosen = responsible ?? resolveOwner({ modules: parseModules(await forge.maintainers()), labels, paths, fallback, agent: account, prByPath: pull && prByPath })
-    let login = saved?.login ?? ''
-    if (!login && chosen && !assignees.some(person => sameName(person.login, chosen))) {
-      try {
-        await forge.addAssignee(number, chosen, pull)
-        login = chosen
-      } catch (error) { this.log(`assign #${number} to ${chosen} failed: ${error instanceof Error ? error.message : String(error)}`) }
-    } else if (!login && chosen) login = chosen
+    const { fallback, prByPath, fallbackToRoot } = this.settings().policy.workflow
+    let semanticModules: string[] = []
+    if (!existingResponsible.length && !pull && modules.length && !labels.some(label => modules.some(mod => [mod.name, ...mod.labels].some(name => sameName(name, label))))) {
+      semanticModules = matchModulesByText(modules, item.title, item.body ?? '')
+      if (!semanticModules.length && this.matchModules) {
+        try { semanticModules = await this.matchModules(modules, item.title, item.body ?? '') }
+        catch (error) { this.log(`module classification for #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      }
+    }
+    const chosen = existingResponsible.length
+      ? existingResponsible
+      : resolveOwners({ modules, labels, paths, fallback, agent: account, prByPath: pull && prByPath, semanticModules, rootMaintainers, fallbackToRoot })
+    const assigned: string[] = []
+    if (!saved?.login && chosen.length) {
+      for (const candidate of chosen) {
+        if (assignees.some(person => sameName(person.login, candidate))) { assigned.push(candidate); continue }
+        try {
+          await forge.addAssignee(number, candidate, pull)
+          assigned.push(candidate)
+        } catch (error) { this.log(`assign #${number} to ${candidate} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      }
+    }
+    const login = saved?.login || assigned[0] || ''
+    const mentions = assigned.map(person => `@${person}`).join(' ')
     if (!saved) {
-      const text = login
-        ? `已指定 @${login} 负责这条${pull ? ' PR' : ' issue'}。`
-        : chosen
-          ? `找到 @${chosen}，但 ${forge.hostLabel} 没有接受这次指派，稍后会再试。`
+      const text = assigned.length
+        ? `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`
+        : chosen.length
+          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派，稍后会再试。`
           : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条${pull ? ' PR' : ' issue'}还不能分配。`
       await this.reply(number, text, MARKER, '', source, pull)
-      this.progress(number, login ? 'assigned' : chosen ? 'assign_failed' : 'unassigned', { place: pull ? 'pull' : 'issue', ...login || chosen ? { login: login || chosen } : {} }, source)
-    } else if (login && !saved.login) {
-      await this.reply(number, `已指定 @${login} 负责这条${pull ? ' PR' : ' issue'}。`, MARKER, '', source, pull)
-      this.progress(number, 'assigned', { login, place: pull ? 'pull' : 'issue' }, source)
+      this.progress(number, assigned.length ? 'assigned' : chosen.length ? 'assign_failed' : 'unassigned', { place: pull ? 'pull' : 'issue', ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}) }, source)
+    } else if (assigned.length && !saved.login) {
+      await this.reply(number, `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`, MARKER, '', source, pull)
+      this.progress(number, 'assigned', { login: assigned.join(','), place: pull ? 'pull' : 'issue' }, source)
     }
     const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, pull), `gitcode:${number}`] : [`github:${number}`]
     const followed = this.store.tickets.open().some(ticket => ticket.follows?.some(follow => threadKeys.includes(follow.thread)))
     if (!followed && pull && sha && saved?.sha !== sha) this.reviewPull?.(number, saved?.sha ? 'head_advanced' : 'pr_bound', source)
     this.store.set(key, { login, ...sha ? { sha } : {} })
-    return login && !saved?.login ? login : undefined
+    return !saved?.login ? assigned : []
   }
   private async delegate(forge: Forge, trigger: Trigger, action: 'explain' | 'design' | 'code', item: ForgeItem): Promise<void> {
     const packed = contextFor(action, await this.context(forge, trigger, item), this.account(forge))
@@ -152,7 +172,9 @@ export class WorkflowDispatch {
   private same(number: number, action: 'explain' | 'design' | 'code', pull: boolean, source = 'github'): string | undefined {
     const keys = source === 'gitcode' ? [gitcodeThreadKey(number, pull), `gitcode:${number}`] : [`github:${number}`]
     const ids = new Set(keys.flatMap(key => this.store.threads.get(key)?.subscriptions ?? []))
-    return this.store.tickets.open().find(ticket => ids.has(ticket.id) && this.kind(ticket) === action)?.id
+    return this.store.tickets.open().find(ticket =>
+      (ids.has(ticket.id) || !!ticket.follows?.some(follow => !follow.closed && keys.includes(follow.thread)))
+      && this.kind(ticket) === action)?.id
   }
   private kind(ticket: Ticket): string | undefined {
     return ticket.mandate.basis.via === 'delegation' ? ticket.mandate.basis.task : undefined
@@ -163,10 +185,12 @@ export class WorkflowDispatch {
     const check = this.store.get(this.checkKey(item.number, forge.source))
     const replyTo = typeof trigger.meta.inReplyTo === 'number' ? trigger.meta.inReplyTo : undefined
     const paths = pull ? await forge.changedPaths(item.number) : undefined
+    const externalFork = pull && !!item.headRepo && !!forge.repository && !sameName(item.headRepo, forge.repository) && item.maintainerCanModify !== true
     return {
       place: pull ? 'pull' : 'issue', number: item.number, title: item.title, body: item.body ?? '',
       author: item.user.login, assignees: (item.assignees ?? []).map(person => person.login),
       labels: (item.labels ?? []).map(label => label.name), ...paths ? { paths } : {}, host: forge.source,
+      ...externalFork ? { externalFork: true } : {},
       ...check ? { check: { passed: check.passed, status: check.status } } : {}, comments: discussion, request: trigger.text, ...replyTo ? { replyTo } : {},
     }
   }
@@ -183,6 +207,17 @@ export class WorkflowDispatch {
     this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
   }
   private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string): Promise<void> {
+    if (this.settings().policy.workflow.requireCiForMerge && forge.checkStatus) {
+      const ci = await forge.checkStatus(number).catch(() => ({ state: 'unknown' as const }))
+      if (ci.state === 'failure' || ci.state === 'pending') {
+        const reason = ci.state === 'failure'
+          ? `CI 检查未通过${ci.detail ? `（${ci.detail}）` : ''}，暂不合入。修复通过后再 @ 智能体合入。`
+          : `CI 检查仍在运行中${ci.detail ? `（${ci.detail}）` : ''}，请等待通过后再 @ 智能体合入。`
+        await this.reply(number, reason, undefined, said, forge.source, true)
+        this.progress(number, 'merge_blocked_ci', { state: ci.state, actor, trigger, said }, forge.source)
+        return
+      }
+    }
     const parsed = await forge.merge(number)
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
     if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }

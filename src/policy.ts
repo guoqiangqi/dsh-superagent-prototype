@@ -88,12 +88,16 @@ export const PolicyConfigSchema = z.object({
     /** A pull request stays unmerged until a MAINTAINERS person confirms on that pull request. */
     merge: z.boolean().default(false),
   }).default({ accept: false, implement: false, merge: false }),
-  /** Who owns an issue or pull request when MAINTAINERS names no module owner. */
+  /** Who owns an issue or pull request when MAINTAINERS names no module owner, and workflow merge/triage switches. */
   workflow: z.object({
     fallback: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
-    /** A pull request matches module paths before labels. An issue always matches labels. */
+    /** A pull request matches module paths before labels. An issue matches labels, then template/semantic modules. */
     prByPath: z.boolean().default(true),
-  }).default({ fallback: [], prByPath: true }),
+    /** Require passing CI checks before `@superagent` merges a pull request. */
+    requireCiForMerge: z.boolean().default(true),
+    /** Fall back to root-level MAINTAINERS entries before panel fallback owners when no module matches. */
+    fallbackToRoot: z.boolean().default(false),
+  }).default({ fallback: [], prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),

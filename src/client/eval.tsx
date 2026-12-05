@@ -189,13 +189,27 @@ function PolicyBlock() {
               const raw = event.target.value
               const fallback = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
               setFallbackText({ raw, from: fallback.join(', ') })
-              edit({ workflow: { ...policy.workflow, prByPath: policy.workflow?.prByPath ?? true, fallback } })
+              edit({ workflow: { prByPath: policy.workflow?.prByPath ?? true, requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
+                fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, fallback } })
             }} onBlur={() => setFallbackText(undefined)} />
         </Field>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
-          <Switch checked={policy.workflow?.prByPath ?? true} onChange={prByPath => edit({ workflow: { ...policy.workflow,
-            fallback: policy.workflow?.fallback ?? [], prByPath } })} label={t('workflowPrByPath')} />
+          <Switch checked={policy.workflow?.prByPath ?? true} onChange={prByPath => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
+            requireCiForMerge: policy.workflow?.requireCiForMerge ?? true, fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, prByPath } })}
+            label={t('workflowPrByPath')} />
+        </div>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('workflowFallbackToRoot')}<InfoTip text={t('workflowFallbackToRootHint')} /></div>
+          <Switch checked={policy.workflow?.fallbackToRoot ?? false} onChange={fallbackToRoot => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
+            prByPath: policy.workflow?.prByPath ?? true, requireCiForMerge: policy.workflow?.requireCiForMerge ?? true, fallbackToRoot } })}
+            label={t('workflowFallbackToRoot')} />
+        </div>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('workflowRequireCiForMerge')}<InfoTip text={t('workflowRequireCiForMergeHint')} /></div>
+          <Switch checked={policy.workflow?.requireCiForMerge ?? true} onChange={requireCiForMerge => edit({ workflow: { fallback: policy.workflow?.fallback ?? [],
+            prByPath: policy.workflow?.prByPath ?? true, fallbackToRoot: policy.workflow?.fallbackToRoot ?? false, requireCiForMerge } })}
+            label={t('workflowRequireCiForMerge')} />
         </div>
       </Section>
       <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}

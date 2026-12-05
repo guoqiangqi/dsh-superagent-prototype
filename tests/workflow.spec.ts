@@ -10,7 +10,8 @@ import { ticketExecution, triggerMessage } from '../src/executor/dsh.ts'
 import { CliError, type Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
-import { allowed, classify, contextFor, namedAssignees, parseMentionAction, parseModules, resolveOwner } from '../src/workflow/task.ts'
+import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
+import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseMentionAction, parseModules, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
 
 const modules = parseModules(`
 - guoqiangqi
@@ -396,5 +397,87 @@ describe('workflow dispatch', () => {
     store.tickets.save(code)
     await confirm.askMerge(12)
     expect(posts).toContain('issues/12/comments')
+  })
+
+  it('assigns ALL maintainers of a multi-owner module and ALL maintainers across cross-module PRs', () => {
+    const base = { modules, fallback: ['fb'], agent: 'SunMao666', prByPath: true, labels: [] as string[], paths: [] as string[] }
+    expect(resolveOwners({ ...base, paths: ['src/inference/run.ts'] })).toEqual(['guoqiangqi', 'other'])
+    expect(resolveOwners({ ...base, paths: ['src/inference/run.ts', 'docs/guide.md'] })).toEqual(['guoqiangqi', 'other', 'writer'])
+    expect(resolveOwners({ ...base, rootMaintainers: ['root-owner'], fallbackToRoot: true })).toEqual(['root-owner'])
+    expect(resolveOwners({ ...base, rootMaintainers: ['root-owner'], fallbackToRoot: false })).toEqual(['fb'])
+  })
+
+  it('matches unlabeled issues via template module fields and supports reassign wording', () => {
+    expect(matchModulesByText(modules, 'Bug', '所属模块: inference\n详情')).toEqual(['inference'])
+    expect(matchModulesByText(modules, '[docs] typo', 'fix typo')).toEqual(['docs'])
+    expect(classify('@SunMao666 转派给 @writer', 'issue')).toBe('assign')
+    expect(namedAssignees('@SunMao666 转派给 @writer', 'SunMao666')).toEqual(['writer'])
+    expect(allowed('reject', 'pull', 'external', 'external', ['owner'], ['owner'])).toBe(true)
+    expect(allowed('merge', 'pull', 'external', 'external', ['owner'], ['owner'])).toBe(false)
+    expect(allowed('close', 'issue', 'root', 'external', [], ['root'])).toBe(true)
+  })
+
+  it('allows closing an issue before the content check passes, blocks merge on failing CI, and guides external fork PR degradation', async () => {
+    const store = new Store(join(mkdtempSync(join(tmpdir(), 'wf-new-')), 'db'))
+    stores.push(store)
+    const current = (): Settings => SettingsSchema.parse({
+      issueCheck: { enabled: true, blockAccept: true },
+      policy: { workflow: { fallback: ['fb'], prByPath: true, requireCiForMerge: true, fallbackToRoot: true } },
+    })
+    store.saveSettings(current())
+    let ciState: 'failure' | 'success' = 'failure'
+    let closedIssue: number | undefined
+    let mergedPr: number | undefined
+    const comments: string[] = []
+    const itemMap = new Map<number, ForgeItem>([
+      [20, { number: 20, title: 'Bad issue', body: 'empty', state: 'open', user: { login: 'author' }, labels: [], assignees: [] }],
+      [21, { number: 21, title: 'Fix', body: 'Fixes #20', state: 'open', user: { login: 'outsider' }, labels: [], assignees: [{ login: 'owner' }], head: { sha: 's1' }, headRepo: 'outsider/demo', maintainerCanModify: false, pullRequest: true }],
+    ])
+    const forge: Forge = {
+      source: 'github', hostLabel: 'GitHub', repository: 'acme/demo', login: 'SunMao666',
+      load: async n => itemMap.get(n)!,
+      comments: async () => [],
+      changedPaths: async () => [],
+      maintainers: async () => '- owner\n',
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      comment: async (_n, body) => { comments.push(body) },
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async n => { closedIssue = n },
+      closePull: async () => {},
+      merge: async n => { mergedPr = n; return { merged: true } },
+      checkStatus: async () => ({ state: ciState, detail: ciState === 'failure' ? 'unit-tests' : undefined }),
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+    const started: Ticket[] = []
+    let engine: Engine
+    const executor = { start: (ticket: Ticket) => { started.push(ticket); engine.assignmentStarted(ticket.id, 'a') }, deliver: () => {}, stop: () => {} }
+    engine = new Engine({ repo: store, scope: { scope: () => ({ listened: true, observed: false }) },
+      policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'delegated' }),
+        revalidate: () => true, admitsInferred: () => false }),
+      assessor: { request: () => {} }, executor, outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, current(), '/tmp/dsh-work') }) })
+    const workflow = new WorkflowDispatch(() => ({}) as Commands, store, current, engine, () => 'SunMao666', () => {}, undefined, undefined, undefined, undefined, new ForgeRegistry({ github: () => forge }))
+    // 1. Author can close issue #20 even before issue check passes.
+    await workflow.mention(mention('c1', 20, 'author', '@SunMao666 关闭'))
+    expect(closedIssue).toBe(20)
+    // 2. Merge is blocked while CI is failing, then succeeds and closes linked issue when CI passes.
+    await workflow.mention(mention('m-fail', 21, 'owner', '@SunMao666 合入', true))
+    expect(mergedPr).toBeUndefined()
+    expect(comments.at(-1)).toContain('CI 检查未通过')
+    ciState = 'success'
+    closedIssue = undefined
+    await workflow.mention(mention('m-ok', 21, 'owner', '@SunMao666 合入', true))
+    expect(mergedPr).toBe(21)
+    expect(closedIssue).toBe(20)
+    // 3. External fork PR code modification includes graceful degradation instruction.
+    const forkContext = contextFor('code', { place: 'pull', number: 21, title: 'Fix', body: '', author: 'outsider', assignees: ['owner'], comments: [], request: '@SunMao666 修改代码', externalFork: true }, 'SunMao666')
+    expect(forkContext.scope).toContain('external fork without maintainer push permission')
   })
 })

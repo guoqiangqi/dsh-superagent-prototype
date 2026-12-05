@@ -5,7 +5,7 @@ import { CliError, type Commands } from '../infra/commands.ts'
 import { reviewRepo, reviewWorktree } from '../review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../review/format.ts'
 import type { ReviewFile } from '../review/registry.ts'
-import type { Forge, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 const Person = z.object({ login: z.string() })
 const ItemSchema = z.object({
@@ -16,7 +16,8 @@ const ItemSchema = z.object({
   user: Person,
   labels: z.array(z.object({ name: z.string() })).nullish(),
   assignees: z.array(Person).nullish(),
-  head: z.object({ sha: z.string() }).optional(),
+  head: z.object({ sha: z.string(), repo: z.object({ full_name: z.string().optional() }).nullish() }).optional(),
+  maintainer_can_modify: z.boolean().optional(),
   pull_request: z.unknown().optional(),
 })
 const PullDetailSchema = z.object({
@@ -64,7 +65,9 @@ export class GithubForge implements Forge {
       user: raw.user,
       labels: raw.labels ?? [],
       assignees: raw.assignees ?? [],
-      ...raw.head ? { head: raw.head } : {},
+      ...raw.head ? { head: { sha: raw.head.sha } } : {},
+      ...raw.head?.repo?.full_name ? { headRepo: raw.head.repo.full_name } : {},
+      ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
     }
   }
@@ -119,6 +122,32 @@ export class GithubForge implements Forge {
     const raw = await this.call(signal).put(`pulls/${number}/merge`, expectedHeadSha ? { sha: expectedHeadSha } : {})
     try { return JSON.parse(raw) as ForgeMerge }
     catch { return { unreadable: true } }
+  }
+  async checkStatus(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus> {
+    const cmds = this.call(signal)
+    const pr = await this.load(number, true, signal)
+    const sha = pr.head?.sha
+    if (!sha) return { state: 'unknown' }
+    const [runsRes, statusRes] = await Promise.all([
+      cmds.api(z.object({ check_runs: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable().optional() })).default([]) }), `commits/${sha}/check-runs?per_page=100`).catch(() => ({ check_runs: [] })),
+      cmds.api(z.object({ state: z.string().optional(), statuses: z.array(z.object({ context: z.string(), state: z.string() })).default([]) }), `commits/${sha}/status`).catch(() => ({ state: undefined, statuses: [] })),
+    ])
+    const runs = runsRes.check_runs
+    const statuses = statusRes.statuses
+    if (!runs.length && !statuses.length) return { state: 'unknown' }
+    const failedRuns = runs.filter(run => run.status === 'completed' && !['success', 'neutral', 'skipped'].includes((run.conclusion ?? '').toLowerCase()))
+    const failedStatuses = statuses.filter(st => ['failure', 'error'].includes(st.state.toLowerCase()))
+    if (failedRuns.length || failedStatuses.length) {
+      const names = [...failedRuns.map(run => run.name), ...failedStatuses.map(st => st.context)].slice(0, 5)
+      return { state: 'failure', detail: names.join(', ') }
+    }
+    const pendingRuns = runs.filter(run => run.status !== 'completed')
+    const pendingStatuses = statuses.filter(st => st.state.toLowerCase() === 'pending')
+    if (pendingRuns.length || pendingStatuses.length) {
+      const names = [...pendingRuns.map(run => run.name), ...pendingStatuses.map(st => st.context)].slice(0, 5)
+      return { state: 'pending', detail: names.join(', ') }
+    }
+    return { state: 'success' }
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

@@ -53,7 +53,7 @@ import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
-import { judgeIntent, readMention } from './intent.ts'
+import { classifyModules, judgeIntent, readMention } from './intent.ts'
 import { classify } from '../workflow/task.ts'
 import { IssueConfirmation } from './issue-confirm.ts'
 import { ReviewDispatch } from './review-dispatch.ts'
@@ -220,7 +220,10 @@ export class Runtime extends Service implements SourceHost {
         (number, when, source) => { reviews.pull(number, when, source) }, tell, (text, place) => {
           const model = store.settings().eval.model
           return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
-        }, undefined, forges)
+        }, undefined, forges, (modules, title, body) => {
+          const model = store.settings().eval.model
+          return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
+        })
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },

@@ -5,7 +5,7 @@ import { reviewWorktree } from '../review/claude.ts'
 import type { ReviewFile } from '../review/registry.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
-import type { Forge, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 interface Person { login?: string }
 interface RawItem {
@@ -17,7 +17,9 @@ interface RawItem {
   labels?: { name?: string }[] | null
   assignee?: Person | null
   assignees?: Person[] | null
-  head?: { sha?: string } | null
+  head?: { sha?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
+  maintainer_can_modify?: boolean
+  pipeline_status?: string | null
 }
 interface RawComment {
   id?: number | string
@@ -62,6 +64,8 @@ function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
     ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
+    ...(raw.head?.repo?.full_name || raw.head?.repo?.path_with_namespace ? { headRepo: raw.head.repo.full_name || raw.head.repo.path_with_namespace } : {}),
+    ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
   }
 }
@@ -169,6 +173,15 @@ export class GitcodeForge implements Forge {
     const raw = await this.client.json<ForgeMerge | string>('PUT', `pulls/${number}/merge`, { merge_method: 'merge', ...expectedHeadSha ? { sha: expectedHeadSha } : {} }, signal)
     if (typeof raw === 'string') return { unreadable: true }
     return raw ?? { unreadable: true }
+  }
+  async checkStatus(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus> {
+    const raw = await this.client.get<RawItem>(`pulls/${number}`, signal)
+    const status = (raw.pipeline_status ?? '').toLowerCase()
+    if (!status) return { state: 'unknown' }
+    if (status === 'success' || status === 'passed') return { state: 'success' }
+    if (status === 'running' || status === 'pending' || status === 'created' || status === 'waiting_for_resource') return { state: 'pending', detail: status }
+    if (status === 'failed' || status === 'failure' || status === 'canceled' || status === 'cancelled' || status === 'error') return { state: 'failure', detail: status }
+    return { state: 'unknown', detail: status }
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     return gitcodeFile(this.client, path, ref, signal)

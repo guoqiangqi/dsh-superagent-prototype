@@ -30,7 +30,17 @@ export interface ForgeItem {
   labels: { name: string }[]
   assignees: { login: string }[]
   head?: { sha: string }
+  /** Full name (`owner/repo`) of a pull request's head repository, when known. */
+  headRepo?: string
+  /** Whether maintainers may push to an external fork pull request branch. */
+  maintainerCanModify?: boolean
   pullRequest?: boolean
+}
+
+/** Aggregated CI / pipeline status on a pull request head commit. */
+export interface ForgeCheckStatus {
+  state: 'success' | 'pending' | 'failure' | 'unknown'
+  detail?: string
 }
 
 /** One human or agent comment, with an id so a reply or update can target it. */
@@ -95,6 +105,8 @@ export interface Forge {
   closeIssue(number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal): Promise<void>
   closePull(number: number, signal?: AbortSignal): Promise<void>
   merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge>
+  /** Optional aggregated CI/pipeline status for a pull request's current head commit. */
+  checkStatus?(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus>
   readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined>
   listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]>
   loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined>

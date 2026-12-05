@@ -29,11 +29,26 @@ export interface TaskContext {
   replyTo?: number
   /** `gitcode` writes the pull request with the gitcode command. Omitted means GitHub. */
   host?: string
+  /** True when a pull request comes from an external fork without maintainer push permission. */
+  externalFork?: boolean
 }
 
 const CODE = new RegExp(`代码开发|${IMPLEMENT_START.source}|开始改|按讨论\\s*(?:开始)?\\s*(?:改|开发|写)|写代码|改代码|start development|\\bimplement\\b`, 'i')
 const DESIGN = /方案设计|出个方案|设计方案|做个方案|方案|设计/
 const EXPLAIN = /解释|分析/
+
+/** Strips the `## Modules` section from MAINTAINERS so root-level maintainer parsing does not mix in module-specific owners. */
+export function withoutModulesSection(text: string): string {
+  const kept: string[] = []
+  let skipping = false
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (/^#{1,6}\s+modules\b/i.test(trimmed)) { skipping = true; continue }
+    if (skipping && /^#{1,6}\s+/.test(trimmed)) skipping = false
+    if (!skipping) kept.push(line)
+  }
+  return kept.join('\n')
+}
 
 /** Reads a `## Modules` section. Other lines, including a flat maintainer list, are ignored. */
 export function parseModules(text: string): ModuleOwner[] {
@@ -66,34 +81,90 @@ function list(text: string): string[] {
 }
 
 /**
- * The first person who should own this issue or pull request.
- * A pull request uses module paths when `prByPath` is set, then labels. An issue uses labels.
- * The agent account is never chosen. An empty result means the fallback list did not name anyone either.
+ * All people who should own this issue or pull request, deduplicated and excluding the agent account.
+ * A pull request collects all maintainers across all path-matched modules when `prByPath` is set, then label-matched modules.
+ * An issue collects all maintainers across label-matched modules, then text/semantic-matched modules.
+ * When no module matches, falls back to `rootMaintainers` (when `fallbackToRoot` is true) and then `fallback`.
  */
-export function resolveOwner(input: {
+export function resolveOwners(input: {
   modules: readonly ModuleOwner[]
   labels: readonly string[]
   paths: readonly string[]
   fallback: readonly string[]
   agent: string
   prByPath: boolean
-}): string | undefined {
-  const person = (people: readonly string[]) => people.find(login => login && !sameName(login, input.agent))
-  if (input.prByPath && input.paths.length) {
-    for (const mod of input.modules) {
-      if (!mod.paths.some(prefix => input.paths.some(file => covers(prefix, file)))) continue
-      const found = person(mod.people)
-      if (found) return found
+  semanticModules?: readonly string[]
+  rootMaintainers?: readonly string[]
+  fallbackToRoot?: boolean
+}): string[] {
+  const uniquePeople = (lists: readonly (readonly string[])[]): string[] => {
+    const seen = new Set<string>()
+    const result: string[] = []
+    for (const people of lists) {
+      for (const login of people) {
+        if (!login || sameName(login, input.agent)) continue
+        const key = login.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        result.push(login)
+      }
     }
+    return result
+  }
+  if (input.prByPath && input.paths.length) {
+    const matched = input.modules.filter(mod => mod.paths.some(prefix => input.paths.some(file => covers(prefix, file))))
+    const owners = uniquePeople(matched.map(mod => mod.people))
+    if (owners.length) return owners
   }
   const labels = new Set(input.labels.map(label => label.toLowerCase()))
-  for (const mod of input.modules) {
-    const names = [mod.name, ...mod.labels].map(name => name.toLowerCase())
-    if (!names.some(name => labels.has(name))) continue
-    const found = person(mod.people)
-    if (found) return found
+  const byLabel = input.modules.filter(mod => [mod.name, ...mod.labels].some(name => labels.has(name.toLowerCase())))
+  const labelOwners = uniquePeople(byLabel.map(mod => mod.people))
+  if (labelOwners.length) return labelOwners
+  if (input.semanticModules?.length) {
+    const wanted = new Set(input.semanticModules.map(name => name.toLowerCase()))
+    const bySemantic = input.modules.filter(mod => wanted.has(mod.name.toLowerCase()))
+    const semanticOwners = uniquePeople(bySemantic.map(mod => mod.people))
+    if (semanticOwners.length) return semanticOwners
   }
-  return person(input.fallback)
+  if (input.fallbackToRoot && input.rootMaintainers?.length) {
+    const rootOwners = uniquePeople([input.rootMaintainers])
+    if (rootOwners.length) return rootOwners
+  }
+  return uniquePeople([input.fallback])
+}
+
+/** Backward-compatible helper returning the first resolved owner, or undefined when none matched. */
+export function resolveOwner(input: Parameters<typeof resolveOwners>[0]): string | undefined {
+  return resolveOwners(input)[0]
+}
+
+/** Matches module names from explicit template fields or issue title/body when no labels are present. */
+export function matchModulesByText(modules: readonly ModuleOwner[], title: string, body: string): string[] {
+  if (!modules.length) return []
+  const matched: string[] = []
+  const seen = new Set<string>()
+  const add = (name: string) => { const key = name.toLowerCase(); if (!seen.has(key)) { seen.add(key); matched.push(name) } }
+  // 1. Check explicit template fields such as "模块: xxx" / "所属模块: xxx" / "Module: xxx" / "### Module\nxxx".
+  const fieldMatches = [
+    ...body.matchAll(/(?:^|\n)\s*(?:[-*]\s*)?(?:所属)?(?:模块|组件|module|component)\s*[:：]\s*([^\n]+)/gi),
+    ...body.matchAll(/(?:^|\n)#{2,4}\s*(?:所属)?(?:模块|组件|module|component)\s*\n+([^\n#]+)/gi),
+  ].map(match => match[1]!.trim().toLowerCase())
+  if (fieldMatches.length) {
+    for (const mod of modules) {
+      const aliases = [mod.name, ...mod.labels].map(alias => alias.toLowerCase()).filter(Boolean)
+      if (fieldMatches.some(value => aliases.some(alias => value.includes(alias)))) add(mod.name)
+    }
+    if (matched.length) return matched
+  }
+  // 2. Fallback to exact word/bracket token matches in title (e.g. "[inference] ...").
+  const titleLower = title.toLowerCase()
+  for (const mod of modules) {
+    const aliases = [mod.name, ...mod.labels].map(alias => alias.toLowerCase()).filter(alias => alias.length >= 2)
+    if (aliases.some(alias => new RegExp(`(?:^|[\\s\\[\\(\\/:：,，])${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[\\s\\]\\)\\/:：,，])`, 'i').test(titleLower))) {
+      add(mod.name)
+    }
+  }
+  return matched
 }
 function covers(prefix: string, file: string): boolean {
   const root = prefix.replace(/\/+$/, '')
@@ -122,7 +193,7 @@ export function classify(text: string, place: 'issue' | 'pull'): MentionAction |
   }
   if (/关闭/.test(spoken) || /close this issue/i.test(spoken)) return 'close'
   if (place === 'pull' && (/合入|合并/.test(spoken) || /merge/i.test(spoken))) return 'merge'
-  if (/(?:增加|添加|加上|指定).{0,12}负责人|(?:add|assign)\b[^.\n]{0,40}\bassignee/i.test(spoken)) return 'assign'
+  if (/(?:增加|添加|加上|指定).{0,12}负责人|(?:转派|改派|分配给|交给)|(?:add|assign|reassign)\b[^.\n]{0,40}\b(?:assignee|to\s+@)/i.test(spoken)) return 'assign'
   if (CODE.test(spoken)) return 'code'
   if (EXPLAIN.test(spoken)) return 'explain'
   if (DESIGN.test(spoken)) return 'design'
@@ -131,26 +202,34 @@ export function classify(text: string, place: 'issue' | 'pull'): MentionAction |
 
 /**
  * Whether `actor` may take `action`.
- * On an issue, the author may explain or close; only an assignee may design or change code.
- * On a pull request, only an assignee may. The author may only when that author is a resolved owner.
- * Closing from a pull request closes the linked issue, not the pull request.
+ * - Issue: author or assignee (or a MAINTAINERS person when untriaged) may explain, close, or assign; only an assignee may design or change code.
+ * - Pull request: author may reject (close their own PR without closing linked issue); responsible assignee (or MAINTAINERS person for close/reject/assign) may take all PR actions; external author cannot merge or change code via self-assignment.
  */
 export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: string, author: string, assignees: readonly string[], owners: readonly string[]): boolean {
   const named = (login: string) => sameName(actor, login)
+  const isAuthor = named(author)
+  const isMaintainer = owners.some(named)
   const assignee = assignees.some(named)
-  const responsible = assignee && (!named(author) || owners.some(named))
-  if (place === 'issue' && (action === 'explain' || action === 'close')) return named(author) || assignee
-  if (place === 'issue' && (action === 'design' || action === 'code')) return assignee
-  if (action === 'assign') return place === 'issue' ? named(author) || assignee : responsible
-  if (place === 'pull') return responsible
+  const responsible = assignee && (!isAuthor || isMaintainer)
+  if (place === 'issue') {
+    if (action === 'close' || action === 'assign') return isAuthor || assignee || isMaintainer
+    if (action === 'explain') return isAuthor || assignee
+    if (action === 'design' || action === 'code') return assignee
+    return false
+  }
+  if (place === 'pull') {
+    if (action === 'reject') return isAuthor || responsible || isMaintainer
+    if (action === 'close' || action === 'assign') return responsible || isMaintainer
+    return responsible
+  }
   return false
 }
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
-/** GitHub logins a mention names as people to add. The leading @ of the agent is the address, not an assignee. */
+/** Logins a mention names as people to add/reassign. The leading @ of the agent is the address, not an assignee. */
 export function namedAssignees(text: string, agent: string): string[] {
   const spoken = text.replace(new RegExp(`@${agent}\\b`, 'i'), ' ')
   const marked = [...spoken.matchAll(/@([A-Za-z0-9-]+)/g)].map(match => match[1]!)
-  const tail = /(?:负责人|assignee)\s*[:：]?\s*([^\n。！？?!]*)/i.exec(spoken)?.[1] ?? ''
+  const tail = /(?:负责人|转派给?|改派给?|分配给|交给|assignee|reassign\s+to)\s*[:：]?\s*([^\n。！？?!]*)/i.exec(spoken)?.[1] ?? ''
   const words = tail.split(/[,，、\s]+/).map(word => word.replace(/^@/, '').replace(/[^A-Za-z0-9-].*$/, ''))
   const seen = new Set<string>()
   return [...marked, ...words].filter(login => {
@@ -166,13 +245,15 @@ export function contextFor(task: DelegationTask, input: TaskContext, agent: stri
   const lines = [
     `Task: ${task}.`,
     task === 'code'
-      ? input.host === 'gitcode'
-        ? input.place === 'issue'
-          ? `You may change the GitCode repository. Create a branch whose last path segment is $DSH_SUPERAGENT_NAME, commit as the Delivery requirements name or as $DSH_SUPERAGENT_GITCODE_ACCOUNT, then run gitcode push and gitcode pr create --issue ${input.number}. The body contains Fixes #${input.number}. Do not use gh. The responsible person stays the assignee.`
-          : 'You may change the GitCode repository. Push with gitcode push. Do not use gh. Merging this pull request closes a linked issue; closing it without merging does not.'
-        : input.place === 'issue'
-          ? `You may change the repository. Open a pull request that contains Fixes #${input.number}. The responsible person stays the assignee.`
-          : 'You may change the repository. Update this pull request. Merging it closes a linked issue; closing it without merging does not.'
+      ? input.externalFork
+        ? 'This pull request comes from an external fork without maintainer push permission. Inspect the code and post concrete modification suggestions or a patch in your reply, noting that the agent cannot push directly to the external fork branch.'
+        : input.host === 'gitcode'
+          ? input.place === 'issue'
+            ? `You may change the GitCode repository. Create a branch whose last path segment is $DSH_SUPERAGENT_NAME, commit as the Delivery requirements name or as $DSH_SUPERAGENT_GITCODE_ACCOUNT, then run gitcode push and gitcode pr create --issue ${input.number}. The body contains Fixes #${input.number}. Do not use gh. The responsible person stays the assignee.`
+            : 'You may change the GitCode repository. Push with gitcode push. Do not use gh. Merging this pull request closes a linked issue; closing it without merging does not.'
+          : input.place === 'issue'
+            ? `You may change the repository. Open a pull request that contains Fixes #${input.number}. The responsible person stays the assignee.`
+            : 'You may change the repository. Update this pull request. Merging it closes a linked issue; closing it without merging does not.'
       : 'Answer and inspect only. Do not edit files, commit, or open a pull request. The reply is the explanation itself.',
     'Report the explanation or the result with reply_to_trigger_id set to this request. Do not say that a ticket was opened.',
     `Request: ${input.request}`,
