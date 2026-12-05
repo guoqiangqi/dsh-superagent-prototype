@@ -1,0 +1,178 @@
+/** GitHub implementation of the provider-neutral Forge repository contract, backed by `Commands` (`gh`). */
+import { join } from 'node:path'
+import { z } from 'zod'
+import { CliError, type Commands } from '../infra/commands.ts'
+import { reviewRepo, reviewWorktree } from '../review/claude.ts'
+import { earlierReviews, type ReviewPost } from '../review/format.ts'
+import type { ReviewFile } from '../review/registry.ts'
+import type { Forge, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+
+const Person = z.object({ login: z.string() })
+const ItemSchema = z.object({
+  number: z.number(),
+  title: z.string(),
+  body: z.string().nullish(),
+  state: z.string().optional(),
+  user: Person,
+  labels: z.array(z.object({ name: z.string() })).nullish(),
+  assignees: z.array(Person).nullish(),
+  head: z.object({ sha: z.string() }).optional(),
+  pull_request: z.unknown().optional(),
+})
+const PullDetailSchema = z.object({
+  number: z.number().int().positive(),
+  title: z.string().optional(),
+  body: z.string().nullish(),
+  state: z.string(),
+  head: z.object({ sha: z.string() }),
+  base: z.object({ sha: z.string() }),
+})
+const FileSchema = z.object({ filename: z.string(), status: z.string(), patch: z.string().optional() })
+const ReviewSchema = z.object({ id: z.number().int().optional(), body: z.string().nullish(), commit_id: z.string().optional() })
+const CommentSchema = z.object({
+  id: z.number(),
+  body: z.string().nullish(),
+  user: Person.nullish(),
+  in_reply_to_id: z.number().nullish(),
+  path: z.string().nullish(),
+  line: z.number().nullish(),
+  created_at: z.string().nullish(),
+  submitted_at: z.string().nullish(),
+  pull_request_review_id: z.number().int().optional(),
+})
+const EntrySchema = z.object({ name: z.string(), path: z.string(), type: z.string() })
+
+/** Speaks the GitHub REST API via `Commands` (`gh`) for the deployment's configured GitHub repository. */
+export class GithubForge implements Forge {
+  readonly source = 'github' as const
+  readonly hostLabel = 'GitHub' as const
+  constructor(private readonly commands: () => Commands) {}
+  get repository(): string { return this.commands().deployment?.githubRepository ?? this.commands().deployment?.repository ?? '' }
+  get login(): string { return this.commands().deployment?.github?.login ?? '' }
+  private call(signal?: AbortSignal): Commands {
+    const cmds = this.commands()
+    return signal && typeof cmds.withSignal === 'function' ? cmds.withSignal(signal) : cmds
+  }
+
+  async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
+    const raw = await this.call(signal).api(ItemSchema, pull ? `pulls/${number}` : `issues/${number}`)
+    return {
+      number: raw.number,
+      title: raw.title,
+      body: raw.body ?? '',
+      state: raw.state ?? 'open',
+      user: raw.user,
+      labels: raw.labels ?? [],
+      assignees: raw.assignees ?? [],
+      ...raw.head ? { head: raw.head } : {},
+      ...(pull || raw.pull_request ? { pullRequest: true } : {}),
+    }
+  }
+  async comments(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeComment[]> {
+    const commands = this.call(signal)
+    const paths = [`issues/${number}/comments?per_page=100`, ...pull ? [`pulls/${number}/comments?per_page=100`, `pulls/${number}/reviews?per_page=100`] : []]
+    const listed = (await Promise.all(paths.map(path => commands.pages(CommentSchema, path)))).flat()
+    return listed.flatMap(comment => {
+      if (!comment.user || !comment.body) return []
+      const where = comment.path ? `${comment.path}${comment.line != null ? `:${comment.line}` : ''}\n` : ''
+      const at = comment.submitted_at ?? comment.created_at ?? undefined
+      return [{ id: comment.id, rawId: comment.id, actor: comment.user.login, text: `${where}${comment.body}`,
+        ...comment.in_reply_to_id ? { replyTo: comment.in_reply_to_id } : {}, ...at ? { at } : {} }]
+    })
+  }
+  async changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
+    return (await this.call(signal).pages(z.object({ filename: z.string() }), `pulls/${number}/files?per_page=100`)).map(file => file.filename)
+  }
+  async maintainers(file = 'MAINTAINERS', signal?: AbortSignal): Promise<string> {
+    return (await this.readFile(file, undefined, signal)) ?? ''
+  }
+  async comment(number: number, body: string, _pull = false, signal?: AbortSignal): Promise<void> {
+    const cmds = this.call(signal)
+    if (typeof cmds.post === 'function') await cmds.post(`issues/${number}/comments`, { body })
+    else await cmds.api(`issues/${number}/comments`, '--method', 'POST', '-f', `body=${body}`)
+  }
+  async updateComment(commentId: number | string, body: string, _pull = false, signal?: AbortSignal): Promise<void> {
+    await this.call(signal).api(`issues/comments/${commentId}`, '--method', 'PATCH', '-f', `body=${body}`)
+  }
+  async addAssignee(number: number, login: string, _pull: boolean, signal?: AbortSignal): Promise<void> {
+    await this.call(signal).post(`issues/${number}/assignees`, { assignees: [login] })
+  }
+  async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
+    const commands = this.call(signal)
+    try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`) }
+    catch (error) {
+      if (!(error instanceof CliError) || (error.code !== 404 && error.code !== 422)) throw error
+      await commands.api('labels', '--method', 'POST', '-f', `name=${add}`, '-f', 'color=ededed', '-f', 'description=Issue content check')
+      await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`)
+    }
+    try { await commands.api(`issues/${number}/labels/${encodeURIComponent(remove)}`, '--method', 'DELETE') }
+    catch (error) { if (!(error instanceof CliError) || error.code !== 404) throw error }
+  }
+  async closeIssue(number: number, reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
+    try { await this.call(signal).patch(`issues/${number}`, { state: 'closed', state_reason: reason }) }
+    catch (error) { if (!(error instanceof CliError) || error.code !== 422) throw error }
+  }
+  async closePull(number: number, signal?: AbortSignal): Promise<void> {
+    await this.call(signal).patch(`pulls/${number}`, { state: 'closed' })
+  }
+  async merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge> {
+    const raw = await this.call(signal).put(`pulls/${number}/merge`, expectedHeadSha ? { sha: expectedHeadSha } : {})
+    try { return JSON.parse(raw) as ForgeMerge }
+    catch { return { unreadable: true } }
+  }
+  async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
+    const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    try { return await this.call(signal).api(`contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw') }
+    catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
+  }
+  async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
+    const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    let listed: z.infer<typeof EntrySchema>[] | Record<string, unknown>
+    try { listed = await this.call(signal).api(z.union([z.array(EntrySchema), z.looseObject({})]), `contents/${encoded}${query}`) }
+    catch (error) { if (error instanceof CliError && error.code === 404) return []; throw error }
+    if (!Array.isArray(listed)) throw new Error(`${path} is not a directory`)
+    return listed.map(item => ({ name: item.name, path: item.path, type: item.type === 'dir' ? 'dir' : 'file' }))
+  }
+  async loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined> {
+    const pull = await this.call(signal).api(PullDetailSchema, `pulls/${number}`)
+    if (pull.state !== 'open') return undefined
+    return { number: pull.number, title: pull.title ?? '', body: pull.body ?? '', head: pull.head.sha, base: pull.base.sha, state: 'open' }
+  }
+  async pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]> {
+    return this.call(signal).pages(FileSchema, `pulls/${number}/files?per_page=100`)
+  }
+  async reviewHistory(number: number, signal?: AbortSignal): Promise<ForgeReviewHistory> {
+    const commands = this.call(signal)
+    const [reviews, lines, notes] = await Promise.all([
+      commands.pages(ReviewSchema, `pulls/${number}/reviews?per_page=100`),
+      commands.pages(CommentSchema, `pulls/${number}/comments?per_page=100`),
+      commands.pages(z.object({ body: z.string().nullish() }), `issues/${number}/comments?per_page=100`),
+    ])
+    const markers = reviews.map(item => item.body ?? '')
+    const history = earlierReviews(reviews, lines.flatMap(item => item.path ? [{ pull_request_review_id: item.pull_request_review_id, path: item.path, line: item.line, body: item.body }] : []))
+    const discussion = [...markers, ...lines.map(item => item.body ?? ''), ...notes.map(item => item.body ?? '')]
+    return { markers, history, discussion }
+  }
+  async publishReview(number: number, headSha: string, post: ReviewPost, _files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
+    const commands = this.call(signal)
+    const path = `pulls/${number}/reviews`
+    const body = { commit_id: headSha, event: 'COMMENT' as const, body: post.body }
+    try {
+      await commands.post(path, { ...body, ...(post.comments.length ? { comments: post.comments } : {}) })
+      return post.comments.length
+    } catch (error) {
+      if (!(error instanceof CliError) || (error.code !== 400 && error.code !== 422) || !post.comments.length) throw error
+      await commands.post(path, body)
+      return 0
+    }
+  }
+  async prepareReviewWorktree(stateDir: string, number: number, headSha: string, prepareCmd: string, signal?: AbortSignal): Promise<string> {
+    const { repo, ssh } = reviewRepo(prepareCmd)
+    if (!repo) throw new Error('The review checkout is not configured')
+    const dir = join(stateDir, 'review-worktrees', String(number))
+    await reviewWorktree(repo, dir, headSha, ssh, signal)
+    return dir
+  }
+}

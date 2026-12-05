@@ -35,7 +35,9 @@ export function withQuotedRequest(answer: string, request: string): string {
 /** Posts a comment or review-thread reply with an embedded HTML marker so retries do not create duplicate comments. */
 export async function sendGithub(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const { commands } = host
-  const { repository, github } = commands.deployment
+  const repository = commands.deployment.githubRepository ?? commands.deployment.repository
+  const github = commands.deployment.github
+  if (!github) throw new Error('The GitHub Source is not configured')
   const number = Number(message.channel.address.number)
   if (!number) throw new Error('Missing GitHub reply target')
   try {

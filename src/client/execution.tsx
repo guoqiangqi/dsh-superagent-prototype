@@ -3,7 +3,7 @@ import { useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
-import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
+import { DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
@@ -99,6 +99,11 @@ export function ExecutionSettings() {
           <Field label={t('maxWorkers')} hint={t('maxWorkersHint')}>
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />
+          </Field>
+          <Field label={t('defaultForge')} hint={t('defaultForgeHint')}>
+            <SegmentedControl className="dt-segmented dt-field-segmented" label={t('defaultForge')} value={value.defaultForge}
+              options={[{ value: 'github', label: t('defaultForge.github') }, { value: 'gitcode', label: t('defaultForge.gitcode') }]}
+              onChange={defaultForge => edit({ defaultForge: defaultForge as 'github' | 'gitcode' })} />
           </Field>
         </div>
         <div className="dt-form dt-block">

@@ -33,13 +33,13 @@ import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
+import { ForgeRegistry } from '../hosting/forge.ts'
+import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { readRepositoryPath } from '../sources/github-read.ts'
 import { clientOf } from '../sources/gitcode-channel.ts'
-import { checkGitcode } from '../sources/gitcode-check.ts'
-import { CHECK_MARKER } from '../issue-check/decide.ts'
-import { issueCheckRelay } from './notices.ts'
-import type { IssueCheck } from '../issue-check/plugin.ts'
+import { gitcodePullEndNotices } from '../sources/gitcode-pr.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -112,7 +112,9 @@ export class Runtime extends Service implements SourceHost {
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
-      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
+      const github = () => !setup.configured() || !!setup.deployment.github
+      const gitcode = () => setup.configured() && !!setup.deployment.gitcode
+      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu, github, gitcode)
       const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, masterId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
@@ -142,19 +144,41 @@ export class Runtime extends Service implements SourceHost {
         const model = store.settings().eval.model
         return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : Promise.resolve(false)
       }
-      const gitcodeForge = (): GitcodeForge | undefined => {
-        const saved = store.settings().sources.gitcode?.config
-        const client = clientOf(saved)
-        const login = saved?.login
-        return client ? new GitcodeForge(client, typeof login === 'string' ? login : '') : undefined
-      }
-      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, gitcodeForge)
+      const forges = new ForgeRegistry({
+        github: () => setup.configured() && setup.deployment.github ? new GithubForge(() => commands) : undefined,
+        gitcode: () => {
+          const saved = store.settings().sources.gitcode?.config
+          const client = clientOf(saved)
+          const repository = typeof saved?.repository === 'string' ? saved.repository : (setup.configured() ? setup.deployment.gitcode?.repository ?? '' : '')
+          const login = typeof saved?.login === 'string' && saved.login.trim() ? saved.login.trim() : (setup.configured() ? setup.deployment.gitcode?.login ?? '' : '')
+          const token = typeof saved?.token === 'string' && saved.token.trim() ? saved.token.trim() : (setup.configured() ? setup.deployment.gitcode?.token : undefined)
+          return client ? new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }) : undefined
+        },
+      })
+      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges)
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         confirmIssue: ticket => confirmation.hold(ticket),
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+        readRepositoryPath: async (trigger, path, kind, signal) => {
+          const useGitcode = trigger.source === 'gitcode'
+            || (trigger.source !== 'github' && (store.settings().executor.defaultForge === 'gitcode'
+              || (setup.configured() && !setup.deployment.github && !!setup.deployment.gitcode)))
+          if (useGitcode) {
+            const forge = forges.get('gitcode')
+            if (!forge) throw new Error('GitCode source is not configured')
+            if (kind === 'directory') {
+              const entries = await forge.listDirectory(path, undefined, signal)
+              return JSON.stringify(entries.map(entry => ({ name: entry.name, path: entry.path, type: entry.type })))
+            }
+            const content = await forge.readFile(path, undefined, signal)
+            if (content === undefined) throw new Error(`Path not found in repository: ${path}`)
+            return content
+          }
+          return readRepositoryPath(commands.withSignal(signal), path, kind)
+        },
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
@@ -173,7 +197,15 @@ export class Runtime extends Service implements SourceHost {
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+            if (setup.deployment.github) {
+              for (const message of pullEndNotices(ended, request, setup.deployment.githubRepository ?? setup.deployment.repository)) outbox.send(message)
+            }
+            const savedGitcode = store.settings().sources.gitcode?.config
+            const gitcodeRepo = setup.deployment.gitcode?.repository ?? (typeof savedGitcode?.repository === 'string' ? savedGitcode.repository : '')
+            const gitcodeHost = setup.deployment.gitcode?.host ?? (typeof savedGitcode?.host === 'string' ? savedGitcode.host : undefined)
+            if (gitcodeRepo) {
+              for (const message of gitcodePullEndNotices(ended, request, gitcodeRepo, gitcodeHost)) outbox.send(message)
+            }
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
@@ -182,38 +214,21 @@ export class Runtime extends Service implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
-      const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell)
-      const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine, () => setup.deployment.github.login, log,
+      const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges)
+      const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine,
+        () => setup.configured() ? (setup.deployment.github?.login ?? setup.deployment.gitcode?.login ?? '') : '', log,
         (number, when, source) => { reviews.pull(number, when, source) }, tell, (text, place) => {
           const model = store.settings().eval.model
           return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
-        }, gitcodeForge)
-      const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell)
+        }, undefined, forges)
+      const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
+        receive: trigger => passes.receive(trigger),
         reviewPull: (number, when, source) => { reviews.pull(number, when, source) },
-        checkIssue: (number, source) => {
-          if (source !== 'gitcode') return checks.run(number)
-          const client = clientOf(store.settings().sources.gitcode?.config)
-          if (!client) return undefined
-          const config = store.settings().issueCheck
-          const checker = config.provider && config.model ? ctx.get('superagentIssueCheck') as IssueCheck | undefined : undefined
-          const reader = checker && config.provider && config.model
-            ? { analyze: (user: string, signal?: AbortSignal) => checker.analyze({ provider: config.provider, model: config.model }, user, signal) }
-            : undefined
-          return checkGitcode(store, client, number, store.settings(), reader, runtime.lifetime, message => log(message)).then(outcome => {
-            if (!outcome) return
-            const shown = outcome.comment?.replace('This is by an automated agent, not a human.', '').replace(CHECK_MARKER, '').trim()
-            const relay = issueCheckRelay(number, outcome.status, outcome.passed, shown, outcome.error)
-            const record = KV.gitcode.checkRelay(String(number))
-            const sent = store.get(record)
-            if (sent === relay.id || (outcome.replay && sent)) return
-            store.set(record, relay.id)
-            tell(relay.id, relay.text)
-          })
-        },
+        checkIssue: (number, source) => checks.run(number, false, source === 'gitcode' ? 'gitcode' : 'github'),
         triageIssue: (number, source) => workflow.triageIssue(number, source), triagePull: (number, source) => workflow.triagePull(number, source),
         delegate: trigger => workflow.mention(trigger),
         noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
@@ -244,9 +259,18 @@ export class Runtime extends Service implements SourceHost {
   get setupProblem(): SetupProblem | undefined { return this.setup.problem }
   /** Why the Feishu bot is unavailable even though the Feishu Source configures a CLI. */
   get feishuProblem(): SetupProblem | undefined { return this.setup.feishuProblem }
+  /** Why the GitCode account could not be verified even though the GitCode Source is configured. */
+  get gitcodeProblem(): SetupProblem | undefined { return this.setup.gitcodeProblem }
   links(): LinkTarget {
     const resolved = this.setup.configured() ? this.setup.deployment : undefined
-    const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
+    const savedGitcode = this.store.settings().sources.gitcode?.config
+    const gitcodeRepository = resolved?.gitcode?.repository ?? (typeof savedGitcode?.repository === 'string' ? savedGitcode.repository : undefined)
+    const gitcodeHost = resolved?.gitcode?.host ?? (typeof savedGitcode?.host === 'string' ? savedGitcode.host : undefined)
+    const links = {
+      ...(resolved ? { repository: resolved.githubRepository ?? resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}),
+      ...(gitcodeRepository ? { gitcodeRepository } : {}),
+      ...(gitcodeHost ? { gitcodeHost } : {}),
+    }
     return channel => this.sources.link(channel, links)
   }
   ticketEnvironment(ticket: Ticket): Variable[] {
@@ -285,7 +309,7 @@ export class Runtime extends Service implements SourceHost {
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       get deployment() { return setup.deployment },
-      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+      get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
   }

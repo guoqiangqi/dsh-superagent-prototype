@@ -1,4 +1,4 @@
-/** Plugin configuration and startup verification for repository access and agent CLI identities. */
+/** Plugin configuration and startup verification for repository access and agent CLI/token identities. */
 import { LIMITS } from './limits.ts'
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -6,7 +6,9 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { GitcodeClient, gitcodeApiBase, gitcodeHost } from './hosting/gitcode-api.ts'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
+import { sameName } from './infra/text.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -46,13 +48,34 @@ export const GithubAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
 })
+export const GitcodeAccountsSchema = z.object({
+  repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
+  login: z.string().trim().regex(/^([A-Za-z0-9][A-Za-z0-9-]{0,38})?$/).default(''),
+  token: z.string().default(''),
+  host: z.string().trim().default(''),
+  apiBase: z.string().trim().default(''),
+})
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  github: Object.keys(GithubAccountsSchema.shape),
+  gitcode: Object.keys(GitcodeAccountsSchema.shape),
+  feishu: Object.keys(FeishuBotSchema.shape),
+}
 
+export interface GitcodeAccount {
+  repository: string
+  login: string
+  noreply: string
+  host: string
+  apiBase: string
+  token: string
+}
 export interface Deployment extends Machine {
   repository: string
-  github: { cli: string; login: string; noreply: string }
+  github?: { cli: string; login: string; noreply: string }
+  githubRepository?: string
+  gitcode?: GitcodeAccount
   feishu?: FeishuBot
 }
 export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
@@ -103,6 +126,50 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
   return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+}
+
+const GitcodeUser = z.looseObject({ login: z.string().min(1), id: z.union([z.number(), z.string()]).optional(), email: z.string().nullish() })
+const GitcodePerms = z.looseObject({ push: z.boolean().optional(), admin: z.boolean().optional(), maintain: z.boolean().optional() })
+const GitcodeRepo = z.looseObject({ full_name: z.string().optional(), path_with_namespace: z.string().optional(),
+  permission: GitcodePerms.optional(), permissions: GitcodePerms.optional() })
+
+/**
+ * Verify the GitCode personal access token identity and push access to the configured repository.
+ * Returns undefined when neither repository nor token is configured (and `required` is false).
+ */
+export async function resolveGitcodeAccount(
+  gitcode: unknown,
+  options: { required?: boolean; signal?: AbortSignal; fetch?: typeof fetch } = {},
+): Promise<GitcodeAccount | undefined> {
+  const accounts = GitcodeAccountsSchema.parse(gitcode ?? {})
+  if (!accounts.repository && !accounts.token && !options.required) return undefined
+  if (!accounts.repository) throw new SetupError('gitcodeRepositoryUnset')
+  if (!accounts.token) throw new SetupError('gitcodeTokenUnset')
+  const [owner = '', repo = ''] = accounts.repository.split('/')
+  const host = gitcodeHost(accounts.host)
+  const apiBase = gitcodeApiBase(accounts.host, accounts.apiBase)
+  const client = new GitcodeClient({ owner, repo, token: accounts.token, host, base: apiBase, ...(options.fetch ? { fetch: options.fetch } : {}) })
+  let rawUser: unknown
+  try { rawUser = await client.root<unknown>('user', options.signal) }
+  catch (error) { throw new SetupError('gitcodeTokenInvalid', { host, output: reason(error) }) }
+  const user = GitcodeUser.safeParse(rawUser)
+  if (!user.success) throw new SetupError('gitcodeTokenInvalid', { host })
+  const login = user.data.login
+  if (accounts.login && !sameName(accounts.login, login)) {
+    throw new SetupError('gitcodeAccountMismatch', { actual: login, expected: accounts.login })
+  }
+  let rawRepo: unknown
+  try { rawRepo = await client.get<unknown>('', options.signal) }
+  catch (error) { throw new SetupError('gitcodeRepositoryUnreadable', { account: login, repository: accounts.repository, host, output: reason(error) }) }
+  const repoInfo = GitcodeRepo.safeParse(rawRepo)
+  if (!repoInfo.success) throw new SetupError('gitcodeRepositoryUnreadable', { account: login, repository: accounts.repository, host })
+  const repository = repoInfo.data.full_name || repoInfo.data.path_with_namespace || accounts.repository
+  const perms = repoInfo.data.permission ?? repoInfo.data.permissions
+  if (perms && perms.push === false && perms.admin !== true && perms.maintain !== true) {
+    throw new SetupError('gitcodeRepositoryReadOnly', { account: login, repository, host })
+  }
+  const noreply = user.data.email || `${login}@users.${host}`
+  return { repository, login, noreply, host, apiBase, token: accounts.token }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

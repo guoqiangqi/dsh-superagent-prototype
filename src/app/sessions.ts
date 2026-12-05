@@ -86,11 +86,14 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 /** Refuses a merge or auto-merge command while the Policy merge switch is on and that pull request is not confirmed. */
-function refuseMerge(store: Pick<Store, 'get' | 'settings'>, execution: { name?: string; arguments?: unknown } | undefined): string | undefined {
+function refuseMerge(store: Pick<Store, 'get' | 'settings'>, execution: { name?: string; arguments?: unknown } | undefined,
+  source?: 'github' | 'gitcode'): string | undefined {
   if (execution?.name !== 'bash' && execution?.name !== 'pwsh') return undefined
   const command = (execution.arguments as { command?: unknown } | undefined)?.command
   if (typeof command !== 'string') return undefined
-  return mergeRefusal(command, store.settings().policy.maintainer.merge, number => store.get(KV.review.merge(String(number))) !== undefined)
+  const isGitcode = source === 'gitcode' || /\bgitcode\b/i.test(command)
+  return mergeRefusal(command, store.settings().policy.maintainer.merge, number =>
+    store.get(isGitcode ? KV.gitcode.merge(String(number)) : KV.review.merge(String(number))) !== undefined)
 }
 
 /**
@@ -304,7 +307,8 @@ export class Sessions {
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      return refuseMerge(store, execution)
+      const onGitcode = (current.follows ?? []).some(item => item.thread.startsWith('gitcode:'))
+      return refuseMerge(store, execution, onGitcode ? 'gitcode' : undefined)
     })]
   }
   /**
@@ -329,7 +333,7 @@ export class Sessions {
     previous?.dispose()
     const disposers: (() => void)[] = []
     for (const [name, content] of this.host.prompts.skills(version.config)) {
-      const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
+      const bundled = name === 'feishu' || name === 'github' || name === 'gitcode' ? bundledSkills[name] : undefined
       const body = version.config.skills[name] ?? ''
       const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.')
       disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',

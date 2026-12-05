@@ -1,33 +1,36 @@
-/** Policy gates: a maintainer confirms before an issue becomes a ticket, again before code changes, and again on the pull request before it merges. The router starts the worker when the ticket is accepted; until development is authorized the worker may talk and inspect. */
+/** Policy gates: a maintainer confirms before an issue becomes a ticket, again before code changes, and again on the pull request before it merges across GitHub and GitCode. */
 import type { Ticket, Trigger } from '../core/index.ts'
-import type { Forge } from '../hosting/forge.ts'
-import { CliError, type Commands } from '../infra/commands.ts'
+import { ForgeRegistry, type Forge, type ForgeSource } from '../hosting/forge.ts'
+import { GithubForge } from '../hosting/github-forge.ts'
+import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { checkBlocksAccept } from '../issue-check/decide.ts'
 import { acceptConfirmed, confirmationIntent, delegatedMerge, developmentAsk, implementConfirmed, isMaintainer, mergeConfirmed, type ConfirmAction } from '../review/confirm.ts'
 import { parseOwnership } from '../review/owners.ts'
+import { gitcodePullNumber } from '../sources/gitcode-pr.ts'
 import { implementHoldRelay } from './notices.ts'
 import type { Store } from './store.ts'
-import { z } from 'zod'
 
 const DISCLOSURE = 'This is by an automated agent, not a human.'
-const Comment = z.object({ user: z.object({ login: z.string() }), body: z.string() })
-const Spoken = z.object({
-  user: z.object({ login: z.string() }).nullish(), body: z.string().nullish(),
-  created_at: z.string().nullish(), submitted_at: z.string().nullish(),
-})
 
 /**
- * Reads MAINTAINERS at the repository root and applies the Policy's three switches.
+ * Reads MAINTAINERS at the repository root and applies the Policy's three switches on both GitHub and GitCode.
  * Pull-request review does not read these switches, and this does not choose reviewers.
  */
 export class IssueConfirmation {
+  private readonly forges: ForgeRegistry
   constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'triggers' | 'settings' | 'tickets'>,
-    private readonly commands: () => Commands, private readonly log: (message: string) => void,
+    commands: () => Commands, private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void,
     private readonly judge?: (action: ConfirmAction, text: string) => Promise<boolean>,
-    private readonly gitcode?: () => Forge | undefined) {}
+    gitcode?: () => Forge | undefined,
+    forges?: ForgeRegistry) {
+    this.forges = forges ?? new ForgeRegistry({
+      github: () => new GithubForge(commands),
+      ...(gitcode ? { gitcode } : {}),
+    })
+  }
   /**
    * Why an accept must wait, or undefined when the trigger may become a ticket.
    * A maintainer who wrote the issue, or whose confirmation is already on it, does not wait.
@@ -38,16 +41,16 @@ export class IssueConfirmation {
     const { accept } = this.flags()
     if (!accept) return undefined
     const trigger = this.store.triggers.get(triggerId)
-    const number = issueNumber(trigger)
-    if (!trigger || number === undefined) return undefined
+    const target = issueTarget(trigger)
+    if (!trigger || !target) return undefined
     try {
-      const people = await this.maintainers()
-      const comments = await this.comments(number, trigger)
+      const people = await this.peopleOf(target.source)
+      const comments = await this.issueComments(target.source, target.number, trigger)
       if (acceptConfirmed(people, trigger.actor.id, comments)) return undefined
       if (await this.allows('accept', people, comments)) return undefined
-      await this.askAccept(trigger.id, number, people)
+      await this.askAccept(trigger.id, target.number, people, target.source)
       return people.length
-        ? `A person named in the repository root MAINTAINERS file must reply 确认 on issue #${number}, mentioning the agent, before this becomes a ticket.`
+        ? `A person named in the repository root MAINTAINERS file must reply 确认 on issue #${target.number}, mentioning the agent, before this becomes a ticket.`
         : 'MAINTAINERS at the repository root names no account, so this issue cannot become a ticket.'
     } catch (error) {
       this.log(`accept confirmation for ${triggerId} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -60,7 +63,9 @@ export class IssueConfirmation {
    */
   async developmentAsk(text: string, triggerId?: string): Promise<string> {
     if (!this.flags().implement || this.skipsDevelopmentAsk(triggerId)) return developmentAsk(text, false, [])
-    try { return developmentAsk(text, true, await this.maintainers()) }
+    const trigger = triggerId ? this.store.triggers.get(triggerId) : undefined
+    const source: ForgeSource = trigger?.source === 'gitcode' ? 'gitcode' : 'github'
+    try { return developmentAsk(text, true, await this.peopleOf(source)) }
     catch (error) {
       this.log(`implementation ask failed: ${error instanceof Error ? error.message : String(error)}`)
       return developmentAsk(text, true, [])
@@ -79,10 +84,10 @@ export class IssueConfirmation {
     const flags = this.flags()
     if (!flags.implement) return false
     const origin = this.store.triggers.get(ticket.origin.triggerId)
-    const number = issueNumber(origin)
-    if (!origin || number === undefined) return false
+    const target = issueTarget(origin)
+    if (!origin || !target) return false
     try {
-      const people = await this.maintainers()
+      const people = await this.peopleOf(target.source)
       const comments = ticket.inputs.flatMap(input => {
         if (input.kind !== 'trigger' || !input.human) return []
         const trigger = this.store.triggers.get(input.triggerId)
@@ -91,8 +96,8 @@ export class IssueConfirmation {
       if (implementConfirmed(people, comments, flags.accept)) { this.store.delete(KV.review.confirm(ticket.id)); return false }
       const later = comments.filter(comment => !(flags.accept && comment.origin))
       if (await this.allows('implement', people, later)) { this.store.delete(KV.review.confirm(ticket.id)); return false }
-      await this.askImplement(ticket.id, number, people)
-      this.promptHold(ticket.id, number, people)
+      await this.askImplement(ticket.id, target.number, people, target.source)
+      this.promptHold(ticket.id, target.number, people, target.source)
       return true
     } catch (error) {
       this.log(`implementation confirmation for ${ticket.id} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -104,40 +109,21 @@ export class IssueConfirmation {
    * This does not enable auto-merge. While the merge switch is on, the sender must be a maintainer.
    */
   async mergePull(number: number, actor: string, source = 'github'): Promise<{ merged: true; sha?: string } | { refused: string }> {
-    if (source === 'gitcode') return this.mergeGitcode(number, actor)
-    const key = KV.review.merge(String(number))
+    const forge = this.forges.get(source)
+    if (!forge) return { refused: `${source === 'gitcode' ? 'GitCode' : 'GitHub'} is not configured` }
+    const key = this.mergeRecord(forge.source, number)
     try {
       if (this.flags().merge) {
-        const refusal = delegatedMerge(true, actor, await this.maintainers(), this.store.get(key) !== undefined)
-        if (refusal) return { refused: refusal }
-      }
-      const raw = await this.commands().put(`pulls/${number}/merge`, {})
-      const parsed = JSON.parse(raw) as { sha?: string; merged?: boolean; message?: string }
-      if (parsed.merged === false) return { refused: parsed.message || 'GitHub did not merge the pull request' }
-      this.store.set(key, { number, at: new Date().toISOString() })
-      try { await this.post(number, `应 @${actor} 的委托合入这条 PR。`, `<!-- dsh-superagent-delegated-merge:${number} -->`) }
-      catch (error) { this.log(`merge note for #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
-      return { merged: true, ...(parsed.sha ? { sha: parsed.sha } : {}) }
-    } catch (error) {
-      return { refused: error instanceof Error ? error.message : String(error) }
-    }
-  }
-  /** Merges a GitCode pull request with that source's token. A GitCode number is not sent to GitHub. */
-  private async mergeGitcode(number: number, actor: string): Promise<{ merged: true; sha?: string } | { refused: string }> {
-    const forge = this.gitcode?.()
-    if (!forge) return { refused: 'GitCode is not configured' }
-    const key = KV.gitcode.merge(String(number))
-    try {
-      if (this.flags().merge) {
-        const refusal = delegatedMerge(true, actor, await this.peopleOf('gitcode'), this.store.get(key) !== undefined)
+        const refusal = delegatedMerge(true, actor, await this.peopleOf(forge.source), this.store.get(key) !== undefined)
         if (refusal) return { refused: refusal }
       }
       const parsed = await forge.merge(number)
-      if (parsed.merged === false) return { refused: parsed.message || 'GitCode did not merge the pull request' }
+      if (parsed.unreadable) return { refused: `${forge.hostLabel} did not return a merge result` }
+      if (parsed.merged === false) return { refused: parsed.message || `${forge.hostLabel} did not merge the pull request` }
       this.store.set(key, { number, at: new Date().toISOString() })
-      try { await forge.comment(number, `${DISCLOSURE}\n\n应 @${actor} 的委托合入这条 PR。\n\n<!-- dsh-superagent-delegated-merge:${number} -->`) }
-      catch (error) { this.log(`merge note for GitCode #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
-      return { merged: true }
+      try { await this.postOn(number, `应 @${actor} 的委托合入这条 PR。`, `<!-- dsh-superagent-delegated-merge:${number} -->`, forge.source, true) }
+      catch (error) { this.log(`merge note for ${forge.hostLabel} #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      return { merged: true, ...(parsed.sha ? { sha: parsed.sha } : {}) }
     } catch (error) {
       return { refused: error instanceof Error ? error.message : String(error) }
     }
@@ -180,88 +166,75 @@ export class IssueConfirmation {
       const text = people.length
         ? `合入这条 PR 之前，需要 MAINTAINERS 里的人确认。请 ${who} 在这条 PR 上说明可以合入。回复「确认」也可以。Issue 上的确认不算。`
         : '仓库根目录的 MAINTAINERS 里没有人员账号，所以这条 PR 先不合入。'
-      await this.postOn(number, text, `<!-- dsh-superagent-merge:${number} -->`, source)
+      await this.postOn(number, text, `<!-- dsh-superagent-merge:${number} -->`, source, true)
       this.store.set(asked, { number, at: new Date().toISOString() })
     } catch (error) {
       this.log(`merge confirmation for #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  /** A later maintainer reply whose wording is not a short confirmation, when the model reads it as authorizing `action`. */
   private async allows(action: ConfirmAction, people: readonly string[], comments: readonly { actor: string; text: string }[]): Promise<boolean> {
     if (!this.judge) return false
     const latest = comments.filter(comment => isMaintainer(people, comment.actor) && confirmationIntent(comment.text, action) === 'ask').at(-1)
     return latest ? this.judge(action, latest.text) : false
   }
-  /** True when `text` is a short merge confirmation, or the model reads it as one. A refusal is not. */
   private async mergeIntent(text: string): Promise<boolean> {
     const intent = confirmationIntent(text, 'merge')
     if (intent === 'yes') return true
     return intent === 'ask' && !!this.judge && await this.judge('merge', text)
   }
-  /** When the latest maintainer reply after `readyAt` is read as authorizing the merge. */
   private async judgedMerge(people: readonly string[], comments: readonly { actor: string; text: string; at: string }[], readyAt: string): Promise<string | undefined> {
     const latest = comments.filter(comment => comment.at >= readyAt && isMaintainer(people, comment.actor) && confirmationIntent(comment.text, 'merge') === 'ask').at(-1)
     return latest && await this.allows('merge', people, [latest]) ? latest.at : undefined
   }
   private blockedByCheck(triggerId: string): string | undefined {
     const { issueCheck } = this.store.settings()
-    const number = issueNumber(this.store.triggers.get(triggerId))
-    if (number === undefined || !checkBlocksAccept(issueCheck.enabled, issueCheck.blockAccept, this.store.get(KV.issueCheck.result(String(number)))?.passed)) return undefined
-    return `Issue #${number} has not passed the content check. The author needs the check to pass before this becomes a ticket.`
+    const target = issueTarget(this.store.triggers.get(triggerId))
+    if (!target) return undefined
+    const resultKey = target.source === 'gitcode' ? KV.gitcode.check(String(target.number)) : KV.issueCheck.result(String(target.number))
+    if (!checkBlocksAccept(issueCheck.enabled, issueCheck.blockAccept, this.store.get(resultKey)?.passed)) return undefined
+    return `Issue #${target.number} has not passed the content check. The author needs the check to pass before this becomes a ticket.`
   }
   private flags(): Settings['policy']['maintainer'] { return this.store.settings().policy.maintainer }
-  private async maintainers(): Promise<string[]> {
-    const text = await this.read('MAINTAINERS')
-    return parseOwnership(text ?? '').people
+  private async issueComments(source: ForgeSource, number: number, trigger: Trigger): Promise<{ actor: string; text: string }[]> {
+    const forge = this.forges.get(source)
+    const listed = forge ? await forge.comments(number, false) : []
+    return [{ actor: trigger.actor.id, text: trigger.text }, ...listed.map(comment => ({ actor: comment.actor, text: comment.text }))]
   }
-  private async read(path: string): Promise<string | undefined> {
-    try { return await this.commands().api(`contents/${path.split('/').map(encodeURIComponent).join('/')}`, '-H', 'Accept: application/vnd.github.raw') }
-    catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
-  }
-  private async comments(number: number, trigger: Trigger): Promise<{ actor: string; text: string }[]> {
-    const listed = await this.commands().pages(Comment, `issues/${number}/comments?per_page=100`)
-    return [{ actor: trigger.actor.id, text: trigger.text }, ...listed.map(comment => ({ actor: comment.user.login, text: comment.body }))]
-  }
-  private async askAccept(triggerId: string, number: number, people: string[]): Promise<void> {
+  private async askAccept(triggerId: string, number: number, people: string[], source: ForgeSource): Promise<void> {
     if (this.store.get(KV.review.accept(triggerId))) return
     const text = people.length
       ? `接纳这条 Issue 为工单之前，需要 MAINTAINERS 里的人确认。请 ${people.map(person => `@${person}`).join(' ')} 说明可以接纳，并 @ 智能体。回复「确认」也可以。`
       : '仓库根目录的 MAINTAINERS 里没有人员账号，所以这条 Issue 还不能接纳为工单。'
-    await this.post(number, text, `<!-- dsh-superagent-accept:${triggerId} -->`)
+    await this.postOn(number, text, `<!-- dsh-superagent-accept:${triggerId} -->`, source, false)
     this.store.set(KV.review.accept(triggerId), { number })
   }
-  /** Tells the main Session once that this ticket is queued for a separate implementation confirmation. */
-  private promptHold(ticketId: string, number: number, people: readonly string[]): void {
+  private promptHold(ticketId: string, number: number, people: readonly string[], source: ForgeSource): void {
     if (!this.tell) return
-    const relay = implementHoldRelay(ticketId, number, people)
+    const relay = implementHoldRelay(ticketId, number, people, source)
     const saved = KV.review.held(ticketId)
     if (this.store.get(saved) === relay.id) return
     this.store.set(saved, relay.id)
     this.tell(relay.id, relay.text)
   }
-  private async askImplement(ticketId: string, number: number, people: string[]): Promise<void> {
+  private async askImplement(ticketId: string, number: number, people: string[], source: ForgeSource): Promise<void> {
     if (this.store.get(KV.review.confirm(ticketId))) return
     const who = people.map(person => `@${person}`).join(' ')
     const text = people.length
       ? `自动实现之前还需要 MAINTAINERS 里的人再确认一次。请 ${who} 说明可以开始开发，并 @ 智能体。回复「确认」也可以。这次确认和接纳工单是分开的。`
       : '仓库根目录的 MAINTAINERS 里没有人员账号，所以这个工单先不开始实现。'
-    await this.post(number, text, `<!-- dsh-superagent-confirm:${ticketId} -->`)
+    await this.postOn(number, text, `<!-- dsh-superagent-confirm:${ticketId} -->`, source, false)
     this.store.set(KV.review.confirm(ticketId), { number })
   }
-  private async post(number: number, text: string, marker: string): Promise<void> {
-    await this.commands().api(`issues/${number}/comments`, '--method', 'POST', '-f', `body=${DISCLOSURE}\n\n${text}\n\n${marker}`)
-  }
-  /** True when every open ticket following this pull request was opened by a GitHub mention. Those tickets do not use the merge switch. */
   private delegationOnly(number: number, source = 'github'): boolean {
     const followers = this.followers(number, source)
     return followers.length > 0 && followers.every(ticket => ticket.mandate.basis.via === 'delegation')
   }
-  /** Open tickets that still follow this pull request on `source`. GitCode number 9 is not GitHub number 9. */
   private followers(number: number, source = 'github'): Ticket[] {
-    const thread = `${source === 'gitcode' ? 'gitcode' : 'github'}:${number}`
-    return this.store.tickets.open().filter(ticket => ticket.follows?.some(item => item.thread === thread && !item.closed))
+    return this.store.tickets.open().filter(ticket => ticket.follows?.some(item => {
+      if (item.closed) return false
+      return source === 'gitcode' ? gitcodePullNumber(item.thread) === number : item.thread === `github:${number}`
+    }))
   }
-  /** When an open ticket that follows this pull request, other than a mention ticket, last reported ready. */
   private readyAt(number: number, source = 'github'): string | undefined {
     const times = this.followers(number, source).flatMap(ticket => {
       if (ticket.mandate.basis.via === 'delegation') return []
@@ -276,38 +249,22 @@ export class IssueConfirmation {
   private mergeAskRecord(source: string, number: number) {
     return source === 'gitcode' ? KV.gitcode.mergeAsk(String(number)) : KV.review.mergeAsk(String(number))
   }
-  /** People named in that host's MAINTAINERS. A GitCode pull request does not read the GitHub file. */
   private async peopleOf(source: string): Promise<string[]> {
-    if (source !== 'gitcode') return this.maintainers()
-    const forge = this.gitcode?.()
+    const forge = this.forges.get(source)
     return parseOwnership(forge ? await forge.maintainers() : '').people
   }
-  /** Comments on that host's pull request. A GitCode comment is not a confirmation of the GitHub pull request. */
   private async spokenOf(number: number, source: string): Promise<{ actor: string; text: string; at: string }[]> {
-    if (source !== 'gitcode') return this.pullComments(number)
-    const forge = this.gitcode?.()
+    const forge = this.forges.get(source)
     if (!forge) return []
     return (await forge.comments(number, true)).flatMap(comment => comment.at ? [{ actor: comment.actor, text: comment.text, at: comment.at }] : [])
   }
-  private async postOn(number: number, text: string, marker: string, source: string): Promise<void> {
-    if (source !== 'gitcode') { await this.post(number, text, marker); return }
-    await this.gitcode?.()?.comment(number, `${DISCLOSURE}\n\n${text}\n\n${marker}`)
-  }
-  private async pullComments(number: number): Promise<{ actor: string; text: string; at: string }[]> {
-    const commands = this.commands()
-    const spoken = await Promise.all([
-      commands.pages(Spoken, `issues/${number}/comments?per_page=100`),
-      commands.pages(Spoken, `pulls/${number}/reviews?per_page=100`),
-    ])
-    return spoken.flat().flatMap(comment => {
-      const at = comment.submitted_at ?? comment.created_at
-      return comment.user && comment.body && at ? [{ actor: comment.user.login, text: comment.body, at }] : []
-    })
+  private async postOn(number: number, text: string, marker: string, source: string, pull: boolean): Promise<void> {
+    await this.forges.get(source)?.comment(number, `${DISCLOSURE}\n\n${text}\n\n${marker}`, pull)
   }
 }
 
-function issueNumber(trigger: Trigger | undefined): number | undefined {
-  if (!trigger || trigger.source !== 'github' || trigger.meta.isPr === true || trigger.meta.ci === true) return undefined
+function issueTarget(trigger: Trigger | undefined): { source: ForgeSource; number: number } | undefined {
+  if (!trigger || (trigger.source !== 'github' && trigger.source !== 'gitcode') || trigger.meta.isPr === true || trigger.meta.ci === true) return undefined
   const number = Number(trigger.meta.number)
-  return Number.isInteger(number) && number > 0 ? number : undefined
+  return Number.isInteger(number) && number > 0 ? { source: trigger.source, number } : undefined
 }

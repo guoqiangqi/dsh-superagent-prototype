@@ -1,28 +1,38 @@
 /** GitCode stays on its own API and its own issue numbers, and a mention does not call the GitHub CLI. */
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
+import { IssueConfirmation } from '../src/app/issue-confirm.ts'
+import { REDACTED_SECRET, Settings as SettingsService } from '../src/app/settings.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
 import { Store } from '../src/app/store.ts'
 import { Engine, type Ticket, type Trigger } from '../src/core/index.ts'
+import { resolveGitcodeAccount } from '../src/deployment.ts'
 import { ticketExecution } from '../src/executor/dsh.ts'
 import type { Commands } from '../src/infra/commands.ts'
+import { agentVariables, verifyDirectory, verifyEnvironment, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
 import { GitcodeClient } from '../src/hosting/gitcode-api.ts'
-import type { Forge, ForgeItem } from '../src/hosting/forge.ts'
+import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
 import { commentId, GitcodeForge, gitcodeState } from '../src/hosting/gitcode-forge.ts'
 import { diffPosition, publishGitcodeReview } from '../src/hosting/gitcode-review.ts'
-import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote } from '../src/hosting/gitcode-workspace.ts'
-import { followsAnotherPull, ticketForBranch } from '../src/sources/gitcode-pr.ts'
+import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote, refreshGitcodeCheckout } from '../src/hosting/gitcode-workspace.ts'
+import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, ticketForBranch } from '../src/sources/gitcode-pr.ts'
 import { contextFor } from '../src/workflow/task.ts'
 import { checkGitcode } from '../src/sources/gitcode-check.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
-import { pollRound, type GitcodeConfig } from '../src/sources/gitcode.ts'
+import { gitcodeKind, pollRound, type GitcodeConfig } from '../src/sources/gitcode.ts'
 import { sendGitcode } from '../src/sources/gitcode-channel.ts'
-import { gitcodeThreadContext } from '../src/sources/gitcode-read.ts'
+import { gitcodeThreadContext, readGitcode } from '../src/sources/gitcode-read.ts'
+import { gitcodeThreadKey } from '../src/sources/gitcode-trigger.ts'
 import type { SourceContext } from '../src/sources/host.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
+import { HealthBoard } from '../src/infra/health.ts'
+import { testDeployment } from './fixtures/deployment.ts'
 
 it('normalizes GitCode states and comment ids', () => {
   expect(gitcodeState('opened')).toBe('open')
@@ -122,7 +132,7 @@ it('gives an assessment the GitCode review discussion and the issue conversation
     if (path.endsWith('/issues/3/comments')) return json([{ id: 8, body: 'looks fine', html_url: 'https://gitcode.com/acme/demo/issues/3#note_8', user: { login: 'owner' }, created_at: '2026-09-02T00:00:00Z' }])
     return json([])
   }) as typeof globalThis.fetch
-  const config = { repository: 'acme/demo', token: 'secret', login: 'bot', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
+  const config = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const inline: Trigger = { id: 'c1', source: 'gitcode', threads: [{ source: 'gitcode', id: '9' }], actor: { source: 'gitcode', id: 'carol' }, human: true, at: '2026-09-09T00:00:00Z', text: '这一行', url: 'https://gitcode.com/acme/demo/pull/9#note_root', meta: { number: 9, isPr: true, kind: 'inline', commentId: 'root' } }
   try {
     const thread = await gitcodeThreadContext.read({} as Commands, inline, 'thread', undefined, config)
@@ -227,9 +237,16 @@ it('routes a GitCode mention through the forge and leaves the GitHub CLI untouch
   store.saveSettings(current())
   const comments: string[] = []
   const item: ForgeItem = { number: 9, title: 'Gate', body: 'Add it.', state: 'open', user: { login: 'author' }, labels: [], assignees: [{ login: 'owner' }] }
-  const forge: Forge = { login: 'bot', load: async () => item, comments: async () => [{ id: 1, actor: 'author', text: 'hello' }],
-    changedPaths: async () => [], maintainers: async () => '- owner\n', comment: async (_number, body) => { comments.push(body) },
-    addAssignee: async () => {}, closeIssue: async () => {}, closePull: async () => {}, merge: async () => ({ merged: true }) }
+  const forge: Forge = {
+    source: 'gitcode', hostLabel: 'GitCode', repository: 'acme/demo', login: 'bot',
+    load: async () => item, comments: async () => [{ id: 1, actor: 'author', text: 'hello' }],
+    changedPaths: async () => [], maintainers: async () => '- owner\n', readFile: async () => undefined,
+    listDirectory: async () => [], comment: async (_number, body) => { comments.push(body) }, updateComment: async () => {},
+    addAssignee: async () => {}, setLabels: async () => {}, closeIssue: async () => {}, closePull: async () => {},
+    merge: async () => ({ merged: true }), loadOpenPull: async () => undefined, pullFiles: async () => [],
+    reviewHistory: async () => ({ markers: [], history: '', discussion: [] }), publishReview: async () => 0,
+    prepareReviewWorktree: async () => '/tmp',
+  }
   const started: Ticket[] = []
   let engine: Engine
   const executor = { start: (ticket: Ticket) => { started.push(ticket); engine.assignmentStarted(ticket.id, 'a') }, deliver: () => {}, stop: () => {} }
@@ -247,12 +264,12 @@ it('routes a GitCode mention through the forge and leaves the GitHub CLI untouch
   expect(started[0]?.mandate.basis).toMatchObject({ via: 'delegation', task: 'explain' })
   expect(comments.join('\n')).toContain('已指定 @owner')
   expect(comments.join('\n')).not.toContain('工单')
-  expect(store.get(KV.gitcode.owner('9'))?.login).toBe('owner')
+  expect(store.get(KV.gitcode.owner('issue:9'))?.login).toBe('owner')
   expect(store.get(KV.workflow.owner('9'))).toBeUndefined()
 })
 
 it('delegates a mention on the poll after the cursor exists, and ignores the agent itself', async () => {
-  const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', pollSeconds: 60, failuresBeforeError: 3,
+  const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
     observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const rows = new Map<string, unknown>()
   const delegated: Trigger[] = []
@@ -277,6 +294,218 @@ it('delegates a mention on the poll after the cursor exists, and ignores the age
   expect(delegated).toHaveLength(1)
   expect(delegated[0]?.source).toBe('gitcode')
   expect(delegated[0]?.meta).toMatchObject({ number: 9, isPr: false })
+})
+
+it('resolves GitCode account permissions, detects login mismatch and read-only repos, and supports custom host/apiBase', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string) => {
+    const parsed = new URL(url)
+    if (parsed.pathname.endsWith('/user')) return json({ login: 'gc-bot', id: 42 })
+    if (parsed.pathname.endsWith('/repos/acme/rw')) return json({ full_name: 'acme/rw', permission: { push: true } })
+    if (parsed.pathname.endsWith('/repos/acme/ro')) return json({ full_name: 'acme/ro', permission: { push: false } })
+    return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+  }) as typeof globalThis.fetch
+  try {
+    const account = await resolveGitcodeAccount({ repository: 'acme/rw', token: 'tok', login: 'gc-bot', host: 'gitcode.internal', apiBase: 'https://api.gitcode.internal/api/v5' })
+    expect(account).toMatchObject({ repository: 'acme/rw', login: 'gc-bot', host: 'gitcode.internal', apiBase: 'https://api.gitcode.internal/api/v5' })
+    await expect(resolveGitcodeAccount({ repository: 'acme/rw', token: 'tok', login: 'other' })).rejects.toMatchObject({ code: 'gitcodeAccountMismatch' })
+    await expect(resolveGitcodeAccount({ repository: 'acme/ro', token: 'tok', login: 'gc-bot' })).rejects.toMatchObject({ code: 'gitcodeRepositoryReadOnly' })
+    await expect(resolveGitcodeAccount({ repository: 'acme/missing', token: 'tok', login: 'gc-bot' })).rejects.toMatchObject({ code: 'gitcodeRepositoryUnreadable' })
+  } finally { globalThis.fetch = previous }
+})
+
+it('writes GitCode worker environment without polluting local .git/config and passes verifyDirectory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gitcode-env-'))
+  const remote = join(dir, 'remote.git')
+  const work = join(dir, 'work')
+  const realSubprocess = (): SubprocessRuntime => ({
+    spawn: (spec: { argv: readonly string[]; cwd?: string; env?: Record<string, string | undefined> }) => {
+      const child = spawn(spec.argv[0]!, spec.argv.slice(1), { cwd: spec.cwd, env: { ...process.env, ...agentVariables(dir), ...spec.env } as NodeJS.ProcessEnv })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += String(chunk) })
+      child.stderr.on('data', chunk => { stderr += String(chunk) })
+      const done = new Promise<{ exitCode: number; signal: null }>(resolve => { child.on('close', code => resolve({ exitCode: code ?? 1, signal: null })) })
+      const reader = (get: () => string) => ({ readFrom: () => ({ text: get(), nextOffset: get().length, lossy: false }) })
+      return { done, collected: { stdout: reader(() => stdout), stderr: reader(() => stderr) } }
+    },
+  }) as unknown as SubprocessRuntime
+  try {
+    execFileSync('git', ['init', '--bare', remote])
+    const deployment = testDeployment({
+      stateDir: dir, github: undefined, feishu: undefined, repository: 'acme/demo',
+      gitcode: { repository: 'acme/demo', login: 'gc-bot', token: 'secret-token', noreply: '42+gc-bot@users.noreply.gitcode.com', host: 'gitcode.com', apiBase: 'https://api.gitcode.com/api/v5' },
+    })
+    await writeEnvironment(deployment, [])
+    expect(existsSync(join(workerBin(dir), 'gitcode'))).toBe(true)
+    const globalCfg = readFileSync(workerGitConfig(dir), 'utf8')
+    expect(globalCfg).toContain('[credential "https://gitcode.com"]')
+    const vars = agentVariables(dir)
+    expect(vars.GITCODE_TOKEN).toBeUndefined()
+    expect(vars.GITCODE_PRIVATE_TOKEN).toBeUndefined()
+    const sub = realSubprocess()
+    const signal = new AbortController().signal
+    await verifyEnvironment(deployment, sub, signal)
+    // Simulate a prepared checkout and confirm local .git/config contains zero credential.* keys.
+    execFileSync('git', ['clone', remote, work])
+    await refreshGitcodeCheckout(work, dir, 'secret-token', 'gc-bot', signal, 'gitcode.com')
+    const localCfg = readFileSync(join(work, '.git', 'config'), 'utf8')
+    expect(localCfg).not.toContain('credential')
+    await verifyDirectory(work, sub, signal)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('redacts GitCode token on Settings.block and preserves it on panel save while blocking tool edits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gitcode-settings-'))
+  const store = new Store(join(dir, 'db'))
+  stores.push(store)
+  const sources = new SourceRegistry(() => store.settings(), new HealthBoard())
+  sources.register(gitcodeKind)
+  const settings = new SettingsService({
+    store, sources, engine: { policyChanged: () => {} }, health: new HealthBoard(),
+    context: {} as never, lifetime: new AbortController().signal,
+    sessions: { notify: () => {}, delivery: async () => 'injected' },
+    sourceHost: {} as never, setup: { configured: () => true, checkAccounts: async () => {}, blockCommands: async () => {}, restart: () => {} }, requestPass: () => {},
+  })
+  const rev0 = store.blockRevision('source:gitcode')
+  await settings.save('source:gitcode', { enabled: true, config: { repository: 'acme/demo', login: 'gc-bot', token: 'real-secret' } }, rev0, 'panel')
+  expect((settings.block('source:gitcode') as { value: { config: { token: string } } }).value.config.token).toBe(REDACTED_SECRET)
+  const rev1 = store.blockRevision('source:gitcode')
+  await settings.save('source:gitcode', { enabled: true, config: { repository: 'acme/demo', login: 'gc-bot', token: REDACTED_SECRET, pollSeconds: 90 } }, rev1, 'panel')
+  expect(store.settings().sources.gitcode?.config.token).toBe('real-secret')
+  expect(store.settings().sources.gitcode?.config.pollSeconds).toBe(90)
+  const rev2 = store.blockRevision('source:gitcode')
+  await expect(settings.save('source:gitcode', { enabled: true, config: { repository: 'acme/other', login: 'gc-bot', token: REDACTED_SECRET } }, rev2, 'tool'))
+    .rejects.toMatchObject({ code: 'panelOnlyAccounts' })
+})
+
+it('keeps GitCode Issue #1 and PR #1 separate and routes PR comments to pulls/1/comments', async () => {
+  expect(gitcodeThreadKey(1, false)).toBe('gitcode:issue:1')
+  expect(gitcodeThreadKey(1, true)).toBe('gitcode:pull:1')
+  const posted: string[] = []
+  const fetch = (async (url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST') posted.push(new URL(url).pathname)
+    return json({})
+  }) as typeof globalThis.fetch
+  const forge = new GitcodeForge(new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'secret', fetch }), 'bot')
+  await forge.comment(1, 'on issue', false)
+  await forge.comment(1, 'on pull', true)
+  expect(posted).toEqual(['/api/v5/repos/acme/demo/issues/1/comments', '/api/v5/repos/acme/demo/pulls/1/comments'])
+})
+
+it('captures PR inline diff comments and nested replies during pollRound', async () => {
+  const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
+    observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
+  const rows = new Map<string, unknown>([[KV.gitcode.since, '2026-09-09T00:00:00.000Z']])
+  const delegated: Trigger[] = []
+  const ctx = {
+    state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
+    report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
+    delegate: async (trigger: Trigger) => { delegated.push(trigger) },
+  } as unknown as SourceContext
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/pulls')) return json([{ number: 7, title: 'Fix', state: 'open', updated_at: '2026-09-09T00:01:00.000Z', user: { login: 'alice' } }])
+    if (path.endsWith('/pulls/7/comments')) return json([{
+      id: 'root', body: 'nit', path: 'src/a.ts', line: 10, discussion_id: 'd1', created_at: '2026-09-09T00:00:10.000Z', user: { login: 'alice' },
+      reply: [{ id: 'r1', body: '@bot 请改一下', created_at: '2026-09-09T00:00:20.000Z', user: { login: 'bob' } }],
+    }])
+    return json([])
+  }) as typeof globalThis.fetch
+  try {
+    await pollRound(ctx, config, new AbortController().signal)
+  } finally { globalThis.fetch = previous }
+  expect(delegated).toHaveLength(1)
+  expect(delegated[0]?.meta).toMatchObject({ number: 7, isPr: true, path: 'src/a.ts', line: 10, discussionId: 'd1' })
+  expect(delegated[0]?.threads[0]).toEqual({ source: 'gitcode', id: 'pull:7' })
+})
+
+it('reads GitCode resources via readGitcode (issues, pulls, comments, thread, checks)', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/pulls/9')) return json({ number: 9, title: 'Cache', body: 'Details', state: 'open', pipeline_status: 'success', head: { ref: 'feat', sha: 'sha9' }, base: { ref: 'main' }, user: { login: 'alice' }, html_url: 'https://gitcode.com/acme/demo/pull/9' })
+    if (path.endsWith('/pulls/9/comments')) return json([{ id: 'c1', body: 'check line', path: 'a.ts', line: 5, discussion_id: 'd9', created_at: '2026-09-09T00:00:00Z', user: { login: 'bob' } }])
+    if (path.endsWith('/commits/sha9/statuses') || path.endsWith('/commits/sha9/check-runs') || path.endsWith('/pipelines')) {
+      return json([{ context: 'ci', name: 'ci', state: 'success', status: 'success', target_url: 'https://gitcode.com/ci/1' }])
+    }
+    return json([])
+  }) as typeof globalThis.fetch
+  const cfg = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '' }
+  try {
+    const pr = await readGitcode(cfg, 'gitcode/pulls/9') as { number: number; title: string }
+    expect(pr).toMatchObject({ number: 9, title: 'Cache' })
+    const comments = await readGitcode(cfg, 'gitcode/pulls/9/comments/1') as { messages: { id: string; path?: string; line?: number }[] }
+    expect(comments.messages[0]).toMatchObject({ id: 'c1', path: 'a.ts', line: 5 })
+    const thread = await readGitcode(cfg, 'gitcode/pulls/9/thread/c1') as { messages: { id: string }[] }
+    expect(thread.messages).toHaveLength(1)
+    const checks = await readGitcode(cfg, 'gitcode/pulls/9/checks') as { checks: { name: string; conclusion: string }[] }
+    expect(checks.checks[0]).toMatchObject({ name: 'pipeline', conclusion: 'success' })
+  } finally { globalThis.fetch = previous }
+})
+
+it('claims a GitCode source PR and emits gitcodePullEndNotices on merge', () => {
+  const bound: unknown[] = []
+  const ticket = {
+    id: 't1', title: 'Fix', origin: { triggerId: 'tr1', triggerIds: ['tr1'] },
+    channels: [{ source: 'feishu', thread: 'feishu:c:1', address: { chatId: 'c' } }],
+    follows: [],
+    execution: { name: 'fix-bug', directory: '/tmp/w', assignment: '' },
+  } as unknown as Ticket
+  const ctx = {
+    config: () => ({ repository: 'acme/demo', login: 'gc-bot', host: 'gitcode.com' }),
+    configured: () => false,
+    tickets: { get: () => ticket, open: () => [ticket], bindThread: (...args: unknown[]) => { bound.push(args) } },
+    triggers: { get: () => ({ id: 'tr1', source: 'gitcode', threads: [{ source: 'gitcode', id: 'pull:5' }], meta: { number: 5, isPr: true } }) },
+    threads: { describe: () => {}, patch: () => {} },
+    reviewPull: () => {},
+  } as unknown as SourceContext
+  // Non-agent author PR is still claimable when it is the ticket's own source PR.
+  const refused = claimGitcodePull(ctx, 't1', { number: 5, title: 'External PR', state: 'open', user: { login: 'contributor' }, head: { ref: 'other-branch' } })
+  expect(refused).toBeUndefined()
+  expect(bound).toHaveLength(1)
+  const ended: Ticket = {
+    ...ticket,
+    follows: [{ thread: 'gitcode:pull:5', own: true, closed: { at: '2026-09-09T01:00:00Z', outcome: 'merged' } }],
+    ended: { at: '2026-09-09T01:00:00Z', by: 'human', outcome: 'merged' },
+  }
+  const notices = gitcodePullEndNotices(ended, 'please fix', 'acme/demo', 'gitcode.com')
+  expect(notices).toHaveLength(1)
+  expect(notices[0]?.text).toContain('https://gitcode.com/acme/demo/pull/5')
+})
+
+it('enforces IssueConfirmation accept and merge gates on GitCode via ForgeRegistry', async () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'gitcode-confirm-')), 'db'))
+  stores.push(store)
+  store.saveSettings(SettingsSchema.parse({ policy: { maintainer: { accept: true, implement: false, merge: true } } }))
+  const trigger: Trigger = { id: 'gc-i1', source: 'gitcode', threads: [{ source: 'gitcode', id: 'issue:4' }], actor: { source: 'gitcode', id: 'outsider' },
+    human: true, at: '2026-09-09T00:00:00Z', text: 'please build', meta: { number: 4, isPr: false } }
+  store.triggers.save(trigger)
+  const comments: string[] = []
+  let merged = false
+  const forge: Forge = {
+    source: 'gitcode', hostLabel: 'GitCode', repository: 'acme/demo', login: 'bot',
+    load: async () => ({ number: 4, title: 'T', body: 'B', state: 'open', user: { login: 'outsider' }, labels: [], assignees: [] }),
+    comments: async () => [], changedPaths: async () => [], maintainers: async () => '- lead\n',
+    readFile: async () => undefined, listDirectory: async () => [],
+    comment: async (_n, body) => { comments.push(body) }, updateComment: async () => {},
+    addAssignee: async () => {}, setLabels: async () => {}, closeIssue: async () => {}, closePull: async () => {},
+    merge: async () => { merged = true; return { merged: true } },
+    loadOpenPull: async () => undefined, pullFiles: async () => [],
+    reviewHistory: async () => ({ markers: [], history: '', discussion: [] }), publishReview: async () => 0,
+    prepareReviewWorktree: async () => '/tmp',
+  }
+  const confirm = new IssueConfirmation(store, () => { throw new Error('no gh') }, () => {}, undefined, undefined, undefined, new ForgeRegistry({ gitcode: () => forge }))
+  const refused = await confirm.refuseAccept('gc-i1')
+  expect(refused).toContain('MAINTAINERS')
+  expect(comments.join('\n')).toContain('@lead')
+  // Non-maintainer cannot merge via mergePull; maintainer can.
+  const denied = await confirm.mergePull(8, 'outsider', 'gitcode')
+  expect('refused' in denied).toBe(true)
+  expect(merged).toBe(false)
+  const ok = await confirm.mergePull(8, 'lead', 'gitcode')
+  expect('merged' in ok && ok.merged).toBe(true)
+  expect(merged).toBe(true)
 })
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })

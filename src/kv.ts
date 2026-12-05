@@ -67,6 +67,7 @@ export const KV = {
    */
   gitcode: { since: record<string>('gitcode-since'),
     cursor: family<string, [number: string]>('gitcode-cursor:'),
+    stream: family<{ since: string; started: Record<string, string> }, [stream: string]>('gitcode-stream:'),
     owner: family<{ login: string; sha?: string }, [number: string]>('gitcode-owner:'),
     check: family<{ fingerprint: string; passed: boolean; status: string }, [number: string]>('gitcode-check:'),
     /** The issue-check progress relay already sent for one GitCode issue. */

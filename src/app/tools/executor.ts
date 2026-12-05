@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
-import { claimGitcodeReport } from '../../sources/gitcode-pr.ts'
+import { claimGitcodePull, gitcodePullsOf, linkTicketGitcodePull, readGitcodePull } from '../../sources/gitcode-pr.ts'
 import { claimPull, linkTicketPull, pullsOf, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -13,7 +13,7 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'replyStatus' | 'atomic'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'replyStatus' | 'atomic'> & Partial<Pick<Store, 'settings'>>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
@@ -90,15 +90,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const origin = host.store.triggers.get(current.origin.triggerId)
         const onGitcode = origin?.source === 'gitcode'
-        if (args.pr_number != null && onGitcode) {
-          if (!host.gitcode) throw new Error('GitCode source is not available')
-          const refused = await claimGitcodeReport(host.gitcode, ticketId, args.pr_number)
-          if (refused) throw new Error(refused)
-        }
+          || (origin?.source !== 'github' && host.store.settings?.().executor.defaultForge === 'gitcode' && !!host.gitcode)
+        const gitcodePull = args.pr_number != null && onGitcode
+          ? await (async () => {
+              if (!host.gitcode) throw new Error('GitCode source is not available')
+              return readGitcodePull(host.gitcode, args.pr_number!, signal)
+            })()
+          : undefined
         const pull = args.pr_number != null && !onGitcode ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         const reported = host.store.atomic(() => {
-          const refused = pull && claimPull(host.github, ticketId, pull)
+          const refused = gitcodePull ? claimGitcodePull(host.gitcode!, ticketId, gitcodePull)
+            : pull ? claimPull(host.github, ticketId, pull) : undefined
           if (refused) throw new Error(refused)
           const delegation = current.mandate.basis.via === 'delegation'
           const answerTo = args.reply_to_trigger_id
@@ -112,6 +115,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const notification = relay ? 'orchestrator' : 'internal_only'
           return { ticket: updated, answerTo, body: { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) } }
         })
+        if (gitcodePull) await linkTicketGitcodePull(host.gitcode!, ticketId, gitcodePull)
         if (pull) await linkTicketPull(host.github, pull)
         if (current.mandate.basis.via === 'delegation' && reported.answerTo) {
           const disclosure = 'This is by an automated agent, not a human.'
@@ -121,10 +125,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         }
         if (args.state === 'ready') {
           for (const number of pullsOf(reported.ticket, true)) await host.github.askMerge?.(number)
-          for (const item of reported.ticket.follows ?? []) {
-            const match = !item.closed ? /^gitcode:(\d+)$/.exec(item.thread) : undefined
-            if (match) await host.gitcode?.askMerge?.(Number(match[1]), 'gitcode')
-          }
+          for (const number of gitcodePullsOf(reported.ticket, true)) await host.gitcode?.askMerge?.(number, 'gitcode')
         }
         return reported.body
       },

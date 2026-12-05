@@ -385,7 +385,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
 | `src/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
 | `src/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
-| `src/hosting/forge.ts` | The repository operations shared by a mention: load, comment, assign, close and merge. GitHub stays on `gh`; GitCode implements the same operations |
+| `src/hosting/forge.ts` | Provider-neutral `Forge` contract, `ForgeError`, and `ForgeRegistry` shared by workflow, review, issue-check, and confirmation gates across GitHub and GitCode |
+| `src/hosting/github-forge.ts` | `GithubForge`: implements `Forge` over `Commands` (`gh` CLI) and the GitHub review worktree helper |
 | `src/hosting/gitcode-api.ts` | `GitcodeClient` and `GitcodeError`: the GitCode v5 HTTP API. The token is a header, not part of the URL or an error |
 | `src/hosting/gitcode-forge.ts` | `GitcodeForge`: those operations on one GitCode repository, including issue updates that repeat the title |
 | `src/hosting/gitcode-review.ts` | Loads one GitCode pull request into the shared review scheduler: files, earlier comments, a bare checkout authenticated by a header, a summary comment, and line comments on the file line |

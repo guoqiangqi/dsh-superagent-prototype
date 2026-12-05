@@ -1,78 +1,94 @@
-/** A GitCode ticket's checkout. The token stays in an auth file the git credential helper reads. It is not part of the remote URL. */
+/**
+ * GitCode checkout helper and bundled `gitcode` worker CLI.
+ * Credentials live in `stateDir/gitcode-auth` (0600) and are wired via `workerGitConfig(stateDir)` — never in remote URLs,
+ * local `.git/config` `credential.*` keys, or global `/usr/local/bin` paths.
+ */
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { DEFAULT_GITCODE_HOST, gitcodeApiBase, gitcodeHost } from './gitcode-api.ts'
 import { gitcodeGitEnv } from './gitcode-review.ts'
 
 const exec = promisify(execFile)
-const COMMAND = '/usr/local/bin/gitcode'
-const PROGRAM = '/usr/local/bin/gitcode.mjs'
 
-/** HTTPS remote with no token. Authentication is the credential helper. */
 /** The saved GitCode source, when the repository, account and token are all set. */
-export function gitcodeAccount(config: Record<string, unknown> | undefined): { owner: string; repo: string; token: string; login: string } | undefined {
+export function gitcodeAccount(config: Record<string, unknown> | undefined): { owner: string; repo: string; token: string; login: string; host: string; apiBase: string } | undefined {
   const repository = typeof config?.repository === 'string' ? config.repository : ''
   const token = typeof config?.token === 'string' ? config.token : ''
   const login = typeof config?.login === 'string' ? config.login : ''
+  const host = gitcodeHost(typeof config?.host === 'string' ? config.host : undefined)
+  const apiBase = gitcodeApiBase(host, typeof config?.apiBase === 'string' ? config.apiBase : undefined)
   const [owner, repo] = repository.split('/')
   if (!owner || !repo || !token || !login) return undefined
-  return { owner, repo, token, login }
+  return { owner, repo, token, login, host, apiBase }
 }
-export function gitcodeRemote(owner: string, repo: string): string {
-  return `https://gitcode.com/${owner}/${repo}.git`
+/** HTTPS remote with no token. Authentication is handled by the global worker git credential helper. */
+export function gitcodeRemote(owner: string, repo: string, host = DEFAULT_GITCODE_HOST): string {
+  return `https://${gitcodeHost(host)}/${owner}/${repo}.git`
 }
 export const gitcodeAuthFile = (stateDir: string): string => join(stateDir, 'gitcode-auth')
-const helperFile = (stateDir: string): string => join(stateDir, 'bin', 'git-credential-gitcode')
 
-/** Local git settings for one checkout. Values are paths and the account name, not the token. */
-export function gitcodeGitConfig(stateDir: string, login: string): [string, string][] {
+/** Local git settings for one checkout: commit identity only (no `credential.*` so `verifyDirectory` stays clean). */
+export function gitcodeGitConfig(_stateDir: string, login: string, host = DEFAULT_GITCODE_HOST): [string, string][] {
   return [
-    ['credential.helper', helperFile(stateDir)],
-    ['credential.useHttpPath', 'true'],
-    ['gitcode.authfile', gitcodeAuthFile(stateDir)],
     ['user.name', login],
-    ['user.email', `${login}@users.gitcode.com`],
+    ['user.email', `${login}@users.${gitcodeHost(host)}`],
   ]
 }
 
+/** Generates the shell credential helper script stored inside `stateDir` for `workerGitConfig`. */
+export function gitcodeCredentialHelperScript(authFile: string, host = DEFAULT_GITCODE_HOST): string {
+  const safeFile = authFile.replaceAll("'", "'\\''")
+  const safeHost = gitcodeHost(host).replaceAll("'", "'\\''")
+  return `#!/bin/sh
+# Written by dsh-superagent on every start; edits are lost.
+[ "$1" = "get" ] || exit 0
+host=
+while IFS= read -r line; do
+  case "$line" in
+    host=*) host=\${line#host=} ;;
+    '') break ;;
+  esac
+done
+[ "$host" = '${safeHost}' ] || exit 0
+file='${safeFile}'
+[ -r "$file" ] || exit 0
+token=$(sed -n '1p' "$file")
+login=$(sed -n '2p' "$file")
+[ -n "$token" ] || exit 0
+printf 'username=%s\\npassword=%s\\n' "$login" "$token"
+`
+}
+
 /**
- * Clones the GitCode repository into `directory` and installs `gitcode` on PATH.
- * Later `git push` and `gitcode pr create` use the account in the auth file.
+ * Clones the GitCode repository into `directory` and sets local commit identity.
+ * Credentials stay in `stateDir/gitcode-auth` (read by the global `workerGitConfig` helper), never in local `.git/config`.
  */
-export async function prepareGitcodeCheckout(input: { directory: string; stateDir: string; owner: string; repo: string; token: string; login: string; signal?: AbortSignal }): Promise<void> {
+export async function prepareGitcodeCheckout(input: { directory: string; stateDir: string; owner: string; repo: string; token: string; login: string; host?: string; apiBase?: string; signal?: AbortSignal }): Promise<void> {
   const { directory, stateDir, owner, repo, token, login, signal } = input
-  installGitcodeCommand(stateDir)
-  writeGitcodeAuth(stateDir, token, login)
+  const host = gitcodeHost(input.host)
+  const apiBase = gitcodeApiBase(host, input.apiBase)
+  writeGitcodeAuth(stateDir, token, login, host, apiBase)
   await mkdir(dirname(directory), { recursive: true })
-  await git(['clone', gitcodeRemote(owner, repo), directory], gitcodeGitEnv(token), signal)
-  await configureCheckout(directory, stateDir, login, signal)
+  await git(['clone', gitcodeRemote(owner, repo, host), directory], gitcodeGitEnv(token), signal)
+  await configureCheckout(directory, stateDir, login, host, signal)
 }
-/** Rewrites the auth file and the checkout's helper path after a token change. A missing checkout is left alone. */
-export async function refreshGitcodeCheckout(directory: string, stateDir: string, token: string, login: string, signal?: AbortSignal): Promise<void> {
-  installGitcodeCommand(stateDir)
-  writeGitcodeAuth(stateDir, token, login)
-  await configureCheckout(directory, stateDir, login, signal).catch(() => { /* The first prepare reports a missing checkout. */ })
+/** Rewrites the auth file after a token change without touching local `.git/config` credentials. */
+export async function refreshGitcodeCheckout(directory: string, stateDir: string, token: string, login: string, signal?: AbortSignal, host = DEFAULT_GITCODE_HOST, apiBase?: string): Promise<void> {
+  const normalized = gitcodeHost(host)
+  writeGitcodeAuth(stateDir, token, login, normalized, gitcodeApiBase(normalized, apiBase))
+  await configureCheckout(directory, stateDir, login, normalized, signal).catch(() => { /* The first prepare reports a missing checkout. */ })
 }
-function writeGitcodeAuth(stateDir: string, token: string, login: string): void {
+function writeGitcodeAuth(stateDir: string, token: string, login: string, host: string, apiBase: string): void {
   const file = gitcodeAuthFile(stateDir)
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, `${token}\n${login}\n`, { mode: 0o600 })
+  writeFileSync(file, `${token}\n${login}\n${host}\n${apiBase}\n`, { mode: 0o600 })
   chmodSync(file, 0o600)
 }
-function installGitcodeCommand(stateDir: string): void {
-  const helper = helperFile(stateDir)
-  mkdirSync(dirname(helper), { recursive: true })
-  writeFileSync(helper, CREDENTIAL_HELPER, { mode: 0o755 })
-  chmodSync(helper, 0o755)
-  writeFileSync(PROGRAM, GITCODE_COMMAND, { mode: 0o755 })
-  chmodSync(PROGRAM, 0o755)
-  writeFileSync(COMMAND, `#!/bin/sh\nexec node ${PROGRAM} "$@"\n`, { mode: 0o755 })
-  chmodSync(COMMAND, 0o755)
-}
-async function configureCheckout(directory: string, stateDir: string, login: string, signal?: AbortSignal): Promise<void> {
-  for (const [key, value] of gitcodeGitConfig(stateDir, login)) await git(['-C', directory, 'config', key, value], process.env, signal)
+async function configureCheckout(directory: string, stateDir: string, login: string, host: string, signal?: AbortSignal): Promise<void> {
+  for (const [key, value] of gitcodeGitConfig(stateDir, login, host)) await git(['-C', directory, 'config', key, value], process.env, signal)
 }
 async function git(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
   try { await exec('git', args, { env, timeout: 120_000, signal }) }
@@ -82,81 +98,164 @@ async function git(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal)
   }
 }
 
-/** Reads the auth file git config names and answers a credential `get` for gitcode.com. The token is not printed. */
-const CREDENTIAL_HELPER = `#!/bin/sh
-[ "$1" = "get" ] || exit 0
-host=
-while IFS= read -r line; do
-  case "$line" in
-    host=*) host=\${line#host=} ;;
-    '') break ;;
-  esac
-done
-[ "$host" = "gitcode.com" ] || exit 0
-file=$(git config --local --get gitcode.authfile) || exit 0
-token=$(sed -n '1p' "$file")
-login=$(sed -n '2p' "$file")
-[ -n "$token" ] || exit 0
-printf 'username=%s\\npassword=%s\\n' "$login" "$token"
-`
-
-/** `gitcode push` and `gitcode pr create` for the checkout. The token is a header, never an argument or a URL. */
+/**
+ * Bundled `gitcode` worker CLI: `push`, `pr create|view|list|diff|checks|edit`, `issue view|list`, and `api`.
+ * The token is read from `DSH_SUPERAGENT_GITCODE_AUTH` and sent only as HTTP headers, never in URLs or error text.
+ */
 export const GITCODE_COMMAND = `#!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 const git = (args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
 const auth = () => {
-  const file = git(['config', '--local', '--get', 'gitcode.authfile'])
-  const [token, login] = readFileSync(file, 'utf8').split('\\n')
+  const file = process.env.DSH_SUPERAGENT_GITCODE_AUTH
+  if (!file) throw new Error('DSH_SUPERAGENT_GITCODE_AUTH is not set')
+  const [token, login, host, apiBase] = readFileSync(file, 'utf8').split('\\n')
   if (!token) throw new Error('The GitCode auth file is empty')
-  return { token, login: login ?? '' }
+  const resolvedHost = (host || 'gitcode.com').trim()
+  const resolvedBase = (apiBase || (resolvedHost === 'gitcode.com' ? 'https://api.gitcode.com/api/v5' : \`https://api.\${resolvedHost}/api/v5\`)).replace(/\\/+$/, '')
+  return { token, login: login ?? '', host: resolvedHost, apiBase: resolvedBase }
 }
-const remote = () => {
+const remote = (host, explicitRepo) => {
+  if (explicitRepo && explicitRepo.includes('/')) {
+    const [owner, repo] = explicitRepo.split('/')
+    return { owner, repo }
+  }
   const url = git(['remote', 'get-url', 'origin'])
-  const match = /gitcode\\.com[/:]([^/]+)\\/([^/]+?)(?:\\.git)?$/.exec(url)
-  if (!match) throw new Error('origin is not a GitCode repository')
+  const escaped = host.replace(/[.*+?^$()|[\\]\\\\]/g, '\\\\$&')
+  const match = new RegExp(\`\${escaped}[/:]([^/]+)/([^/]+?)(?:\\\\.git)?$\`).exec(url)
+  if (!match) throw new Error(\`origin is not a \${host} repository\`)
   return { owner: match[1], repo: match[2] }
 }
-const flags = (argv) => {
-  const out = {}
+const parseArgs = (argv) => {
+  const flags = {}
+  const fields = {}
+  const positional = []
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (!arg.startsWith('--')) continue
-    out[arg.slice(2)] = argv[i + 1] ?? ''
-    i += 1
+    if (arg === '-f' || arg === '-F') {
+      const pair = argv[++i] ?? ''
+      const eq = pair.indexOf('=')
+      if (eq > 0) fields[pair.slice(0, eq)] = pair.slice(eq + 1)
+    } else if (arg === '-X' || arg === '--method') {
+      flags.method = (argv[++i] ?? 'GET').toUpperCase()
+    } else if (arg === '-R' || arg === '--repo') {
+      flags.repo = argv[++i] ?? ''
+    } else if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=')
+      if (eq > 0) flags[arg.slice(2, eq)] = arg.slice(eq + 1)
+      else {
+        const next = argv[i + 1]
+        if (next === undefined || next.startsWith('-')) flags[arg.slice(2)] = 'true'
+        else { flags[arg.slice(2)] = next; i += 1 }
+      }
+    } else positional.push(arg)
   }
-  return out
+  return { flags, fields, positional }
 }
-const api = async (token, owner, repo, body) => {
-  const response = await fetch(\`https://api.gitcode.com/api/v5/repos/\${owner}/\${repo}/pulls\`, {
-    method: 'POST',
-    headers: { Authorization: \`bearer \${token}\`, 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+const request = async ({ token, apiBase }, owner, repo, method, path, body) => {
+  const suffix = path.replace(/^\\//, '')
+  const url = \`\${apiBase}/repos/\${encodeURIComponent(owner)}/\${encodeURIComponent(repo)}\${suffix ? '/' + suffix : ''}\`
+  const headers = { Authorization: \`Bearer \${token}\`, 'PRIVATE-TOKEN': token, Accept: 'application/json' }
+  const init = { method, headers }
+  if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body) }
+  const response = await fetch(url, init)
   const text = await response.text()
-  if (!response.ok) throw new Error(\`GitCode pull request failed: \${response.status} \${text.slice(0, 300)}\`)
-  return text ? JSON.parse(text) : {}
+  if (!response.ok) throw new Error(\`GitCode \${method} \${suffix} failed: \${response.status} \${text.slice(0, 300)}\`)
+  if (!text) return {}
+  try { return JSON.parse(text) } catch { return text }
 }
+const readBody = (flags) => flags['body-file'] ? readFileSync(flags['body-file'], 'utf8') : flags.body
 try {
   const [command, sub, ...rest] = process.argv.slice(2)
   if (command === 'push') {
     execFileSync('git', ['push', '-u', 'origin', 'HEAD'], { stdio: 'inherit' })
   } else if (command === 'pr' && sub === 'create') {
-    const chosen = flags(rest)
-    const { token } = auth()
-    const { owner, repo } = remote()
-    const head = chosen.head || git(['rev-parse', '--abbrev-ref', 'HEAD'])
-    const base = chosen.base || git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\\//, '')
-    const created = await api(token, owner, repo, {
-      title: chosen.title || head, head, base,
-      ...(chosen.body ? { body: chosen.body } : {}),
-      ...(chosen.issue ? { issue: chosen.issue } : {}),
+    const { flags } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const head = flags.head || git(['rev-parse', '--abbrev-ref', 'HEAD'])
+    const base = flags.base || git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\\//, '')
+    const body = readBody(flags)
+    const created = await request(info, owner, repo, 'POST', 'pulls', {
+      title: flags.title || head, head, base,
+      ...(body ? { body } : {}),
+      ...(flags.issue ? { issue: flags.issue } : {}),
     })
     const number = created.number ?? created.iid
-    console.log(created.html_url || \`https://gitcode.com/\${owner}/\${repo}/pull/\${number}\`)
+    console.log(created.html_url || \`https://\${info.host}/\${owner}/\${repo}/pull/\${number}\`)
+  } else if (command === 'pr' && sub === 'view') {
+    const { flags, positional } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const number = positional[0]
+    if (!number) throw new Error('Usage: gitcode pr view <number>')
+    const data = await request(info, owner, repo, 'GET', \`pulls/\${number}\`)
+    console.log(JSON.stringify(data, null, 2))
+  } else if (command === 'pr' && sub === 'list') {
+    const { flags } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const state = flags.state || 'open'
+    const data = await request(info, owner, repo, 'GET', \`pulls?state=\${encodeURIComponent(state)}&per_page=30\`)
+    console.log(JSON.stringify(data, null, 2))
+  } else if (command === 'pr' && sub === 'diff') {
+    const { flags, positional } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const number = positional[0]
+    if (!number) throw new Error('Usage: gitcode pr diff <number>')
+    const files = await request(info, owner, repo, 'GET', \`pulls/\${number}/files\`)
+    if (Array.isArray(files)) {
+      for (const file of files) {
+        const diff = typeof file.patch === 'string' ? file.patch : file.patch?.diff || ''
+        console.log(\`--- a/\${file.filename}\\n+++ b/\${file.filename}\\n\${diff}\`)
+      }
+    } else console.log(JSON.stringify(files, null, 2))
+  } else if (command === 'pr' && sub === 'checks') {
+    const { flags, positional } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const number = positional[0]
+    if (!number) throw new Error('Usage: gitcode pr checks <number>')
+    const pr = await request(info, owner, repo, 'GET', \`pulls/\${number}\`)
+    console.log(JSON.stringify({ number: pr.number ?? number, head: pr.head?.sha ?? '', pipeline_status: pr.pipeline_status ?? null, mergeable: pr.mergeable ?? null }, null, 2))
+  } else if (command === 'pr' && sub === 'edit') {
+    const { flags, positional } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const number = positional[0]
+    if (!number) throw new Error('Usage: gitcode pr edit <number> [--title TITLE] [--body BODY]')
+    const body = readBody(flags)
+    const payload = { ...(flags.title ? { title: flags.title } : {}), ...(body !== undefined ? { body } : {}) }
+    const updated = await request(info, owner, repo, 'PATCH', \`pulls/\${number}\`, payload)
+    console.log(JSON.stringify(updated, null, 2))
+  } else if (command === 'issue' && sub === 'view') {
+    const { flags, positional } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const number = positional[0]
+    if (!number) throw new Error('Usage: gitcode issue view <number>')
+    const data = await request(info, owner, repo, 'GET', \`issues/\${number}\`)
+    console.log(JSON.stringify(data, null, 2))
+  } else if (command === 'issue' && sub === 'list') {
+    const { flags } = parseArgs(rest)
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const state = flags.state || 'open'
+    const data = await request(info, owner, repo, 'GET', \`issues?state=\${encodeURIComponent(state)}&per_page=30\`)
+    console.log(JSON.stringify(data, null, 2))
+  } else if (command === 'api') {
+    const { flags, fields, positional } = parseArgs([sub, ...rest].filter(Boolean))
+    const info = auth()
+    const { owner, repo } = remote(info.host, flags.repo)
+    const path = positional[0] ?? ''
+    if (/^\\/|^https?:/i.test(path)) throw new Error('gitcode api paths must be relative to the configured repository')
+    const method = flags.method || (Object.keys(fields).length ? 'POST' : 'GET')
+    const data = await request(info, owner, repo, method, path, Object.keys(fields).length ? fields : undefined)
+    console.log(typeof data === 'string' ? data : JSON.stringify(data, null, 2))
   } else {
-    console.error('gitcode push | gitcode pr create --title TITLE --body BODY [--issue N] [--base BRANCH]')
+    console.error('Usage: gitcode push | gitcode pr <create|view|list|diff|checks|edit> ... | gitcode issue <view|list> ... | gitcode api <path>')
     process.exitCode = 2
   }
 } catch (error) {

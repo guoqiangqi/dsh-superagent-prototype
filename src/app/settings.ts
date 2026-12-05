@@ -16,6 +16,28 @@ import { setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 
+/** Sentinel returned by settings read APIs in place of a stored secret token so tokens never enter model context or browser state. */
+export const REDACTED_SECRET = '••••••••'
+
+/** Redacts secret fields of a source configuration for external reads (panel and main Session tools). */
+function redactSourceConfig(id: string, value: { enabled: boolean; config: Record<string, unknown> }) {
+  if (id !== 'gitcode') return value
+  const token = value.config.token
+  if (typeof token !== 'string' || !token) return value
+  return { ...value, config: { ...value.config, token: REDACTED_SECRET } }
+}
+
+/** Restores a stored secret token when a save submits the unchanged redaction sentinel. */
+function restoreSecretConfig(id: string, submitted: unknown, stored: Record<string, unknown> | undefined): unknown {
+  if (id !== 'gitcode' || !submitted || typeof submitted !== 'object') return submitted
+  const entry = submitted as { enabled?: unknown; config?: unknown }
+  if (!entry.config || typeof entry.config !== 'object') return submitted
+  const config = entry.config as Record<string, unknown>
+  if (config.token !== REDACTED_SECRET) return submitted
+  const existing = typeof stored?.token === 'string' ? stored.token : ''
+  return { ...entry, config: { ...config, token: existing } }
+}
+
 /**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
  * Thrown by `Settings.save` and `Settings.sync` and translated into an HTTP 409 response by the management routes.
@@ -142,7 +164,7 @@ export class Settings {
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'review' || block === 'issueCheck' ? settings[block]
-      : instance ? { enabled: instance.enabled, config: instance.config } : undefined
+      : instance ? redactSourceConfig(instance.id, { enabled: instance.enabled, config: instance.config }) : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
   }
@@ -164,8 +186,9 @@ export class Settings {
     if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block })
     const rules = BLOCKS[kind as keyof typeof BLOCKS]
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
-    const parsed = rules.parse(value, sources, id)
     const current = store.settings()
+    const restored = kind === 'source' ? restoreSecretConfig(id, value, current.sources[id]?.config) : value
+    const parsed = rules.parse(restored, sources, id)
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null

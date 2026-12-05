@@ -58,6 +58,8 @@ export interface AssessorHost {
   paused(): boolean
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
+  /** Optional repository file/directory reader routed to `trigger`'s code host; falls back to GitHub. */
+  readRepositoryPath?(trigger: Trigger, path: string, kind: 'file' | 'directory', signal: AbortSignal): Promise<string>
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
@@ -263,7 +265,11 @@ export class MasterAssessor implements Assessor {
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
       else {
-        body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')
+        const kind = read.resource === 'directory' ? 'directory' : 'file'
+        const readSignal = AbortSignal.any([this.controller.signal, signal])
+        body = this.host.readRepositoryPath
+          ? await this.host.readRepositoryPath(trigger, read.path!, kind, readSignal)
+          : await readRepositoryPath(commands, read.path!, kind)
       }
       snapshots.set(cacheKey, body)
       return textPage(read.resource, body, read.offset, 4000)

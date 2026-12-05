@@ -1,6 +1,11 @@
-/** GitCode implementation of the workflow's repository operations. */
+/** GitCode implementation of the provider-neutral Forge repository contract. */
+import { join } from 'node:path'
+import { earlierReviews, type ReviewPost } from '../review/format.ts'
+import { reviewWorktree } from '../review/claude.ts'
+import type { ReviewFile } from '../review/registry.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
-import type { Forge, ForgeComment, ForgeItem, ForgeMerge } from './forge.ts'
+import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
+import type { Forge, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 interface Person { login?: string }
 interface RawItem {
@@ -23,8 +28,11 @@ interface RawComment {
   updated_at?: string
   path?: string | null
   line?: number | null
+  new_line?: number | null
+  old_line?: number | null
   reply?: RawComment[]
 }
+interface RawEntry { name?: string; path?: string; type?: string }
 
 /** Turns GitCode's open/opened and close/closed into the two states the workflow checks. */
 export function gitcodeState(state: string | undefined): string {
@@ -47,13 +55,14 @@ function people(item: RawItem): { login: string }[] {
   const logins = [...new Set(listed.flatMap(person => person?.login ? [person.login] : []))]
   return logins.map(login => ({ login }))
 }
-function itemOf(raw: RawItem, number: number): ForgeItem {
+function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
   return {
     number: raw.number ?? number, title: raw.title ?? '', body: raw.body ?? '', state: gitcodeState(raw.state),
     user: { login: raw.user?.login || 'ghost' },
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
     ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
+    ...pull ? { pullRequest: true } : {},
   }
 }
 function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
@@ -62,9 +71,11 @@ function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
     const id = commentId(row.id)
     const reply = row.in_reply_to_id ?? parent
     const at = row.updated_at ?? row.created_at
-    const where = row.path ? `${row.path}${row.line != null ? `:${row.line}` : ''}\n` : ''
+    const line = row.line ?? row.new_line ?? row.old_line
+    const where = row.path ? `${row.path}${line != null ? `:${line}` : ''}\n` : ''
     const own = row.user?.login && row.body && !seen.has(id)
-      ? [{ id, actor: row.user.login, text: `${where}${row.body}`, ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
+      ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor: row.user.login, text: `${where}${row.body}`,
+          ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
       : []
     if (own.length) seen.add(id)
     return [...own, ...walk(row.reply ?? [], id)]
@@ -77,55 +88,125 @@ function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
  * Issue updates use a form and repeat the title, because that update requires it. Pull-request writes use JSON.
  */
 export class GitcodeForge implements Forge {
-  constructor(private readonly client: GitcodeClient, readonly login: string) {}
-  async load(number: number, pull: boolean): Promise<ForgeItem> {
-    const raw = await this.client.get<RawItem>(pull ? `pulls/${number}` : `issues/${number}`)
-    return itemOf(raw, number)
+  readonly source = 'gitcode' as const
+  readonly hostLabel = 'GitCode' as const
+  readonly repository: string
+  private readonly owner: string
+  private readonly repo: string
+  private readonly token: string
+  constructor(
+    private readonly client: GitcodeClient,
+    readonly login: string,
+    target?: { repository?: string; token?: string },
+  ) {
+    this.repository = target?.repository ?? ''
+    const [owner = '', repo = ''] = this.repository.split('/')
+    this.owner = owner
+    this.repo = repo
+    this.token = target?.token ?? ''
   }
-  async comments(number: number, pull: boolean): Promise<ForgeComment[]> {
-    const issue = await this.client.list(`issues/${number}/comments`)
-    const extra = pull ? await this.client.list(`pulls/${number}/comments`) : []
-    return commentsOf([...(issue as RawComment[]), ...(extra as RawComment[])])
+  async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
+    const raw = await this.client.get<RawItem>(pull ? `pulls/${number}` : `issues/${number}`, signal)
+    return itemOf(raw, number, pull)
   }
-  async changedPaths(number: number): Promise<string[]> {
-    const files = await this.client.list(`pulls/${number}/files`)
+  async comments(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeComment[]> {
+    const rows = pull
+      ? await this.client.list(`pulls/${number}/comments`, {}, signal)
+      : await this.client.list(`issues/${number}/comments`, {}, signal)
+    return commentsOf(rows as RawComment[])
+  }
+  async changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
+    const files = await this.client.list(`pulls/${number}/files`, {}, signal)
     return files.flatMap(file => {
       const name = (file as { filename?: string }).filename
       return name ? [name] : []
     })
   }
-  async maintainers(): Promise<string> {
-    try { return await this.text('contents/MAINTAINERS') }
-    catch (error) { if (error instanceof GitcodeError && error.status === 404) return ''; throw error }
+  async maintainers(file = 'MAINTAINERS', signal?: AbortSignal): Promise<string> {
+    return (await this.readFile(file, undefined, signal)) ?? ''
   }
-  async comment(number: number, body: string): Promise<void> {
-    await this.client.form('POST', `issues/${number}/comments`, { body })
+  async comment(number: number, body: string, pull = false, signal?: AbortSignal): Promise<void> {
+    if (pull) { await this.client.json('POST', `pulls/${number}/comments`, { body }, signal); return }
+    await this.client.form('POST', `issues/${number}/comments`, { body }, signal)
   }
-  async addAssignee(number: number, login: string, pull: boolean): Promise<void> {
-    if (pull) { await this.client.json('POST', `pulls/${number}/assignees`, { assignees: login }); return }
-    const item = await this.load(number, false)
-    await this.client.form('PATCH', `issues/${number}`, { title: item.title, assignee: login })
+  async updateComment(commentIdValue: number | string, body: string, pull = false, signal?: AbortSignal): Promise<void> {
+    if (pull) { await this.client.json('PATCH', `pulls/comments/${encodeURIComponent(String(commentIdValue))}`, { body }, signal); return }
+    await this.client.form('PATCH', `issues/comments/${encodeURIComponent(String(commentIdValue))}`, { body }, signal)
   }
-  async closeIssue(number: number): Promise<void> {
+  async addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void> {
+    if (pull) { await this.client.json('POST', `pulls/${number}/assignees`, { assignees: login }, signal); return }
+    const item = await this.load(number, false, signal)
+    const existing = item.assignees.map(person => person.login)
+    const merged = existing.some(name => name.toLowerCase() === login.toLowerCase()) ? existing : [...existing, login]
+    await this.client.form('PATCH', `issues/${number}`, { title: item.title, assignee: merged.join(',') }, signal)
+  }
+  async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
+    try { await this.client.json('POST', `issues/${number}/labels`, { labels: [add] }, signal) }
+    catch (error) {
+      if (!(error instanceof GitcodeError) || (error.status !== 404 && error.status !== 422)) throw error
+      await this.client.json('POST', 'labels', { name: add, color: 'ededed' }, signal)
+      await this.client.json('POST', `issues/${number}/labels`, { labels: [add] }, signal)
+    }
+    try { await this.client.remove(`issues/${number}/labels/${encodeURIComponent(remove)}`, signal) }
+    catch (error) { if (!(error instanceof GitcodeError) || error.status !== 404) throw error }
+  }
+  async closeIssue(number: number, _reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
     try {
-      const item = await this.load(number, false)
-      await this.client.form('PATCH', `issues/${number}`, { title: item.title, state: 'close' })
+      const item = await this.load(number, false, signal)
+      await this.client.form('PATCH', `issues/${number}`, { title: item.title, state: 'close' }, signal)
     } catch (error) { if (!(error instanceof GitcodeError) || error.status !== 422) throw error }
   }
-  async closePull(number: number): Promise<void> {
-    await this.client.json('PATCH', `pulls/${number}`, { state: 'closed' })
+  async closePull(number: number, signal?: AbortSignal): Promise<void> {
+    await this.client.json('PATCH', `pulls/${number}`, { state: 'closed' }, signal)
   }
-  async merge(number: number): Promise<ForgeMerge> {
-    const raw = await this.client.json<ForgeMerge | string>('PUT', `pulls/${number}/merge`, { merge_method: 'merge' })
+  async merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge> {
+    if (expectedHeadSha) {
+      const current = await this.load(number, true, signal)
+      if (current.head?.sha && current.head.sha !== expectedHeadSha) {
+        return { merged: false, message: `Head commit moved to ${current.head.sha}; retry on the new commit.` }
+      }
+    }
+    const raw = await this.client.json<ForgeMerge | string>('PUT', `pulls/${number}/merge`, { merge_method: 'merge', ...expectedHeadSha ? { sha: expectedHeadSha } : {} }, signal)
     if (typeof raw === 'string') return { unreadable: true }
     return raw ?? { unreadable: true }
   }
-  /** File text. A contents response is base64; a raw response is the text itself. */
-  private async text(path: string): Promise<string> {
-    const raw = await this.client.get<string | { content?: string; encoding?: string }>(path)
-    if (typeof raw === 'string') return raw
-    if (raw.encoding === 'base64' && raw.content) return Buffer.from(raw.content, 'base64').toString('utf8')
-    if (typeof raw.content === 'string' && !raw.encoding) return raw.content
-    return ''
+  async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
+    return gitcodeFile(this.client, path, ref, signal)
+  }
+  async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
+    const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    let listed: RawEntry[] | RawEntry
+    try { listed = await this.client.get<RawEntry[] | RawEntry>(`contents/${encoded}${query}`, signal) }
+    catch (error) { if (error instanceof GitcodeError && error.status === 404) return []; throw error }
+    if (!Array.isArray(listed)) throw new Error(`${path} is not a directory`)
+    return listed.flatMap(item => item.name
+      ? [{ name: item.name, path: item.path || `${path.replace(/\/+$/, '')}/${item.name}`, type: item.type === 'dir' ? 'dir' as const : 'file' as const }]
+      : [])
+  }
+  async loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined> {
+    return loadGitcodePull(this.client, number, signal)
+  }
+  async pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]> {
+    return gitcodeFiles(this.client, number, signal)
+  }
+  async reviewHistory(number: number, signal?: AbortSignal): Promise<ForgeReviewHistory> {
+    const notes = await gitcodeNotes(this.client, number, signal)
+    const markers = notes.map(note => note.body)
+    const history = earlierReviews(
+      notes.filter(note => !note.path).map(note => ({ body: note.body, commit_id: note.commit })),
+      notes.flatMap(note => note.path ? [{ path: note.path, line: note.line ?? null, body: note.body }] : []),
+    )
+    return { markers, history, discussion: markers }
+  }
+  async publishReview(number: number, _headSha: string, post: ReviewPost, files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
+    return publishGitcodeReview(this.client, number, post.body, post.comments, files, signal)
+  }
+  async prepareReviewWorktree(stateDir: string, number: number, headSha: string, _prepareCmd: string, signal?: AbortSignal): Promise<string> {
+    if (!this.owner || !this.repo || !this.token) throw new Error('GitCode review checkout requires repository and token')
+    const mirror = await gitcodeMirror(stateDir, this.owner, this.repo, this.token, signal, this.client.host)
+    const dir = join(stateDir, 'review-worktrees', `gitcode-${number}`)
+    await reviewWorktree(mirror, dir, headSha, undefined, signal, gitcodeGitEnv(this.token))
+    return dir
   }
 }

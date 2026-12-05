@@ -4,6 +4,7 @@ import { KV } from '../../kv.ts'
 import { policyVersion } from '../../policy.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import { declaredVariables, executionRoot } from '../execution-environment.ts'
+import { REDACTED_SECRET } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { problemOf, sourceHealth, type HealthMap, type SetupState } from './sources.ts'
 
@@ -31,9 +32,16 @@ export function settingsView(store: Store, sources: SourceRegistry, health: Heal
       const kind = sources.kind(instance.kind)
       const problem = problemOf(instance.id, setup)
       const { id, title } = sourceHealth(sources, instance, health)
+      const fields = kind?.fields ?? []
+      const config = { ...instance.config }
+      for (const field of fields) {
+        if (field.type === 'text' && field.secret && typeof config[field.key] === 'string' && (config[field.key] as string).trim()) {
+          config[field.key] = REDACTED_SECRET
+        }
+      }
       return { id, kind: instance.kind, title, description: kind?.description ?? { zh: '', en: '' }, installed: instance.installed,
-        value: { enabled: instance.enabled, config: instance.config }, revision: store.blockRevision(`source:${instance.id}`),
-        restarts: SETUP_FIELDS[instance.id] ?? [], fields: kind?.fields ?? [], facts: kind?.facts?.(setup.deployment) ?? {},
+        value: { enabled: instance.enabled, config }, revision: store.blockRevision(`source:${instance.id}`),
+        restarts: SETUP_FIELDS[instance.id] ?? [], fields, facts: kind?.facts?.(setup.deployment) ?? {},
         labels: store.get(KV.sources.labels(instance.id)) ?? {}, ...problem ? { problem } : {}, ...policyOf(sources, instance.id, health) }
     }),
     environment: { root: executionRoot(settings, stateDir), variables: declaredVariables(sources, settings) },

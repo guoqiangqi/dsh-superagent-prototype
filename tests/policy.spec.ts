@@ -262,7 +262,7 @@ describe('settings migration', () => {
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } },
         maintainer: { accept: false, implement: false, merge: false }, workflow: { fallback: [], prByPath: true } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [], defaultForge: 'github' },
       review: ReviewSettingsSchema.parse({}),
       issueCheck: IssueCheckSettingsSchema.parse({}),
     })

@@ -2,13 +2,14 @@
 import type { FieldSpec } from '../sources/kind.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { KV } from '../kv.ts'
+import { REDACTED_SECRET } from './settings.ts'
 import type { Store, SettingsVersion } from './store.ts'
 
 type SourceSettings = SettingsVersion['settings']['sources'][string]
 /** Change codes localized by the web panel as `change.<code>`. */
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
-  | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
+  | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'defaultForge' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
   | 'blockedCommands'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
@@ -33,6 +34,8 @@ function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string
       if (added.length) changes.push({ code: 'sourceRowsAdded', ...at, field: field.key, items: added })
       if (removed.length) changes.push({ code: 'sourceRowsRemoved', ...at, field: field.key, items: removed })
       if (changed.length) changes.push({ code: 'sourceRowsChanged', ...at, field: field.key, items: changed })
+    } else if (field.type === 'text' && field.secret) {
+      changes.push({ code: 'sourceField', ...at, field: field.key, from: from ? REDACTED_SECRET : '', to: to ? REDACTED_SECRET : '' })
     } else changes.push({ code: 'sourceField', ...at, field: field.key, from: from as string | number | boolean, to: to as string | number | boolean })
   }
   return changes
@@ -67,6 +70,7 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (!same(before.eval.model, after.eval.model)) changes.push({ code: 'evalModel' })
   if (!same(before.executor.model, after.executor.model)) changes.push({ code: 'executorModel' })
   if (before.executor.maxWorkers !== after.executor.maxWorkers) changes.push({ code: 'maxWorkers', from: before.executor.maxWorkers, to: after.executor.maxWorkers })
+  if (before.executor.defaultForge !== after.executor.defaultForge) changes.push({ code: 'defaultForge', from: before.executor.defaultForge, to: after.executor.defaultForge })
   if (before.paused !== after.paused) changes.push({ code: after.paused ? 'paused' : 'resumed' })
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })
   if (before.executor.prepare !== after.executor.prepare) changes.push({ code: 'prepareCommand' })

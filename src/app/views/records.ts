@@ -5,6 +5,7 @@ import { canRetry, followupOwners, latestReport, liveTicket, settled, threadKey,
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
+import { parseGitcodeThread } from '../../sources/gitcode-trigger.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
@@ -144,10 +145,16 @@ function reviewedPull(store: Store, ticket: Ticket): { source: string; number: n
   const follows = ticket.follows ?? []
   const open = follows.filter(item => !item.closed)
   for (const item of [...(open.length ? open : follows)].reverse()) {
+    const parsed = parseGitcodeThread(item.thread)
+    if (parsed) {
+      if (parsed.pr === true || (parsed.pr === undefined && store.threads.get(item.thread)?.meta.isPr === true)) {
+        return { source: 'gitcode', number: parsed.number }
+      }
+      continue
+    }
     if (store.threads.get(item.thread)?.meta.isPr !== true) continue
-    const source = item.thread.startsWith('gitcode:') ? 'gitcode' : 'github'
-    const number = Number(item.thread.slice(source === 'gitcode' ? 'gitcode:'.length : 'github:'.length))
-    if (item.thread === `${source}:${number}`) return { source, number }
+    const number = Number(item.thread.slice('github:'.length))
+    if (item.thread === `github:${number}`) return { source: 'github', number }
   }
   return undefined
 }

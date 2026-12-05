@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
+import { DEFAULT_GITCODE_HOST, GitcodeClient, GitcodeError, gitcodeHost } from './gitcode-api.ts'
 import { gitcodeState } from './gitcode-forge.ts'
 import type { ReviewComment } from '../review/format.ts'
 import type { ReviewFile } from '../review/registry.ts'
@@ -12,7 +12,17 @@ import type { ReviewFile } from '../review/registry.ts'
 const exec = promisify(execFile)
 export interface GitcodePull { number: number; title: string; body: string; head: string; base: string; state: string }
 interface RawFile { filename?: string; status?: string | null; patch?: string | { diff?: string } }
-interface RawNote { id?: number | string; body?: string | null; path?: string | null; user?: { login?: string } | null; commit_id?: string }
+interface RawNote {
+  id?: number | string
+  body?: string | null
+  path?: string | null
+  line?: number | null
+  new_line?: number | null
+  old_line?: number | null
+  user?: { login?: string } | null
+  commit_id?: string
+  reply?: RawNote[]
+}
 
 /** The unified diff text GitCode returns either as a string or as `{ diff }`. */
 export function patchText(patch: RawFile['patch']): string | undefined {
@@ -45,34 +55,41 @@ export function diffPosition(patch: string, line: number, side: 'LEFT' | 'RIGHT'
   return undefined
 }
 /** One pull request, or undefined when it is not open or has no commits to review. */
-export async function loadGitcodePull(client: GitcodeClient, number: number): Promise<GitcodePull | undefined> {
-  const raw = await client.get<{ number?: number; title?: string; body?: string | null; state?: string; head?: { sha?: string }; base?: { sha?: string } }>(`pulls/${number}`)
+export async function loadGitcodePull(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<GitcodePull | undefined> {
+  const raw = await client.get<{ number?: number; title?: string; body?: string | null; state?: string; head?: { sha?: string }; base?: { sha?: string } }>(`pulls/${number}`, signal)
   const head = raw.head?.sha
   const base = raw.base?.sha
   if (gitcodeState(raw.state) !== 'open' || !head || !base) return undefined
   return { number: raw.number ?? number, title: raw.title ?? '', body: raw.body ?? '', head, base, state: 'open' }
 }
 /** Changed files, with the diff text the scheduler numbers. */
-export async function gitcodeFiles(client: GitcodeClient, number: number): Promise<ReviewFile[]> {
-  const listed = await client.list(`pulls/${number}/files`) as RawFile[]
+export async function gitcodeFiles(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<ReviewFile[]> {
+  const listed = await client.list(`pulls/${number}/files`, {}, signal) as RawFile[]
   return listed.flatMap(file => {
     if (!file.filename) return []
     const patch = patchText(file.patch)
     return [{ filename: file.filename, status: file.status || 'modified', ...patch ? { patch } : {} }]
   })
 }
-/** Comment bodies already on the pull request, used as the review markers and the earlier discussion. */
-export async function gitcodeNotes(client: GitcodeClient, number: number): Promise<{ body: string; path?: string; commit?: string }[]> {
-  const [issue, pull] = await Promise.all([
-    client.list(`issues/${number}/comments`) as Promise<RawNote[]>,
-    client.list(`pulls/${number}/comments`) as Promise<RawNote[]>,
-  ])
-  return [...issue, ...pull].flatMap(note => note.body ? [{ body: note.body, ...note.path ? { path: note.path } : {}, ...note.commit_id ? { commit: note.commit_id } : {} }] : [])
+/** Comment bodies already on the pull request, used as review markers, history (with line numbers), and earlier discussion. */
+export async function gitcodeNotes(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<{ body: string; path?: string; line?: number; commit?: string }[]> {
+  const pull = await client.list(`pulls/${number}/comments`, {}, signal) as RawNote[]
+  const flatten = (rows: readonly RawNote[]): { body: string; path?: string; line?: number; commit?: string }[] =>
+    rows.flatMap(note => {
+      const line = note.line ?? note.new_line ?? note.old_line ?? undefined
+      const own = note.body
+        ? [{ body: note.body, ...note.path ? { path: note.path } : {}, ...line != null ? { line } : {}, ...note.commit_id ? { commit: note.commit_id } : {} }]
+        : []
+      return [...own, ...flatten(note.reply ?? [])]
+    })
+  return flatten(pull)
 }
 /** File text at `ref`. A missing file is undefined, as on GitHub. */
-export async function gitcodeFile(client: GitcodeClient, path: string, ref: string): Promise<string | undefined> {
+export async function gitcodeFile(client: GitcodeClient, path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const raw = await client.get<string | { content?: string; encoding?: string }>(`contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`)
+    const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    const raw = await client.get<string | { content?: string; encoding?: string }>(`contents/${encoded}${query}`, signal)
     if (typeof raw === 'string') return raw
     if (raw.encoding === 'base64' && raw.content) return Buffer.from(raw.content, 'base64').toString('utf8')
     return raw.content
@@ -87,14 +104,14 @@ export function lineAnchor(comment: ReviewComment): Record<string, string | numb
  * Posts the review summary, then each line comment on its file line.
  * A line the file-line form rejects is retried at its place in the diff. A rejected line leaves the summary in place.
  */
-export async function publishGitcodeReview(client: GitcodeClient, number: number, body: string, comments: readonly ReviewComment[], files: readonly ReviewFile[]): Promise<number> {
-  await client.json('POST', `pulls/${number}/comments`, { body })
+export async function publishGitcodeReview(client: GitcodeClient, number: number, body: string, comments: readonly ReviewComment[], files: readonly ReviewFile[], signal?: AbortSignal): Promise<number> {
+  await client.json('POST', `pulls/${number}/comments`, { body }, signal)
   let posted = 0
   for (const comment of comments) {
     const patch = files.find(file => file.filename === comment.path)?.patch
     const position = patch ? diffPosition(patch, comment.line, comment.side) : undefined
     try {
-      await client.json('POST', `pulls/${number}/comments`, lineAnchor(comment))
+      await client.json('POST', `pulls/${number}/comments`, lineAnchor(comment), signal)
       posted += 1
     } catch (error) {
       if (!(error instanceof GitcodeError) || (error.status !== 400 && error.status !== 422) || !position) {
@@ -102,7 +119,7 @@ export async function publishGitcodeReview(client: GitcodeClient, number: number
         throw error
       }
       try {
-        await client.json('POST', `pulls/${number}/comments`, { body: comment.body, path: comment.path, position })
+        await client.json('POST', `pulls/${number}/comments`, { body: comment.body, path: comment.path, position }, signal)
         posted += 1
       } catch (again) { if (!(again instanceof GitcodeError) || (again.status !== 400 && again.status !== 422)) throw again }
     }
@@ -113,9 +130,10 @@ export async function publishGitcodeReview(client: GitcodeClient, number: number
  * A bare checkout of the GitCode repository the review can fetch into.
  * The token is a git config value for this command, not part of the remote URL.
  */
-export async function gitcodeMirror(stateDir: string, owner: string, repo: string, token: string, signal?: AbortSignal): Promise<string> {
-  const dir = join(stateDir, 'gitcode-mirrors', owner, repo)
-  const url = `https://gitcode.com/${owner}/${repo}.git`
+export async function gitcodeMirror(stateDir: string, owner: string, repo: string, token: string, signal?: AbortSignal, host = DEFAULT_GITCODE_HOST): Promise<string> {
+  const normalized = gitcodeHost(host)
+  const dir = join(stateDir, 'gitcode-mirrors', normalized, owner, repo)
+  const url = `https://${normalized}/${owner}/${repo}.git`
   const env = gitcodeGitEnv(token)
   if (!existsSync(join(dir, 'HEAD'))) {
     await mkdir(join(dir, '..'), { recursive: true })

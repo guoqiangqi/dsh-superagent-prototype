@@ -111,21 +111,21 @@ function briefText(text: string): { text: string; chars?: number } {
   return trimmed.length > REPORT_CHARS ? { text: trimmed.slice(0, REPORT_CHARS), chars: trimmed.length } : { text: trimmed }
 }
 /** Progress of one review run, for the main Session. The same outcome is one relay. */
-export function reviewRelay(number: number, head: string, when: string, outcomes: readonly ReviewOutcome[]): Relay {
+export function reviewRelay(number: number, head: string, when: string, outcomes: readonly ReviewOutcome[], source = 'github'): Relay {
   const agents = outcomes.map(item => {
     const comment = item.text ? briefText(item.text) : undefined
     return { agent: item.agentId, status: item.status, ...(item.reason ? { reason: item.reason } : {}),
       ...(comment ? { comment: comment.text, ...(comment.chars ? { chars: comment.chars } : {}) } : {}) }
   })
-  const id = key('review-report', String(number), head, when, agents.map(item => JSON.stringify(item)).join('|'))
-  return { id, text: JSON.stringify({ kind: 'review_report', number, ...(head ? { head } : {}), when, agents,
+  const id = key('review-report', ...(source === 'gitcode' ? [source] : []), String(number), head, when, agents.map(item => JSON.stringify(item)).join('|'))
+  return { id, text: JSON.stringify({ kind: 'review_report', ...(source === 'gitcode' ? { source } : {}), number, ...(head ? { head } : {}), when, agents,
     note: 'Progress from the review plugins. Do not post another review or start work because of it.' }) }
 }
 /** The one review posted after the agents' comments were combined. The same text is one relay. */
-export function reviewSummaryRelay(number: number, head: string, when: string, summary: string, comments: number): Relay {
+export function reviewSummaryRelay(number: number, head: string, when: string, summary: string, comments: number, source = 'github'): Relay {
   const shown = briefText(summary)
-  const id = key('review-summary', String(number), head, when, shown.text, String(comments))
-  return { id, text: JSON.stringify({ kind: 'review_summary', number, ...(head ? { head } : {}), when, comments,
+  const id = key('review-summary', ...(source === 'gitcode' ? [source] : []), String(number), head, when, shown.text, String(comments))
+  return { id, text: JSON.stringify({ kind: 'review_summary', ...(source === 'gitcode' ? { source } : {}), number, ...(head ? { head } : {}), when, comments,
     comment: shown.text, ...(shown.chars ? { chars: shown.chars } : {}),
     note: 'The combined review posted on the pull request. Do not post another review or start work because of it.' }) }
 }
@@ -133,32 +133,33 @@ export function reviewSummaryRelay(number: number, head: string, when: string, s
  * The development task is not authorized because a maintainer must confirm it separately from accepting the ticket.
  * The same ticket and maintainer list is one relay.
  */
-export function implementHoldRelay(ticketId: string, number: number, people: readonly string[]): Relay {
+export function implementHoldRelay(ticketId: string, number: number, people: readonly string[], source = 'github'): Relay {
   const who = people.join(' ')
-  const id = key('implement-hold', ticketId, String(number), who)
+  const id = key('implement-hold', ...(source === 'gitcode' ? [source] : []), ticketId, String(number), who)
   const note = people.length
     ? 'The worker may talk and inspect. Code changes are not authorized. Reply on this issue that a MAINTAINERS person must authorize development in their own words. 确认 still counts. The confirmation that accepted the ticket does not count. Do not say code changes have started.'
     : 'The worker may talk and inspect. MAINTAINERS names no account, so code changes cannot start. Say that on this issue.'
-  return { id, text: JSON.stringify({ kind: 'implement_hold', ticket: ticketId, number, ...(people.length ? { people } : {}), note }) }
+  return { id, text: JSON.stringify({ kind: 'implement_hold', ...(source === 'gitcode' ? { source } : {}), ticket: ticketId, number, ...(people.length ? { people } : {}), note }) }
 }
 /** One assignment, mention, close, or merge, for the main Session. The same event is one relay. */
-export function workflowRelay(number: number, event: string, fields: Record<string, string | number | boolean> = {}): Relay {
+export function workflowRelay(number: number, event: string, fields: Record<string, string | number | boolean> = {}, source = 'github'): Relay {
   const stamp = ['trigger', 'actor', 'reason', 'task', 'ticket', 'login', 'issues'].map(name => String(fields[name] ?? '')).join(':')
-  const id = key('workflow', String(number), event, stamp)
+  const id = key('workflow', ...(source === 'gitcode' ? [source] : []), String(number), event, stamp)
   const mention = event === 'opened' || event === 'continued'
+  const host = source === 'gitcode' ? 'GitCode' : 'GitHub'
   const what = event === 'assigned' ? 'This is triage: the responsible person was assigned. place pull is a pull request, and place issue is an issue.'
     : event === 'unassigned' ? 'This is triage: nobody could be assigned. No existing assignee was removed. place pull is a pull request, and place issue is an issue.'
-    : event === 'assign_failed' ? 'This is triage: a person was found, and GitHub did not accept the assignment. place pull is a pull request, and place issue is an issue.'
+    : event === 'assign_failed' ? `This is triage: a person was found, and ${host} did not accept the assignment. place pull is a pull request, and place issue is an issue.`
     : mention ? 'This is the mention that opened or continued the ticket.'
     : 'This is the action named by the event.'
-  return { id, text: JSON.stringify({ kind: 'workflow_report', number, event, ...fields,
+  return { id, text: JSON.stringify({ kind: 'workflow_report', ...(source === 'gitcode' ? { source } : {}), number, event, ...fields,
     note: `Write one session line for this event and quote said. ${what} Do not post a comment or start work because of it.` }) }
 }
 /** Progress of one issue content check, for the main Session. The same result is one relay. */
-export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string): Relay {
+export function issueCheckRelay(number: number, status: string, passed: boolean, comment?: string, error?: string, source = 'github'): Relay {
   const shown = comment ? briefText(comment) : undefined
-  const id = key('issue-check-report', String(number), status, String(passed), shown?.text ?? error ?? '')
-  return { id, text: JSON.stringify({ kind: 'issue_check_report', number, status, passed,
+  const id = key('issue-check-report', ...(source === 'gitcode' ? [source] : []), String(number), status, String(passed), shown?.text ?? error ?? '')
+  return { id, text: JSON.stringify({ kind: 'issue_check_report', ...(source === 'gitcode' ? { source } : {}), number, status, passed,
     ...(shown ? { comment: shown.text, ...(shown.chars ? { chars: shown.chars } : {}) } : {}),
     ...(error ? { error } : {}),
     note: 'Progress from the issue content check. Do not accept a ticket or restate the check because of it.' }) }

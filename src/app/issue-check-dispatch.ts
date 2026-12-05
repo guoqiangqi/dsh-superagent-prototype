@@ -1,9 +1,10 @@
-/** Runs the issue-check plugin for one GitHub issue and writes the comment and labels. */
+/** Runs the issue-check plugin for one GitHub or GitCode issue and writes the comment and labels via ForgeRegistry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { z } from 'zod'
-import { CliError, type Commands } from '../infra/commands.ts'
+import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
+import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
+import { GithubForge } from '../hosting/github-forge.ts'
 import { CHECK_MARKER, analysisOf, decide, issueCheckPrompt, type Analysis } from '../issue-check/decide.ts'
 import type { IssueCheck } from '../issue-check/plugin.ts'
 import type { IssueCheckSettings } from '../issue-check/settings.ts'
@@ -14,78 +15,87 @@ import type { Store } from './store.ts'
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 /** Bump when a stored pass must be checked again. Older fingerprints are not treated as current. */
 const CHECK_REVISION = '2'
-const IssueSchema = z.object({ title: z.string(), body: z.string().nullish(), state: z.string(), pull_request: z.unknown().optional() })
-const ListedSchema = z.object({ name: z.string(), path: z.string(), type: z.string() })
-const CommentSchema = z.object({ id: z.number(), body: z.string().nullish(), created_at: z.string().optional(), user: z.object({ login: z.string() }).optional() })
 
 /**
- * Scans an issue when its title or body changes, reminds the author, and keeps the pass and fail labels in step.
- * A passing issue is assigned by the workflow dispatcher, which reads the stored check result.
+ * Scans an issue on GitHub or GitCode when its title or body changes, reminds the author, and keeps the pass and fail labels in step.
+ * Supports startup stale-fingerprint refresh, pending relay replay, and per-source concurrency deduplication.
  */
 export class IssueCheckDispatch {
-  private readonly running = new Set<number>()
-  constructor(private readonly ctx: Context, private readonly commands: () => Commands,
+  private readonly running = new Set<string>()
+  private readonly forges: ForgeRegistry
+  constructor(private readonly ctx: Context, commands: () => Commands,
     private readonly store: Pick<Store, 'get' | 'set' | 'keys'>, private readonly settings: () => Settings,
     private readonly signal: AbortSignal, private readonly log: (message: string) => void,
-    private readonly tell?: (id: string, text: string) => void) {}
-  /** Re-checks a stored result from an older revision. A failed read keeps the old result and is tried again. */
+    private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry) {
+    this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+  }
+  /** Re-checks stored results from older revisions across all configured code hosts. */
   async refresh(): Promise<void> {
     if (!this.settings().issueCheck.enabled) return
     for (let attempt = 0; attempt < 6 && this.stale().length; attempt++) {
-      for (const number of this.stale()) await this.run(number, true)
+      for (const { source, number } of this.stale()) await this.run(number, true, source)
       if (!this.stale().length) return
       await new Promise(resolve => setTimeout(resolve, 3_000))
     }
   }
-  private stale(): number[] {
-    const prefix = KV.issueCheck.result.prefix
-    return this.store.keys(prefix).flatMap(name => {
-      const number = Number(name.slice(prefix.length))
-      if (!Number.isInteger(number) || number <= 0) return []
-      const prior = this.store.get(KV.issueCheck.result(String(number)))
-      return prior && !prior.fingerprint.startsWith(`${CHECK_REVISION}\n`) ? [number] : []
+  private stale(): { source: ForgeSource; number: number }[] {
+    const sources: ForgeSource[] = ['github', 'gitcode']
+    return sources.flatMap(source => {
+      if (!this.forges.get(source)) return []
+      const family = this.resultFamily(source)
+      return this.store.keys(family.prefix).flatMap(name => {
+        const number = Number(name.slice(family.prefix.length))
+        if (!Number.isInteger(number) || number <= 0) return []
+        const prior = this.store.get(family(String(number)))
+        return prior && !prior.fingerprint.startsWith(`${CHECK_REVISION}\n`) ? [{ source, number }] : []
+      })
     })
   }
-  /** Sends stored results the main Session has not heard. An unchanged issue does not send them again. */
+  /** Sends stored results the main Session has not heard across both GitHub and GitCode. */
   pending(): void {
     if (!this.settings().issueCheck.enabled) return
-    const prefix = KV.issueCheck.result.prefix
-    for (const name of this.store.keys(prefix)) {
-      const number = Number(name.slice(prefix.length))
-      const prior = Number.isInteger(number) ? this.store.get(KV.issueCheck.result(String(number))) : undefined
-      if (prior) this.report(number, prior.status, prior.passed, undefined, undefined, true)
+    for (const source of ['github', 'gitcode'] as const) {
+      const family = this.resultFamily(source)
+      for (const name of this.store.keys(family.prefix)) {
+        const number = Number(name.slice(family.prefix.length))
+        const prior = Number.isInteger(number) ? this.store.get(family(String(number))) : undefined
+        if (prior) this.report(number, prior.status, prior.passed, undefined, undefined, true, source)
+      }
     }
   }
-  /** Checks issue `number` unless the switch is off, the issue is closed, or the text is unchanged. `quiet` skips telling the session about a read failure. */
-  async run(number: number, quiet = false): Promise<void> {
+  /** Checks issue `number` on `source` unless the switch is off, the issue is closed, or the text is unchanged. */
+  async run(number: number, quiet = false, source: ForgeSource = 'github'): Promise<void> {
     const config = this.settings().issueCheck
-    if (!config.enabled || this.running.has(number)) return
-    this.running.add(number)
-    try { await this.once(number, config) }
+    const lockKey = `${source}:${number}`
+    if (!config.enabled || this.running.has(lockKey)) return
+    const forge = this.forges.get(source)
+    if (!forge) return
+    this.running.add(lockKey)
+    try { await this.once(forge, number, config) }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      this.log(`issue check #${number} failed: ${message}`)
-      if (!quiet) this.report(number, 'failed', false, undefined, message)
+      this.log(`issue check ${source} #${number} failed: ${message}`)
+      if (!quiet) this.report(number, 'failed', false, undefined, message, false, source)
     }
-    finally { this.running.delete(number) }
+    finally { this.running.delete(lockKey) }
   }
-  private async once(number: number, config: IssueCheckSettings): Promise<void> {
-    const commands = this.commands().withSignal(this.signal)
-    const issue = await commands.api(IssueSchema, `issues/${number}`)
-    const prior = this.store.get(KV.issueCheck.result(String(number)))
-    if (issue.pull_request || issue.state !== 'open') {
-      if (prior && !prior.fingerprint.startsWith(`${CHECK_REVISION}\n`)) this.store.set(KV.issueCheck.result(String(number)), { ...prior, fingerprint: `${CHECK_REVISION}\n${prior.fingerprint}` })
+  private async once(forge: Forge, number: number, config: IssueCheckSettings): Promise<void> {
+    const resultKey = this.resultFamily(forge.source)(String(number))
+    const issue = await forge.load(number, false, this.signal)
+    const prior = this.store.get(resultKey)
+    if (issue.pullRequest || issue.state !== 'open') {
+      if (prior && !prior.fingerprint.startsWith(`${CHECK_REVISION}\n`)) this.store.set(resultKey, { ...prior, fingerprint: `${CHECK_REVISION}\n${prior.fingerprint}` })
       return
     }
     const title = issue.title, body = issue.body ?? ''
     const fingerprint = `${CHECK_REVISION}\n${title}\n${body}`
     if (prior?.fingerprint === fingerprint) {
-      this.report(number, prior.status, prior.passed, undefined, undefined, true)
+      this.report(number, prior.status, prior.passed, undefined, undefined, true, forge.source)
       return
     }
-    const templates = await this.templates(commands)
-    const comments = await commands.pages(CommentSchema, `issues/${number}/comments?per_page=100`)
-    const previouslyCommented = comments.some(comment => comment.body?.includes(CHECK_MARKER))
+    const templates = await this.templates(forge)
+    const comments = await forge.comments(number, false, this.signal)
+    const previouslyCommented = comments.some(comment => comment.text.includes(CHECK_MARKER))
     let analysis = await this.analysis(config, title, body, templates)
     let decision = decide({ title, body, templates, analysis, previouslyCommented })
     if (decision.retry) {
@@ -93,27 +103,29 @@ export class IssueCheckDispatch {
       decision = analysis ? decide({ title, body, templates, analysis, previouslyCommented }) : decision
     }
     if (decision.retry) throw new Error('the model called the selected template wrong and named that same template')
-    await this.labels(commands, number, decision.passed ? config.passedLabel : config.failedLabel, decision.passed ? config.failedLabel : config.passedLabel)
-    if (decision.text) await this.publish(commands, number, comments, decision.text)
-    this.store.set(KV.issueCheck.result(String(number)), { fingerprint, passed: decision.passed, status: decision.status })
-    this.report(number, decision.status, decision.passed, decision.text)
+    await forge.setLabels(number, decision.passed ? config.passedLabel : config.failedLabel, decision.passed ? config.failedLabel : config.passedLabel, this.signal)
+    if (decision.text) await this.publish(forge, number, comments, decision.text)
+    this.store.set(resultKey, { fingerprint, passed: decision.passed, status: decision.status })
+    this.report(number, decision.status, decision.passed, decision.text, undefined, false, forge.source)
   }
-  private async templates(commands: Commands): Promise<IssueTemplate[]> {
-    let listed: z.infer<typeof ListedSchema>[]
-    try { listed = await commands.api(z.array(ListedSchema), 'contents/.github/ISSUE_TEMPLATE') }
-    catch (error) { if (error instanceof CliError && error.code === 404) return []; throw error }
-    const files = listed.filter(item => item.type === 'file' && /\.(ya?ml|md)$/i.test(item.name))
-    const parsed = await Promise.all(files.map(async file => {
-      try {
-        const text = await commands.api(`contents/${file.path.split('/').map(encodeURIComponent).join('/')}`, '-H', 'Accept: application/vnd.github.raw')
-        return parseTemplateFile(file.name, text)
-      } catch (error) {
-        if (error instanceof CliError && error.code === 404) return undefined
-        this.log(`issue template ${file.path} skipped: ${error instanceof Error ? error.message : String(error)}`)
-        return undefined
-      }
-    }))
-    return parsed.filter((item): item is IssueTemplate => !!item)
+  private async templates(forge: Forge): Promise<IssueTemplate[]> {
+    const dirs = forge.source === 'gitcode' ? ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE'] : ['.github/ISSUE_TEMPLATE']
+    for (const dir of dirs) {
+      const listed = await forge.listDirectory(dir, undefined, this.signal)
+      const files = listed.filter(item => item.type === 'file' && /\.(ya?ml|md)$/i.test(item.name))
+      if (!files.length) continue
+      const parsed = await Promise.all(files.map(async file => {
+        try {
+          const text = await forge.readFile(file.path, undefined, this.signal)
+          return text ? parseTemplateFile(file.name, text) : undefined
+        } catch (error) {
+          this.log(`issue template ${file.path} skipped: ${error instanceof Error ? error.message : String(error)}`)
+          return undefined
+        }
+      }))
+      return parsed.filter((item): item is IssueTemplate => !!item)
+    }
+    return []
   }
   private async analysis(config: IssueCheckSettings, title: string, body: string, templates: readonly IssueTemplate[]): Promise<Analysis | null> {
     if (!config.provider || !config.model) return null
@@ -122,27 +134,19 @@ export class IssueCheckDispatch {
     try { return analysisOf(await checker.analyze({ provider: config.provider, model: config.model }, issueCheckPrompt(title, body, templates), this.signal), templates, `${title}\n${body}`) }
     catch (error) { this.log(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
   }
-  private async labels(commands: Commands, number: number, add: string, remove: string): Promise<void> {
-    try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`) }
-    catch (error) {
-      if (!(error instanceof CliError) || (error.code !== 404 && error.code !== 422)) throw error
-      await commands.api('labels', '--method', 'POST', '-f', `name=${add}`, '-f', 'color=ededed', '-f', 'description=Issue content check')
-      await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`)
-    }
-    try { await commands.api(`issues/${number}/labels/${encodeURIComponent(remove)}`, '--method', 'DELETE') }
-    catch (error) { if (!(error instanceof CliError) || error.code !== 404) throw error }
+  private async publish(forge: Forge, number: number, comments: readonly ForgeComment[], text: string): Promise<void> {
+    const ours = comments.filter(comment => comment.text.includes(CHECK_MARKER))
+    const latest = ours.sort((left, right) => (left.at ?? '').localeCompare(right.at ?? '')).at(-1)
+    const newer = !!latest && comments.some(comment => comment.id !== latest.id && (comment.at ?? '') > (latest.at ?? ''))
+    if (latest && !newer) await forge.updateComment(latest.rawId ?? latest.id, text, false, this.signal)
+    else await forge.comment(number, text, false, this.signal)
   }
-  private async publish(commands: Commands, number: number, comments: z.infer<typeof CommentSchema>[], text: string): Promise<void> {
-    const ours = comments.filter(comment => comment.body?.includes(CHECK_MARKER))
-    const latest = ours.sort((left, right) => (left.created_at ?? '').localeCompare(right.created_at ?? '')).at(-1)
-    const newer = !!latest && comments.some(comment => comment.id !== latest.id && (comment.created_at ?? '') > (latest.created_at ?? ''))
-    if (latest && !newer) await commands.api(`issues/comments/${latest.id}`, '--method', 'PATCH', '-f', `body=${text}`)
-    else await commands.api(`issues/${number}/comments`, '--method', 'POST', '-f', `body=${text}`)
-  }
-  private report(number: number, status: string, passed: boolean, comment?: string, error?: string, replay = false): void {
+  private resultFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.check : KV.issueCheck.result }
+  private relayFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.checkRelay : KV.issueCheck.relay }
+  private report(number: number, status: string, passed: boolean, comment?: string, error?: string, replay = false, source: ForgeSource = 'github'): void {
     const shown = comment?.replace(DISCLOSURE, '').replace(CHECK_MARKER, '').trim()
-    const relay = issueCheckRelay(number, status, passed, shown, error)
-    const record = KV.issueCheck.relay(String(number))
+    const relay = issueCheckRelay(number, status, passed, shown, error, source)
+    const record = this.relayFamily(source)(String(number))
     const sent = this.store.get(record)
     if (sent === relay.id || (replay && sent)) return
     this.store.set(record, relay.id)

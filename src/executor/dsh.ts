@@ -258,8 +258,10 @@ export class DshExecutor implements Executor {
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
     const origin = this.host.store.triggers.get(ticket.origin.triggerId)
-    if (origin?.source === 'gitcode') {
-      const target = gitcodeAccount(this.host.store.settings().sources.gitcode?.config)
+    const settings = this.host.store.settings()
+    const useGitcode = origin?.source === 'gitcode' || (origin?.source !== 'github' && settings.executor.defaultForge === 'gitcode' && !!gitcodeAccount(settings.sources.gitcode?.config))
+    if (useGitcode) {
+      const target = gitcodeAccount(settings.sources.gitcode?.config)
       if (!target) throw new PrepareFailed('GitCode workspace needs a repository, account and token in the GitCode source')
       const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
       await prepareGitcodeCheckout({ directory, stateDir: this.host.machine.stateDir, ...target, signal })
@@ -483,9 +485,10 @@ export class DshExecutor implements Executor {
       if (!current()) return
     }
     if (!current()) return
-    if (source?.source === 'gitcode') {
-      const target = gitcodeAccount(this.host.store.settings().sources.gitcode?.config)
-      if (target) await refreshGitcodeCheckout(workspace, this.host.machine.stateDir, target.token, target.login, this.host.lifetime)
+    const launchSettings = this.host.store.settings()
+    if (source?.source === 'gitcode' || (source?.source !== 'github' && launchSettings.executor.defaultForge === 'gitcode')) {
+      const target = gitcodeAccount(launchSettings.sources.gitcode?.config)
+      if (target) await refreshGitcodeCheckout(workspace, this.host.machine.stateDir, target.token, target.login, this.host.lifetime, target.host, target.apiBase)
     }
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')

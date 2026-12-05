@@ -1,7 +1,7 @@
-/** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
+/** Probes repository and account CLIs/tokens, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, resolveGitcodeAccount, workerProbe, type Deployment, type Machine } from '../deployment.ts'
 import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -18,12 +18,14 @@ const setupFields = (settings: Settings) =>
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
 
 /**
- * Resolves the target repository, GitHub account, and optional Feishu bot by probing CLIs, then writes and applies the isolated git and shim environment used by worker processes.
- * `Runtime` runs it at startup to gate orchestration readiness, while `Settings` uses it to validate account changes, update blocked command shims, and schedule restarts.
+ * Resolves the target repositories (GitHub and/or GitCode) and optional Feishu bot by probing CLIs/APIs,
+ * then writes and applies the isolated git and shim environment used by worker processes.
+ * Supports GitHub-only, GitCode-only, and dual-host operation.
  */
 export class Setup {
   private resolved?: Deployment
   problem?: SetupProblem
+  gitcodeProblem?: SetupProblem
   feishuProblem?: SetupProblem
   /** PATH with the worker shim directory removed so the host's own CLI calls invoke the real binaries. */
   private readonly path: string
@@ -41,8 +43,11 @@ export class Setup {
     return this.resolved
   }
   configured(): boolean { return this.resolved !== undefined }
-  /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`feishuProblem` and rethrowing unexpected errors. */
+  /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`gitcodeProblem`/`feishuProblem`. */
   async run(settings: Settings): Promise<boolean> {
+    this.problem = undefined
+    this.gitcodeProblem = undefined
+    this.feishuProblem = undefined
     try { this.resolved = await this.resolve(settings); return true }
     catch (error) {
       if (!(error instanceof SetupError)) throw error
@@ -50,18 +55,21 @@ export class Setup {
       return false
     }
   }
-  /** Trigger a restart to re-run setup, refusing if setup and Feishu are already healthy so running assignments are not interrupted. */
+  /** Trigger a restart to re-run setup, refusing if setup and all optional sources are already healthy so running assignments are not interrupted. */
   check(): void {
-    if (this.configured() && !this.feishuProblem) throw new UserError('setupComplete')
+    if (this.configured() && !this.feishuProblem && !this.gitcodeProblem) throw new UserError('setupComplete')
     this.restart()
   }
   /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
   restart(): void { setTimeout(this.host.restart, 0) }
-  /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
+  /** Verify account CLIs or tokens for a modified source block before saving, ignoring setup errors belonging to other blocks. */
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
-    const { machine } = this.host
-    const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
-      : resolveDeployment(machine, settings.sources.github?.config, this.probe())
+    const { machine, lifetime } = this.host
+    const check = block === 'source:feishu'
+      ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
+      : block === 'source:gitcode'
+        ? resolveGitcodeAccount(settings.sources.gitcode?.config, { required: settings.sources.gitcode?.enabled === true, signal: lifetime })
+        : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
   async blockCommands(blocked: readonly string[]): Promise<void> {
@@ -76,14 +84,58 @@ export class Setup {
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime } = this.host
     const probe = this.probe()
-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
+    const githubEnabled = settings.sources.github?.enabled !== false
+    const gitcodeEntry = settings.sources.gitcode
+    const gitcodeEnabled = gitcodeEntry ? gitcodeEntry.enabled !== false : false
+    const gitcodeHasConfig = Boolean(gitcodeEntry?.config?.repository || gitcodeEntry?.config?.token)
+
+    let githubResult: Deployment | undefined
+    let githubError: SetupError | undefined
+    if (githubEnabled) {
+      try { githubResult = await resolveDeployment(machine, settings.sources.github?.config, probe) }
+      catch (error) {
+        if (!(error instanceof SetupError)) throw error
+        githubError = error
+      }
+    }
+
+    let gitcodeAccount: Deployment['gitcode']
+    let gitcodeError: SetupError | undefined
+    if (gitcodeEnabled && (gitcodeHasConfig || !githubEnabled)) {
+      try { gitcodeAccount = await resolveGitcodeAccount(gitcodeEntry?.config, { required: !githubEnabled, signal: lifetime }) }
+      catch (error) {
+        if (!(error instanceof SetupError)) throw error
+        gitcodeError = error
+      }
+    }
+
+    if (!githubResult && !gitcodeAccount) {
+      throw githubError ?? gitcodeError ?? new SetupError('noHostingSource')
+    }
+    if (gitcodeError) {
+      this.gitcodeProblem = gitcodeError.problem
+      context.logger.warn('dsh-superagent leaves GitCode out: %s', gitcodeError.message)
+    }
+    if (githubError && gitcodeAccount) {
+      // GitCode is healthy while GitHub is enabled but unconfigured/failing: keep GitHub error visible without blocking GitCode.
+      context.logger.warn('dsh-superagent leaves GitHub out: %s', githubError.message)
+    }
+
     const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.feishuProblem = error.problem
       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
       return undefined
     })
-    const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
+
+    const repository = githubResult?.repository ?? gitcodeAccount!.repository
+    const resolved: Deployment = {
+      ...machine,
+      repository,
+      ...(githubResult?.github ? { github: githubResult.github, githubRepository: githubResult.repository } : {}),
+      ...(gitcodeAccount ? { gitcode: gitcodeAccount } : {}),
+      ...(feishu ? { feishu } : {}),
+    }
     const machineProblem = (error: unknown): never => {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
