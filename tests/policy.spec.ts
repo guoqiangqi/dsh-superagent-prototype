@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
+import { DedupSettingsSchema } from '../src/plugins/intake-dedup/settings.ts'
 import { IssueCheckSettingsSchema } from '../src/plugins/issue-check/settings.ts'
 import { ReviewSettingsSchema } from '../src/plugins/review/settings.ts'
 import type { MandateBasis } from '../src/core/index.ts'
@@ -265,6 +266,7 @@ describe('settings migration', () => {
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [], defaultForge: 'github' },
       review: ReviewSettingsSchema.parse({}),
       issueCheck: IssueCheckSettingsSchema.parse({}),
+      dedup: DedupSettingsSchema.parse({}),
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

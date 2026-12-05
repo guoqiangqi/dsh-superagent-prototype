@@ -1,4 +1,5 @@
 /** Provider-neutral code hosting contract shared by GitHub and GitCode, inspired by deepseek-harness's ForgeProvider. */
+import type { CorpusItem } from '../analysis/retrieve.ts'
 import type { ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 
@@ -109,6 +110,8 @@ export interface Forge {
   checkStatus?(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus>
   readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined>
   listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]>
+  /** Optional recent open & closed issues and pull requests for cross-item analysis plugins (dedup, clustering, etc.). */
+  listRecent?(limit: number, signal?: AbortSignal): Promise<CorpusItem[]>
   loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined>
   pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]>
   reviewHistory(number: number, signal?: AbortSignal): Promise<ForgeReviewHistory>

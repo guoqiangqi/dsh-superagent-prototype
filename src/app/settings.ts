@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
+import { DedupSettingsSchema } from '../plugins/intake-dedup/settings.ts'
 import { IssueCheckSettingsSchema } from '../plugins/issue-check/settings.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import { ReviewSettingsSchema } from '../plugins/review/settings.ts'
@@ -53,7 +54,7 @@ interface Block {
   merge(settings: SettingsValue, value: unknown, id: string): SettingsValue
   guard?(current: SettingsValue, candidate: SettingsValue, origin: SettingsOrigin): void
 }
-const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'source', Block> = {
+const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup' | 'source', Block> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
@@ -75,6 +76,10 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 
   issueCheck: {
     parse: value => IssueCheckSettingsSchema.parse(value),
     merge: (settings, value) => ({ ...settings, issueCheck: value as SettingsValue['issueCheck'] }),
+  },
+  dedup: {
+    parse: value => DedupSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, dedup: value as SettingsValue['dedup'] }),
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
@@ -163,7 +168,7 @@ export class Settings {
     const { store, sources } = this.host
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
-    const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'review' || block === 'issueCheck' ? settings[block]
+    const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'review' || block === 'issueCheck' || block === 'dedup' ? settings[block]
       : instance ? redactSourceConfig(instance.id, { enabled: instance.enabled, config: instance.config }) : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
@@ -190,8 +195,8 @@ export class Settings {
     const restored = kind === 'source' ? restoreSecretConfig(id, value, current.sources[id]?.config) : value
     const parsed = rules.parse(restored, sources, id)
     const candidate = rules.merge(current, parsed, id)
-    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : block === 'issueCheck' ? candidate.issueCheck.model : null
-    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : block === 'issueCheck' ? current.issueCheck.model : null
+    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : block === 'issueCheck' ? candidate.issueCheck.model : block === 'dedup' ? candidate.dedup.model : null
+    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : block === 'issueCheck' ? current.issueCheck.model : block === 'dedup' ? current.dedup.model : null
     if (block === 'review') {
       for (const agent of candidate.review.agents) {
         if (!agent.model) continue

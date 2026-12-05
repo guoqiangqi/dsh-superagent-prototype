@@ -1,6 +1,7 @@
 /** GitHub implementation of the provider-neutral Forge repository contract, backed by `Commands` (`gh`). */
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { CorpusItem } from '../analysis/retrieve.ts'
 import { CliError, type Commands } from '../infra/commands.ts'
 import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
@@ -160,6 +161,32 @@ export class GithubForge implements Forge {
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     try { return await this.call(signal).api(`contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw') }
     catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
+  }
+  async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
+    const perPage = Math.min(100, Math.max(10, limit))
+    const Row = z.object({
+      number: z.number(),
+      title: z.string().default(''),
+      body: z.string().nullable().optional(),
+      state: z.string().default('open'),
+      user: z.object({ login: z.string() }).nullable().optional(),
+      labels: z.array(z.object({ name: z.string() })).optional().default([]),
+      pull_request: z.object({ merged_at: z.string().nullable().optional() }).nullable().optional(),
+      updated_at: z.string().optional(),
+      html_url: z.string().optional(),
+    })
+    const rows = await this.call(signal).api(z.array(Row), `issues?state=all&sort=updated&direction=desc&per_page=${perPage}`)
+    return rows.slice(0, limit).map(row => ({
+      number: row.number,
+      pull: Boolean(row.pull_request),
+      title: row.title,
+      body: row.body ?? '',
+      state: row.pull_request?.merged_at ? 'merged' : row.state === 'open' ? 'open' : 'closed',
+      author: row.user?.login ?? '',
+      labels: row.labels.map(label => label.name),
+      ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
+      ...(row.html_url ? { url: row.html_url } : {}),
+    }))
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

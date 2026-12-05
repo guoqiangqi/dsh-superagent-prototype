@@ -20,6 +20,7 @@
     "./review": "./lib/review.js",
     "./reviewer": "./lib/reviewer.js",
     "./issue-check": "./lib/issue-check.js",
+    "./intake-dedup": "./lib/intake-dedup.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

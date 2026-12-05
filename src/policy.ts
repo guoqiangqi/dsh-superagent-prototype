@@ -3,6 +3,7 @@
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
 import { LIMITS } from './limits.ts'
+import { DedupSettingsSchema } from './plugins/intake-dedup/settings.ts'
 import { IssueCheckSettingsSchema } from './plugins/issue-check/settings.ts'
 import { ReviewSettingsSchema } from './plugins/review/settings.ts'
 import { z } from 'zod'
@@ -125,9 +126,10 @@ export const SettingsSchema = z.object({
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
   review: ReviewSettingsSchema.default(() => ReviewSettingsSchema.parse({})),
   issueCheck: IssueCheckSettingsSchema.default(() => IssueCheckSettingsSchema.parse({})),
+  dedup: DedupSettingsSchema.default(() => DedupSettingsSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

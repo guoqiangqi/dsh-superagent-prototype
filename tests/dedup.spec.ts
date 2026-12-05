@@ -1,0 +1,210 @@
+/** Tests for shared src/analysis retrieval, intake-dedup decision guardrails, and DedupDispatch across GitHub & GitCode. */
+import { Context } from '@deepseek-ai/cordis'
+import { describe, expect, it } from 'vitest'
+import { extractSignals, tokenize } from '../src/analysis/normalize.ts'
+import { retrieveCandidates, type CorpusItem } from '../src/analysis/retrieve.ts'
+import { DedupDispatch } from '../src/app/dedup-dispatch.ts'
+import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
+import type { Commands } from '../src/infra/commands.ts'
+import { SettingsSchema } from '../src/policy.ts'
+import { decideDedup, parseDedupJudgment } from '../src/plugins/intake-dedup/decide.ts'
+import { DedupSettingsSchema } from '../src/plugins/intake-dedup/settings.ts'
+
+const CORPUS: CorpusItem[] = [
+  {
+    number: 10, pull: false, state: 'open', author: 'alice', labels: ['bug'],
+    title: 'GitCode clone fails with terminal prompts disabled',
+    body: 'Running git clone in src/hosting/gitcode-workspace.ts returns HTTP 401 and terminal prompts disabled.',
+  },
+  {
+    number: 11, pull: false, state: 'open', author: 'bob', labels: ['docs'],
+    title: 'README 缺少状态查看命令说明',
+    body: '希望在 README.md 的 Setup 章节补充 scripts/dsh-superagent status 查看服务状态的说明。',
+  },
+  {
+    number: 12, pull: true, state: 'open', author: 'carol', labels: [],
+    title: 'fix: use HTTP Basic auth for GitCode clone',
+    body: 'Fixes #10 by switching gitcodeGitEnv to HTTP Basic auth.',
+    changedPaths: ['src/hosting/gitcode-review.ts', 'src/hosting/gitcode-workspace.ts'],
+  },
+  {
+    number: 13, pull: false, state: 'closed', author: 'dan', labels: [],
+    title: 'Unrelated dark mode color tweak',
+    body: 'Adjust button border color in sidebar.',
+  },
+]
+
+describe('shared analysis layer (src/analysis)', () => {
+  it('extracts bilingual tokens, file paths, error fingerprints, and issue refs', () => {
+    const sig = extractSignals('HTTP 401 on src/hosting/gitcode-workspace.ts', 'TypeError when fixing #10 导致克隆失败')
+    expect(sig.paths).toContain('src/hosting/gitcode-workspace.ts')
+    expect(sig.errors).toContain('HTTP 401')
+    expect(sig.errors).toContain('TYPEERROR')
+    expect(sig.refs).toContain(10)
+    expect(tokenize('README 缺少状态查看命令说明')).toContain('状态')
+  })
+
+  it('retrieves relevant bilingual Issue/PR candidates and excludes self', () => {
+    const target: CorpusItem = {
+      number: 20, pull: false, state: 'open', author: 'eve', labels: [],
+      title: 'README 缺少查看运行状态说明',
+      body: 'README.md Setup 一节没有说明怎么查看服务运行状态。',
+    }
+    const hits = retrieveCandidates(target, CORPUS)
+    expect(hits[0]?.item.number).toBe(11)
+    expect(hits.every(hit => hit.item.number !== 13)).toBe(true)
+
+    const prTarget: CorpusItem = {
+      number: 25, pull: true, state: 'open', author: 'frank', labels: [],
+      title: 'fix gitcode clone auth',
+      body: 'Fixes #10',
+      changedPaths: ['src/hosting/gitcode-review.ts'],
+    }
+    const prHits = retrieveCandidates(prTarget, CORPUS)
+    expect(prHits.map(hit => hit.item.number)).toContain(12)
+    expect(prHits.map(hit => hit.item.number)).toContain(10)
+  })
+})
+
+describe('intake-dedup decision guardrails', () => {
+  const settings = DedupSettingsSchema.parse({ enabled: true, autoCloseDuplicateIssue: true, autoConsolidateIssue: true, autoCloseDuplicatePull: false })
+  const current: CorpusItem = { number: 20, pull: false, state: 'open', author: 'eve', labels: [], title: 'README 缺状态说明', body: '建议补充退出码说明' }
+  const candidates = retrieveCandidates(current, CORPUS)
+
+  it('rejects hallucinated targets and self-references', () => {
+    const parsed = parseDedupJudgment(JSON.stringify({ verdict: 'duplicate', confidence: 'high', target: 999, related: [20, 11], reason: 'test' }), 20, candidates)
+    expect(parsed?.targetNumber).toBeUndefined()
+    expect(parsed?.relatedNumbers).toEqual([11])
+    // Missing valid target downgrades duplicate -> related (never auto-closes).
+    const decision = decideDedup({ current, candidates, judgment: parsed, settings })
+    expect(decision.verdict).toBe('related')
+    expect(decision.blocked).toBe(false)
+    expect(decision.closeCurrent).toBe(false)
+  })
+
+  it('downgrades medium-confidence duplicate to related without closing', () => {
+    const parsed = parseDedupJudgment(JSON.stringify({ verdict: 'duplicate', confidence: 'medium', target: 11, related: [], reason: '可能相似' }), 20, candidates)
+    const decision = decideDedup({ current, candidates, judgment: parsed, settings })
+    expect(decision.verdict).toBe('related')
+    expect(decision.blocked).toBe(false)
+    expect(decision.closeCurrent).toBe(false)
+    expect(decision.comment).toContain('#11')
+  })
+
+  it('closes high-confidence duplicate Issues and consolidates incremental Issues into target', () => {
+    const dup = decideDedup({
+      current, candidates, settings,
+      judgment: { verdict: 'duplicate', confidence: 'high', targetNumber: 11, relatedNumbers: [], reason: '与 #11 诉求完全一致' },
+    })
+    expect(dup).toMatchObject({ verdict: 'duplicate', blocked: true, closeCurrent: true, addDuplicateLabel: true })
+    expect(dup.comment).toContain('已自动关闭')
+
+    const cons = decideDedup({
+      current, candidates, settings,
+      judgment: { verdict: 'consolidate', confidence: 'high', targetNumber: 11, relatedNumbers: [], reason: '同一文档需求但补充了退出码场景', incrementalSummary: '需额外说明退出码 0/1/2/3 含义。' },
+    })
+    expect(cons).toMatchObject({ verdict: 'consolidate', blocked: true, closeCurrent: true, addDuplicateLabel: true })
+    expect(cons.targetComment).toContain('归并自相关 Issue #20')
+    expect(cons.targetComment).toContain('需额外说明退出码 0/1/2/3 含义。')
+  })
+
+  it('blocks auto-review on high-confidence duplicate PR without closing when autoCloseDuplicatePull is false', () => {
+    const pr: CorpusItem = { number: 25, pull: true, state: 'open', author: 'frank', labels: [], title: 'fix gitcode clone auth', body: 'Fixes #10', changedPaths: ['src/hosting/gitcode-review.ts'] }
+    const prCandidates = retrieveCandidates(pr, CORPUS)
+    const decision = decideDedup({
+      current: pr, candidates: prCandidates, settings,
+      judgment: { verdict: 'duplicate', confidence: 'high', targetNumber: 12, relatedNumbers: [], reason: '与 PR #12 修复相同文件与问题' },
+    })
+    expect(decision).toMatchObject({ verdict: 'duplicate', blocked: true, closeCurrent: false, addDuplicateLabel: true })
+    expect(decision.comment).toContain('暂缓自动评审')
+  })
+})
+
+describe('DedupDispatch integration across GitHub and GitCode', () => {
+  function harness(source: 'github' | 'gitcode', response: string, dedupOverrides: Record<string, unknown> = {}) {
+    const ctx = new Context()
+    let llmCalls = 0
+    ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+    ctx.reflect.provide('superagentDedup', { analyze: async () => { llmCalls += 1; return response } })
+    const kv = new Map<string, unknown>()
+    const posted: { number: number; pull: boolean; body: string }[] = []
+    const labeled: { number: number; add: string }[] = []
+    const closedIssues: number[] = []
+    const closedPulls: number[] = []
+    const relays: Record<string, unknown>[] = []
+    const items = new Map<string, ForgeItem>([
+      ['issue:20', { number: 20, title: 'README 缺少查看运行状态说明', body: 'README.md Setup 一节没有说明怎么查看服务运行状态。', state: 'open', user: { login: 'eve' }, labels: [], assignees: [] }],
+      ['issue:21', { number: 21, title: 'Completely unique quantum cache question', body: 'Nothing matches this topic.', state: 'open', user: { login: 'eve' }, labels: [], assignees: [] }],
+      ['pull:25', { number: 25, title: 'fix gitcode clone auth', body: 'Fixes #10', state: 'open', user: { login: 'frank' }, labels: [], assignees: [], head: { sha: 'sha1' }, pullRequest: true }],
+    ])
+    const forge: Forge = {
+      source, hostLabel: source === 'gitcode' ? 'GitCode' : 'GitHub', repository: 'acme/demo', login: 'bot',
+      load: async (n, pull) => items.get(`${pull ? 'pull' : 'issue'}:${n}`)!,
+      comments: async () => [],
+      changedPaths: async () => ['src/hosting/gitcode-review.ts'],
+      maintainers: async () => '',
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      listRecent: async () => CORPUS,
+      comment: async (n, body, pull = false) => { posted.push({ number: n, pull, body }) },
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async (n, add) => { labeled.push({ number: n, add }) },
+      closeIssue: async n => { closedIssues.push(n) },
+      closePull: async n => { closedPulls.push(n) },
+      merge: async () => ({ merged: true }),
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+    const dispatch = new DedupDispatch(
+      ctx, () => ({}) as Commands,
+      { get: k => kv.get(String(k)) as never, set: (k, v) => { kv.set(String(k), v) } },
+      () => SettingsSchema.parse({ dedup: { enabled: true, ...dedupOverrides } }),
+      new AbortController().signal, () => {},
+      (_id, text) => { relays.push(JSON.parse(text) as Record<string, unknown>) },
+      new ForgeRegistry({ [source]: () => forge }),
+    )
+    return { dispatch, items, posted, labeled, closedIssues, closedPulls, relays, llmCalls: () => llmCalls }
+  }
+
+  it.each(['github', 'gitcode'] as const)('closes high-confidence duplicate issue, blocks downstream check, and skips LLM when no candidates match (%s)', async source => {
+    const h = harness(source, JSON.stringify({ verdict: 'duplicate', confidence: 'high', target: 11, related: [], reason: '与 #11 完全重复' }))
+    const unique = await h.dispatch.run(21, false, source)
+    expect(unique).toEqual({ verdict: 'accept', blocked: false })
+    expect(h.llmCalls()).toBe(0)
+
+    const dup = await h.dispatch.run(20, false, source)
+    expect(dup).toEqual({ verdict: 'duplicate', blocked: true, target: 11 })
+    expect(h.labeled).toEqual([{ number: 20, add: 'duplicate' }])
+    expect(h.closedIssues).toEqual([20])
+    expect(h.posted[0]?.body).toContain('#11')
+    expect(h.relays[0]).toMatchObject({ kind: 'dedup_report', number: 20, verdict: 'duplicate', blocked: true, closed: true, target: 11 })
+
+    // If a human edits and reopens Issue #20, DedupDispatch must NOT auto-close it a second time.
+    h.items.get('issue:20')!.body = '补充：我认为和 #11 不同，重新打开。'
+    const reopened = await h.dispatch.run(20, false, source)
+    expect(reopened.blocked).toBe(false)
+    expect(h.closedIssues).toEqual([20])
+  })
+
+  it('consolidates incremental Issue context onto target and blocks duplicate PR auto-review', async () => {
+    const h = harness('github', JSON.stringify({
+      verdict: 'consolidate', confidence: 'high', target: 11, related: [], reason: '同需求含增量信息', incremental_summary: '需要补充退出码说明',
+    }), { autoConsolidateIssue: true })
+    const cons = await h.dispatch.run(20, false, 'github')
+    expect(cons).toEqual({ verdict: 'consolidate', blocked: true, target: 11 })
+    expect(h.posted.some(p => p.number === 11 && p.body.includes('需要补充退出码说明'))).toBe(true)
+    expect(h.closedIssues).toEqual([20])
+
+    const prH = harness('gitcode', JSON.stringify({
+      verdict: 'duplicate', confidence: 'high', target: 12, related: [], reason: '与 PR #12 改动相同文件',
+    }), { autoCloseDuplicatePull: false })
+    const prRes = await prH.dispatch.run(25, true, 'gitcode')
+    expect(prRes).toEqual({ verdict: 'duplicate', blocked: true, target: 12 })
+    expect(prH.closedPulls).toEqual([])
+    expect(prH.posted[0]?.body).toContain('暂缓自动评审')
+  })
+})

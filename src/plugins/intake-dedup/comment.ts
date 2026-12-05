@@ -1,0 +1,76 @@
+/** Standardized Chinese comments for duplicate, consolidated, and related Issues/PRs. */
+import type { CorpusItem } from '../../analysis/retrieve.ts'
+
+export const DEDUP_MARKER = '<!-- dsh-superagent-dedup -->'
+const DISCLOSURE = 'This is by an automated agent, not a human.'
+
+function refLabel(item: { number: number; pull: boolean; title?: string }): string {
+  const kind = item.pull ? 'PR' : 'Issue'
+  return item.title ? `${kind} #${item.number}（${item.title.replace(/\s+/g, ' ').trim()}）` : `${kind} #${item.number}`
+}
+
+function wrap(body: string): string {
+  return `${DISCLOSURE}\n\n${body}\n\n${DEDUP_MARKER}`
+}
+
+/** Comment posted on a duplicate Issue or PR pointing to the canonical target. */
+export function duplicateComment(input: {
+  pull: boolean
+  target: CorpusItem
+  reason: string
+  closed: boolean
+}): string {
+  const kind = input.pull ? 'PR' : 'Issue'
+  const action = input.closed
+    ? `为减少重复跟踪，当前 ${kind} 已自动关闭，请移步至 ${refLabel(input.target)} 继续讨论与跟进。若认为属于误判，请重新打开或由维护者/管理员 @ 智能体介入。`
+    : input.pull
+      ? `当前 PR 已标记为重复并暂缓自动评审；如需继续合入或关闭，请由负责人或管理员 @ 智能体处理。`
+      : `当前 ${kind} 已标记为重复；若确认为同一问题，可关闭此单并移步至 ${refLabel(input.target)} 继续跟进。`
+  return wrap([
+    `### 重复内容检测：与 #${input.target.number} 重复`,
+    `检测到当前 ${kind} 与 ${refLabel(input.target)} 高度重复：${input.reason}`,
+    action,
+  ].join('\n\n'))
+}
+
+/** Comment posted on a consolidated secondary Issue pointing to the canonical Issue. */
+export function consolidatedSourceComment(input: {
+  target: CorpusItem
+  reason: string
+  closed: boolean
+}): string {
+  const tail = input.closed
+    ? `已将本单中的补充信息整理同步至 ${refLabel(input.target)}，并自动关闭当前 Issue，请前往主单继续跟进。`
+    : `已将本单中的补充信息整理同步至 ${refLabel(input.target)}，建议后续统一在主单讨论。`
+  return wrap([
+    `### 相关任务归并：已关联至 #${input.target.number}`,
+    `当前 Issue 与 ${refLabel(input.target)} 属于同一问题/需求且包含补充上下文：${input.reason}`,
+    tail,
+  ].join('\n\n'))
+}
+
+/** Incremental context summary appended onto the canonical target Issue during consolidation. */
+export function consolidatedTargetComment(input: {
+  sourceNumber: number
+  sourceTitle: string
+  author: string
+  summary: string
+}): string {
+  return wrap([
+    `### 归并自相关 Issue #${input.sourceNumber}`,
+    `来自 @${input.author} 提交的 #${input.sourceNumber}（${input.sourceTitle.replace(/\s+/g, ' ').trim()}）包含以下补充信息：`,
+    input.summary,
+  ].join('\n\n'))
+}
+
+/** Comment posted on an accepted Issue or PR that has related or potentially conflicting items. */
+export function relatedComment(input: {
+  pull: boolean
+  items: readonly { item: CorpusItem; note?: string }[]
+  reason: string
+}): string {
+  const heading = input.pull ? '### 关联上下文提示（可能相关或存在改动重叠）' : '### 关联上下文提示'
+  const list = input.items.map(({ item, note }) => `- ${refLabel(item)}（状态：${item.state}）${note ? `：${note}` : ''}`).join('\n')
+  const lead = input.reason ? `${input.reason}\n\n${list}` : list
+  return wrap(`${heading}\n\n${lead}`)
+}

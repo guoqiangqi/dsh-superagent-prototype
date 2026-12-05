@@ -1,5 +1,6 @@
 /** GitCode implementation of the provider-neutral Forge repository contract. */
 import { join } from 'node:path'
+import type { CorpusItem } from '../analysis/retrieve.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import { reviewWorktree } from '../plugins/review/claude.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
@@ -201,6 +202,30 @@ export class GitcodeForge implements Forge {
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     return gitcodeFile(this.client, path, ref, signal)
+  }
+  async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
+    const perPage = Math.min(100, Math.max(10, Math.ceil(limit / 2)))
+    const [issues, pulls] = await Promise.all([
+      this.client.get<RawItem[]>(`issues?state=all&sort=updated&direction=desc&per_page=${perPage}`, signal).catch(() => []),
+      this.client.get<RawItem[]>(`pulls?state=all&sort=updated&direction=desc&per_page=${perPage}`, signal).catch(() => []),
+    ])
+    const toItem = (raw: RawItem, pull: boolean): CorpusItem => {
+      const normalized = gitcodeState(raw.state)
+      const state = pull && (raw.state ?? '').toLowerCase() === 'merged' ? 'merged' : normalized === 'open' ? 'open' : 'closed'
+      return {
+        number: Number(raw.number ?? 0),
+        pull,
+        title: raw.title ?? '',
+        body: raw.body ?? '',
+        state,
+        author: raw.user?.login ?? '',
+        labels: (raw.labels ?? []).flatMap(label => typeof label === 'string' ? [label] : label.name ? [label.name] : []),
+      }
+    }
+    return [
+      ...(Array.isArray(issues) ? issues.map(row => toItem(row, false)) : []),
+      ...(Array.isArray(pulls) ? pulls.map(row => toItem(row, true)) : []),
+    ].filter(item => item.number > 0).slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')

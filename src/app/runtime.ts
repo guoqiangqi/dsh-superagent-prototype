@@ -51,6 +51,7 @@ import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
 import { classifyModules, judgeIntent, readMention } from './intent.ts'
@@ -224,6 +225,7 @@ export class Runtime extends Service implements SourceHost {
           const model = store.settings().eval.model
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
         })
+      const dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -231,8 +233,24 @@ export class Runtime extends Service implements SourceHost {
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
         receive: trigger => passes.receive(trigger),
         reviewPull: (number, when, source) => { reviews.pull(number, when, source) },
-        checkIssue: (number, source) => checks.run(number, false, source === 'gitcode' ? 'gitcode' : 'github'),
-        triageIssue: (number, source) => workflow.triageIssue(number, source), triagePull: (number, source) => workflow.triagePull(number, source),
+        checkIssue: async (number, source) => {
+          const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const outcome = await dedup.run(number, false, host)
+          if (outcome.blocked) return
+          await checks.run(number, false, host)
+        },
+        triageIssue: async (number, source) => {
+          const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const outcome = await dedup.run(number, false, host)
+          if (outcome.blocked) return
+          await workflow.triageIssue(number, host)
+        },
+        triagePull: async (number, source) => {
+          const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const outcome = await dedup.run(number, true, host)
+          if (outcome.blocked) return
+          await workflow.triagePull(number, host)
+        },
         delegate: trigger => workflow.mention(trigger),
         noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
         askMerge: (number, source) => confirmation.askMerge(number, source) }

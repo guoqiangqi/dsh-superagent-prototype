@@ -338,6 +338,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/review-dispatch.ts` | `ReviewDispatch`: loads a pull request, asks each agent through its own resumed Claude Code session and that agent's model, posts one combined review, and falls back to a summary when GitHub rejects the line comments with HTTP 400 or 422. It relays each agent's outcome and the combined review to the main Session, and does not send an identical relay again. It also records that progress for the Execution page. One head is attempted once for a cause until that head or the agent configuration changes. Automatic runs follow each agent's switch. An allowed person's @mention starts a run through the main Session even when that switch is off. The main Session does not write the review. After the saved round cap it asks a maintainer to merge or close |
 | `src/app/issue-check-dispatch.ts` | `IssueCheckDispatch`: scans an issue against the repository templates, reminds the author, updates the pass and fail labels, and relays the result and comment to the main Session. A stored result that was never relayed is sent once. A pass does not itself open a ticket |
+| `src/app/dedup-dispatch.ts` | `DedupDispatch`: runs the intake-dedup plugin before issue-check, triage, and PR review using `src/analysis/` retrieval and `ForgeRegistry` |
 | `src/app/workflow-dispatch.ts` | `WorkflowDispatch`: assigns the module owner with the GitHub assignee API and one comment, and routes one mention to one ticket or to a close, merge or refusal. When the eval model is set, the mention's action is read from its meaning; the word list is the fallback when that reading fails or no model is set. The program packs the issue title, body, check, assignees and discussion into that ticket. Opening that ticket posts nothing; the worker's explanation or result is the GitHub reply. Triage, the mention's ticket or refusal, and a close or merge are relayed to the main Session |
 | `src/app/issue-confirm.ts` | `IssueConfirmation`: the Policy's three maintainer switches, one before an issue becomes a ticket, one before code changes, and one before its pull request merges. The router starts the worker when the ticket is accepted; until development is authorized the worker may talk and inspect, and must not change code. A short 确认 counts at once. Any other reply from a named person is read by `judgeIntent` for whether it authorizes that action. When code changes stay held for that second confirmation, the main Session is told once, and the issue acknowledgement asks for that confirmation. When the switch is off, the acknowledgement does not. An allowed person's @mention that asks to merge one pull request merges it now and does not enable auto-merge. An enabled issue check that has not passed refuses the accept |
 | `src/app/intent.ts` | `judgeIntent`: one model reading of a maintainer reply that is neither a short confirmation nor a refusal. The last line must be exactly yes. `readMention`: one model reading of what a mention asks for. The last line is explain, design, code, assign, close, merge, reject, or none |
@@ -384,6 +385,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/plugins/issue-check/comment.ts` | The check comment wording: the model reading, the program-only reminder, and the copyable template |
 | `src/plugins/issue-check/settings.ts` | The issue-check settings block: the switch, the model, the labels, and whether a failed check blocks acceptance |
 | `src/plugins/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
+| `src/analysis/normalize.ts` | Shared text normalization, bilingual tokenization, path/error/reference extraction, and summary helpers for analysis plugins |
+| `src/analysis/retrieve.ts` | Shared multi-signal candidate retrieval (lexical, path overlap, error fingerprint, shared references) for Issue/PR analysis |
+| `src/analysis/judge.ts` | Shared structured LLM judge helpers (model inheritance, JSON extraction, completion call) for analysis plugins |
+| `src/plugins/intake-dedup/settings.ts` | The intake-dedup settings block: enable switch, model, auto-close/consolidate policies, lookback limit, duplicate label |
+| `src/plugins/intake-dedup/comment.ts` | Standardized comments for duplicate, consolidated (source & target), and related Issues/PRs |
+| `src/plugins/intake-dedup/decide.ts` | Dedup prompt builder, strict candidate-grounded JSON validation, confidence downgrade, and action planner |
+| `src/plugins/intake-dedup/plugin.ts` | The intake-dedup plugin, exported as `./intake-dedup`: semantic duplicate/relation judge |
 | `src/plugins/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
 | `src/plugins/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
 | `src/hosting/forge.ts` | Provider-neutral `Forge` contract, `ForgeError`, and `ForgeRegistry` shared by workflow, review, issue-check, and confirmation gates across GitHub and GitCode |
@@ -415,6 +423,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/review.tsx` | The Review settings: when a pull request is reviewed, the round cap, and each agent's focus, model and auto-review switch |
 | `src/client/issue-check.tsx` | The issue-check settings: the switch, the model, the labels, and whether a failed check blocks acceptance |
+| `src/client/dedup.tsx` | The intake-dedup settings: enable switch, auto-close/consolidate toggles, model, lookback limit, and duplicate label |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
@@ -452,6 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/review.spec.ts` | OWNERS and MAINTAINERS selection, and which review agents post, skip or fail |
 | `tests/issue-check.spec.ts` | Issue template scanning, the pass and fail reminder, and the accept block |
+| `tests/dedup.spec.ts` | Shared analysis normalization/retrieval, intake dedup decision guardrails, and `DedupDispatch` duplicate/consolidate/related/accept execution |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |

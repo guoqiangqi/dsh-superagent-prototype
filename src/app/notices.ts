@@ -167,6 +167,37 @@ export function issueCheckRelay(number: number, status: string, passed: boolean,
     ...(error ? { error } : {}),
     note: 'Progress from the issue content check. Do not accept a ticket or restate the check because of it.' }) }
 }
+/** Progress of one intake duplicate/relation check, for the main Session. Silent `accept` is not relayed. */
+export function dedupRelay(input: {
+  source?: string
+  number: number
+  pull: boolean
+  verdict: string
+  blocked: boolean
+  closed: boolean
+  target?: number
+  related?: readonly number[]
+  reason?: string
+}): Relay {
+  const source = input.source ?? 'github'
+  const id = key('dedup-report', ...(source === 'gitcode' ? [source] : []), input.pull ? 'pull' : 'issue', String(input.number), input.verdict, String(input.target ?? ''), String(input.closed))
+  return {
+    id,
+    text: JSON.stringify({
+      kind: 'dedup_report',
+      ...(source === 'gitcode' ? { source } : {}),
+      number: input.number,
+      place: input.pull ? 'pull' : 'issue',
+      verdict: input.verdict,
+      blocked: input.blocked,
+      closed: input.closed,
+      ...(input.target ? { target: input.target } : {}),
+      ...(input.related?.length ? { related: input.related } : {}),
+      ...(input.reason ? { reason: input.reason } : {}),
+      note: 'Progress from the intake-dedup plugin. Do not post another comment or start work because of it.',
+    }),
+  }
+}
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string, posted = false): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)

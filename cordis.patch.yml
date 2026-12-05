@@ -17,6 +17,9 @@
     # The plugin stays installed and does nothing until that group turns it on.
     - id: dsh-superagent-issue-check
       name: dsh-superagent/issue-check
+    # Pre-intake duplicate and relation check for Issues and PRs. Runs before issue-check/triage and PR review when enabled in the panel.
+    - id: dsh-superagent-intake-dedup
+      name: dsh-superagent/intake-dedup
     # Review plugins. Superagent only schedules them; the main Session and workers do not review.
     # The management panel's Review group saves each agent's focus, model and auto-review switch, and when a review runs.
     # These entries install the three agents and the defaults the panel shows until that group is saved.
