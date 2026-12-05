@@ -1,7 +1,7 @@
 /** One short model reading of a maintainer reply that is not already a short confirmation or a refusal, and of what one mention asks for. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-llm'
-import { intentYes, type ConfirmAction } from '../review/confirm.ts'
+import { intentYes, type ConfirmAction } from '../plugins/review/confirm.ts'
 import { parseMentionAction, type MentionAction, type ModuleOwner } from '../workflow/task.ts'
 
 const SYSTEM = [

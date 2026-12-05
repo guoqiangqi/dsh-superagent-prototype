@@ -24,8 +24,7 @@ export function IssueCheckSettingsPage() {
         <div className="dt-field-head">{t('checkBlockAccept')}<InfoTip text={t('checkBlockAcceptHint')} /></div>
         <Switch checked={value.blockAccept} onChange={blockAccept => edit({ blockAccept })} label={t('checkBlockAccept')} />
       </div>
-      <ModelField id="dt-issue-check" value={value.provider || value.model ? { provider: value.provider, model: value.model } : null}
-        onChange={model => edit({ provider: model?.provider ?? '', model: model?.model ?? '' })} />
+      <ModelField id="dt-issue-check" value={value.model} onChange={model => edit({ model })} />
       <Field label={t('checkPassedLabel')}><Input className="dt-mono" required maxLength={50} spellCheck={false} value={value.passedLabel}
         onChange={event => edit({ passedLabel: event.target.value })} /></Field>
       <Field label={t('checkFailedLabel')}><Input className="dt-mono" required maxLength={50} spellCheck={false} value={value.failedLabel}

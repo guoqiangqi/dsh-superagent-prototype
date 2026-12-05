@@ -1,5 +1,5 @@
 /** Whether a maintainer has confirmed, for the accept, implement, and merge Policy gates. */
-import { sameName } from '../infra/text.ts'
+import { sameName } from '../../infra/text.ts'
 
 const CONFIRM = /^(确认|同意|confirm|approved|lgtm)(?:$|[^A-Za-z0-9])/i
 /** Words that ask to start implementation. Mention routing matches the same words, anywhere in the comment. */

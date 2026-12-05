@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_GITCODE_HOST, GitcodeClient, GitcodeError, gitcodeHost } from './gitcode-api.ts'
 import { gitcodeState } from './gitcode-forge.ts'
-import type { ReviewComment } from '../review/format.ts'
-import type { ReviewFile } from '../review/registry.ts'
+import type { ReviewComment } from '../plugins/review/format.ts'
+import type { ReviewFile } from '../plugins/review/registry.ts'
 
 const exec = promisify(execFile)
 export interface GitcodePull { number: number; title: string; body: string; head: string; base: string; state: string }

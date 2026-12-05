@@ -195,7 +195,11 @@ function world(options: { check?: boolean; fallback?: string[]; prByPath?: boole
   const git = new Git()
   const prefs = { check: options.check ?? false, fallback: options.fallback ?? ['guoqiangqi'], prByPath: options.prByPath ?? true }
   const current = (): Settings => SettingsSchema.parse({ issueCheck: { enabled: prefs.check, blockAccept: true },
-    policy: { maintainer: { accept: true, implement: true, merge: true }, workflow: { fallback: prefs.fallback, prByPath: prefs.prByPath } } })
+    policy: {
+      sources: { github: { allowed: [], fallback: prefs.fallback.map(id => ({ id })) } },
+      maintainer: { accept: true, implement: true, merge: true },
+      workflow: { prByPath: prefs.prByPath },
+    } })
   store.saveSettings(current())
   const started: Ticket[] = []
   const sent: string[] = []
@@ -486,10 +490,13 @@ describe('workflow dispatch', () => {
   it.each(['github', 'gitcode'] as const)('verifies the full end-to-end workflow lifecycle on %s', async source => {
     const store = new Store(join(mkdtempSync(join(tmpdir(), `wf-e2e-${source}-`)), 'db'))
     stores.push(store)
-    const prefs = { fallback: { github: ['gh-fb'], gitcode: ['gc-fb'] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false }
+    const prefs = { prByPath: true, requireCiForMerge: true, fallbackToRoot: false }
     const current = (): Settings => SettingsSchema.parse({
       issueCheck: { enabled: true, blockAccept: true, passedLabel: 'issue-passed', failedLabel: 'needs-more-info' },
-      policy: { workflow: prefs },
+      policy: {
+        sources: { github: { allowed: [], fallback: [{ id: 'gh-fb' }] }, gitcode: { allowed: [], fallback: [{ id: 'gc-fb' }] } },
+        workflow: prefs,
+      },
     })
     store.saveSettings(current())
 
@@ -687,8 +694,8 @@ describe('workflow dispatch', () => {
     const current = (): Settings => SettingsSchema.parse({
       issueCheck: { enabled: true, blockAccept: true },
       policy: {
-        sources: { github: { allowed: [{ id: 'boss' }] } },
-        workflow: { fallback: { github: ['planned-fb'], gitcode: ['gc-fb'] }, prByPath: true, requireCiForMerge: false, fallbackToRoot: false },
+        sources: { github: { allowed: [{ id: 'boss' }], fallback: [{ id: 'planned-fb' }] }, gitcode: { allowed: [], fallback: [{ id: 'gc-fb' }] } },
+        workflow: { prByPath: true, requireCiForMerge: false, fallbackToRoot: false },
       },
     })
     store.saveSettings(current())

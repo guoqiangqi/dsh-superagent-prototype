@@ -162,8 +162,10 @@ it('sets the Feishu admission table per receiving scope, offering only the cells
 it('lists each Source\'s bots next to its people and saves them, and sets the GitHub admission table by its receiving scopes', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  // The GitHub Source receives only what is addressed to the agent until a switch opens a scope of the repository.
+  // The GitHub Source shows Issue/PR switches directly, and collapses comments/CI under Advanced.
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
+  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收仓库里的新 Issue', '接收仓库里的新 PR'])
+  await click(github.querySelector<HTMLElement>('.dt-disclosure-row')!)
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收仓库里的新 Issue', '接收仓库里的新 PR',
     '接收仓库里的评论', '接收默认分支的 CI'])
   expect([...github.querySelectorAll('[role="switch"]')].slice(1).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
@@ -180,7 +182,7 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await type(bot.querySelector<HTMLInputElement>('input[aria-label="App ID 或 open_id"]')!, 'cli_reviewer')
   await type(bot.querySelector<HTMLInputElement>('input[aria-label="名字"]')!, '评审机器人')
   await click(find(zh['source.github'], '.dt-subtab'))
-  expect(lists()).toEqual(['终极介入 / 管理员 GitHub 账号', '评论可以成为候选的机器人'])
+  expect(lists()).toEqual(['终极介入 / 管理员 GitHub 账号', '兜底负责人 GitHub 账号', '评论可以成为候选的机器人'])
   await type((await add('评论可以成为候选的机器人')).querySelector<HTMLInputElement>('input[aria-label="账号"]')!, 'dependabot[bot]')
   // GitHub no longer renders the obsolete proactive admission table; Feishu keeps its admission table.
   expect(all('.dt-admission tbody tr')).toHaveLength(0)
@@ -195,6 +197,7 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   await mount(en)
   await click(tab(en['tab.settings']))
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
+  await click(github.querySelector<HTMLElement>('.dt-disclosure-row')!)
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
     ?.getAttribute('aria-checked')])).toEqual([['Receive new Issues in the repository', 'true'],
     ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],

@@ -5,11 +5,11 @@ import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { ForgeRegistry, type Forge } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
-import { analysisOf, buildSnapshot, checkBlocksAccept, decide, issueCheckPrompt, overlaySnapshot } from '../src/issue-check/decide.ts'
+import { analysisOf, buildSnapshot, checkBlocksAccept, decide, issueCheckPrompt, overlaySnapshot } from '../src/plugins/issue-check/decide.ts'
 import { issueCheckRelay } from '../src/app/notices.ts'
-import { segmentBody } from '../src/issue-check/segment.ts'
-import { parseTemplateFile, type IssueTemplate } from '../src/issue-check/templates.ts'
-import { reviewRounds } from '../src/review/registry.ts'
+import { segmentBody } from '../src/plugins/issue-check/segment.ts'
+import { parseTemplateFile, type IssueTemplate } from '../src/plugins/issue-check/templates.ts'
+import { reviewRounds } from '../src/plugins/review/registry.ts'
 
 const FORM = `name: 需求申请
 title: "[需求]: "
@@ -280,7 +280,7 @@ it('inherits the DSH default model in IssueCheckDispatch when provider and model
   const dispatch = new IssueCheckDispatch(
     ctx, () => ({}) as Commands,
     { get: k => kv.get(String(k)) as never, set: (k, v) => { kv.set(String(k), v) }, keys: () => [] },
-    () => SettingsSchema.parse({ issueCheck: { enabled: true, provider: '', model: '' } }),
+    () => SettingsSchema.parse({ issueCheck: { enabled: true, model: null } }),
     new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge }),
   )
   await dispatch.run(1, false, 'github')

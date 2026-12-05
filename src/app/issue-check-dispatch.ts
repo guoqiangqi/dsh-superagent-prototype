@@ -5,10 +5,10 @@ import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
-import { CHECK_MARKER, analysisOf, buildSnapshot, decide, issueCheckPrompt, overlaySnapshot, type Analysis } from '../issue-check/decide.ts'
-import type { IssueCheck } from '../issue-check/plugin.ts'
-import type { IssueCheckSettings } from '../issue-check/settings.ts'
-import { parseTemplateFile, type IssueTemplate } from '../issue-check/templates.ts'
+import { CHECK_MARKER, analysisOf, buildSnapshot, decide, issueCheckPrompt, overlaySnapshot, type Analysis } from '../plugins/issue-check/decide.ts'
+import type { IssueCheck } from '../plugins/issue-check/plugin.ts'
+import type { IssueCheckSettings } from '../plugins/issue-check/settings.ts'
+import { parseTemplateFile, type IssueTemplate } from '../plugins/issue-check/templates.ts'
 import { issueCheckRelay } from './notices.ts'
 import type { Store } from './store.ts'
 
@@ -130,7 +130,7 @@ export class IssueCheckDispatch {
     return []
   }
   private async resolveModel(config: IssueCheckSettings): Promise<{ provider: string; model: string } | null> {
-    if (config.provider && config.model) return { provider: config.provider, model: config.model }
+    if (config.model) return { provider: config.model.provider, model: config.model.model }
     try {
       const selected = (await this.ctx.sessionController?.modelCatalog?.())?.default
       if (selected?.provider && selected.model) return { provider: selected.provider, model: selected.model }

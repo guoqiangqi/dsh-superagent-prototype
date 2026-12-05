@@ -19,15 +19,15 @@ import { TextCache } from '../src/app/cache.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { feishuKind } from '../src/sources/feishu.ts'
-import { githubKind, pollRound } from '../src/sources/github.ts'
+import { feishuKind } from '../src/plugins/feishu-watch/feishu.ts'
+import { githubKind, pollRound } from '../src/plugins/github-watch/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
-import { feishuTrigger } from '../src/sources/feishu.ts'
-import { feishuChannel } from '../src/sources/feishu-trigger.ts'
-import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
+import { feishuTrigger } from '../src/plugins/feishu-watch/feishu.ts'
+import { feishuChannel } from '../src/plugins/feishu-watch/feishu-trigger.ts'
+import { commentTrigger, githubChannel } from '../src/plugins/github-watch/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
-import { observePull, pullOf } from '../src/sources/github-pull.ts'
+import { observePull, pullOf } from '../src/plugins/github-watch/github-pull.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { overview } from '../src/app/views/overview.ts'
@@ -1768,9 +1768,8 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
   const policy = prompt.slice(prompt.indexOf('## Policy'))
   // The enabled rules are one line each, then the maintainer-confirmation line. Nothing follows the section.
   const saved = runtime.store.settings()
-  const confirmation = `Maintainer confirmation is separate from pull-request review. Accept an issue as a ticket only after a MAINTAINERS person confirms: ${saved.policy.maintainer.accept ? 'on' : 'off'}. Authorize code changes only after a MAINTAINERS person confirms: ${saved.policy.maintainer.implement ? 'on' : 'off'}. Merge a pull request only after a MAINTAINERS person confirms on that pull request: ${saved.policy.maintainer.merge ? 'on' : 'off'}. Each switch stands alone. When accept and implement are both on, the router starts the worker when the ticket is accepted, and that start does not authorize code changes. A later confirmation does. A confirmation on the issue does not merge the pull request.`
-  expect(policy.trimEnd().split('\n').slice(2)).toEqual([...saved.policy.rules.filter(rule => rule.enabled)
-    .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`), confirmation])
+  expect(policy.trimEnd().split('\n').slice(2)).toEqual(saved.policy.rules.filter(rule => rule.enabled)
+    .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
   expect(prompt.indexOf('## Policy')).toBeGreaterThan(prompt.indexOf('Execution environment'))
   expect((tools.get(runtime.masterId)!.get('orchestrator_eval') as unknown as { description: string }).description).not.toMatch(/rules/)
 })

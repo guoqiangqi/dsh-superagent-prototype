@@ -1,7 +1,7 @@
 /** Module owners, mention routing, and the context a ticket is given. Pure: no GitHub calls. */
 import type { DelegationTask } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
-import { IMPLEMENT_START } from '../review/confirm.ts'
+import { IMPLEMENT_START } from '../plugins/review/confirm.ts'
 
 /** One module's maintainers, the paths they own, and the labels that name the module. */
 export interface ModuleOwner {

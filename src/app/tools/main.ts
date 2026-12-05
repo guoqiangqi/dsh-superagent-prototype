@@ -13,7 +13,7 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { allowedSender } from '../../policy.ts'
-import { mentionedPull } from '../../review/registry.ts'
+import { mentionedPull } from '../../plugins/review/registry.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()

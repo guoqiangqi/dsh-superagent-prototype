@@ -1,14 +1,14 @@
 /** Feishu source kind definition, policy synchronization, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { FeishuBotSchema } from '../deployment.ts'
+import { FeishuBotSchema } from '../../deployment.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
 import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
-import { sourceContext } from './host.ts'
-import type { Localized, SourceKind } from './kind.ts'
-import type { SourceRegistry } from './registry.ts'
+import { sourceContext } from '../../sources/host.ts'
+import type { Localized, SourceKind } from '../../sources/kind.ts'
+import type { SourceRegistry } from '../../sources/registry.ts'
 
 export { SOURCE, feishuRef, feishuThreadId, feishuTime, feishuTrigger, feishuTriggerId, historyEvent, withMentionNames }
   from './feishu-trigger.ts'

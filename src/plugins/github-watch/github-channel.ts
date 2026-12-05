@@ -1,10 +1,10 @@
 /** GitHub outbound channel: posts issue/PR comments and review thread replies under the agent account. */
 import { z } from 'zod'
-import type { OutboundMessage } from '../core/index.ts'
-import { CliError } from '../infra/commands.ts'
-import { sameName } from '../infra/text.ts'
-import type { SourceContext } from './host.ts'
-import type { ChannelLink, ChannelLinks } from './kind.ts'
+import type { OutboundMessage } from '../../core/index.ts'
+import { CliError } from '../../infra/commands.ts'
+import { sameName } from '../../infra/text.ts'
+import type { SourceContext } from '../../sources/host.ts'
+import type { ChannelLink, ChannelLinks } from '../../sources/kind.ts'
 import { githubAddress, githubPage } from './github-trigger.ts'
 
 const CommentSchema = z.looseObject({

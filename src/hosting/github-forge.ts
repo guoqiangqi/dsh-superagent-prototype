@@ -2,9 +2,9 @@
 import { join } from 'node:path'
 import { z } from 'zod'
 import { CliError, type Commands } from '../infra/commands.ts'
-import { reviewRepo, reviewWorktree } from '../review/claude.ts'
-import { earlierReviews, type ReviewPost } from '../review/format.ts'
-import type { ReviewFile } from '../review/registry.ts'
+import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
+import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
+import type { ReviewFile } from '../plugins/review/registry.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 const Person = z.object({ login: z.string() })

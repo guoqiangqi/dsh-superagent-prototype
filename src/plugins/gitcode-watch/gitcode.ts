@@ -1,13 +1,13 @@
 /** GitCode source kind definition, repository polling loops, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { GitcodeAccountsSchema } from '../deployment.ts'
-import { GitcodeError, gitcodeHost } from '../hosting/gitcode-api.ts'
-import { sameName } from '../infra/text.ts'
-import { KV } from '../kv.ts'
-import { health, sourceContext, type SourceContext } from './host.ts'
-import type { Localized, SourceKind } from './kind.ts'
-import { cursorAt, pause, POLL_HORIZON_MS, pollThreads } from './poll.ts'
+import { GitcodeAccountsSchema } from '../../deployment.ts'
+import { GitcodeError, gitcodeHost } from '../../hosting/gitcode-api.ts'
+import { sameName } from '../../infra/text.ts'
+import { KV } from '../../kv.ts'
+import { health, sourceContext, type SourceContext } from '../../sources/host.ts'
+import type { Localized, SourceKind } from '../../sources/kind.ts'
+import { cursorAt, pause, POLL_HORIZON_MS, pollThreads } from '../../sources/poll.ts'
 import { clientOf, gitcodeLink, sendGitcode } from './gitcode-channel.ts'
 import { gitcodeThreadContext } from './gitcode-read.ts'
 import { adoptGitcodePull, gitcodePullsOf, settleMergedGitcodeIssues } from './gitcode-pr.ts'
@@ -91,9 +91,9 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
       hint: { zh: '打开后做规范检查并按模块指派负责人。从打开时开始，不补读以前的。', en: 'Checks new issues and assigns the module owner. Starts when switched on; earlier ones are not read.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests' },
       hint: { zh: '打开后按模块指派负责人并自动评审，之后同步这条 PR 的流水线。', en: 'Assigns the module owner, reviews the pull request, and then polls its pipeline.' } },
-    { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments' },
+    { key: 'observeComments', type: 'switch', advanced: true, label: { zh: '接收仓库里的评论', en: 'Receive comments' },
       hint: { zh: '没有 @ 智能体的评论不进工单。@ 不依赖这个开关。', en: 'A comment that does not mention the agent enters no ticket. A mention does not need this switch.' } },
-    { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的流水线', en: 'Receive the default branch pipeline' },
+    { key: 'observeCi', type: 'switch', advanced: true, label: { zh: '接收默认分支的流水线', en: 'Receive the default branch pipeline' },
       hint: { zh: '打开后，默认分支最新提交上的流水线状态变化会收到。各条 PR 的流水线在分诊之后单独同步。', en: 'A change in the pipeline status on the default branch\'s latest commit is received. A pull request\'s pipeline is polled after triage.' } },
   ],
   scope: ({ meta }, config) => {
@@ -120,11 +120,15 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
   policy: {
     schema: z.object({
       allowed: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]*$/) }).strict()).default([]),
+      fallback: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]*$/) }).strict()).optional(),
       bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/) }).strict()).optional(),
     }).strict(),
     fields: [
       { key: 'allowed', type: 'rows', label: { zh: '终极介入 / 管理员 GitCode 账号', en: 'Admin / override GitCode accounts' },
         hint: { zh: '名单里的账号拥有最高介入权限，任何阶段（含规范检查未通过、未分诊或非当前负责人）均可通过 @ 智能体直接介入、建单、转派、关闭、合入或拒绝。', en: 'Accounts on this list have full override authority and may @mention the agent at any stage (even before check/triage or without being assigned) to direct, open tickets, reassign, close, merge, or reject.' },
+        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] },
+      { key: 'fallback', type: 'rows', label: { zh: '兜底负责人 GitCode 账号', en: 'Fallback GitCode owners' },
+        hint: { zh: '当 MAINTAINERS 没有匹配到模块维护人时，按此名单指派为 Issue / PR 的负责人。', en: 'Assigned to issues and pull requests when MAINTAINERS matches no module owner.' },
         columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] },
       { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
         hint: { zh: '名单里的机器人账号的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'Comments from listed bot accounts become inferred candidates when received (when mentioning the agent or with Receive comments in the repository on); they never make explicit requests or stop tickets.' },

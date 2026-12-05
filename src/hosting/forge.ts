@@ -1,6 +1,6 @@
 /** Provider-neutral code hosting contract shared by GitHub and GitCode, inspired by deepseek-harness's ForgeProvider. */
-import type { ReviewPost } from '../review/format.ts'
-import type { ReviewFile } from '../review/registry.ts'
+import type { ReviewPost } from '../plugins/review/format.ts'
+import type { ReviewFile } from '../plugins/review/registry.ts'
 
 export type ForgeSource = 'github' | 'gitcode'
 

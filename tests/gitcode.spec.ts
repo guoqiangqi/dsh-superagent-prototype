@@ -20,16 +20,16 @@ import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.
 import { commentId, GitcodeForge, gitcodeState } from '../src/hosting/gitcode-forge.ts'
 import { diffPosition, gitcodeGitEnv, publishGitcodeReview } from '../src/hosting/gitcode-review.ts'
 import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote, refreshGitcodeCheckout } from '../src/hosting/gitcode-workspace.ts'
-import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, linkGitcodePull, ticketForBranch } from '../src/sources/gitcode-pr.ts'
+import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, linkGitcodePull, ticketForBranch } from '../src/plugins/gitcode-watch/gitcode-pr.ts'
 import { contextFor } from '../src/workflow/task.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
-import { gitcodeKind, pollRound, type GitcodeConfig } from '../src/sources/gitcode.ts'
-import { sendGitcode } from '../src/sources/gitcode-channel.ts'
-import { gitcodeThreadContext, readGitcode } from '../src/sources/gitcode-read.ts'
-import { gitcodeThreadKey } from '../src/sources/gitcode-trigger.ts'
+import { gitcodeKind, pollRound, type GitcodeConfig } from '../src/plugins/gitcode-watch/gitcode.ts'
+import { sendGitcode } from '../src/plugins/gitcode-watch/gitcode-channel.ts'
+import { gitcodeThreadContext, readGitcode } from '../src/plugins/gitcode-watch/gitcode-read.ts'
+import { gitcodeThreadKey } from '../src/plugins/gitcode-watch/gitcode-trigger.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -190,7 +190,7 @@ it('asks the same check model GitHub uses via IssueCheckDispatch, and stores a s
   const forge = new GitcodeForge(client, 'bot')
   const ctx = new Context()
   ctx.reflect.provide('superagentIssueCheck', { analyze: async (_model: unknown, user: string) => { asked.push(user); return 'not a model answer' } })
-  let current = SettingsSchema.parse({ issueCheck: { enabled: true, provider: 'moark', model: 'deepseek-v4.1-flash' } })
+  let current = SettingsSchema.parse({ issueCheck: { enabled: true, model: { provider: 'moark', model: 'deepseek-v4.1-flash' } } })
   const dispatch = new IssueCheckDispatch(
     ctx, () => ({}) as Commands,
     { get: k => store.get(String(k)) as never, set: (k, v) => { store.set(String(k), v) }, keys: () => [] },

@@ -116,7 +116,7 @@ The core's codes, such as `timeout`, `policyChanged`, `routed` and `startedTicke
 
 A Ticket keeps each fact once. It is open while it has no `ended`, which records when, by whom, why and with what outcome it ended; what it last said is its latest Assignment Report (`latestReport`); and its Executor Session is named after it (`workerSessionId` in `src/executor/dsh.ts`).
 
-Its fields are typed: `origin`, the admissible Trigger that gave its Eval's batch its strength and the batch itself (`triggerId`, `triggerIds`); `execution`, what the Executor chose (`name`, `directory` and `assignment`); `delivery`, the last failed Input delivery (`error`, `at`), until a delivery succeeds, a new Assignment starts or the Ticket ends; and `follows`, the Threads a Source made it follow, each `{thread, own, closed?}`: `own` when the Ticket opened it, and `closed` with `at` and `outcome` once it closed. Tickets alone writes `follows`; the GitHub Source reads its pull requests with `pullsOf` and `pullOf` (`src/sources/github-pull.ts`).
+Its fields are typed: `origin`, the admissible Trigger that gave its Eval's batch its strength and the batch itself (`triggerId`, `triggerIds`); `execution`, what the Executor chose (`name`, `directory` and `assignment`); `delivery`, the last failed Input delivery (`error`, `at`), until a delivery succeeds, a new Assignment starts or the Ticket ends; and `follows`, the Threads a Source made it follow, each `{thread, own, closed?}`: `own` when the Ticket opened it, and `closed` with `at` and `outcome` once it closed. Tickets alone writes `follows`; the GitHub Source reads its pull requests with `pullsOf` and `pullOf` (`src/plugins/github-watch/github-pull.ts`).
 
 An Input that carries a Trigger records whether a person wrote it, which `waitsForPerson` reads. A Thread also lists in `context` the subscribed Tickets that follow it only for context, and counts in `expired` the Evals of its queued Triggers that expired in a row; an Evaluation records its `primary` Trigger and when its candidate was `delivered`.
 
@@ -367,45 +367,45 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/registry.ts` | `SourceRegistry` |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
-| `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, CI for open Tickets' pull requests and for pull requests already triaged, and subscribed Threads |
-| `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
-| `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed. A pull request a Ticket opened from a GitHub issue gets `Fixes #<issue>` in its body and that issue's assignees, including one that already merged, and merging that pull request closes the issue. A new binding schedules `pr_bound` |
-| `src/review/owners.ts` | OWNERS and MAINTAINERS parsing, and which changed files and review agents they select |
+| `src/plugins/github-watch/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, CI for open Tickets' pull requests and for pull requests already triaged, and subscribed Threads |
+| `src/plugins/github-watch/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
+| `src/plugins/github-watch/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed. A pull request a Ticket opened from a GitHub issue gets `Fixes #<issue>` in its body and that issue's assignees, including one that already merged, and merging that pull request closes the issue. A new binding schedules `pr_bound` |
+| `src/plugins/review/owners.ts` | OWNERS and MAINTAINERS parsing, and which changed files and review agents they select |
 | `src/workflow/task.ts` | `parseModules`, `resolveOwner`, `classify`, `allowed` and `contextFor`: module owners, who a mention may ask, and the text packed into one ticket |
-| `src/review/claude.ts` | One Claude Code session per review agent on a pull request: it reads the checkout through that agent's provider model. The process keeps only the runtime environment, sets that provider's endpoint and bearer token, uses a private Claude config directory, and starts with `--bare` and `--model` set to the provider model name, so the operator's Claude login is not used. A blank id in a one-concern reply still counts as that concern. It resumes that session on the agent's next review when the transcript is in the private directory; a session left in the operator's Claude home starts over. The review stays inside the checkout for at most 12 turns. If those turns end before the JSON, one more turn with no tools and the checkout diff asks for it. One model call may take 10 minutes, and the process 60. A run stopped before it answers is reported as a timeout, and Claude's unrecognized-model warning is not that failure |
-| `src/review/format.ts` | Each agent's summary and line comments on the diff, and the one review that combines them. A note that does not land on a diff line stays in the summary |
-| `src/review/registry.ts` | `ReviewRegistry`: the review rule and the registered agents; `schedule` posts one combined review, using one resumed Claude Code session per agent when the caller provides them |
-| `src/review/plugin.ts` | The review registry plugin, exported as `./review`: parses the rule and calls the configured model |
-| `src/review/reviewer.ts` | One review agent plugin, exported as `./reviewer` and inserted once per agent, with its own focus, model and auto-review switch |
-| `src/issue-check/templates.ts` | Parses GitHub issue forms and Markdown templates into the fields a scan checks |
-| `src/issue-check/scan.ts` | The deterministic scan of a title and body: the matching template and the required fields that are missing. A required section whose whole answer is a non-answer, such as 无 or N/A, counts as empty |
-| `src/issue-check/segment.ts` | Splits an issue Markdown body into numbered block segments (`S1..Sn`) for model citation and conflict verification |
-| `src/issue-check/decide.ts` | The pass or fail, the reminder comment, and whether a failed check blocks acceptance |
-| `src/issue-check/comment.ts` | The check comment wording: the model reading, the program-only reminder, and the copyable template |
-| `src/issue-check/settings.ts` | The issue-check settings block: the switch, the model, the labels, and whether a failed check blocks acceptance |
-| `src/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
-| `src/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
-| `src/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
+| `src/plugins/review/claude.ts` | One Claude Code session per review agent on a pull request: it reads the checkout through that agent's provider model. The process keeps only the runtime environment, sets that provider's endpoint and bearer token, uses a private Claude config directory, and starts with `--bare` and `--model` set to the provider model name, so the operator's Claude login is not used. A blank id in a one-concern reply still counts as that concern. It resumes that session on the agent's next review when the transcript is in the private directory; a session left in the operator's Claude home starts over. The review stays inside the checkout for at most 12 turns. If those turns end before the JSON, one more turn with no tools and the checkout diff asks for it. One model call may take 10 minutes, and the process 60. A run stopped before it answers is reported as a timeout, and Claude's unrecognized-model warning is not that failure |
+| `src/plugins/review/format.ts` | Each agent's summary and line comments on the diff, and the one review that combines them. A note that does not land on a diff line stays in the summary |
+| `src/plugins/review/registry.ts` | `ReviewRegistry`: the review rule and the registered agents; `schedule` posts one combined review, using one resumed Claude Code session per agent when the caller provides them |
+| `src/plugins/review/plugin.ts` | The review registry plugin, exported as `./review`: parses the rule and calls the configured model |
+| `src/plugins/review/reviewer.ts` | One review agent plugin, exported as `./reviewer` and inserted once per agent, with its own focus, model and auto-review switch |
+| `src/plugins/issue-check/templates.ts` | Parses GitHub issue forms and Markdown templates into the fields a scan checks |
+| `src/plugins/issue-check/scan.ts` | The deterministic scan of a title and body: the matching template and the required fields that are missing. A required section whose whole answer is a non-answer, such as 无 or N/A, counts as empty |
+| `src/plugins/issue-check/segment.ts` | Splits an issue Markdown body into numbered block segments (`S1..Sn`) for model citation and conflict verification |
+| `src/plugins/issue-check/decide.ts` | The pass or fail, the reminder comment, and whether a failed check blocks acceptance |
+| `src/plugins/issue-check/comment.ts` | The check comment wording: the model reading, the program-only reminder, and the copyable template |
+| `src/plugins/issue-check/settings.ts` | The issue-check settings block: the switch, the model, the labels, and whether a failed check blocks acceptance |
+| `src/plugins/issue-check/plugin.ts` | The issue-check plugin, exported as `./issue-check`: the model reading, when a model is configured |
+| `src/plugins/review/settings.ts` | The Review settings block: when a pull request is reviewed, the round cap, and the saved focus, model and switch of each installed agent |
+| `src/plugins/review/confirm.ts` | Whether a maintainer reply is a short confirmation, a refusal, or still needs a model reading, and whether a pull request may merge |
 | `src/hosting/forge.ts` | Provider-neutral `Forge` contract, `ForgeError`, and `ForgeRegistry` shared by workflow, review, issue-check, and confirmation gates across GitHub and GitCode |
 | `src/hosting/github-forge.ts` | `GithubForge`: implements `Forge` over `Commands` (`gh` CLI) and the GitHub review worktree helper |
 | `src/hosting/gitcode-api.ts` | `GitcodeClient` and `GitcodeError`: the GitCode v5 HTTP API. The token is a header, not part of the URL or an error |
 | `src/hosting/gitcode-forge.ts` | `GitcodeForge`: those operations on one GitCode repository, including issue updates that repeat the title |
 | `src/hosting/gitcode-review.ts` | Loads one GitCode pull request into the shared review scheduler: files, earlier comments, a bare checkout authenticated by a header, a summary comment, and line comments on the file line |
 | `src/hosting/gitcode-workspace.ts` | The checkout for a GitCode ticket: clones that repository, and installs `gitcode` so push and opening a pull request use the GitCode account. The token stays in an auth file, not the remote URL |
-| `src/sources/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads issues, updated pull requests and comments since the cursor, then the same check, triage, review and pipeline hooks GitHub uses. The first poll only stores the cursor |
-| `src/sources/gitcode-pr.ts` | Binds a pull request the GitCode account opened, when the branch's last segment is the ticket name and the ticket follows no other open pull request, writes `Fixes #<issue>`, copies assignees, and closes that issue after the merge |
-| `src/sources/gitcode-trigger.ts` | A GitCode comment, pipeline change, or default-branch pipeline as a Trigger on thread `gitcode:<number>` |
-| `src/sources/gitcode-channel.ts` | The GitCode Channel: a conversation reply quotes the comment; a review discussion reply stays in that discussion. A marker already present skips the post |
-| `src/sources/gitcode-read.ts` | The issue or pull request an assessment reads: its description, conversation, and, for a pull request, the review comments, including the file and line |
-| `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone`. A reply to an issue comment quotes that comment |
-| `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an issue or pull request's description, conversation, and review comments |
-| `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
-| `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
-| `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
-| `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
-| `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
+| `src/plugins/gitcode-watch/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads issues, updated pull requests and comments since the cursor, then the same check, triage, review and pipeline hooks GitHub uses. The first poll only stores the cursor |
+| `src/plugins/gitcode-watch/gitcode-pr.ts` | Binds a pull request the GitCode account opened, when the branch's last segment is the ticket name and the ticket follows no other open pull request, writes `Fixes #<issue>`, copies assignees, and closes that issue after the merge |
+| `src/plugins/gitcode-watch/gitcode-trigger.ts` | A GitCode comment, pipeline change, or default-branch pipeline as a Trigger on thread `gitcode:<number>` |
+| `src/plugins/gitcode-watch/gitcode-channel.ts` | The GitCode Channel: a conversation reply quotes the comment; a review discussion reply stays in that discussion. A marker already present skips the post |
+| `src/plugins/gitcode-watch/gitcode-read.ts` | The issue or pull request an assessment reads: its description, conversation, and, for a pull request, the review comments, including the file and line |
+| `src/plugins/github-watch/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone`. A reply to an issue comment quotes that comment |
+| `src/plugins/github-watch/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an issue or pull request's description, conversation, and review comments |
+| `src/plugins/feishu-watch/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
+| `src/plugins/feishu-watch/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
+| `src/plugins/feishu-watch/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
+| `src/plugins/feishu-watch/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
+| `src/plugins/feishu-watch/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
-| `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
+| `src/plugins/feishu-watch/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -431,7 +431,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts`, `src/sources/gitcode.ts` and `src/sources/feishu.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitcode-watch` and `./feishu-watch`. `src/review/plugin.ts` and `src/review/reviewer.ts` are the review plugins, exported as `./review` and `./reviewer`. `src/issue-check/plugin.ts` is the issue-check plugin, exported as `./issue-check`. The bundle's `cordis.patch.yml` inserts the plugins, with Feishu disabled, each reviewer's auto-review switch off, and the issue check off until the panel turns it on.
+`src/plugins/github-watch/github.ts`, `src/plugins/gitcode-watch/gitcode.ts` and `src/plugins/feishu-watch/feishu.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitcode-watch` and `./feishu-watch`. `src/plugins/review/plugin.ts` and `src/plugins/review/reviewer.ts` are the review plugins, exported as `./review` and `./reviewer`. `src/plugins/issue-check/plugin.ts` is the issue-check plugin, exported as `./issue-check`. The bundle's `cordis.patch.yml` inserts the plugins, with Feishu disabled, each reviewer's auto-review switch off, and the issue check off until the panel turns it on.
 
 ## Tests
 

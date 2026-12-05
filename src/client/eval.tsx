@@ -141,20 +141,11 @@ function PolicyBlock() {
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const workflow = {
-    fallback: {
-      github: Array.isArray(policy.workflow?.fallback) ? policy.workflow.fallback : (policy.workflow?.fallback?.github ?? []),
-      gitcode: Array.isArray(policy.workflow?.fallback) ? [] : (policy.workflow?.fallback?.gitcode ?? []),
-    },
+    maintainersFile: policy.workflow?.maintainersFile ?? 'MAINTAINERS',
     prByPath: policy.workflow?.prByPath ?? true,
     requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
     fallbackToRoot: policy.workflow?.fallbackToRoot ?? false,
   }
-  const joinedGithubFallback = workflow.fallback.github.join(', ')
-  const joinedGitcodeFallback = workflow.fallback.gitcode.join(', ')
-  const [githubFallbackText, setGithubFallbackText] = useState<{ raw: string; from: string }>()
-  const [gitcodeFallbackText, setGitcodeFallbackText] = useState<{ raw: string; from: string }>()
-  const githubFallbackShown = githubFallbackText?.from === joinedGithubFallback ? githubFallbackText.raw : joinedGithubFallback
-  const gitcodeFallbackShown = gitcodeFallbackText?.from === joinedGitcodeFallback ? gitcodeFallbackText.raw : joinedGitcodeFallback
   const parts = sources.filter(source => source.installed && source.policy)
   const [tab, setTab] = useState<string>()
   const current = parts.find(source => source.id === tab) ?? parts[0]
@@ -178,23 +169,9 @@ function PolicyBlock() {
           text={t('policyVersionHint')} />
       </p>
       <Section title={t('workflowTriage')} hint={t('workflowTriageHint')}>
-        <Field label={t('workflowFallbackGithub')} hint={t('workflowFallbackGithubHint')}>
-          <Input className="dt-mono" spellCheck={false} value={githubFallbackShown}
-            onChange={event => {
-              const raw = event.target.value
-              const github = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
-              setGithubFallbackText({ raw, from: github.join(', ') })
-              edit({ workflow: { ...workflow, fallback: { ...workflow.fallback, github } } })
-            }} onBlur={() => setGithubFallbackText(undefined)} />
-        </Field>
-        <Field label={t('workflowFallbackGitcode')} hint={t('workflowFallbackGitcodeHint')}>
-          <Input className="dt-mono" spellCheck={false} value={gitcodeFallbackShown}
-            onChange={event => {
-              const raw = event.target.value
-              const gitcode = raw.split(/[,，\s]+/).map(item => item.trim()).filter(Boolean)
-              setGitcodeFallbackText({ raw, from: gitcode.join(', ') })
-              edit({ workflow: { ...workflow, fallback: { ...workflow.fallback, gitcode } } })
-            }} onBlur={() => setGitcodeFallbackText(undefined)} />
+        <Field label={t('workflowMaintainersFile')} hint={t('workflowMaintainersFileHint')}>
+          <Input className="dt-mono" required spellCheck={false} value={workflow.maintainersFile}
+            onChange={event => edit({ workflow: { ...workflow, maintainersFile: event.target.value } })} />
         </Field>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
@@ -212,17 +189,6 @@ function PolicyBlock() {
             label={t('workflowRequireCiForMerge')} />
         </div>
       </Section>
-      <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}
-        onClick={add}>{t('addRule')}</Button>}>
-        {policy.rules.length ? <ul className="dt-rules">{policy.rules.map((rule, index) => <RuleRow key={rule.id} rule={rule}
-          expanded={expanded.has(rule.id)}
-          onToggle={() => toggle(rule.id)} onChange={next => edit({ rules: policy.rules.map((item, position) => position === index ? next
-            : item) })}
-          onDuplicate={() => insert({ ...rule, id: crypto.randomUUID(), name: `${rule.name}${t('copySuffix')}`.slice(0, LIMITS.ruleName) },
-            index + 1)}
-          onRemove={() => edit({ rules: policy.rules.filter((_, position) => position !== index) })} />)}</ul>
-            : <Hint>{t('rulesEmpty')}</Hint>}
-      </Section>
       {current && <Section title={t('policyPerSource')} hint={t('policyPerSourceHint')}>
         {parts.length > 1 && <div className="dt-subtabs" role="tablist" aria-label={t('policyPerSource')}>
           {parts.map(source => <button key={source.id} type="button" role="tab" aria-selected={source === current} className="dt-subtab"
@@ -235,6 +201,17 @@ function PolicyBlock() {
           reload={reload} onChange={next => edit({ sources: { ...policy.sources,
             [current.id]: next as typeof policy.sources[string] } })} />
       </Section>}
+      <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}
+        onClick={add}>{t('addRule')}</Button>}>
+        {policy.rules.length ? <ul className="dt-rules">{policy.rules.map((rule, index) => <RuleRow key={rule.id} rule={rule}
+          expanded={expanded.has(rule.id)}
+          onToggle={() => toggle(rule.id)} onChange={next => edit({ rules: policy.rules.map((item, position) => position === index ? next
+            : item) })}
+          onDuplicate={() => insert({ ...rule, id: crypto.randomUUID(), name: `${rule.name}${t('copySuffix')}`.slice(0, LIMITS.ruleName) },
+            index + 1)}
+          onRemove={() => edit({ rules: policy.rules.filter((_, position) => position !== index) })} />)}</ul>
+            : <Hint>{t('rulesEmpty')}</Hint>}
+      </Section>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>

@@ -1,8 +1,8 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
 import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition } from '../core/index.ts'
-import { gitcodePullOf } from '../sources/gitcode-pr.ts'
-import { pullOf } from '../sources/github-pull.ts'
+import { gitcodePullOf } from '../plugins/gitcode-watch/gitcode-pr.ts'
+import { pullOf } from '../plugins/github-watch/github-pull.ts'
 import { batchLine, inputResource } from '../executor/dsh.ts'
 
 /** Collapses whitespace and truncates text for display previews while keeping code, angle brackets, and links intact for model readers. */

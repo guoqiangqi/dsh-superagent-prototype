@@ -15,12 +15,12 @@ import type { Settings } from '../policy.ts'
 import { ForgeRegistry, type Forge } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
-import { claudeBin, claudePrompt, claudeSections, discussionOf, profileRoutes, providerKey, providerRoute, runClaude } from '../review/claude.ts'
-import { parseOwnership } from '../review/owners.ts'
-import { inheritReviewModel, reviewRounds, type ReviewAgent, type ReviewCause, type ReviewModel, type ReviewPlan, type ReviewRegistry, type ReviewWhen } from '../review/registry.ts'
+import { claudeBin, claudePrompt, claudeSections, discussionOf, profileRoutes, providerKey, providerRoute, runClaude } from '../plugins/review/claude.ts'
+import { parseOwnership } from '../plugins/review/owners.ts'
+import { inheritReviewModel, reviewRounds, type ReviewAgent, type ReviewCause, type ReviewModel, type ReviewPlan, type ReviewRegistry, type ReviewWhen } from '../plugins/review/registry.ts'
 import { reviewRelay, reviewSummaryRelay, workflowRelay } from './notices.ts'
-import { appliedReview } from '../review/settings.ts'
-import { clientOf } from '../sources/gitcode-channel.ts'
+import { appliedReview } from '../plugins/review/settings.ts'
+import { clientOf } from '../plugins/gitcode-watch/gitcode-channel.ts'
 import type { Store } from './store.ts'
 
 /**
@@ -61,7 +61,7 @@ export class ReviewDispatch {
     const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
     if (!review) return
     const saved = this.settings().review
-    const plan = appliedReview(review.installed(), saved)
+    const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
     const asked = force ? { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) } : plan
     const running = this.run(review, number, when, asked, saved.maxRounds, source)

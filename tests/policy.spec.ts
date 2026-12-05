@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
-import { IssueCheckSettingsSchema } from '../src/issue-check/settings.ts'
-import { ReviewSettingsSchema } from '../src/review/settings.ts'
+import { IssueCheckSettingsSchema } from '../src/plugins/issue-check/settings.ts'
+import { ReviewSettingsSchema } from '../src/plugins/review/settings.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
-import { feishuKind } from '../src/sources/feishu.ts'
-import { githubKind } from '../src/sources/github.ts'
+import { feishuKind } from '../src/plugins/feishu-watch/feishu.ts'
+import { githubKind } from '../src/plugins/github-watch/github.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 const MEMBER = 'ou_alice'
@@ -246,7 +246,7 @@ describe('settings migration', () => {
       rules: [{ id: 'visual', name: 'V', enabled: true, instruction: 'x' }],
       sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' }], syncChat: CHAT, admission: {} }, github: { allowed: [{ id: 'alice' }, { id: 'carol' }], admission: {} } },
       maintainer: { accept: false, implement: false, merge: false },
-      workflow: { fallback: { github: [], gitcode: [] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false },
+      workflow: { maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false },
     })
     expect(saved).toMatchObject({ paused: false, executor: { model: null, maxWorkers: 2, directory: '', prepare: '', blockedCommands: [] } })
     expect(saved.sources.feishu).toEqual({ enabled: true, config: { chats: [], directMessages: true } })
@@ -260,7 +260,7 @@ describe('settings migration', () => {
       paused: true,
       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } },
-        maintainer: { accept: false, implement: false, merge: false }, workflow: { fallback: { github: [], gitcode: [] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false } },
+        maintainer: { accept: false, implement: false, merge: false }, workflow: { maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [], defaultForge: 'github' },
       review: ReviewSettingsSchema.parse({}),

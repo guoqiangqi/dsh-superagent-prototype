@@ -1,9 +1,9 @@
 /** Feishu outbound channel: posts threaded bot replies and constructs chat deep links. */
-import type { OutboundMessage } from '../core/index.ts'
-import { CliError } from '../infra/commands.ts'
-import { checkedImText } from '../infra/text.ts'
-import type { SourceContext } from './host.ts'
-import type { ChannelLink, ChannelLinks } from './kind.ts'
+import type { OutboundMessage } from '../../core/index.ts'
+import { CliError } from '../../infra/commands.ts'
+import { checkedImText } from '../../infra/text.ts'
+import type { SourceContext } from '../../sources/host.ts'
+import type { ChannelLink, ChannelLinks } from '../../sources/kind.ts'
 import { feishuTriggerId } from './feishu-trigger.ts'
 
 /** Feishu or Lark AppLink that opens a chat; used when the message's own link was not delivered with the event. */

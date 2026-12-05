@@ -1,8 +1,8 @@
 /** GitCode implementation of the provider-neutral Forge repository contract. */
 import { join } from 'node:path'
-import { earlierReviews, type ReviewPost } from '../review/format.ts'
-import { reviewWorktree } from '../review/claude.ts'
-import type { ReviewFile } from '../review/registry.ts'
+import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
+import { reviewWorktree } from '../plugins/review/claude.ts'
+import type { ReviewFile } from '../plugins/review/registry.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'

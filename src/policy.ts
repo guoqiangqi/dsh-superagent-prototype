@@ -3,8 +3,8 @@
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
 import { LIMITS } from './limits.ts'
-import { IssueCheckSettingsSchema } from './issue-check/settings.ts'
-import { ReviewSettingsSchema } from './review/settings.ts'
+import { IssueCheckSettingsSchema } from './plugins/issue-check/settings.ts'
+import { ReviewSettingsSchema } from './plugins/review/settings.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
 import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
@@ -78,30 +78,27 @@ export const AdmissionRowSchema: z.ZodType<AdmissionRow> = z.object({ listedUnad
 export const AdmissionTableSchema = z.record(z.string(), AdmissionRowSchema)
 export const SourcePolicySchema = z.object({ allowed: z.array(AllowedSchema).default([]), admission: AdmissionTableSchema.default({}) }).catchall(z.unknown())
 export type SourcePolicy = z.infer<typeof SourcePolicySchema>
-const FallbackListSchema = z.array(z.string().trim().min(1).max(100)).max(20).default([])
-const WorkflowFallbackSchema = z.preprocess(
-  value => Array.isArray(value) ? { github: value, gitcode: [] } : value,
-  z.object({ github: FallbackListSchema, gitcode: FallbackListSchema }).strict(),
-).default({ github: [], gitcode: [] })
+const RelativePath = z.string().regex(/^[A-Za-z0-9_./-]+$/).refine(path => !path.split('/').includes('..'), 'A relative path')
 export const PolicyConfigSchema = z.object({
   rules: z.array(RuleSchema).refine(rules => new Set(rules.map(rule => rule.id)).size === rules.length, 'Duplicate rule IDs').default(DEFAULT_RULES),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourcePolicySchema).default({}),
-  /** Legacy maintainer confirmation switches kept in schema for stored-settings compatibility; superseded by role permissions + requireCiForMerge. */
+  /** Legacy maintainer confirmation switches; superseded by role permissions + requireCiForMerge. */
   maintainer: z.object({
     accept: z.boolean().default(false),
     implement: z.boolean().default(false),
     merge: z.boolean().default(false),
   }).default({ accept: false, implement: false, merge: false }),
-  /** Per-host fallback owners when MAINTAINERS names no module owner, plus workflow triage/merge switches. */
+  /** Workflow triage and merge switches; per-host fallback owners live under `policy.sources.<source>.fallback`. */
   workflow: z.object({
-    fallback: WorkflowFallbackSchema,
+    /** Repository maintainers file shared by workflow triage and PR review. */
+    maintainersFile: RelativePath.default('MAINTAINERS'),
     /** A pull request matches module paths before labels. An issue matches labels, then template/semantic modules. */
     prByPath: z.boolean().default(true),
     /** Require passing CI checks before `@superagent` merges a pull request. */
     requireCiForMerge: z.boolean().default(true),
     /** Fall back to root-level MAINTAINERS entries before panel fallback owners when no module matches. */
     fallbackToRoot: z.boolean().default(false),
-  }).default({ fallback: { github: [], gitcode: [] }, prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
+  }).default({ maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
@@ -146,9 +143,10 @@ export function policyVersion(settings: Settings): string {
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
   return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
 }
-/** Per-host fallback owners configured on `policy.workflow.fallback`. */
+/** Per-host fallback owners configured on `policy.sources.<source>.fallback`. */
 export function workflowFallback(settings: Settings, source: string): string[] {
-  return source === 'gitcode' ? settings.policy.workflow.fallback.gitcode : settings.policy.workflow.fallback.github
+  const entries = z.array(AllowedSchema).catch([]).parse(settings.policy.sources[source]?.fallback ?? [])
+  return entries.map(entry => entry.id)
 }
 /** Look up `actor` in the Source's `bots` policy list (validated by the Source's kind), whose messages are admitted as inferred candidates at most. */
 export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {

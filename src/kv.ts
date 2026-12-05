@@ -4,9 +4,9 @@
  */
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
-import type { AssessmentSnapshot } from './issue-check/decide.ts'
+import type { AssessmentSnapshot } from './plugins/issue-check/decide.ts'
 import type { SettingsSave } from './policy.ts'
-import type { Retry } from './sources/github.ts'
+import type { Retry } from './plugins/github-watch/github.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }

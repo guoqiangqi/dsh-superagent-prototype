@@ -6,14 +6,14 @@ import { expect, it } from 'vitest'
 import { reviewProgress } from '../src/app/review-dispatch.ts'
 import { implementHoldRelay, issueCheckRelay, reviewRelay, reviewSummaryRelay } from '../src/app/notices.ts'
 import { judgeIntent } from '../src/app/intent.ts'
-import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, developmentAsk, implementConfirmed, intentYes, isConfirmation, isImplementationGo, mergeConfirmed, mergeRefusal } from '../src/review/confirm.ts'
-import { coverFiles, parseOwnership } from '../src/review/owners.ts'
-import { completeReview, rulesOf } from '../src/review/plugin.ts'
-import { anthropicBase, claudeProject, claudePrompt, claudeResult, claudeSections, discussionOf, profileName, providerRoute, reviewRepo, runClaude } from '../src/review/claude.ts'
-import { earlierReviews, type ReviewPost } from '../src/review/format.ts'
-import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/review/registry.ts'
-import { reviewerOf } from '../src/review/reviewer.ts'
-import { ReviewSettingsSchema, appliedReview } from '../src/review/settings.ts'
+import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, developmentAsk, implementConfirmed, intentYes, isConfirmation, isImplementationGo, mergeConfirmed, mergeRefusal } from '../src/plugins/review/confirm.ts'
+import { coverFiles, parseOwnership } from '../src/plugins/review/owners.ts'
+import { completeReview, rulesOf } from '../src/plugins/review/plugin.ts'
+import { anthropicBase, claudeProject, claudePrompt, claudeResult, claudeSections, discussionOf, profileName, providerRoute, reviewRepo, runClaude } from '../src/plugins/review/claude.ts'
+import { earlierReviews, type ReviewPost } from '../src/plugins/review/format.ts'
+import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/plugins/review/registry.ts'
+import { reviewerOf } from '../src/plugins/review/reviewer.ts'
+import { ReviewSettingsSchema, appliedReview } from '../src/plugins/review/settings.ts'
 
 const rule = { ownership: 'either' as const, ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS' }
 const agent = (id: string, enabled = true, model: ReviewAgent['model'] = { provider: 'moark', model: 'flash' }): ReviewAgent =>
@@ -316,13 +316,13 @@ it('refuses a reviewer model that is only half set', () => {
 
 it('uses a saved review row in place of the installed agent with the same id', () => {
   const installed = [agent('security', false, null), agent('correctness', true)]
-  const saved = ReviewSettingsSchema.parse({ agents: [{ id: 'security', name: 'Security', focus: 'secrets only', enabled: true, provider: 'moark', model: 'flash' }] })
+  const saved = ReviewSettingsSchema.parse({ agents: [{ id: 'security', name: 'Security', focus: 'secrets only', enabled: true, model: { provider: 'moark', model: 'flash' } }] })
   const plan = appliedReview(installed, saved)
   expect(plan.agents).toEqual([
     { id: 'security', name: 'Security', focus: 'secrets only', enabled: true, model: { provider: 'moark', model: 'flash' } },
     installed[1],
   ])
-  expect(plan.rules).toMatchObject({ when: ['pr_bound', 'head_advanced'], requireOwnership: true })
+  expect(plan.rules).toMatchObject({ when: ['pr_bound', 'head_advanced'], requireOwnership: false, maintainersFile: 'MAINTAINERS' })
 })
 
 it('holds an issue ticket until a core person confirms, and lets the requester through when they are one', () => {

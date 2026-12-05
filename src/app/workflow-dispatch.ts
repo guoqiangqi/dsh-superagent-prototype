@@ -4,14 +4,14 @@ import type { Commands } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
 import { KV } from '../kv.ts'
 import { allowedSender, workflowFallback, type Settings } from '../policy.ts'
-import { checkBlocksAccept } from '../issue-check/decide.ts'
-import { parseOwnership } from '../review/owners.ts'
+import { checkBlocksAccept } from '../plugins/issue-check/decide.ts'
+import { parseOwnership } from '../plugins/review/owners.ts'
 import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, resolveOwners, withoutModulesSection, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
 import { workflowRelay } from './notices.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
-import { withQuotedRequest } from '../sources/github-channel.ts'
-import { gitcodeThreadKey } from '../sources/gitcode-trigger.ts'
+import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
+import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import type { Store } from './store.ts'
 
 const DISCLOSURE = 'This is by an automated agent, not a human.'
@@ -103,7 +103,7 @@ export class WorkflowDispatch {
     const sha = item.head?.sha
     const account = this.account(forge)
     if (saved?.login && (!pull || saved.sha === sha)) return []
-    const maintainersText = await forge.maintainers()
+    const maintainersText = await forge.maintainers(this.settings().policy.workflow.maintainersFile)
     const modules = parseModules(maintainersText)
     const rootMaintainers = parseOwnership(withoutModulesSection(maintainersText)).people
     const fallback = workflowFallback(this.settings(), source)
@@ -309,7 +309,7 @@ export class WorkflowDispatch {
   }
   /** Repository MAINTAINERS people only. Fallback accounts only become responsible once the platform actually accepts them as assignees (or if listed as admins). */
   private async ownerNames(forge: Forge): Promise<string[]> {
-    const text = await forge.maintainers()
+    const text = await forge.maintainers(this.settings().policy.workflow.maintainersFile)
     const modules: ModuleOwner[] = parseModules(text)
     return [...parseOwnership(withoutModulesSection(text)).people, ...modules.flatMap(mod => mod.people)]
   }

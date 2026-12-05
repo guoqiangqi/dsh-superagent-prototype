@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Commands } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { feishuRead, readFeishu, feishuReferences, readFeishuLink } from '../src/sources/feishu-read.ts'
-import type { FeishuRef } from '../src/sources/feishu-read.ts'
+import { feishuRead, readFeishu, feishuReferences, readFeishuLink } from '../src/plugins/feishu-watch/feishu-read.ts'
+import type { FeishuRef } from '../src/plugins/feishu-watch/feishu-read.ts'
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 const event: FeishuRef = { triggerId: 'source', chatId: 'oc_chat', messageId: 'om_source' }
 const source = { message_id: 'om_source', chat_id: 'oc_chat', parent_id: 'om_parent', root_id: 'om_root', thread_id: 'omt_thread' }

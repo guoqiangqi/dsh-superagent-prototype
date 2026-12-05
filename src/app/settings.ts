@@ -2,9 +2,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
-import { IssueCheckSettingsSchema } from '../issue-check/settings.ts'
+import { IssueCheckSettingsSchema } from '../plugins/issue-check/settings.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
-import { ReviewSettingsSchema } from '../review/settings.ts'
+import { ReviewSettingsSchema } from '../plugins/review/settings.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
@@ -190,21 +190,14 @@ export class Settings {
     const restored = kind === 'source' ? restoreSecretConfig(id, value, current.sources[id]?.config) : value
     const parsed = rules.parse(restored, sources, id)
     const candidate = rules.merge(current, parsed, id)
-    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
-    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
-    if (block === 'issueCheck') {
-      const next = candidate.issueCheck, before = current.issueCheck
-      if (next.provider && next.model && (before.provider !== next.provider || before.model !== next.model)) {
-        try { await resolveRoleModel(this.host.context, { provider: next.provider, model: next.model }) }
-        catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
-      }
-    }
+    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : block === 'issueCheck' ? candidate.issueCheck.model : null
+    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : block === 'issueCheck' ? current.issueCheck.model : null
     if (block === 'review') {
       for (const agent of candidate.review.agents) {
-        if (!agent.provider || !agent.model) continue
+        if (!agent.model) continue
         const before = current.review.agents.find(item => item.id === agent.id)
-        if (before?.provider === agent.provider && before.model === agent.model) continue
-        try { await resolveRoleModel(this.host.context, { provider: agent.provider, model: agent.model }) }
+        if (JSON.stringify(before?.model ?? null) === JSON.stringify(agent.model)) continue
+        try { await resolveRoleModel(this.host.context, agent.model) }
         catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
       }
     }

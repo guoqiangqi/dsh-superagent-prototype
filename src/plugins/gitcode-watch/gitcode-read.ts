@@ -1,5 +1,5 @@
 /** Read-only GitCode conversation, review discussion, and CI inspection for assessments and `orchestrator_read`. */
-import type { ContextMessage, ContextPart, ThreadContext } from './kind.ts'
+import type { ContextMessage, ContextPart, ThreadContext } from '../../sources/kind.ts'
 import { clientOf } from './gitcode-channel.ts'
 import { isHumanGitcodeLogin } from './gitcode-trigger.ts'
 import type { GitcodeConfig } from './gitcode.ts'

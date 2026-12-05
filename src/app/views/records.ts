@@ -5,7 +5,7 @@ import { canRetry, followupOwners, latestReport, liveTicket, settled, threadKey,
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
-import { parseGitcodeThread } from '../../sources/gitcode-trigger.ts'
+import { parseGitcodeThread } from '../../plugins/gitcode-watch/gitcode-trigger.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'

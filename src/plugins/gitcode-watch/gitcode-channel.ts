@@ -1,9 +1,9 @@
 /** GitCode outbound channel: a conversation reply quotes the comment; a review discussion reply stays in that discussion. */
-import type { OutboundMessage } from '../core/index.ts'
-import { GitcodeClient, GitcodeError, gitcodeApiBase, gitcodeHost } from '../hosting/gitcode-api.ts'
-import { sameName } from '../infra/text.ts'
-import type { ChannelLink, ChannelLinks } from './kind.ts'
-import { withQuotedRequest } from './github-channel.ts'
+import type { OutboundMessage } from '../../core/index.ts'
+import { GitcodeClient, GitcodeError, gitcodeApiBase, gitcodeHost } from '../../hosting/gitcode-api.ts'
+import { sameName } from '../../infra/text.ts'
+import type { ChannelLink, ChannelLinks } from '../../sources/kind.ts'
+import { withQuotedRequest } from '../github-watch/github-channel.ts'
 import { gitcodePage } from './gitcode-trigger.ts'
 
 interface Comment { id?: number | string; body?: string | null; user?: { login?: string }; discussion_id?: string; path?: string | null; reply?: Comment[] }

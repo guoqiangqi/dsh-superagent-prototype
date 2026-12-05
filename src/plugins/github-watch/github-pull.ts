@@ -1,10 +1,10 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
-import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
-import type { Deployment } from '../deployment.ts'
-import { KV } from '../kv.ts'
-import { sameName } from '../infra/text.ts'
-import type { SourceContext } from './host.ts'
+import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../../core/index.ts'
+import type { Deployment } from '../../deployment.ts'
+import { KV } from '../../kv.ts'
+import { sameName } from '../../infra/text.ts'
+import type { SourceContext } from '../../sources/host.ts'
 import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
 
 const PullSchema = z.looseObject({

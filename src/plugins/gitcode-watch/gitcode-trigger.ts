@@ -1,8 +1,8 @@
 /** GitCode issues, pull requests, comments, and pipeline transitions as domain Triggers. */
-import { key, type ChannelRef, type Trigger } from '../core/index.ts'
-import { DEFAULT_GITCODE_HOST, gitcodeHost } from '../hosting/gitcode-api.ts'
-import { sameName } from '../infra/text.ts'
-import { mentions } from './github-trigger.ts'
+import { key, type ChannelRef, type Trigger } from '../../core/index.ts'
+import { DEFAULT_GITCODE_HOST, gitcodeHost } from '../../hosting/gitcode-api.ts'
+import { sameName } from '../../infra/text.ts'
+import { mentions } from '../github-watch/github-trigger.ts'
 
 export const SOURCE = 'gitcode'
 

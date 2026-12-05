@@ -1,7 +1,7 @@
 /** Normalizes GitHub issues, pull requests, comments, reviews, and CI transitions into domain Triggers. */
 import { z } from 'zod'
-import { key, type ChannelRef, type Trigger } from '../core/index.ts'
-import { escapeRegExp, sameName } from '../infra/text.ts'
+import { key, type ChannelRef, type Trigger } from '../../core/index.ts'
+import { escapeRegExp, sameName } from '../../infra/text.ts'
 
 export const SOURCE = 'github'
 /** GitHub reply address: issue/PR conversation, or a review thread when `url` points at a discussion comment. */

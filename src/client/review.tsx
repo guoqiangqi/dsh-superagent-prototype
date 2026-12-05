@@ -4,7 +4,7 @@ import { InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { Field, Fields, ModelField, useBlockDraft, useSettings } from './settings-kit.tsx'
-import { Section } from './widgets.tsx'
+import { Hint, Section } from './widgets.tsx'
 
 type ReviewSettings = Settings['review']
 type ReviewAgent = ReviewSettings['agents'][number]
@@ -22,9 +22,11 @@ export function ReviewSettingsPage() {
     if (when.length) edit({ when: WHEN.filter(item => when.includes(item)) })
   }
   const agent = (id: string, next: Partial<ReviewAgent>) => edit({ agents: value.agents.map(item => item.id === id ? { ...item, ...next } : item) })
+  const activeAgents = value.agents.filter(item => item.enabled).length
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <h2 className="dt-block-title">{t('reviewTitle')}<InfoTip text={t('reviewIntro')} /></h2>
+      <Hint>{t('reviewActiveCount', { active: activeAgents, total: value.agents.length })}</Hint>
       <Section title={t('reviewWhen')} hint={t('reviewWhenHint')}>
         {WHEN.map(event => <div key={event} className="dt-switch-row">
           <div className="dt-field-head">{t(`reviewWhen.${event}`)}</div>
@@ -37,8 +39,10 @@ export function ReviewSettingsPage() {
       </Field>
       <Field label={t('reviewOwnersFile')}><Input className="dt-mono" required spellCheck={false} value={value.ownersFile}
         onChange={event => edit({ ownersFile: event.target.value })} /></Field>
-      <Field label={t('reviewMaintainersFile')}><Input className="dt-mono" required spellCheck={false} value={value.maintainersFile}
-        onChange={event => edit({ maintainersFile: event.target.value })} /></Field>
+      <Field label={t('reviewMaintainersFile')} hint={t('reviewMaintainersFileHint')}>
+        <Input className="dt-mono" spellCheck={false} placeholder="MAINTAINERS" value={value.maintainersFile}
+          onChange={event => edit({ maintainersFile: event.target.value })} />
+      </Field>
       <div className="dt-switch-row">
         <div className="dt-field-head">{t('reviewRequireOwnership')}</div>
         <Switch checked={value.requireOwnership} onChange={requireOwnership => edit({ requireOwnership })} label={t('reviewRequireOwnership')} />
@@ -57,9 +61,7 @@ export function ReviewSettingsPage() {
           <textarea className="dt-textarea" rows={4} required maxLength={4000} value={item.focus}
             onChange={event => agent(item.id, { focus: event.target.value })} />
         </Field>
-        <ModelField id={`dt-review-${item.id}`} value={item.provider || item.model || item.reasoningEffort
-          ? { provider: item.provider, model: item.model, ...item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {} } : null}
-          onChange={model => agent(item.id, { provider: model?.provider ?? '', model: model?.model ?? '', reasoningEffort: model?.reasoningEffort ?? '' })} />
+        <ModelField id={`dt-review-${item.id}`} value={item.model} onChange={model => agent(item.id, { model })} />
       </Section>)}
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />

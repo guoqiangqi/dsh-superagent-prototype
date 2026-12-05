@@ -1,19 +1,19 @@
 /** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { key, type Thread } from '../core/index.ts'
-import { sameName } from '../infra/text.ts'
-import { GithubAccountsSchema } from '../deployment.ts'
-import { CliError, validItems, type Tally } from '../infra/commands.ts'
+import { key, type Thread } from '../../core/index.ts'
+import { sameName } from '../../infra/text.ts'
+import { GithubAccountsSchema } from '../../deployment.ts'
+import { CliError, validItems, type Tally } from '../../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, mentions, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, settleMergedIssues, type Pull } from './github-pull.ts'
-import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { KV } from '../kv.ts'
-import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
-import type { Localized, SourceKind } from './kind.ts'
+import { health, sourceContext, type Health, type SourceContext } from '../../sources/host.ts'
+import { KV } from '../../kv.ts'
+import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from '../../sources/poll.ts'
+import type { Localized, SourceKind } from '../../sources/kind.ts'
 import { z } from 'zod'
 
 export { commentTrigger, type GithubComment } from './github-trigger.ts'
@@ -51,9 +51,9 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '打开后扫描新 Issue，做规范检查并按模块指派负责人。从打开时开始，不读以前的。Issue 正文不会因此成为工单。', en: 'Scans new Issues, checks them, and assigns the module owner. Starts when switched on; earlier ones are not read. An Issue body does not become a ticket because of this.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests in the repository' },
       hint: { zh: '打开后扫描新 PR，按模块指派负责人并自动评审，之后同步这条 PR 的 CI。PR 正文不会因此成为工单。', en: 'Scans new pull requests, assigns the module owner, reviews them, and then polls their CI. A pull request body does not become a ticket because of this.' } },
-    { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
+    { key: 'observeComments', type: 'switch', advanced: true, label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
       hint: { zh: '打开后额外扫描仓库里的评论。没有 @ 智能体的评论不进工单。@ 从通知进来，这个开关关着也能收到。', en: 'Also scans comments across the repository. A comment that does not mention the agent enters no ticket. A mention still arrives through notifications while this is off.' } },
-    { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
+    { key: 'observeCi', type: 'switch', advanced: true, label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到。这不管各条 PR 的 CI；PR 的 CI 在分诊之后单独同步。', en: 'Failures of the default branch\'s CI, and its recovery, are received. This is not a pull request\'s CI; that is polled after triage.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
@@ -70,9 +70,13 @@ export const githubKind: SourceKind<GithubConfig> = {
   },
   policy: {
     schema: z.object({ allowed: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+$/) }).strict()).default([]),
+      fallback: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+$/) }).strict()).optional(),
       bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/) }).strict()).optional() }).strict(),
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '终极介入 / 管理员 GitHub 账号', en: 'Admin / override GitHub accounts' },
       hint: { zh: '名单里的账号拥有最高介入权限，任何阶段（含规范检查未通过、未分诊或非当前负责人）均可通过 @ 智能体直接介入、建单、转派、关闭、合入或拒绝。', en: 'Accounts on this list have full override authority and may @mention the agent at any stage (even before check/triage or without being assigned) to direct, open tickets, reassign, close, merge, or reject.' },
+      columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+' }] },
+    { key: 'fallback', type: 'rows', label: { zh: '兜底负责人 GitHub 账号', en: 'Fallback GitHub owners' },
+      hint: { zh: '当 MAINTAINERS 没有匹配到模块维护人时，按此名单指派为 Issue / PR 的负责人。', en: 'Assigned to issues and pull requests when MAINTAINERS matches no module owner.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+' }] },
     { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
       hint: { zh: '名单里的机器人账号（例如 dependabot[bot]）的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'A comment of a bot account on this list, such as dependabot[bot], becomes an inferred candidate for an assessment when the Source receives it: when it mentions the agent, or with Receive comments in the repository on. Such a comment never makes an explicit request or stops a ticket; other bots\' comments are not admitted.' },

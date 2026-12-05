@@ -65,11 +65,11 @@ flowchart TD
 ```mermaid
 flowchart TB
   subgraph Plugins["Cordis 插件层 (可独立启停)"]
-    P_GH["github-watch<br/>src/sources/github.ts"]
-    P_GC["gitcode-watch<br/>src/sources/gitcode.ts"]
-    P_FS["feishu-watch<br/>src/sources/feishu.ts"]
-    P_IC["issue-check<br/>src/issue-check/plugin.ts"]
-    P_RV["review + reviewer ×3<br/>src/review/plugin.ts, reviewer.ts"]
+    P_GH["github-watch<br/>src/plugins/github-watch/github.ts"]
+    P_GC["gitcode-watch<br/>src/plugins/gitcode-watch/gitcode.ts"]
+    P_FS["feishu-watch<br/>src/plugins/feishu-watch/feishu.ts"]
+    P_IC["issue-check<br/>src/plugins/issue-check/plugin.ts"]
+    P_RV["review + reviewer ×3<br/>src/plugins/review/plugin.ts, reviewer.ts"]
   end
 
   subgraph App["应用编排层 (src/app/)"]

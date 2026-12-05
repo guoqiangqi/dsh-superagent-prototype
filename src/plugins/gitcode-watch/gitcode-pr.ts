@@ -1,12 +1,12 @@
 /** GitCode pull request binding, lifecycle observation, origin-issue settlement, and terminal IM notification helpers. */
-import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
-import { GitcodeClient } from '../hosting/gitcode-api.ts'
-import { GitcodeForge } from '../hosting/gitcode-forge.ts'
-import { KV } from '../kv.ts'
-import { sameName } from '../infra/text.ts'
-import { linkedBody } from './github-pull.ts'
+import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../../core/index.ts'
+import { GitcodeClient } from '../../hosting/gitcode-api.ts'
+import { GitcodeForge } from '../../hosting/gitcode-forge.ts'
+import { KV } from '../../kv.ts'
+import { sameName } from '../../infra/text.ts'
+import { linkedBody } from '../github-watch/github-pull.ts'
 import { clientOf } from './gitcode-channel.ts'
-import type { SourceContext } from './host.ts'
+import type { SourceContext } from '../../sources/host.ts'
 import { gitcodePage, gitcodeThreadId, gitcodeThreadKey, parseGitcodeThread, SOURCE } from './gitcode-trigger.ts'
 
 export interface GitcodePullRow {
