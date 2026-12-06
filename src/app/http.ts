@@ -10,6 +10,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
 import type { CommunityDispatch } from './community-dispatch.ts'
+import type { CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -146,7 +147,9 @@ export type PromptsView = ReturnType<typeof promptsView>
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
-type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
+type CommunityOnlyRoute = 'GET community/projects' | 'POST community/projects' | 'PATCH community/projects/:id' | 'DELETE community/projects/:id' | 'GET community/overview'
+type RepoRoute = Exclude<keyof Api, CommunityOnlyRoute>
+type Routes = { [K in RepoRoute]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
@@ -270,5 +273,79 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
+  return () => { for (const dispose of disposers) dispose() }
+}
+
+const CreateProjectBody = z.object({
+  id: z.string().trim().min(1).max(40),
+  name: z.string().trim().min(1).max(80),
+  cloneFrom: z.string().trim().min(1).max(40).optional(),
+  githubRepository: z.string().trim().max(200).optional(),
+  gitcodeRepository: z.string().trim().max(200).optional(),
+}).strict()
+
+const UpdateProjectBody = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  enabled: z.boolean().optional(),
+}).strict()
+
+/**
+ * Registers the community-level HTTP multiplexer on `/orchestrator/api/`:
+ * - Serves community-wide multi-repo management endpoints (`community/projects`, `community/overview`).
+ * - Routes all single-repo endpoints transparently to the project selected via `x-orchestrator-project` header or `?project=` query (defaulting to `default`).
+ */
+export function registerCommunityHttp(ctx: Context, manager: Pick<CommunityManager, 'ready' | 'resolveHost' | 'listProjects' | 'overview' | 'createProject' | 'updateProject' | 'removeProject'>): () => void {
+  if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
+  const disposers = [
+    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
+      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      try {
+        await manager.ready
+        const method = req.method ?? 'GET'
+        const segments = url.pathname.slice('/orchestrator/api/'.length).split('/')
+        const query = Object.fromEntries(url.searchParams)
+
+        // Community-wide multi-repo management routes
+        if (segments[0] === 'community' && segments[1] === 'projects') {
+          if (method === 'GET' && segments.length === 2) {
+            json(res, 200, { items: manager.listProjects() }); return
+          }
+          if (method === 'POST' && segments.length === 2) {
+            const parsed = CreateProjectBody.parse(await readBody(req))
+            json(res, 200, await manager.createProject(parsed)); return
+          }
+          if (method === 'PATCH' && segments.length === 3) {
+            const parsed = UpdateProjectBody.parse(await readBody(req))
+            json(res, 200, await manager.updateProject(decoded(segments[2]!), parsed)); return
+          }
+          if (method === 'DELETE' && segments.length === 3) {
+            json(res, 200, await manager.removeProject(decoded(segments[2]!))); return
+          }
+        }
+        if (method === 'GET' && segments.length === 2 && segments[0] === 'community' && segments[1] === 'overview') {
+          const days = query.days ? Number(query.days) : 7
+          json(res, 200, manager.overview(Number.isFinite(days) ? days : 7)); return
+        }
+
+        // Project-scoped routing for all single-repo management endpoints
+        const headerProj = typeof req.headers['x-orchestrator-project'] === 'string' ? req.headers['x-orchestrator-project'] : undefined
+        const projectId = headerProj || query.project || 'default'
+        const host = manager.resolveHost(projectId)
+        if (!host) throw new RouteError(404, `Project "${projectId}" is not running or does not exist`)
+        await host.ready
+        const table = routes(host)
+        const route = match(table, method, segments)
+        if (!route) throw new RouteError(404, 'Unknown operation')
+        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+      } catch (error) {
+        if (error instanceof Error && /already exists|cannot be disabled|cannot be removed|not found/i.test(error.message)) {
+          json(res, /not found/i.test(error.message) ? 404 : 400, { error: error.message }); return
+        }
+        json(res, ...failure(error))
+      }
+    } }),
+  ]
   return () => { for (const dispose of disposers) dispose() }
 }

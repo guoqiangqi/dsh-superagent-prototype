@@ -395,6 +395,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
   }) },
   'POST community/stale/sweep': { answer: () => ({ scanned: 0, warned: 0, closed: 0 }) },
+  'GET community/projects': { answer: () => ({ items: [] }) },
+  'POST community/projects': { body: true, answer: () => ({ id: 'p1', name: 'P1', enabled: true, running: true, configured: false, health: 'ready', githubRepo: null, gitcodeRepo: null, activeWorkers: 0, indexedItems: 0, openIssues: 0, openPulls: 0, createdAt: '2026-12-06T00:00:00Z' }) },
+  'PATCH community/projects/:id': { body: true, answer: () => ({ id: 'p1', name: 'P1', enabled: true, running: true, configured: false, health: 'ready', githubRepo: null, gitcodeRepo: null, activeWorkers: 0, indexedItems: 0, openIssues: 0, openPulls: 0, createdAt: '2026-12-06T00:00:00Z' }) },
+  'DELETE community/projects/:id': { answer: () => ({ removed: true }) },
+  'GET community/overview': { query: ['days'], answer: () => ({ generatedAt: '2026-12-06T00:00:00Z', windowDays: 7, totals: { projects: 1, runningProjects: 1, indexedItems: 0, openIssues: 0, openPulls: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0 }, projects: [], weeklyHighlights: [] }) },
   'GET prompts': { query: ['revision', 'offset'], answer: () => server.prompts },
   'PUT prompts': { body: true, answer: ({ body }) => {
     const { revision } = server.prompts

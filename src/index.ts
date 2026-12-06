@@ -1,7 +1,8 @@
-/** Main plugin entry: mounts the Runtime and provides its restart callback for deployment account changes. */
+/** Main plugin entry: mounts the multi-repo CommunityManager control plane (embedding single-repo Runtimes) and unified HTTP router. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
-import { Runtime } from './app/runtime.ts'
+import { CommunityManager } from './app/community-manager.ts'
+import { registerCommunityHttp } from './app/http.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
 export const name = 'dsh-superagent'
@@ -11,17 +12,24 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const machine = machineOf(config)
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
-  // Volatile limits update in place without a restart; account changes restart dsh-superagent. DSH's settings service stops
-  // serving this entry while dsh-superagent restarts and rereads it only on a configuration write, so trigger `describe()`
-  // after restart to keep open configuration forms editable without a page reload.
-  // TODO: drop the read once DSH's settings service rereads an entry whose plugin becomes active again.
+  // Volatile limits update in place without a restart; account changes restart dsh-superagent.
   const restart = (): void => {
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
-  const runtime = new Runtime(ctx, machine, restart)
-  ctx.effect(() => async () => { await runtime.stop() })
-  await runtime.ready
-  ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  const manager = new CommunityManager(ctx, machine, restart)
+  const disposeHttp = ctx.webServer ? registerCommunityHttp(ctx, manager) : () => {}
+  ctx.effect(() => async () => {
+    disposeHttp()
+    await manager.stop()
+  })
+  await manager.ready
+  const primary = manager.defaultRuntime()
+  const count = manager.listProjects().length
+  ctx.logger.info(
+    primary.configured()
+      ? `dsh-superagent ready (${count} community project${count > 1 ? 's' : ''}); the Superagent sidebar entry opens the management panel`
+      : `dsh-superagent is waiting for setup: ${primary.setupProblem?.detail ?? ''}`,
+  )
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'

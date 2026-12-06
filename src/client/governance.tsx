@@ -1,13 +1,116 @@
 /** Community governance plugins (guard/profile, auto-responder, triage-label, pr-check, ci-doctor, stale) + weekly insights & ROI dashboard. */
 import { useCallback, useEffect, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
-import type { Settings } from './api.ts'
+import { getActiveProject, setActiveProject, type Settings } from './api.ts'
 import { Button, Input, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { Field, Fields, ModelField, useBlockDraft, useSettings } from './settings-kit.tsx'
 
 type Insights = ApiResponse<'GET community/insights'>
+type CommunityOverview = ApiResponse<'GET community/overview'>
+
+function CommunityProjectsSection() {
+  const { t, call } = usePanel()
+  const [overview, setOverview] = useState<CommunityOverview | null>(null)
+  const [active, setActive] = useState(() => getActiveProject())
+  const [id, setId] = useState('')
+  const [name, setName] = useState('')
+  const [githubRepo, setGithubRepo] = useState('')
+  const [gitcodeRepo, setGitcodeRepo] = useState('')
+  const [cloneDefault, setCloneDefault] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const load = useCallback(async () => {
+    try { setOverview(await call('GET community/overview', { query: { days: 7 } })) }
+    catch { /* ignore transient fetch error */ }
+  }, [call])
+  useEffect(() => { void load() }, [load])
+
+  const switchTo = (projectId: string) => {
+    setActiveProject(projectId)
+    setActive(projectId)
+    window.location.reload()
+  }
+
+  const create = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!id.trim() || !name.trim()) return
+    setBusy(true); setError('')
+    try {
+      await call('POST community/projects', {
+        body: {
+          id: id.trim(),
+          name: name.trim(),
+          ...(cloneDefault ? { cloneFrom: 'default' } : {}),
+          ...(githubRepo.trim() ? { githubRepository: githubRepo.trim() } : {}),
+          ...(gitcodeRepo.trim() ? { gitcodeRepository: gitcodeRepo.trim() } : {}),
+        },
+      })
+      setId(''); setName(''); setGithubRepo(''); setGitcodeRepo('')
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally { setBusy(false) }
+  }
+
+  const toggle = async (projectId: string, enabled: boolean) => {
+    setBusy(true); setError('')
+    try {
+      await call('PATCH community/projects/:id', { id: projectId, body: { enabled } })
+      await load()
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+    finally { setBusy(false) }
+  }
+
+  const remove = async (projectId: string) => {
+    setBusy(true); setError('')
+    try {
+      await call('DELETE community/projects/:id', { id: projectId })
+      if (active === projectId) switchTo('default')
+      else await load()
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+    finally { setBusy(false) }
+  }
+
+  return <section className="dt-block">
+    <h3 className="dt-block-title">{t('govProjectsTitle')}</h3>
+    {overview && <>
+      <div className="dt-card">
+        <strong>{t('govCommunityOverview')}</strong>
+        {overview.weeklyHighlights.map((line, i) => <div key={i} className="dt-muted">{line}</div>)}
+      </div>
+      {overview.projects.map(p => <div key={p.id} className="dt-card">
+        <div className="dt-status-head">
+          <div className="dt-mono">
+            <strong>{p.name}</strong> ({p.id}) {active === p.id ? '· [当前]' : ''}
+          </div>
+          <div className="dt-actions">
+            {active !== p.id && p.running && <Button type="button" onClick={() => switchTo(p.id)}>{t('govProjectSwitch')}</Button>}
+            {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void toggle(p.id, !p.enabled) }}>{p.enabled ? t('govProjectDisable') : t('govProjectEnable')}</Button>}
+            {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void remove(p.id) }}>{t('govProjectRemove')}</Button>}
+          </div>
+        </div>
+        <div className="dt-muted dt-mono">
+          status={p.health} · github={p.githubRepo ?? '-'} · gitcode={p.gitcodeRepo ?? '-'} · indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}
+        </div>
+      </div>)}
+    </>}
+    <form className="dt-form" onSubmit={e => { void create(e) }}>
+      <Fields disabled={busy}>
+        <Field label={t('govProjectId')}><Input className="dt-mono" placeholder="sdk-python" value={id} onChange={e => setId(e.target.value)} /></Field>
+        <Field label={t('govProjectName')}><Input placeholder="Python SDK" value={name} onChange={e => setName(e.target.value)} /></Field>
+        <Field label={t('govProjectGithub')}><Input className="dt-mono" placeholder="org/repo (optional)" value={githubRepo} onChange={e => setGithubRepo(e.target.value)} /></Field>
+        <Field label={t('govProjectGitcode')}><Input className="dt-mono" placeholder="org/repo (optional)" value={gitcodeRepo} onChange={e => setGitcodeRepo(e.target.value)} /></Field>
+        <div className="dt-switch-row"><div className="dt-field-head">{t('govProjectClone')}</div>
+          <Switch checked={cloneDefault} onChange={setCloneDefault} label={t('govProjectClone')} /></div>
+        {error && <p className="dt-muted">{error}</p>}
+        <div className="dt-actions"><Button type="submit" disabled={busy || !id.trim() || !name.trim()}>{t('govProjectAdd')}</Button></div>
+      </Fields>
+    </form>
+  </section>
+}
 
 function InsightsDashboard() {
   const { t, call } = usePanel()
@@ -213,6 +316,7 @@ function StaleBlock() {
 
 export function GovernanceSettingsPage() {
   return <>
+    <CommunityProjectsSection />
     <InsightsDashboard />
     <GuardBlock />
     <AutoResponderBlock />

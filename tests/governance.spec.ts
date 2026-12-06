@@ -1,9 +1,15 @@
 /** Comprehensive unit & integration tests for all 6 community governance plugins, developer profiling, and weekly insights dashboard. */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import { CorpusStore } from '../src/analysis/corpus.ts'
 import type { CorpusItem } from '../src/analysis/retrieve.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
+import { CommunityManager } from '../src/app/community-manager.ts'
+import { Store } from '../src/app/store.ts'
+import type { Machine } from '../src/deployment.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -266,5 +272,89 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
 
     dispatch.close()
     corpus.close()
+  })
+})
+
+describe('CommunityManager multi-repo control plane', () => {
+  it('manages isolated single-repo engines under one root stateDir, clones template settings, aggregates overview, and protects default', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'community-multi-'))
+    try {
+      const ctx = new Context()
+      const machine: Machine = {
+        stateDir: rootDir,
+        promptMaxChars: { get: () => 100_000 },
+        admissionContextMaxPages: { get: () => 10 },
+        admissionContextTimeoutMs: { get: () => 15_000 },
+      }
+      const fakeStores = new Map<string, Store>()
+      const fakeRuntimes = new Map<string, { stopped: boolean }>()
+
+      const manager = new CommunityManager(ctx, machine, () => {}, {
+        runtimeFactory: (_c, m) => {
+          const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
+          fakeStores.set(m.stateDir, store)
+          const marker = { stopped: false }
+          fakeRuntimes.set(m.stateDir, marker)
+          const sources = { declarations: () => [], kind: () => undefined, register: () => {} }
+          const host = {
+            store,
+            executor: { activeCount: () => 0 },
+            community: {
+              insights: () => ({
+                generatedAt: new Date().toISOString(), windowDays: 7,
+                summary: { indexedItems: 5, openIssues: 2, openPulls: 1, recentItems: 5, totalEvents: 3, blockedEvents: 1, savedDownstreamRuns: 1, dedupReopenRate: 0 },
+                byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+              }),
+            },
+          }
+          return {
+            store,
+            sources,
+            ready: Promise.resolve(),
+            health: { runtime: { state: 'ready', detail: 'ok' } },
+            configured: () => true,
+            httpHost: () => host,
+            stop: async () => { marker.stopped = true; store.close() },
+          } as never
+        },
+      })
+
+      await manager.ready
+      // Seed default project with custom governance policy to verify template cloning
+      const defaultStore = fakeStores.get(rootDir)!
+      const seeded = SettingsSchema.parse({ dedup: { enabled: true }, guard: { enabled: true }, prCheck: { enabled: true } })
+      defaultStore.saveSettings(seeded)
+
+      expect(manager.listProjects().map(p => p.id)).toEqual(['default'])
+      expect(manager.resolveHost('default')).toBeDefined()
+
+      // Create second repo project cloning template settings from default
+      const created = await manager.createProject({ id: 'sdk-python', name: 'Python SDK', cloneFrom: 'default', githubRepository: 'acme/sdk-python' })
+      expect(created).toMatchObject({ id: 'sdk-python', name: 'Python SDK', running: true, githubRepo: 'acme/sdk-python' })
+      expect(manager.resolveHost('sdk-python')).toBeDefined()
+
+      // Verify cloned settings inherited governance switches while setting its own repository
+      const childStore = fakeStores.get(join(rootDir, 'projects', 'sdk-python'))!
+      expect(childStore.settings().dedup.enabled).toBe(true)
+      expect(childStore.settings().guard.enabled).toBe(true)
+      expect(childStore.settings().sources.github?.config.repository).toBe('acme/sdk-python')
+
+      // Community-wide overview aggregates across both repos (5+5=10 indexed items)
+      const overview = manager.overview(7)
+      expect(overview.totals).toMatchObject({ projects: 2, runningProjects: 2, indexedItems: 10, openIssues: 4, openPulls: 2, savedDownstreamRuns: 2 })
+
+      // Disabling and removing non-default works; disabling/removing default is rejected
+      await expect(manager.updateProject('default', { enabled: false })).rejects.toThrow(/cannot be disabled/i)
+      await expect(manager.removeProject('default')).rejects.toThrow(/cannot be removed/i)
+      const disabled = await manager.updateProject('sdk-python', { enabled: false })
+      expect(disabled.running).toBe(false)
+      expect(fakeRuntimes.get(join(rootDir, 'projects', 'sdk-python'))?.stopped).toBe(true)
+
+      await manager.removeProject('sdk-python')
+      expect(manager.listProjects().map(p => p.id)).toEqual(['default'])
+      await manager.stop()
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+    }
   })
 })

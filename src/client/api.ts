@@ -29,12 +29,30 @@ export interface ApiMessages {
 }
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
 
+const PROJECT_KEY = 'dsh-superagent:active-project'
+
+/** Returns the currently selected community project id (defaults to `'default'`). */
+export function getActiveProject(): string {
+  try { return sessionStorage.getItem(PROJECT_KEY)?.trim() || 'default' } catch { return 'default' }
+}
+
+/** Switches the active community project id persisted in sessionStorage. */
+export function setActiveProject(id: string): void {
+  try {
+    const clean = id.trim() || 'default'
+    if (clean === 'default') sessionStorage.removeItem(PROJECT_KEY)
+    else sessionStorage.setItem(PROJECT_KEY, clean)
+  } catch { /* ignore storage errors in restricted environments */ }
+}
+
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
   let response: Response
+  const project = getActiveProject()
+  const projectHeader: Record<string, string> = project !== 'default' ? { 'x-orchestrator-project': project } : {}
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
   try {
-    response = await fetch(`/orchestrator/api/${path}`, { method, ...json, headers: { 'x-orchestrator-request': '1', ...json.headers } })
+    response = await fetch(`/orchestrator/api/${path}`, { method, ...json, headers: { 'x-orchestrator-request': '1', ...projectHeader, ...json.headers } })
   } catch {
     throw new ApiError(messages.offline, 0, { unreachable: true })
   }

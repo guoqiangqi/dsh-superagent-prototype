@@ -100,10 +100,12 @@ export class Runtime extends Service implements SourceHost {
   private readonly corpus: CorpusStore
   private readonly dedup: DedupDispatch
   private readonly community: CommunityDispatch
+  private readonly mountHttp: boolean
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
-    super(ctx, 'orchestrator')
+  constructor(ctx: Context, readonly machine: Machine, restart: () => void, options: { mountHttp?: boolean; serviceName?: string } = {}) {
+    super(ctx, (options.serviceName ?? 'orchestrator') as 'orchestrator')
+    this.mountHttp = options.mountHttp ?? true
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
@@ -339,7 +341,7 @@ export class Runtime extends Service implements SourceHost {
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
-    this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    if (this.mountHttp) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
@@ -359,7 +361,8 @@ export class Runtime extends Service implements SourceHost {
     this.community.startStaleTimer()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
-  private httpHost(): HttpHost {
+  /** Exposes this repo Runtime's HTTP host interface so a multi-repo CommunityManager can route requests to it. */
+  httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes, dedup, community } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, dedup, community,

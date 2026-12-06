@@ -2,6 +2,7 @@
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/corpus.ts'
 import type { StaleSweepSummary } from './community-dispatch.ts'
+import type { CommunityOverview, CommunityProjectStatus, CreateProjectInput, UpdateProjectInput } from './community-manager.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -47,6 +48,11 @@ export interface Api {
   'POST dedup/corpus/reindex': { response: { items: CorpusStatusEntry[] } }
   'GET community/insights': { query?: { days?: number }; response: CommunityInsightsReport }
   'POST community/stale/sweep': { response: StaleSweepSummary }
+  'GET community/projects': { response: { items: CommunityProjectStatus[] } }
+  'POST community/projects': { body: CreateProjectInput; response: CommunityProjectStatus }
+  'PATCH community/projects/:id': { body: UpdateProjectInput; response: CommunityProjectStatus }
+  'DELETE community/projects/:id': { response: { removed: boolean } }
+  'GET community/overview': { query?: { days?: number }; response: CommunityOverview }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
