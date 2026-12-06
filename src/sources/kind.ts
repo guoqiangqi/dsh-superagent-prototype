@@ -110,6 +110,8 @@ export interface SourceKind<C extends Record<string, unknown> = Record<string, u
   refreshLabels?(host: SourceHost, signal?: AbortSignal): Promise<Record<string, string>>
   /** Variables the kind registers with the execution environment and how their values are computed. */
   environment?: { variables: readonly VariableSpec[]; values(input: EnvironmentInput<C>): Record<string, string> }
+  /** Optional long-running polling loop used when CommunityManager mounts this source onto non-default repo runtimes. */
+  watch?(ctx: SourceContext, signal: AbortSignal): Promise<void>
 }
 
 export interface SourceInstance<C extends Record<string, unknown> = Record<string, unknown>> { id: string; kind: string; enabled: boolean; config: C }

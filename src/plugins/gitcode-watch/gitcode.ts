@@ -173,6 +173,7 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
   facts: (deployment): Record<string, Localized | string> => deployment?.gitcode ? {
     login: { zh: `当前账号 @${deployment.gitcode.login}`, en: `Current account @${deployment.gitcode.login}` },
   } : {},
+  watch: (ctx, signal) => watch(ctx, signal).catch((error: unknown) => { ctx.report('gitcode', { state: 'error', detail: String(error) }) }),
 }
 
 export const name = 'dsh-superagent-gitcode'

@@ -1,6 +1,6 @@
 /** Root panel shell: header with global search and glossary, top-level navigation tabs, and active route view. */
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import type { SearchView } from './api.ts'
+import { getActiveProject, setActiveProject, type SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
 import { EvalStatus } from './eval.tsx'
@@ -98,6 +98,24 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
   </div>
 }
 
+function ProjectSwitcher() {
+  const { call } = usePanel()
+  const [projects, setProjects] = useState<{ id: string; name: string; running: boolean }[]>([])
+  const active = getActiveProject()
+  useEffect(() => {
+    let alive = true
+    call('GET community/projects').then(res => { if (alive) setProjects(res.items) }, () => {})
+    return () => { alive = false }
+  }, [call])
+  if (projects.length <= 1 && active === 'default') return null
+  return <select aria-label="Active project" className="dt-input dt-mono" value={active} onChange={e => {
+    setActiveProject(e.target.value)
+    window.location.reload()
+  }}>
+    {projects.filter(p => p.running || p.id === active).map(p => <option key={p.id} value={p.id}>{p.name} ({p.id})</option>)}
+  </select>
+}
+
 function Header({ masterId }: { masterId: string | undefined }) {
   const { t, call, openSession, notify } = usePanel()
   const [glossary, setGlossary] = useState(false)
@@ -122,7 +140,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
       failure => { if (request === latest.current) notify(errorText(failure)) })
   }
   return <header className="dt-head">
-    <div className="dt-head-title"><h1 className="dt-title">{t('title')}</h1></div>
+    <div className="dt-head-title"><h1 className="dt-title">{t('title')}</h1><ProjectSwitcher /></div>
     <div className="dt-toolbar">
       <form ref={search} className="dt-search" role="search" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') show() }}>
         <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}

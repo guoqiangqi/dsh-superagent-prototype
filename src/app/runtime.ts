@@ -103,7 +103,12 @@ export class Runtime extends Service implements SourceHost {
   private readonly mountHttp: boolean
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void, options: { mountHttp?: boolean; serviceName?: string } = {}) {
+  constructor(
+    ctx: Context,
+    readonly machine: Machine,
+    restart: () => void,
+    options: { mountHttp?: boolean; serviceName?: string; beforeInit?: (runtime: Runtime) => void } = {},
+  ) {
     super(ctx, (options.serviceName ?? 'orchestrator') as 'orchestrator')
     this.mountHttp = options.mountHttp ?? true
     const runtime = this
@@ -294,6 +299,7 @@ export class Runtime extends Service implements SourceHost {
         mergePull: (number, actor, source) => confirmation.mergePull(number, actor, source),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      options.beforeInit?.(this)
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.

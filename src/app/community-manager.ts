@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { Machine } from '../deployment.ts'
+import { sourceContext } from '../sources/host.ts'
 import type { HttpHost } from './http.ts'
 import { Runtime } from './runtime.ts'
 import { Store } from './store.ts'
@@ -81,6 +82,8 @@ export class CommunityManager {
   private readonly registryPath: string
   private projects: CommunityProject[] = []
   private readonly runtimes = new Map<string, Runtime>()
+  private readonly sourceLoops = new Map<string, { controller: AbortController; tasks: Promise<void>[] }>()
+  private opChain: Promise<unknown> = Promise.resolve()
   readonly ready: Promise<void>
 
   constructor(
@@ -121,33 +124,72 @@ export class CommunityManager {
     return { ...this.rootMachine, stateDir }
   }
 
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.catch(() => undefined).then(fn)
+    this.opChain = next
+    return next
+  }
+
   private spawnRuntime(project: CommunityProject): Runtime {
     const machine = this.makeMachine(project.stateDir)
     const runtimeCtx = project.id === DEFAULT_PROJECT_ID ? this.ctx : this.ctx.extend()
     const restart = project.id === DEFAULT_PROJECT_ID
       ? this.restartDefault
       : () => { void this.restartProject(project.id) }
+    const primary = this.runtimes.get(DEFAULT_PROJECT_ID)
+    const registeredKinds: NonNullable<ReturnType<Runtime['sources']['kind']>>[] = []
+
+    const beforeInit = (rt: Runtime) => {
+      if (project.id === DEFAULT_PROJECT_ID || !primary) return
+      // Register all installed SourceKinds synchronously BEFORE Runtime.initialize() runs setup.run().
+      for (const decl of primary.sources.declarations()) {
+        const kind = primary.sources.kind(decl.kind)
+        if (kind && !rt.sources.kind(decl.kind)) {
+          try {
+            rt.sources.register(kind)
+            registeredKinds.push(kind)
+          } catch { /* ignore duplicate registration */ }
+        }
+      }
+    }
+
     const runtime = this.options.runtimeFactory
       ? this.options.runtimeFactory(runtimeCtx, machine, restart)
       : new Runtime(runtimeCtx, machine, restart, {
         mountHttp: false,
-        ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}` } : {}),
+        ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}`, beforeInit } : {}),
       })
     this.runtimes.set(project.id, runtime)
 
-    // Copy registered SourceKind definitions from default project so child projects immediately expose GitHub/GitCode/Feishu forms.
-    if (project.id !== DEFAULT_PROJECT_ID) {
-      const primary = this.runtimes.get(DEFAULT_PROJECT_ID)
-      if (primary) {
-        for (const decl of primary.sources.declarations()) {
-          const kind = primary.sources.kind(decl.kind)
-          if (kind && !runtime.sources.kind(decl.kind)) {
-            try { runtime.sources.register(kind) } catch { /* ignore duplicate registration */ }
-          }
-        }
+    // Launch independent source polling loops for non-default child runtimes (default is polled by the top-level Cordis plugins).
+    if (project.id !== DEFAULT_PROJECT_ID && registeredKinds.length) {
+      const controller = new AbortController()
+      const tasks: Promise<void>[] = []
+      for (const kind of registeredKinds) {
+        if (!kind.watch) continue
+        const ctx = sourceContext(runtime, kind)
+        const task = kind.watch(ctx, controller.signal).catch(error => {
+          this.ctx.logger.warn('dsh-superagent project %s source %s loop failed: %s', project.id, kind.kind, String(error))
+        })
+        tasks.push(task)
       }
+      if (tasks.length) this.sourceLoops.set(project.id, { controller, tasks })
     }
     return runtime
+  }
+
+  private async stopProjectRuntime(id: string): Promise<void> {
+    const loop = this.sourceLoops.get(id)
+    if (loop) {
+      this.sourceLoops.delete(id)
+      loop.controller.abort()
+      await Promise.allSettled(loop.tasks)
+    }
+    const rt = this.runtimes.get(id)
+    if (rt) {
+      this.runtimes.delete(id)
+      await rt.stop()
+    }
   }
 
   private async bootAll(): Promise<void> {
@@ -259,119 +301,116 @@ export class CommunityManager {
 
   /** Dynamically adds a new repository project to the community, optionally cloning governance/model settings from an existing project. */
   async createProject(input: CreateProjectInput): Promise<CommunityProjectStatus> {
-    const id = ProjectIdSchema.parse(input.id)
-    const name = z.string().trim().min(1).max(80).parse(input.name)
-    if (this.projects.some(p => p.id === id)) throw new Error(`Project "${id}" already exists`)
+    return this.serialize(async () => {
+      const id = ProjectIdSchema.parse(input.id)
+      const name = z.string().trim().min(1).max(80).parse(input.name)
+      if (this.projects.some(p => p.id === id)) throw new Error(`Project "${id}" already exists`)
 
-    const stateDir = join(this.rootMachine.stateDir, 'projects', id)
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+      const stateDir = join(this.rootMachine.stateDir, 'projects', id)
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 })
 
-    // Optional template cloning: inherit model, policy rules, and governance switches while stripping repo-specific credentials/names.
-    if (input.cloneFrom || input.githubRepository || input.gitcodeRepository) {
-      const sourceRt = input.cloneFrom ? this.runtimes.get(input.cloneFrom) : undefined
-      const store = new Store(join(stateDir, 'orchestrator.sqlite'))
-      try {
-        const base = sourceRt ? sourceRt.store.settings() : store.settings()
-        const clonedSources: typeof base.sources = {}
-        if (input.githubRepository?.trim()) {
-          const baseGh = base.sources.github?.config ?? {}
-          clonedSources.github = {
-            enabled: true,
-            config: { ...baseGh, repository: input.githubRepository.trim() },
+      // Optional template cloning: inherit model, policy rules, and governance switches while stripping repo-specific credentials/names.
+      if (input.cloneFrom || input.githubRepository || input.gitcodeRepository) {
+        const sourceRt = input.cloneFrom ? this.runtimes.get(input.cloneFrom) : undefined
+        const store = new Store(join(stateDir, 'orchestrator.sqlite'))
+        try {
+          const base = sourceRt ? sourceRt.store.settings() : store.settings()
+          const clonedSources: typeof base.sources = {}
+          if (input.githubRepository?.trim()) {
+            const baseGh = base.sources.github?.config ?? {}
+            clonedSources.github = {
+              enabled: true,
+              config: { ...baseGh, repository: input.githubRepository.trim() },
+            }
           }
-        }
-        if (input.gitcodeRepository?.trim()) {
-          const baseGc = base.sources.gitcode?.config ?? {}
-          clonedSources.gitcode = {
-            enabled: true,
-            config: { ...baseGc, repository: input.gitcodeRepository.trim() },
+          if (input.gitcodeRepository?.trim()) {
+            const baseGc = base.sources.gitcode?.config ?? {}
+            clonedSources.gitcode = {
+              enabled: true,
+              config: { ...baseGc, repository: input.gitcodeRepository.trim() },
+            }
           }
+          store.saveSettings({ ...base, sources: clonedSources })
+        } finally {
+          store.close()
         }
-        store.saveSettings({ ...base, sources: clonedSources })
-      } finally {
-        store.close()
       }
-    }
 
-    const entry: CommunityProject = {
-      id,
-      name,
-      stateDir,
-      enabled: true,
-      createdAt: new Date().toISOString(),
-    }
-    this.projects = [...this.projects, entry]
-    try {
-      const rt = this.spawnRuntime(entry)
-      await rt.ready
-      this.saveRegistry(this.projects)
-    } catch (error) {
-      this.projects = this.projects.filter(p => p.id !== id)
-      this.runtimes.delete(id)
-      throw error
-    }
-    return this.listProjects().find(p => p.id === id)!
+      const entry: CommunityProject = {
+        id,
+        name,
+        stateDir,
+        enabled: true,
+        createdAt: new Date().toISOString(),
+      }
+      this.projects = [...this.projects, entry]
+      try {
+        const rt = this.spawnRuntime(entry)
+        await rt.ready
+        this.saveRegistry(this.projects)
+      } catch (error) {
+        this.projects = this.projects.filter(p => p.id !== id)
+        await this.stopProjectRuntime(id)
+        throw error
+      }
+      return this.listProjects().find(p => p.id === id)!
+    })
   }
 
   /** Renames or toggles (`enabled`) a community project live without restarting other repositories. */
   async updateProject(id: string, patch: UpdateProjectInput): Promise<CommunityProjectStatus> {
-    const idx = this.projects.findIndex(p => p.id === id)
-    if (idx < 0) throw new Error(`Project "${id}" not found`)
-    const current = this.projects[idx]!
-    if (id === DEFAULT_PROJECT_ID && patch.enabled === false) {
-      throw new Error('The default project cannot be disabled')
-    }
-    const next: CommunityProject = {
-      ...current,
-      ...(patch.name?.trim() ? { name: patch.name.trim() } : {}),
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-    }
-    this.projects[idx] = next
-    this.saveRegistry(this.projects)
+    return this.serialize(async () => {
+      const idx = this.projects.findIndex(p => p.id === id)
+      if (idx < 0) throw new Error(`Project "${id}" not found`)
+      const current = this.projects[idx]!
+      if (id === DEFAULT_PROJECT_ID && patch.enabled === false) {
+        throw new Error('The default project cannot be disabled')
+      }
+      const next: CommunityProject = {
+        ...current,
+        ...(patch.name?.trim() ? { name: patch.name.trim() } : {}),
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      }
+      this.projects[idx] = next
+      this.saveRegistry(this.projects)
 
-    if (patch.enabled === false && this.runtimes.has(id)) {
-      const rt = this.runtimes.get(id)!
-      this.runtimes.delete(id)
-      await rt.stop()
-    } else if (patch.enabled === true && !this.runtimes.has(id)) {
-      const rt = this.spawnRuntime(next)
-      await rt.ready
-    }
-    return this.listProjects().find(p => p.id === id)!
+      if (patch.enabled === false && this.runtimes.has(id)) {
+        await this.stopProjectRuntime(id)
+      } else if (patch.enabled === true && !this.runtimes.has(id)) {
+        const rt = this.spawnRuntime(next)
+        await rt.ready
+      }
+      return this.listProjects().find(p => p.id === id)!
+    })
   }
 
   /** Stops and unregisters a non-default project (preserves on-disk data safely). */
   async removeProject(id: string): Promise<{ removed: boolean }> {
-    if (id === DEFAULT_PROJECT_ID) throw new Error('The default project cannot be removed')
-    const idx = this.projects.findIndex(p => p.id === id)
-    if (idx < 0) throw new Error(`Project "${id}" not found`)
-    const rt = this.runtimes.get(id)
-    if (rt) {
-      this.runtimes.delete(id)
-      await rt.stop()
-    }
-    this.projects = this.projects.filter(p => p.id !== id)
-    this.saveRegistry(this.projects)
-    return { removed: true }
+    return this.serialize(async () => {
+      if (id === DEFAULT_PROJECT_ID) throw new Error('The default project cannot be removed')
+      const idx = this.projects.findIndex(p => p.id === id)
+      if (idx < 0) throw new Error(`Project "${id}" not found`)
+      await this.stopProjectRuntime(id)
+      this.projects = this.projects.filter(p => p.id !== id)
+      this.saveRegistry(this.projects)
+      return { removed: true }
+    })
   }
 
   /** Restarts a single non-default project runtime in isolation without impacting other repositories. */
   async restartProject(id: string): Promise<void> {
-    const project = this.projects.find(p => p.id === id)
-    if (!project || !project.enabled) return
-    const existing = this.runtimes.get(id)
-    if (existing) {
-      this.runtimes.delete(id)
-      await existing.stop()
-    }
-    const rt = this.spawnRuntime(project)
-    await rt.ready
+    return this.serialize(async () => {
+      const project = this.projects.find(p => p.id === id)
+      if (!project || !project.enabled) return
+      await this.stopProjectRuntime(id)
+      const rt = this.spawnRuntime(project)
+      await rt.ready
+    })
   }
 
-  /** Gracefully stops all managed repository runtimes. */
+  /** Gracefully stops all managed repository runtimes and their source polling loops. */
   async stop(): Promise<void> {
-    const active = [...this.runtimes.values()]
-    this.runtimes.clear()
-    await Promise.allSettled(active.map(rt => rt.stop()))
+    const ids = [...new Set([...this.sourceLoops.keys(), ...this.runtimes.keys()])]
+    await Promise.allSettled(ids.map(id => this.stopProjectRuntime(id)))
   }
 }

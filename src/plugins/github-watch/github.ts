@@ -113,6 +113,7 @@ export const githubKind: SourceKind<GithubConfig> = {
   facts: (deployment): Record<string, Localized | string> => deployment?.github ? {
     cli: { zh: `当前账号 @${deployment.github.login}`, en: `Current account @${deployment.github.login}` },
   } : {},
+  watch: (ctx, signal) => watch(ctx, signal).catch((error: unknown) => { ctx.report('github', { state: 'error', detail: String(error) }) }),
 }
 export const name = 'dsh-superagent-github'
 export const inject = ['orchestrator']
