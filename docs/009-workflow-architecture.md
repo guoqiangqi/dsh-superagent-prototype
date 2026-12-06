@@ -1,43 +1,110 @@
 # 009 Community Workflow & System Architecture
 
-本文档定义 `dsh-superagent` 面向 GitHub 与 GitCode 双平台的完整社区研发协作流程、权限矩阵、配置边界以及对应的系统分层架构与插件体系。
+本文档定义 `dsh-superagent` 面向 **GitHub 与 GitCode 双平台**、支持 **单仓核心引擎与多仓库社区统一托管** 的完整社区研发协作流程、前置治理与安全规范、角色权限矩阵、系统分层架构及插件配置体系。
 
 ---
 
-## 1. 完整业务流程设计
+## 1. 完整社区研发协作与治理全流程
 
-系统将**生命周期事件驱动的自动化动作**与**评论区显式 `@superagent` 交互**严格解耦：
-- **非 `@` 评论静默原则**：在 GitHub / GitCode 的 Issue 与 PR 评论区，不 `@superagent` 的普通人类讨论**不会**触发任何回复或自动建单；
-- **阶段可跳过原则**：各阶段非强制串行，例如任意阶段创建者、责任人或管理员均可通过 `@superagent 关闭 / 拒绝` 终止 Issue 或 PR（且豁免规范检查门禁）。
+系统遵循四项核心设计原则：
+- **前置短路减负原则（Short-Circuit）**：在进入高成本的规范检查、分诊、多专家 AI Review 或 CI 算力之前，依次执行低成本的安全风控、查重归并与前置门禁；命中拦截或自动关闭时直接短路后续流程。
+- **非 `@` 评论静默原则**：在 GitHub / GitCode 的 Issue 与 PR 评论区，不 `@superagent` 的普通人类讨论**不会**触发任何回复或自动建单。
+- **阶段可跳过原则**：各阶段非强制串行，任意阶段创建者、责任人或管理员均可通过 `@superagent 关闭 / 拒绝` 终止 Issue 或 PR（且豁免规范检查门禁）。
+- **失败放行原则（Fail-Open）**：所有辅助治理插件（风控、查重、首响、打标、PR 门禁、CI 诊断）在遇到模型不可用或瞬时接口异常时均默认放行并记录日志，不阻断社区正常研发协作。
 
 ```mermaid
 flowchart TD
-  A["开发者提交 / 编辑 Issue"] --> B["自动触发 Issue 规范检查<br/>(IssueCheckDispatch)"]
-  B -->|"未通过: 打失败 Tag + 评论提示"| A
-  B -->|"通过: 切通过 Tag"| C["自动分诊<br/>(WorkflowDispatch.triageIssue)"]
-  C --> C1["匹配模块维护人<br/>Label → 模板/语义模块 → 根 MAINTAINERS(可选) → 按平台兜底"]
-  C1 --> C2["全部指派到 Assignees<br/>并评论 @ 全部负责人"]
+  IN_I["开发者提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像<br/>(intake-guard)"]
+  G_I -->|"频控 / 垃圾 / Prompt 注入"| STOP_G["打隔离标签 + 提示<br/>短路后续所有 LLM 流程"]
+  G_I -->|"放行"| D_I["② 前置查重与归并<br/>(intake-dedup · corpus.sqlite)"]
+  D_I -->|"高置信度 duplicate / consolidate"| STOP_D["标 duplicate + 归并摘要至主单<br/>自动关闭并短路后续检查与分诊"]
+  D_I -->|"accept / related (发关联提示)"| ENRICH["③ 知识库首响 (auto-responder)<br/>+ 结构化打标与根因初诊 (issue-triage-label)"]
+  ENRICH --> B["④ Issue 规范检查<br/>(issue-check)"]
+  B -->|"未通过: 打 failed 标签 + 缺项提醒"| IN_I
+  B -->|"通过: 切 passed 标签"| C["⑤ 自动分诊<br/>(WorkflowDispatch.triageIssue)"]
+  C --> C1["匹配模块维护人<br/>Label → 模板/语义模块 → 根 MAINTAINERS → 平台兜底"]
+  C1 --> C2["全部指派 Assignees 并 @ 负责人"]
   C2 --> D["需求讨论与方案设计阶段"]
   D -->|"创建者 @superagent 解释/分析"| D1["只读 explain 工单"]
   D -->|"责任人/管理员 @superagent 方案"| D2["只读 design 工单"]
   D -->|"责任人/管理员 @superagent 转派 @xxx"| C2
   D -->|"创建者/责任人/管理员 @superagent 关闭"| END1["关闭 Issue"]
   D -->|"责任人/管理员 @superagent 启动开发"| E["代码开发工单 (code)<br/>自动编码、提交并开 PR<br/>正文关联 Fixes #N 且复制责任人"]
-  EXT["外部/直接提交 PR"] --> F["自动 PR 分诊 (triagePull)<br/>按改动路径匹配全部命中模块维护人"]
-  E --> G["自动代码 Review (ReviewDispatch)<br/>同步 Review 意见与行内评论"]
+
+  EXT["外部 / 直接提交 PR"] --> G_P["① 安全风控 (intake-guard)<br/>→ ② PR 查重关联 (intake-dedup)"]
+  G_P -->|"拦截 / 高置信重复 PR"| STOP_P["标重复 / 隔离<br/>暂缓自动评审 (默认不自动关 PR)"]
+  G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警<br/>(pr-check · 密钥/描述/关联/并发冲突)"]
+  PRC -->|"未通过且开启阻断"| STOP_PRC["打 pr-check-failed 标签<br/>短路跳过多专家评审"]
+  PRC -->|"通过"| F["自动 PR 分诊 (triagePull)<br/>按改动路径匹配全部命中模块维护人"]
+  E --> G["⑦ 多专家自动 Review (ReviewDispatch)<br/>Correctness / Security / Maintainability"]
   F --> G
-  G --> H["PR 交流与迭代阶段"]
-  H -->|"责任人/管理员 @superagent 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 自动降级为 Patch 建议)"]
+  G --> H["PR 交流、迭代与 CI 收敛阶段"]
+  H -->|"CI 失败事件"| CID["⑧ CI 自动诊断与自愈 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒 Worker"]
+  CID --> H
+  H -->|"责任人/管理员 @superagent 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 降级为 Patch 建议)"]
   H1 --> G
   H -->|"创建者/责任人/管理员 @superagent 拒绝"| END2["仅关闭 PR<br/>关联 Issue 保持 Open"]
   H -->|"责任人/管理员 @superagent 合入"| I{"CI 门禁校验<br/>(requireCiForMerge)"}
   I -->|"失败 / 运行中"| H
   I -->|"通过 / 关闭门禁"| J["合并 PR 并自动关闭关联 Issue (completed)"]
+
+  BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>Open Issue / PR / check-failed 两阶段提醒→关闭"]
+  BG -.-> RPT["社区运行周报 & 全链路 ROI 看板<br/>(community/insights & community/overview)"]
 ```
 
 ---
 
-## 2. 角色与权限矩阵
+## 2. 治理插件能力与规则规范
+
+所有治理能力均采用**独立插件 + 独立开关（默认关闭）**设计，社区可按需分阶段启用。
+
+### 2.1 开发者画像与安全风控网关（`intake-guard`）
+- **开发者画像模型**（持久化于 `corpus.sqlite` 的 `developer_profile` 表）：
+  - 基于历史 `issuesOpened`、`prsOpened`、`prsMerged`、`duplicates`、`checkFailures`、`spamHits`、`injectionHits` 动态计算 **信用分（0–100）** 与 **五级信任分层**：
+    - `maintainer`（仓库维护者 / 管理员 / 显式信任名单，100 分）：豁免频控与垃圾启发式检查；
+    - `trusted`（合入 PR ≥ 2 或信用分 ≥ 75 且零违规）：享有 **3×** 频控配额，豁免垃圾启发式检查；
+    - `regular`（累计有效参与 ≥ 3 且信用分 ≥ 45）：享有 **1.5×** 频控配额；
+    - `newcomer`（首次或低历史贡献者）：执行 **1×** 基础配额；
+    - `restricted`（命中注入 ≥ 1、垃圾 ≥ 2 或信用分 < 25）：收紧至 **0.4×** 配额。
+- **安全与频控规则**：
+  - **Prompt Injection 防护**：检测试图覆盖系统指令、套取密钥/系统提示词、绕过 CI/评审门禁的中英文攻击特征；命中后打 `quarantineLabel`（默认 `needs-human-review`）并阻断后续所有 LLM 环节，转交人工审核。
+  - **反垃圾灌水**：检测推广广告、多外链低技术密度、极短无意义噪音，命中后隔离并扣减画像信用分。
+  - **双窗口滑动频控**：按 10 分钟突发窗口（`burstLimitPerTenMin`）与 1 小时窗口（`rateLimitPerHour`）乘以画像倍率执行限流。
+
+### 2.2 前置查重、归并与关联分析（`intake-dedup`）
+- **四分类判定与确定性安全护栏**：
+  - `duplicate`（高置信度完全重复）：Issue 标 `duplicate` 并自动关闭（`not_planned`），阻断 `issue-check` 与分诊；PR 默认保守模式（`autoCloseDuplicatePull=false`），仅标重复并暂缓自动评审，不误关 PR。
+  - `consolidate`（高置信度同根因含增量信息，仅限 Issue → Open Issue）：提炼增量摘要追加评论至目标主 Issue，同时标 `duplicate` 并关闭当前次要 Issue。
+  - `related`（相关但不重复）：发表关联上下文提示，不阻断后续流程。
+  - `accept`（全新独立）：静默放行。
+- **生产防误杀护栏**：
+  - **严格锚定候选**：过滤 LLM 幻觉编号与自引用；中低置信度 `duplicate`/`consolidate` 自动降级为 `related` 不关单。
+  - **同仓库串行队列**：同一仓库内并发到达的重复单串行判别，并实时 Write-through 入库，彻底杜绝“两条重复单互判双双关闭”。
+  - **执行前目标单实时校验（`verifyLiveTarget`）**：关闭或归并前向平台实时 `forge.load(target)` 确认目标单最新状态；若目标单已关闭，自动将 `consolidate` 降级为 `duplicate` 或 `related`，避免向已关闭单追加评论。
+  - **人工干预豁免与误杀统计**：带 `dedup-override` 标签直接豁免；被自动关闭后若由人工重新打开，记录 `reopened` 误杀指标且不再二次自动关闭。
+
+### 2.3 知识库自动首响、结构化打标与 Bug 根因初诊
+- **`auto-responder`**：对咨询、报错、配置类 Issue，复用 `corpus.sqlite` 检索历史已解决单（`closed`/`merged`）并结合仓库文档（`README.md` / `SETUP.md`）生成带明确引用编号与文档路径的自助排查首响；证据不足时严禁编造，自动跳过。
+- **`issue-triage-label`**：
+  - 自动补充结构化标签：`kind/bug` | `kind/feature` | `kind/docs` | `kind/question`、`priority/P0`~`P2`、`area/<module>`（对齐 `MAINTAINERS` 与代码路径）、`good-first-issue`；
+  - 对 Bug 单提取文件路径与报错指纹，反查 `corpus.sqlite` 中近期修改同文件的已合入 PR，发表「缺陷初诊上下文」评论辅助排障。
+
+### 2.4 PR 前置门禁、并发冲突预警与 CI 自动诊断自愈
+- **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**。未通过且 `blockReviewOnFail=true` 时短路跳过多专家 AI Review。
+- **`ci-doctor`**：监听 PR CI 失败事件，区分：
+  - `flaky_infra`（网络超时、502/503、镜像拉取失败、Runner 掉线）：在 `maxReruns` 上限内自动调用 `forge.rerunFailedChecks` 触发重跑；
+  - `code_failure`（TS/编译/单测/Lint 报错）：提取错误特征与涉及文件，结合可选 LLM 给出修复建议；若为 Agent 提交的 PR 且开启 `autoWakeWorker`，自动投递自愈通知唤醒执行器修复。
+
+### 2.5 Issue & PR 生命周期防腐化巡检（`stale-lifecycle`）
+- 后台按 `scanIntervalMinutes` 定时巡检全部托管仓库的 Open Issue 与 Open PR（单次受 `maxActionsPerRun` 限流保护），支持差异化阈值：
+  - `issue-check-failed` 待补充单：默认 5 天提醒 / 10 天关闭；
+  - 普通 Open Issue：默认 14 天提醒 / 21 天关闭；
+  - Open PR：默认 14 天提醒 / 30 天关闭。
+- **安全护栏**：命中 `exemptLabels`（默认 `pinned`、`security`、`keep-open`）永久豁免；严格执行两阶段「先打 `stale` 标签发提醒 → 宽限期满后通过 `forge.load()` 实时复核最新 `updatedAt` → 确认仍无新动态才自动关闭」。
+
+---
+
+## 3. 角色与权限矩阵
 
 | 操作 | 管理员（`allowed` 终极介入账号） | 有效责任人（平台已分配 Assignee 且非越权外部作者） | `MAINTAINERS` 维护人（未分诊时） | Issue / PR 创建者（非责任人） | 其他人 |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -55,82 +122,109 @@ flowchart TD
 1. **平台指派强校验**：`GithubForge.addAssignee` 与 `GitcodeForge.addAssignee` 均会校验 API 返回体中的 `assignees` 列表；若平台静默拒绝指派（如账号无仓库协作权限），系统**不会**把该账号视为有效责任人，并明确评论提示指派失败。
 2. **终极介入账号**：看板 `Policy > 来源策略` 中各平台配置的「终极介入 / 管理员账号」（`policy.sources.<github|gitcode|feishu>.allowed`）在 GitHub、GitCode、Feishu 上均拥有最高介入权，任何阶段均可 `@superagent` 直接指挥。
 3. **分诊回退链**：
-   - **PR**：改动路径命中全部模块维护人（`prByPath=true`）→ 标签命中全部模块维护人 → 根级 `MAINTAINERS`（`fallbackToRoot=true` 时）→ 看板对应平台兜底负责人（`workflow.fallback.github` / `workflow.fallback.gitcode`）。
+   - **PR**：改动路径命中全部模块维护人（`prByPath=true`）→ 标签命中全部模块维护人 → 根级 `MAINTAINERS`（`fallbackToRoot=true` 时）→ 看板对应平台兜底负责人（`policy.sources.<source>.fallback`）。
    - **Issue**：标签命中全部模块维护人 → 模板 `所属模块`/`Module` 字段与标题关键词匹配 → 模型语义分类匹配 → 根级 `MAINTAINERS`（可选）→ 看板对应平台兜底负责人。
 
 ---
 
-## 3. 系统架构与插件分层
+## 4. 面向整个社区的多仓库系统架构与插件分层
+
+系统采用 **「社区多仓库控制平面（`CommunityManager`）+ 嵌入式单仓库核心引擎（`Runtime`）+ 公共分析底座（`src/analysis/`）+ 独立 Cordis 插件生态（`src/plugins/`）」** 四层解耦架构。
 
 ```mermaid
 flowchart TB
-  subgraph Plugins["Cordis 插件层 (可独立启停)"]
-    P_GH["github-watch<br/>src/plugins/github-watch/github.ts"]
-    P_GC["gitcode-watch<br/>src/plugins/gitcode-watch/gitcode.ts"]
-    P_FS["feishu-watch<br/>src/plugins/feishu-watch/feishu.ts"]
-    P_IC["issue-check<br/>src/plugins/issue-check/plugin.ts"]
-    P_RV["review + reviewer ×3<br/>src/plugins/review/plugin.ts, reviewer.ts"]
+  subgraph ControlPlane["社区多仓库控制平面 (单进程 · 单端口统一托管)"]
+    UI["Web 管理面板 (src/client/*.tsx)<br/>多仓切换器 · 社区总览/周报 · 12 个独立配置块"]
+    MUX["统一 HTTP 路由器 (registerCommunityHttp)<br/>社区级 API + x-orchestrator-project 透明路由"]
+    CM["CommunityManager (community-manager.ts)<br/>projects.json · 热增删启停 · 模板克隆 · 跨仓聚合"]
   end
 
-  subgraph App["应用编排层 (src/app/)"]
-    RT["Runtime 组合根<br/>runtime.ts"]
-    IC_D["IssueCheckDispatch<br/>issue-check-dispatch.ts"]
-    WF_D["WorkflowDispatch<br/>workflow-dispatch.ts"]
-    RV_D["ReviewDispatch<br/>review-dispatch.ts"]
-    CFG["Settings / Setup / HTTP<br/>settings.ts, setup.ts, http.ts"]
-    SES["Sessions & Tools<br/>sessions.ts, tools/"]
+  subgraph RepoEngine["单仓库核心引擎实例 × N (按 stateDir 完全隔离)"]
+    RT["Runtime 核心引擎 (runtime.ts)<br/>default → <stateDir>/ · 其他 → <stateDir>/projects/<id>/"]
+    DISP["应用调度层 (src/app/)<br/>CommunityDispatch · DedupDispatch · IssueCheckDispatch<br/>WorkflowDispatch · ReviewDispatch"]
+    CORE["领域与执行核心 (src/core/, src/executor/)<br/>Engine · Tickets · Passes · Effects · DshExecutor · Sessions"]
   end
 
-  subgraph Core["领域核心与执行器 (src/core/, src/executor/)"]
-    ENG["Engine / Tickets / Queue<br/>core/engine.ts"]
-    EXE["DshExecutor<br/>executor/dsh.ts"]
-    WF_PURE["纯规则引擎<br/>workflow/task.ts"]
+  subgraph Analysis["可复用公共分析底座 (src/analysis/)"]
+    NORM["normalize.ts (清洗/中英分词/路径/错误/引用)"]
+    RET["retrieve.ts (多信号评分与 RRF 融合)"]
+    CORP["corpus.ts (独立 corpus.sqlite · WAL)<br/>FTS5 rowid 精确索引 · signal 倒排 · 画像 · 事件 · stale"]
+    SYNC["sync.ts (启动免重建 · 水位线增量 · 断点续传回填)"]
+    JUDGE["judge.ts (统一模型继承与结构化 JSON 调用)"]
+  end
+
+  subgraph Plugins["独立 Cordis 插件层 (src/plugins/* · 均支持独立打包与开关)"]
+    P_SRC["Source 插件: github-watch · gitcode-watch · feishu-watch"]
+    P_GOV["前置与治理插件: intake-guard · intake-dedup · auto-responder<br/>issue-triage-label · pr-check · ci-doctor · stale-lifecycle"]
+    P_CORE["检查与评审插件: issue-check · review + reviewer ×3"]
   end
 
   subgraph Hosting["统一代码托管抽象层 (src/hosting/)"]
-    REG["ForgeRegistry & Forge 契约<br/>forge.ts"]
-    GH_F["GithubForge<br/>github-forge.ts (gh CLI)"]
-    GC_F["GitcodeForge<br/>gitcode-forge.ts (API v5)"]
+    REG["ForgeRegistry & Forge 契约 (forge.ts)"]
+    GH_F["GithubForge (gh CLI · listPage · rerunFailedChecks)"]
+    GC_F["GitcodeForge (API v5 · listPage)"]
   end
 
-  subgraph Infra["基础设施与客户端"]
-    ENV["worker-bin / worker-gitconfig<br/>infra/environment.ts"]
-    DB["SQLite Store & KV<br/>app/store.ts, kv.ts"]
-    UI["Web 管理看板<br/>src/client/*.tsx"]
-  end
-
-  P_GH & P_GC & P_FS --> RT
-  P_IC --> IC_D
-  P_RV --> RV_D
-  RT --> IC_D & WF_D & RV_D & ENG & EXE & CFG & SES
-  WF_D --> WF_PURE
-  IC_D & WF_D & RV_D --> REG
+  UI <--> MUX
+  MUX --> CM
+  CM --> RT
+  RT --> DISP & CORE
+  DISP --> Analysis
+  Plugins --> DISP & RT
+  DISP --> REG
   REG --> GH_F & GC_F
-  EXE --> ENV
-  RT --> DB
-  UI <--> CFG
 ```
 
-### 核心模块与插件职责
+### 4.1 社区多仓库统一托管机制
+- **零迁移兼容**：`CommunityManager` 首次启动在 `<stateDir>/projects.json` 自动注册 `default` 项目并直接复用原 `<stateDir>`，已有单仓数据库、语料索引与配置无缝接管。
+- **完全隔离的单仓引擎**：每个新增项目 `<id>` 分配独立目录 `<stateDir>/projects/<id>`（独立 `orchestrator.sqlite`、`corpus.sqlite`、工单目录与目录锁）及独立 Cordis 服务名 `orchestrator:<id>`，互不干扰。
+- **模板克隆与热插拔**：通过 `POST /orchestrator/api/community/projects`（支持 `cloneFrom: "default"`）可在不重启服务的情况下热新增仓库项目并一键继承模型、规则与治理插件开关；通过 `PATCH/DELETE` 可动态启停、重命名或卸载非默认项目。
+- **透明路由**：所有既有单仓管理 API 自动读取 `x-orchestrator-project` 请求头（或 `?project=` 参数，默认 `default`）并转发到目标 `Runtime`，前端面板切换项目后直接复用全部单仓视图。
+
+### 4.2 生产级本地语料库与启动增量更新机制（`corpus.sqlite`）
+- **写锁与性能隔离**：独立于主状态库 `orchestrator.sqlite` 运行在 WAL 模式；`corpus_fts`（SQLite FTS5，写入英文词元 + 中文 bigram）与 `corpus_item.rowid` 严格绑定，实现 $O(\log N)$ 删除与更新，彻底消除全表扫描；`corpus_signal` 通过复合 B-Tree 索引精确反查文件路径、报错指纹与 `#number` 引用。
+- **启动免重建与断点续传**：
+  - **首次冷启动（`watermark = null`）**：先拉取最近更新第 1 页立即可用，记录 `backfillPage = 2` 并启动低频后台回填定时器（每 2 分钟步进最多 2 页，完成后自动停止）；
+  - **热重启与日常运行**：复用磁盘持久化的 `corpus.sqlite`，60 秒冷却期内零请求，冷却期后仅按 `since = watermark`（UTC 归一化）增量拉取变更；遇 429/500 故障保留游标等待重试；新单到达时实时 Write-through 入库；
+  - **容量有界与原地迁移**：同步后自动裁剪超出 `lookbackLimit` 的最老 `closed`/`merged` 条目（永久保留全部 `open` 条目）；Schema 升级（当前 `user_version = 3`）原地本地迁移，无需重拉远端 API。
+
+### 4.3 核心模块与插件职责总表
 
 | 层级 | 模块 / 插件 | 职责说明 |
 | --- | --- | --- |
-| **Source 插件** | `github-watch` / `gitcode-watch` / `feishu-watch` | 轮询各平台事件；GitHub/GitCode 自动触发规范检查、分诊、PR Review，仅将 `@superagent` 评论委托给 `WorkflowDispatch`，普通评论静默 |
-| **能力插件** | `issue-check` | 提供 Issue 规范性检查模型调用服务；默认继承 DSH 默认模型（回退到 `eval/executor` 模型） |
-| **能力插件** | `review` + `reviewer` | 注册 Correctness / Security / Maintainability 评审专家；由 `ReviewDispatch` 按 `pr_bound` / `head_advanced` 调度，支持继承 DSH 默认模型 |
-| **应用调度层** | `WorkflowDispatch` / `IssueCheckDispatch` / `ReviewDispatch` | 全部依赖 `ForgeRegistry`，零平台分支；一套代码同时驱动 GitHub 与 GitCode，支持双活与单平台运行 |
-| **统一托管层** | `Forge` / `ForgeRegistry` / `GithubForge` / `GitcodeForge` | 封装 Issue/PR 读取、评论、标签、指派校验、CI 状态检查（`checkStatus`）、合并、文件/目录读取与 Review Worktree |
-| **执行与隔离层** | `DshExecutor` / `Sessions` / `environment.ts` | 每个工单独立 worktree 与 Worker Session；凭据统一收口在 `stateDir` 下的 `worker-gitconfig` / `worker-bin` / `gitcode-auth`，不污染仓库局部 `.git/config` 与模型上下文 |
-| **管理看板** | `src/client/*` | 提供 Sources（双平台配置与脱敏 Token）、Policy（按平台分诊兜底、CI 合入开关、管理员介入名单）、Execution（默认代码托管平台切换 `defaultForge`）、Review、Issue Check、Prompts 配置界面 |
+| **社区控制平面** | `CommunityManager`（`src/app/community-manager.ts`） | 托管多个隔离的 `Runtime` 引擎，提供项目注册表、热增删启停、模板克隆与全社区聚合总览 |
+| **Source 插件** | `github-watch` / `gitcode-watch` / `feishu-watch` | 轮询各平台事件；GitHub/GitCode 自动触发前置治理、规范检查、分诊与 PR Review；仅 `@superagent` 评论委托给 `WorkflowDispatch` |
+| **前置风控插件** | `intake-guard` | 开发者画像信用分层、差异化滑动窗口频控、反垃圾灌水与 Prompt Injection 隔离 |
+| **查重归并插件** | `intake-dedup` | 基于混合多路召回 + LLM 精排执行重复关闭、增量归并与关联提示 |
+| **提效辅助插件** | `auto-responder` / `issue-triage-label` | 历史已解决单与仓库文档自动首响；结构化打标（`kind/priority/area/good-first-issue`）与 Bug 根因初诊 |
+| **PR 与 CI 插件** | `pr-check` / `ci-doctor` / `review` + `reviewer` | PR 前置规范门禁与并发文件冲突预警；CI 失败分类、Flaky 自动重跑与 Worker 自愈；多专家代码评审 |
+| **生命周期插件** | `stale-lifecycle` | 定时巡检 Open Issue / Open PR / `issue-check-failed`，两阶段提醒与实时校验关闭 |
+| **规范检查插件** | `issue-check` | 对照仓库 Issue 模板检查必填项并打 `issue-check-passed` / `issue-check-failed` |
+| **公共分析底座** | `src/analysis/{normalize,retrieve,corpus,sync,judge}.ts` | 跨插件复用的文本清洗分词、RRF 混合召回、持久化 SQLite 索引、增量同步与统一模型调用 |
+| **应用调度层** | `CommunityDispatch` / `DedupDispatch` / `IssueCheckDispatch` / `WorkflowDispatch` / `ReviewDispatch` | 统一依赖 `ForgeRegistry`，零平台硬编码分支，同时驱动 GitHub 与 GitCode |
+| **统一托管层** | `Forge` / `ForgeRegistry` / `GithubForge` / `GitcodeForge` | 封装读写、评论、标签、指派强校验、分页增量拉取（`listPage`）、CI 状态检查与失败重跑（`rerunFailedChecks`）、合并与 Worktree |
+| **执行与隔离层** | `DshExecutor` / `Sessions` / `environment.ts` | 每工单独立 worktree 与 Worker Session；凭据统一收口在 `stateDir` 隔离目录，不污染仓库与模型上下文 |
 
 ---
 
-## 4. 看板配置项精简说明
+## 5. 配置体系、独立开关与可观测看板
 
-随着上述完整流程确立，以下旧版冗余配置已从看板界面移除（Schema 中保留向后兼容默认值以兼容历史数据）：
-- **已移除 UI**：`Policy > 维护者确认` 三开关（`maintainer.accept / implement / merge`）——已由「角色权限矩阵 + `requireCiForMerge`」完整替代，避免责任人发起操作后还需二次回复"确认"的冗余阻塞；
-- **已移除 UI**：GitHub / GitCode 来源策略中的旧「准入表（Admission Table）」——GitHub / GitCode 评论区人类讨论已严格收敛为仅响应 `@superagent`，飞书群聊保留独立准入表；三平台均保留「评论可以成为候选的机器人（`bots`）」名单，名单内机器人评论经 `Policy.machineGate` 作为推断候选进入评估，不会误触发人类工作流；
-- **新增 / 拆分配置**：
-  - `Policy > 分诊与工作流`：按平台拆分 **GitHub 兜底负责人** 与 **GitCode 兜底负责人**，新增 **无匹配模块回退到根级 MAINTAINERS** 与 **合入 PR 前要求 CI 通过** 开关；
-  - `Policy > 来源策略`：GitHub / GitCode 名单升级为 **终极介入 / 管理员账号**；
-  - `Execution`：新增 **默认代码托管平台（`defaultForge`）** 显式切换开关。
+### 5.1 独立配置块一览（均支持版本并发校验与独立保存）
+- **核心协作块**：`sources`（GitHub / GitCode / Feishu 源配置）、`policy`（规则、终极介入管理员名单、按平台分诊兜底、`requireCiForMerge`）、`eval`、`executor`（含 `defaultForge`）、`review`、`issueCheck`。
+- **社区治理块（均含独立 `enabled` 开关，默认 `false`）**：
+  - `dedup`（查重与归并开关、自动关闭/归并策略、本地语料索引上限 20–5000、`duplicateLabel`）；
+  - `guard`（频控阈值、反垃圾、Prompt Injection 防护、额外信任账号、隔离标签）；
+  - `autoResponder`（首响模型、最多引用数、是否扫描仓库文档）；
+  - `triageLabel`（自动优先级、`good-first-issue`、Bug 根因初诊开关）；
+  - `prCheck`（关联 Issue、最小描述长度、敏感文件阻断、DCO、大 PR 阈值、冲突预警、失败阻断评审开关）；
+  - `ciDoctor`（诊断模型、Flaky 自动重跑开关与上限、自动唤醒 Worker 自愈开关）；
+  - `stale`（Issue / PR / `issue-check-failed` 各自提醒与关闭天数、豁免标签、巡检间隔与单次操作上限）。
+
+### 5.2 统一管理与可观测看板
+- **社区治理与周报页（`settingsGroup.governance`）**：
+  - **社区多仓库项目管理**：全社区聚合总览、项目列表与状态、一键切换管理项目、热新增（支持克隆默认模板）与启停/移除；
+  - **社区运行周报与全链路 ROI 看板（7d / 30d）**：活跃单量、各插件执行/拦截/节省算力统计、查重人工重开率、高频热点文件路径、开发者画像与信任等级表，以及「立即巡检僵尸单」按钮；
+  - **查重与归并页（`settingsGroup.dedup`）**：展示各仓库 `corpus.sqlite` 已索引条数、回填进度、UTC 水位线与查重指标，支持「立即同步」与「重建索引」。
+
+### 5.3 历史冗余配置清理说明
+- **已移除 UI**：`Policy > 维护者确认` 三开关（`maintainer.accept / implement / merge`）已由「角色权限矩阵 + `requireCiForMerge`」替代；GitHub / GitCode 来源策略中的旧「准入表」已收敛为仅响应 `@superagent`（飞书群聊保留独立准入表；三平台保留 `bots` 候选机器人名单）。
