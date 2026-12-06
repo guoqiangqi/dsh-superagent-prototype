@@ -18,10 +18,10 @@ flowchart TD
   G_I -->|"频控 / 垃圾 / Prompt 注入"| STOP_G["打隔离标签 + 提示<br/>短路后续所有 LLM 流程"]
   G_I -->|"放行"| D_I["② 前置查重与归并<br/>(intake-dedup · corpus.sqlite)"]
   D_I -->|"高置信度 duplicate / consolidate"| STOP_D["标 duplicate + 归并摘要至主单<br/>自动关闭并短路后续检查与分诊"]
-  D_I -->|"accept / related (发关联提示)"| ENRICH["③ 知识库首响 (auto-responder)<br/>+ 结构化打标与根因初诊 (issue-triage-label)"]
-  ENRICH --> B["④ Issue 规范检查<br/>(issue-check)"]
-  B -->|"未通过: 打 failed 标签 + 缺项提醒"| IN_I
-  B -->|"通过: 切 passed 标签"| C["⑤ 自动分诊<br/>(WorkflowDispatch.triageIssue)"]
+  D_I -->|"accept / related (发关联提示)"| B["③ Issue 规范检查<br/>(issue-check)"]
+  B -->|"未通过: 打 failed 标签 + 缺项提醒<br/>暂不进入社区响应流程"| IN_I
+  B -->|"通过: 切 passed 标签"| ENRICH["④ 知识库首响 (auto-responder)<br/>+ 结构化打标与根因初诊 (issue-triage-label)"]
+  ENRICH --> C["⑤ 自动分诊<br/>(WorkflowDispatch.triageIssue)"]
   C --> C1["匹配模块维护人<br/>Label → 模板/语义模块 → 根 MAINTAINERS → 平台兜底"]
   C1 --> C2["全部指派 Assignees 并 @ 负责人"]
   C2 --> D["需求讨论与方案设计阶段"]
@@ -35,20 +35,20 @@ flowchart TD
   G_P -->|"拦截 / 高置信重复 PR"| STOP_P["标重复 / 隔离<br/>暂缓自动评审 (默认不自动关 PR)"]
   G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警<br/>(pr-check · 密钥/描述/关联/并发冲突)"]
   PRC -->|"未通过且开启阻断"| STOP_PRC["打 pr-check-failed 标签<br/>短路跳过多专家评审"]
-  PRC -->|"通过"| F["自动 PR 分诊 (triagePull)<br/>按改动路径匹配全部命中模块维护人"]
+  PRC -->|"通过 (Draft / Bot PR 豁免)"| F["自动 PR 分诊 (triagePull)<br/>按改动路径匹配全部命中模块维护人"]
   E --> G["⑦ 多专家自动 Review (ReviewDispatch)<br/>Correctness / Security / Maintainability"]
   F --> G
   G --> H["PR 交流、迭代与 CI 收敛阶段"]
-  H -->|"CI 失败事件"| CID["⑧ CI 自动诊断与自愈 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒 Worker"]
+  H -->|"CI 失败事件 (仅新触发器)"| CID["⑧ CI 自动诊断与自愈 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒 Worker"]
   CID --> H
   H -->|"责任人/管理员 @superagent 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 降级为 Patch 建议)"]
   H1 --> G
   H -->|"创建者/责任人/管理员 @superagent 拒绝"| END2["仅关闭 PR<br/>关联 Issue 保持 Open"]
   H -->|"责任人/管理员 @superagent 合入"| I{"CI 门禁校验<br/>(requireCiForMerge)"}
   I -->|"失败 / 运行中"| H
-  I -->|"通过 / 关闭门禁"| J["合并 PR 并自动关闭关联 Issue (completed)"]
+  I -->|"通过 / 关闭门禁"| J["合并 PR 并自动关闭关联 Issue (completed)<br/>幂等累加作者 prsMerged 信用分"]
 
-  BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>Open Issue / PR / check-failed 两阶段提醒→关闭"]
+  BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒→宽限期关闭 / 活跃恢复自动摘标 (unstale)"]
   BG -.-> RPT["社区运行周报 & 全链路 ROI 看板<br/>(community/insights & community/overview)"]
 ```
 
@@ -67,9 +67,10 @@ flowchart TD
     - `newcomer`（首次或低历史贡献者）：执行 **1×** 基础配额；
     - `restricted`（命中注入 ≥ 1、垃圾 ≥ 2 或信用分 < 25）：收紧至 **0.4×** 配额。
 - **安全与频控规则**：
-  - **Prompt Injection 防护**：检测试图覆盖系统指令、套取密钥/系统提示词、绕过 CI/评审门禁的中英文攻击特征；命中后打 `quarantineLabel`（默认 `needs-human-review`）并阻断后续所有 LLM 环节，转交人工审核。
+  - **Prompt Injection 防护与显式放行**：检测试图覆盖系统指令、套取密钥/系统提示词、绕过 CI/评审门禁的中英文攻击特征；命中后打 `quarantineLabel`（默认 `needs-human-review`）并阻断后续所有 LLM 环节，转交人工审核。维护者核验为误判时，可添加 `guard-override` 标签显式放行（与 `dedup-override` 一致，避免标签写入失败意外绕过隔离）。
+  - **`@mention` 评论防护（`guardComment`）**：所有 `@superagent` 评论同样经过 Prompt Injection、垃圾与滑窗频控检查（且不虚增 `issuesOpened`/`prsOpened` 计数）；处于 `quarantineLabel` 隔离且未加 `guard-override` 的 Issue 禁止非维护者通过跟评 `@superagent` 绕过隔离。
   - **反垃圾灌水**：检测推广广告、多外链低技术密度、极短无意义噪音，命中后隔离并扣减画像信用分。
-  - **双窗口滑动频控**：按 10 分钟突发窗口（`burstLimitPerTenMin`）与 1 小时窗口（`rateLimitPerHour`）乘以画像倍率执行限流。
+  - **双窗口滑动频控与正向成长闭环**：按 10 分钟突发窗口（`burstLimitPerTenMin`）与 1 小时窗口（`rateLimitPerHour`）乘以画像倍率执行限流；PR 合入（Agent 自动合入或人工合入同步）后幂等累加作者 `prsMerged`，支持贡献者自动晋升至 `trusted`。
 
 ### 2.2 前置查重、归并与关联分析（`intake-dedup`）
 - **四分类判定与确定性安全护栏**：
@@ -84,23 +85,24 @@ flowchart TD
   - **人工干预豁免与误杀统计**：带 `dedup-override` 标签直接豁免；被自动关闭后若由人工重新打开，记录 `reopened` 误杀指标且不再二次自动关闭。
 
 ### 2.3 知识库自动首响、结构化打标与 Bug 根因初诊
-- **`auto-responder`**：对咨询、报错、配置类 Issue，复用 `corpus.sqlite` 检索历史已解决单（`closed`/`merged`）并结合仓库文档（`README.md` / `SETUP.md`）生成带明确引用编号与文档路径的自助排查首响；证据不足时严禁编造，自动跳过。
+- **前置整改门槛**：`auto-responder` 与 `issue-triage-label` 均在 **`issue-check` 通过后**（或 `issueCheck.enabled=false` 时）才执行；未通过规范检查（`issue-check-failed`）的 Issue 须先由作者整改补全，不提前进入社区响应与分诊流程。
+- **`auto-responder`**：对咨询、报错、配置类 Issue，复用 `corpus.sqlite` 检索历史已解决单（`closed`/`merged`）并结合带 5 分钟缓存的仓库文档（`README.md` / `SETUP.md` / `FAQ.md`）生成带明确引用编号与文档路径的自助排查首响；证据不足时严禁编造，自动跳过。
 - **`issue-triage-label`**：
-  - 自动补充结构化标签：`kind/bug` | `kind/feature` | `kind/docs` | `kind/question`、`priority/P0`~`P2`、`area/<module>`（对齐 `MAINTAINERS` 与代码路径）、`good-first-issue`；
+  - 自动补充结构化标签：`kind/bug` | `kind/feature` | `kind/docs` | `kind/question`、`priority/P0`~`P2`（严格词边界防误判）、`area/<module>`（先剥离 URL 防域名误提取，对齐 `MAINTAINERS` 与代码路径）、`good-first-issue`；
   - 对 Bug 单提取文件路径与报错指纹，反查 `corpus.sqlite` 中近期修改同文件的已合入 PR，发表「缺陷初诊上下文」评论辅助排障。
 
 ### 2.4 PR 前置门禁、并发冲突预警与 CI 自动诊断自愈
-- **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**。未通过且 `blockReviewOnFail=true` 时短路跳过多专家 AI Review。
-- **`ci-doctor`**：监听 PR CI 失败事件，区分：
+- **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**。**Draft PR 与 Agent 自身提交的 PR 自动豁免**；未通过且 `blockReviewOnFail=true` 时短路跳过所有路径触发的多专家 AI Review（含 `WorkflowDispatch` 触发的 `gatedReviewPull`）。
+- **`ci-doctor`**：仅响应新入库（`res === 'stored'`）的 PR CI 失败事件，并将诊断指纹与 `headSha` 重跑额度持久化于 `plugin_cache`（重启不丢计数），区分：
   - `flaky_infra`（网络超时、502/503、镜像拉取失败、Runner 掉线）：在 `maxReruns` 上限内自动调用 `forge.rerunFailedChecks` 触发重跑；
   - `code_failure`（TS/编译/单测/Lint 报错）：提取错误特征与涉及文件，结合可选 LLM 给出修复建议；若为 Agent 提交的 PR 且开启 `autoWakeWorker`，自动投递自愈通知唤醒执行器修复。
 
 ### 2.5 Issue & PR 生命周期防腐化巡检（`stale-lifecycle`）
-- 后台按 `scanIntervalMinutes` 定时巡检全部托管仓库的 Open Issue 与 Open PR（单次受 `maxActionsPerRun` 限流保护），支持差异化阈值：
+- 后台按 `scanIntervalMinutes` 定时巡检全部托管仓库的 Open Issue 与 Open PR（受 `paused()` 与单次 `maxActionsPerRun` 保护，巡检前按 60s 冷却按需增量刷新语料），支持差异化阈值：
   - `issue-check-failed` 待补充单：默认 5 天提醒 / 10 天关闭；
   - 普通 Open Issue：默认 14 天提醒 / 21 天关闭；
   - Open PR：默认 14 天提醒 / 30 天关闭。
-- **安全护栏**：命中 `exemptLabels`（默认 `pinned`、`security`、`keep-open`）永久豁免；严格执行两阶段「先打 `stale` 标签发提醒 → 宽限期满后通过 `forge.load()` 实时复核最新 `updatedAt` → 确认仍无新动态才自动关闭」。
+- **安全护栏与活跃摘标**：命中 `exemptLabels`（默认 `pinned`、`security`、`keep-open`）永久豁免；两阶段执行「① 打 `stale` 标签发提醒并回写本地语料 → ② 基于提醒时间 `warnedAt` 计算宽限期（`closeDays - warnDays`），并通过 `forge.load()` 实时复核最新 `updatedAt`」——若提醒后出现人工新动态则自动执行 **`unstale` 摘除 `stale` 标签**并清空提醒记录；若宽限期满仍无新动态才自动关闭。
 
 ---
 
@@ -181,12 +183,13 @@ flowchart TB
 - **模板克隆与热插拔**：通过 `POST /orchestrator/api/community/projects`（支持 `cloneFrom: "default"`）可在不重启服务的情况下热新增仓库项目并一键继承模型、规则与治理插件开关；通过 `PATCH/DELETE` 可动态启停、重命名或卸载非默认项目。
 - **透明路由**：所有既有单仓管理 API 自动读取 `x-orchestrator-project` 请求头（或 `?project=` 参数，默认 `default`）并转发到目标 `Runtime`，前端面板切换项目后直接复用全部单仓视图。
 
-### 4.2 生产级本地语料库与启动增量更新机制（`corpus.sqlite`）
-- **写锁与性能隔离**：独立于主状态库 `orchestrator.sqlite` 运行在 WAL 模式；`corpus_fts`（SQLite FTS5，写入英文词元 + 中文 bigram）与 `corpus_item.rowid` 严格绑定，实现 $O(\log N)$ 删除与更新，彻底消除全表扫描；`corpus_signal` 通过复合 B-Tree 索引精确反查文件路径、报错指纹与 `#number` 引用。
-- **启动免重建与断点续传**：
+### 4.2 生产级本地语料库、持久化幂等与增量同步机制（`corpus.sqlite`）
+- **写锁与性能隔离**：独立于主状态库 `orchestrator.sqlite` 运行在 WAL 模式；`corpus_fts`（SQLite FTS5，写入英文词元 + 中文 bigram）与 `corpus_item.rowid` 严格绑定，实现 $O(\log N)$ 删除与更新；`corpus_signal` 通过复合 B-Tree 索引精确反查文件路径、报错指纹与 `#number` 引用；`plugin_cache`（Schema `user_version = 4`）为 `intake-guard`、`auto-responder`、`issue-triage-label`、`pr-check`、`ci-doctor` 及 `profile-merged` 提供持久化指纹幂等缓存，杜绝 60s 轮询与服务重启导致的重复执行或重复计数。
+- **解耦增量同步与启动免重建**：
+  - **独立触发**：只要 `dedup`、`autoResponder`、`triageLabel`、`prCheck.conflictWarning`、`stale` 中任意一项启用（含面板运行时热开启），即自动启动后台同步并支持各插件按 60s 冷却按需调用 `ensureFresh()`，不再绑定 `dedup.enabled`；
   - **首次冷启动（`watermark = null`）**：先拉取最近更新第 1 页立即可用，记录 `backfillPage = 2` 并启动低频后台回填定时器（每 2 分钟步进最多 2 页，完成后自动停止）；
-  - **热重启与日常运行**：复用磁盘持久化的 `corpus.sqlite`，60 秒冷却期内零请求，冷却期后仅按 `since = watermark`（UTC 归一化）增量拉取变更；遇 429/500 故障保留游标等待重试；新单到达时实时 Write-through 入库；
-  - **容量有界与原地迁移**：同步后自动裁剪超出 `lookbackLimit` 的最老 `closed`/`merged` 条目（永久保留全部 `open` 条目）；Schema 升级（当前 `user_version = 3`）原地本地迁移，无需重拉远端 API。
+  - **热重启与日常运行**：复用磁盘持久化的 `corpus.sqlite`，60 秒冷却期内零请求，冷却期后仅按 `since = watermark`（UTC 归一化）增量拉取变更；新单到达时实时 Write-through 入库；
+  - **容量有界与原地迁移**：同步后自动裁剪超出 `lookbackLimit` 的最老 `closed`/`merged` 条目（永久保留全部 `open` 条目）；Schema 升级（当前 `user_version = 4`）原地本地迁移，无需重拉远端 API。
 
 ### 4.3 核心模块与插件职责总表
 
