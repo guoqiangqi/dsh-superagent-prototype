@@ -489,44 +489,55 @@ export class CommunityDispatch {
           : evaluateStale({ item, ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs })
         if (decision.action === 'none') continue
 
-        // Live verification before warning/closing so recent human activity never gets overridden by a stale cache.
+        // Live verification before warning/closing/unstaling so recent human activity is honored immediately.
         const live = await forge.load(item.number, item.pull, this.signal).catch(() => undefined)
-        if (!live || live.state !== 'open') continue
-        if (live.updatedAt) {
-          const liveDecision = evaluateStale({
-            item: { ...item, labels: (live.labels ?? []).map(l => l.name), updatedAt: live.updatedAt },
+        if (!live) continue
+        if (live.state !== 'open') {
+          this.corpus.upsert(forge.source, forge.repository, [{ ...item, state: 'closed', updatedAt: live.updatedAt ?? new Date(nowMs).toISOString() }])
+          continue
+        }
+        const liveLabels = (live.labels ?? []).map(l => l.name)
+        const effectiveDecision = live.updatedAt
+          ? evaluateStale({
+            item: { ...item, labels: liveLabels, updatedAt: live.updatedAt },
             ...(state ? { state } : {}),
             checkFailedLabel,
             settings: config,
             nowMs,
           })
-          if (liveDecision.action !== decision.action) continue
-        }
+          : decision
+        if (effectiveDecision.action === 'none') continue
 
         const nowIso = new Date(nowMs).toISOString()
-        if (decision.action === 'unstale') {
+        if (effectiveDecision.action === 'unstale') {
           await forge.setLabels(item.number, '', config.staleLabel, this.signal).catch(() => {})
+          const nextLabels = liveLabels.filter(l => l.toLowerCase() !== config.staleLabel.toLowerCase())
+          this.corpus.upsert(forge.source, forge.repository, [{ ...item, labels: nextLabels, updatedAt: live.updatedAt ?? nowIso }])
           this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { warnedAt: null })
           this.corpus.recordEvent({
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
-            number: item.number, outcome: 'unstaled', blocked: false, savedWork: false, detail: decision.reason,
+            number: item.number, outcome: 'unstaled', blocked: false, savedWork: false, detail: effectiveDecision.reason,
           })
-        } else if (decision.action === 'warn') {
+        } else if (effectiveDecision.action === 'warn') {
           await forge.setLabels(item.number, config.staleLabel, '', this.signal).catch(() => {})
-          if (decision.comment) {
+          if (effectiveDecision.comment) {
             const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
-            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, decision.comment)
+            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, effectiveDecision.comment)
           }
+          const nextLabels = liveLabels.some(l => l.toLowerCase() === config.staleLabel.toLowerCase())
+            ? liveLabels
+            : [...liveLabels, config.staleLabel]
+          this.corpus.upsert(forge.source, forge.repository, [{ ...item, labels: nextLabels, updatedAt: nowIso }])
           this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { warnedAt: nowIso })
           this.corpus.recordEvent({
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
-            number: item.number, outcome: 'warned', blocked: false, savedWork: true, detail: decision.reason,
+            number: item.number, outcome: 'warned', blocked: false, savedWork: true, detail: effectiveDecision.reason,
           })
           warned += 1
-        } else if (decision.action === 'close') {
-          if (decision.comment) {
+        } else if (effectiveDecision.action === 'close') {
+          if (effectiveDecision.comment) {
             const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
-            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, decision.comment)
+            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, effectiveDecision.comment)
           }
           if (item.pull) await forge.closePull(item.number, this.signal)
           else await forge.closeIssue(item.number, 'not_planned', this.signal)
@@ -534,7 +545,7 @@ export class CommunityDispatch {
           this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { closedAt: nowIso })
           this.corpus.recordEvent({
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
-            number: item.number, outcome: 'closed', blocked: true, savedWork: true, detail: decision.reason,
+            number: item.number, outcome: 'closed', blocked: true, savedWork: true, detail: effectiveDecision.reason,
           })
           closed += 1
         }
