@@ -235,8 +235,10 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges)
-      const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus)
-      const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges, () => this.paused())
+      const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
+        (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) })
+      const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
+        () => this.paused(), source => dedup.ensureFresh(source))
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
@@ -285,6 +287,8 @@ export class Runtime extends Service implements SourceHost {
         }, undefined, forges, (modules, title, body) => {
           const model = store.settings().eval.model
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
+        }, (source, number, author) => {
+          community.recordMergedPull(source, number, author)
         })
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },

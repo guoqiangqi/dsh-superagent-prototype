@@ -553,4 +553,36 @@ describe('CommunityManager multi-repo control plane', () => {
     expect(botRes.passed).toBe(true)
     corpus.close()
   })
+
+  it('recordMergedPull idempotently upgrades contributors to trusted and sweepStale invokes ensureCorpusFresh when dedup is off', async () => {
+    const corpus = new CorpusStore(':memory:')
+    let freshCalls = 0
+    const fakeForge = {
+      source: 'github' as const,
+      hostLabel: 'GitHub',
+      repository: 'acme/app',
+      login: 'bot',
+      load: async () => ({ number: 1, title: '', body: '', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] }),
+    }
+    const forges = new ForgeRegistry({ github: () => fakeForge as never })
+    const fakeCtx = { get: () => undefined } as never
+    const settings = () => SettingsSchema.parse({ dedup: { enabled: false }, stale: { enabled: true } })
+    const dispatch = new CommunityDispatch(
+      fakeCtx, () => ({}) as never, corpus, settings, new AbortController().signal, () => {}, undefined, forges, undefined,
+      async () => { freshCalls += 1 },
+    )
+
+    dispatch.recordMergedPull('github', 501, 'contributor')
+    dispatch.recordMergedPull('github', 501, 'contributor') // duplicate PR #501 must be ignored
+    expect(corpus.getDeveloperProfile('github', 'acme/app', 'contributor')?.prsMerged).toBe(1)
+
+    dispatch.recordMergedPull('github', 502, 'contributor')
+    const upgraded = corpus.getDeveloperProfile('github', 'acme/app', 'contributor')
+    expect(upgraded?.prsMerged).toBe(2)
+    expect(upgraded?.trustTier).toBe('trusted')
+
+    await dispatch.sweepStale()
+    expect(freshCalls).toBe(1)
+    corpus.close()
+  })
 })

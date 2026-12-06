@@ -50,11 +50,12 @@ export class DedupDispatch {
     private readonly tell?: (id: string, text: string) => void,
     forges?: ForgeRegistry,
     corpus?: CorpusStore,
+    onMergedPull?: (forge: Forge, item: CorpusItem) => void,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
     this.corpus = corpus ?? new CorpusStore(':memory:')
-    this.sync = new CorpusSync(this.corpus, log)
+    this.sync = new CorpusSync(this.corpus, log, onMergedPull)
   }
 
   /** Evaluates Issue or PR `number` on `source`. Fails open (`blocked: false`) when disabled or on transient error. */
@@ -87,6 +88,13 @@ export class DedupDispatch {
   /** Returns local corpus sync progress and dedup effectiveness metrics across all indexed repositories. */
   corpusStatus(): CorpusStatusEntry[] {
     return this.corpus.status()
+  }
+
+  /** Ensures local corpus for `source` is incrementally up-to-date (respects 60s cooldown & inflight coalescing). */
+  async ensureFresh(source: ForgeSource): Promise<void> {
+    const forge = this.forges.get(source)
+    if (!forge || (!forge.listPage && !forge.listRecent)) return
+    await this.sync.ensureFresh(forge, this.settings().dedup.lookbackLimit, this.signal, false)
   }
 
   /** Triggers an immediate incremental sync + backfill step for the given source or all configured sources. */

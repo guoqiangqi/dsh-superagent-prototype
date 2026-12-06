@@ -39,6 +39,7 @@ export interface StaleSweepSummary {
  */
 export class CommunityDispatch {
   private readonly forges: ForgeRegistry
+  private readonly docCache = new Map<string, { snippets: { path: string; excerpt: string }[]; at: number }>()
   private staleTimer?: ReturnType<typeof setInterval>
 
   constructor(
@@ -51,8 +52,29 @@ export class CommunityDispatch {
     private readonly tell?: (id: string, text: string) => void,
     forges?: ForgeRegistry,
     private readonly paused?: () => boolean,
+    private readonly ensureCorpusFresh?: (source: ForgeSource) => Promise<void>,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+  }
+
+  /** Idempotently credits a merged PR to its author's developer profile so contributors can graduate to `trusted`. */
+  recordMergedPull(source: ForgeSource, number: number, author: string, repository?: string): void {
+    const login = author.trim()
+    if (!login) return
+    const forge = this.forges.get(source)
+    const repo = repository ?? forge?.repository
+    if (!repo) return
+    const cached = this.corpus.getPluginCache<{ merged: boolean }>(source, repo, 'profile-merged', 'pull', number)
+    if (cached) return
+    const config = this.settings().guard
+    recordDeveloperSignal(this.corpus, {
+      source,
+      repo,
+      login,
+      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })),
+      trustedLogins: config.trustedLogins,
+    }, { prsMerged: 1 })
+    this.corpus.setPluginCache(source, repo, 'profile-merged', 'pull', number, 'merged', { merged: true })
   }
 
   /**
@@ -256,12 +278,20 @@ export class CommunityDispatch {
     const config = this.settings().autoResponder
     if (!isAutoRespondCandidate(current)) return
 
+    await this.ensureCorpusFresh?.(forge.source).catch(() => {})
     const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
-    const docSnippets: { path: string; excerpt: string }[] = []
+    let docSnippets: { path: string; excerpt: string }[] = []
     if (config.scanDocs) {
-      for (const docPath of ['README.md', 'SETUP.md']) {
-        const text = await forge.readFile(docPath, undefined, this.signal).catch(() => undefined)
-        if (text) docSnippets.push({ path: docPath, excerpt: text.slice(0, 1500) })
+      const docKey = `${forge.source}:${forge.repository}`
+      const hit = this.docCache.get(docKey)
+      if (hit && Date.now() - hit.at < 300_000) {
+        docSnippets = hit.snippets
+      } else {
+        for (const docPath of ['README.md', 'SETUP.md', 'FAQ.md']) {
+          const text = await forge.readFile(docPath, undefined, this.signal).catch(() => undefined)
+          if (text) docSnippets.push({ path: docPath, excerpt: text.slice(0, 1500) })
+        }
+        this.docCache.set(docKey, { snippets: docSnippets, at: Date.now() })
       }
     }
     if (!resolved.length && !docSnippets.length) return
@@ -362,6 +392,9 @@ export class CommunityDispatch {
       const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return cached.result
 
+      if (config.conflictWarning) {
+        await this.ensureCorpusFresh?.(forge.source).catch(() => {})
+      }
       const conflicts = config.conflictWarning
         ? this.corpus.findConflictingPulls(forge.source, forge.repository, number, paths, 5)
         : []
@@ -478,6 +511,7 @@ export class CommunityDispatch {
     for (const source of this.forges.available()) {
       const forge = this.forges.get(source)
       if (!forge) continue
+      await this.ensureCorpusFresh?.(source).catch(() => {})
       const openItems = this.corpus.listOpen(forge.source, forge.repository)
       for (const item of openItems) {
         if (this.signal.aborted || warned + closed >= config.maxActionsPerRun) break

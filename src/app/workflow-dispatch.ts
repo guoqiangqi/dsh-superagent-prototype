@@ -32,7 +32,8 @@ export class WorkflowDispatch {
     private readonly read?: (text: string, place: 'issue' | 'pull') => Promise<MentionAction | undefined>,
     gitcode?: () => Forge | undefined,
     forges?: ForgeRegistry,
-    private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>) {
+    private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>,
+    private readonly onPullMerged?: (source: 'github' | 'gitcode', number: number, author: string) => void) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -90,7 +91,7 @@ export class WorkflowDispatch {
       this.progress(number, 'rejected', { actor, trigger: trigger.id, said }, source)
       return
     }
-    if (action === 'merge') { await this.merge(forge, number, actor, item.body ?? '', trigger.id, said); return }
+    if (action === 'merge') { await this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login); return }
     if (action === 'assign') { await this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull); return }
     await this.delegate(forge, trigger, action, item)
   }
@@ -216,7 +217,7 @@ export class WorkflowDispatch {
     await this.reply(number, `已关闭 issue ${targets.map(item => `#${item}`).join('、')}。`, undefined, said, forge.source, place === 'pull')
     this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
   }
-  private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string): Promise<void> {
+  private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string, author = ''): Promise<void> {
     if (this.settings().policy.workflow.requireCiForMerge && forge.checkStatus) {
       const ci = await forge.checkStatus(number).catch(() => ({ state: 'unknown' as const }))
       if (ci.state === 'failure' || ci.state === 'pending') {
@@ -231,6 +232,7 @@ export class WorkflowDispatch {
     const parsed = await forge.merge(number)
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
     if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
+    if (author) this.onPullMerged?.(forge.source, number, author)
     const closed: number[] = []
     for (const issue of this.linked(body)) {
       try {
