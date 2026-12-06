@@ -1,7 +1,7 @@
 /** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
 import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
-import { resolveAnalysisModel } from '../analysis/judge.ts'
+import { completeAnalysis, resolveAnalysisModel } from '../analysis/judge.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
@@ -59,7 +59,8 @@ export class CommunityDispatch {
 
   /**
    * 1. Pre-intake developer profile + rate-limit + anti-spam/prompt-injection guard.
-   * Runs BEFORE `intake-dedup`, `issue-check`, `triage`, and `review`.
+   * Uses persistent `plugin_cache` keyed by content fingerprint so repeated poll cycles or dual check/triage entrypoints
+   * never double-count developer profiles or events for unchanged items.
    */
   async guardItem(number: number, pull: boolean, source: ForgeSource = 'github'): Promise<GuardDecision> {
     const config = this.settings().guard
@@ -69,6 +70,11 @@ export class CommunityDispatch {
     try {
       const item = await forge.load(number, pull, this.signal)
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
+      const kind = pull ? 'pull' : 'issue'
+      const fingerprint = `${item.title}\n${item.body ?? ''}`
+      const cached = this.corpus.getPluginCache<GuardDecision>(forge.source, forge.repository, 'intake-guard', kind, number)
+      if (cached && cached.fingerprint === fingerprint) return cached.result
+
       const login = item.user.login
       const profileCtx: ProfileContext = {
         source: forge.source,
@@ -88,11 +94,12 @@ export class CommunityDispatch {
           return res
         })()
 
+      this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, decision)
       this.corpus.recordEvent({
         source: forge.source,
         repo: forge.repository,
         plugin: 'intake-guard',
-        kind: pull ? 'pull' : 'issue',
+        kind,
         number,
         outcome: decision.outcome,
         blocked: decision.blocked,
@@ -116,13 +123,9 @@ export class CommunityDispatch {
     }
   }
 
-  /**
-   * 2 & 3. Knowledge-base auto-responder + structured triage labeling & bug root-cause hints.
-   * Runs after an Issue passes `intake-guard` and `intake-dedup`.
-   */
-  async enrichIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
-    const s = this.settings()
-    if (!s.autoResponder.enabled && !s.triageLabel.enabled) return
+  /** 2. Knowledge-base & resolved-history automatic first response (runs before issue-check so support questions get instant help). */
+  async autoRespondIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
+    if (!this.settings().autoResponder.enabled) return
     const forge = this.forges.get(source)
     if (!forge) return
     try {
@@ -132,15 +135,45 @@ export class CommunityDispatch {
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
-      if (s.autoResponder.enabled) await this.runAutoResponder(forge, corpusItem)
-      if (s.triageLabel.enabled) await this.runTriageLabel(forge, corpusItem)
+      await this.runAutoResponder(forge, corpusItem)
     } catch (error) {
-      this.log(`enrichIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      this.log(`autoRespondIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
+  /**
+   * 3. Structured triage labeling & bug root-cause hints (runs after issue-check passes so draft/failed issues aren't mislabeled).
+   */
+  async labelIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
+    const s = this.settings()
+    if (!s.triageLabel.enabled) return
+    const forge = this.forges.get(source)
+    if (!forge) return
+    try {
+      const item = await forge.load(number, false, this.signal)
+      if (item.state !== 'open') return
+      const labels = (item.labels ?? []).map(l => l.name)
+      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return
+      const corpusItem: CorpusItem = {
+        number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
+      }
+      await this.runTriageLabel(forge, corpusItem)
+    } catch (error) {
+      this.log(`labelIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** Convenience helper running both auto-responder and triage labeling (kept for backwards compatibility & tests). */
+  async enrichIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
+    await this.autoRespondIssue(number, source)
+    await this.labelIssue(number, source)
+  }
+
   private async runAutoResponder(forge: Forge, current: CorpusItem): Promise<void> {
-    const dedupKey = `${forge.source}:${forge.repository}:${current.number}`
+    const fingerprint = `${current.title}\n${current.body}`
+    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return
+    const dedupKey = `${forge.source}:${forge.repository}:${current.number}:${fingerprint}`
     if (this.processedAutoRespond.has(dedupKey)) return
     const config = this.settings().autoResponder
     if (!isAutoRespondCandidate(current)) return
@@ -155,13 +188,26 @@ export class CommunityDispatch {
     }
     if (!resolved.length && !docSnippets.length) return
 
+    const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
+    if (!model) {
+      this.log(`auto-responder ${forge.source} #${current.number}: no analysis model available`)
+      return
+    }
     const plugin = this.ctx.get('superagentAutoResponder') as AutoResponder | undefined
-    const model = plugin ? await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log) : null
-    if (!plugin || !model) return
-
+    const prompt = autoResponderPrompt(current, resolved, docSnippets)
     this.processedAutoRespond.add(dedupKey)
-    const raw = await plugin.synthesize(model, autoResponderPrompt(current, resolved, docSnippets), this.signal)
+    const raw = plugin
+      ? await plugin.synthesize(model, prompt, this.signal)
+      : await completeAnalysis(
+        this.ctx,
+        model,
+        '你是开源社区技术支持助手。严格基于给出的参考资料输出 JSON，绝不编造命令、参数或链接。',
+        prompt,
+        1200,
+        this.signal,
+      )
     const draft = parseAutoResponse(raw, resolved)
+    this.corpus.setPluginCache(forge.source, forge.repository, 'auto-responder', 'issue', current.number, fingerprint, { done: true })
     if (!draft || !draft.answerable || draft.confidence === 'low' || !draft.summary) {
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
@@ -179,7 +225,10 @@ export class CommunityDispatch {
   }
 
   private async runTriageLabel(forge: Forge, current: CorpusItem): Promise<void> {
-    const dedupKey = `${forge.source}:${forge.repository}:${current.number}`
+    const fingerprint = `${current.title}\n${current.body}`
+    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return
+    const dedupKey = `${forge.source}:${forge.repository}:${current.number}:${fingerprint}`
     if (this.processedTriageLabel.has(dedupKey)) return
     this.processedTriageLabel.add(dedupKey)
 
@@ -209,6 +258,7 @@ export class CommunityDispatch {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, current.number, false, comments, TRIAGE_CONTEXT_MARKER, plan.rootCauseComment)
     }
+    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number, fingerprint, { done: true })
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'issue-triage-label', kind: 'issue',
       number: current.number, outcome: plan.kind, blocked: false, savedWork: plan.labelsToAdd.length > 0 || Boolean(plan.rootCauseComment),
@@ -218,7 +268,7 @@ export class CommunityDispatch {
 
   /**
    * 4. Pre-review PR specification gate & concurrent open-PR file conflict warning.
-   * Returns `{ blocked: true }` when mandatory checks fail and `blockReviewOnFail` is enabled.
+   * Uses persistent `plugin_cache` keyed by `(title, body, headSha, changedPaths)` so polling rounds never double-count unchanged PRs.
    */
   async checkPull(number: number, source: ForgeSource = 'github'): Promise<PrCheckResult> {
     const config = this.settings().prCheck
@@ -230,6 +280,10 @@ export class CommunityDispatch {
       if (item.state !== 'open') return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
       const rawPaths = await forge.changedPaths(number, this.signal).catch(() => [])
       const paths = filterChangedPaths(rawPaths)
+      const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}\n${paths.join(',')}`
+      const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
+      if (cached && cached.fingerprint === fingerprint) return cached.result
+
       const conflicts = config.conflictWarning
         ? this.corpus.findConflictingPulls(forge.source, forge.repository, number, paths, 5)
         : []
@@ -257,6 +311,7 @@ export class CommunityDispatch {
           trustedLogins: this.settings().guard.trustedLogins,
         }, { checkFailures: 1 })
       }
+      this.corpus.setPluginCache(forge.source, forge.repository, 'pr-check', 'pull', number, fingerprint, result)
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'pr-check', kind: 'pull',
         number, outcome: result.passed ? (result.conflicts.length ? 'passed_with_conflict' : 'passed') : 'failed',

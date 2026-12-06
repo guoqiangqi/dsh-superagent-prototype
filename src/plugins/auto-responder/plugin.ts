@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for knowledge-base & resolved-history automatic first response. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import { completeAnalysis } from '../../analysis/judge.ts'
 
 export { AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse, type AutoResponseDraft } from './respond.ts'
@@ -30,6 +31,8 @@ export class AutoResponder extends Service {
 }
 
 export const name = 'dsh-superagent-auto-responder'
+export const inject = ['llm']
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(AutoResponder)
 }

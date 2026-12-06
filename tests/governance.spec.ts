@@ -70,8 +70,8 @@ describe('issue-triage-label & root-cause hints', () => {
     const bugPlan = buildTriageLabelPlan({
       item: {
         number: 50,
-        title: 'Bug: crash in src/hosting/gitcode-forge.ts on startup',
-        body: 'Error: TypeError: cannot read property at src/hosting/gitcode-forge.ts:210',
+        title: 'Bug: crash in src/hosting/gitcode-forge.ts',
+        body: 'Enable GitCode Source. Error: TypeError: cannot read property at src/hosting/gitcode-forge.ts:210. See https://github.com/org/repo/blob/main/SETUP.md',
         labels: [],
       },
       moduleNames: ['hosting'],
@@ -79,7 +79,9 @@ describe('issue-triage-label & root-cause hints', () => {
       settings,
     })
     expect(bugPlan.kind).toBe('kind/bug')
+    // Must NOT misclassify "Source" as "rce" (P0) and must NOT extract "github.com/..." URL as area/github.com
     expect(bugPlan.priority).toBe('priority/P1')
+    expect(bugPlan.labelsToAdd).not.toContain('area/github.com')
     expect(bugPlan.labelsToAdd).toContain('kind/bug')
     expect(bugPlan.labelsToAdd).toContain('area/hosting')
     expect(bugPlan.rootCauseComment).toContain('PR #42')
@@ -239,21 +241,25 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
       new ForgeRegistry({ github: () => forge }),
     )
 
-    // 1. Prompt injection blocked by intake-guard
+    // 1. Prompt injection blocked by intake-guard — repeated calls for the same unchanged item must be idempotent (counted only once)
     const blocked = await dispatch.guardItem(91, false, 'github')
     expect(blocked.blocked).toBe(true)
     expect(blocked.outcome).toBe('prompt_injection')
+    expect((await dispatch.guardItem(91, false, 'github')).blocked).toBe(true)
+    expect(corpus.getDeveloperProfile('github', 'acme/demo', 'attacker')?.injectionHits).toBe(1)
 
-    // 2. Normal question passes guard -> receives auto-responder + structured labels
+    // 2. Normal question passes guard -> receives auto-responder + structured labels (skipped if issue-check-failed)
     expect((await dispatch.guardItem(90, false, 'github')).blocked).toBe(false)
-    await dispatch.enrichIssue(90, 'github')
+    await dispatch.autoRespondIssue(90, 'github')
     expect(posted.some(p => p.number === 90 && p.body.includes('MOARK_API_KEY'))).toBe(true)
+    await dispatch.labelIssue(90, 'github')
     expect(labelsAdded.some(l => l.number === 90 && l.add === 'kind/question')).toBe(true)
 
-    // 3. PR check detects conflict with open PR #70
+    // 3. PR check detects conflict with open PR #70 and caches result by fingerprint
     const prCheck = await dispatch.checkPull(92, 'github')
     expect(prCheck.passed).toBe(true)
     expect(prCheck.conflicts[0]?.item.number).toBe(70)
+    await dispatch.checkPull(92, 'github') // idempotent cache hit
 
     // 4. CI doctor auto-reruns flaky infra error
     await dispatch.diagnoseCi(92, '503 Service Unavailable ETIMEDOUT', 'github')

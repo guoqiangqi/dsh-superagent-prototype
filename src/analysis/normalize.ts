@@ -60,8 +60,9 @@ export function tokenize(text: string): string[] {
 /** Extracts lexical tokens, file paths, error fingerprints, and `#number` references from an Issue or PR. */
 export function extractSignals(title: string, body: string, changedPaths: readonly string[] = []): ExtractedSignals {
   const combined = `${title || ''}\n${body || ''}`
+  const withoutUrls = combined.replace(URL_RE, ' ')
   const paths = new Set<string>(changedPaths.map(p => p.trim().toLowerCase()).filter(Boolean))
-  for (const m of combined.matchAll(FILE_PATH)) paths.add(m[0]!.toLowerCase())
+  for (const m of withoutUrls.matchAll(FILE_PATH)) paths.add(m[0]!.toLowerCase())
   const errors = new Set<string>()
   for (const m of combined.matchAll(ERROR_TOKEN)) errors.add(m[0]!.replace(/\s+/g, ' ').toUpperCase())
   const refs = new Set<number>()

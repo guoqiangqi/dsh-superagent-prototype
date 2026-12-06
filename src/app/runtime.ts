@@ -243,6 +243,17 @@ export class Runtime extends Service implements SourceHost {
       const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
+      const runIssueGate = async (number: number, host: 'github' | 'gitcode'): Promise<boolean> => {
+        if ((await community.guardItem(number, false, host)).blocked) return false
+        if ((await dedup.run(number, false, host)).blocked) return false
+        return true
+      }
+      const runPullGate = async (number: number, host: 'github' | 'gitcode'): Promise<boolean> => {
+        if ((await community.guardItem(number, true, host)).blocked) return false
+        if ((await dedup.run(number, true, host)).blocked) return false
+        if ((await community.checkPull(number, host)).blocked) return false
+        return true
+      }
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
@@ -256,35 +267,25 @@ export class Runtime extends Service implements SourceHost {
         },
         reviewPull: (number, when, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          void community.checkPull(number, host).then(prRes => {
-            if (!prRes.blocked) reviews.pull(number, when, source)
+          void runPullGate(number, host).then(allowed => {
+            if (allowed) reviews.pull(number, when, source)
           })
         },
         checkIssue: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          const guarded = await community.guardItem(number, false, host)
-          if (guarded.blocked) return
-          const outcome = await dedup.run(number, false, host)
-          if (outcome.blocked) return
-          await community.enrichIssue(number, host)
+          if (!await runIssueGate(number, host)) return
+          await community.autoRespondIssue(number, host)
           await checks.run(number, false, host)
         },
         triageIssue: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          const guarded = await community.guardItem(number, false, host)
-          if (guarded.blocked) return
-          const outcome = await dedup.run(number, false, host)
-          if (outcome.blocked) return
+          if (!await runIssueGate(number, host)) return
+          await community.labelIssue(number, host)
           await workflow.triageIssue(number, host)
         },
         triagePull: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          const guarded = await community.guardItem(number, true, host)
-          if (guarded.blocked) return
-          const outcome = await dedup.run(number, true, host)
-          if (outcome.blocked) return
-          const prRes = await community.checkPull(number, host)
-          if (prRes.blocked) return
+          if (!await runPullGate(number, host)) return
           await workflow.triagePull(number, host)
         },
         delegate: trigger => workflow.mention(trigger),

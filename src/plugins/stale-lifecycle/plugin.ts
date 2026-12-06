@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for periodic stale-lifecycle governance across open Issues and PRs. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import type { StaleStateRecord } from '../../analysis/corpus.ts'
 import type { CorpusItem } from '../../analysis/retrieve.ts'
 import { evaluateStale, type StaleDecision } from './sweep.ts'
@@ -32,6 +33,7 @@ export class StaleLifecycleService extends Service {
 }
 
 export const name = 'dsh-superagent-stale-lifecycle'
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(StaleLifecycleService)
 }

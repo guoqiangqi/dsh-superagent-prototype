@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for structured issue labeling (kind/area/priority/good-first-issue) and bug root-cause hints. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import type { CorpusItem } from '../../analysis/retrieve.ts'
 import { buildTriageLabelPlan, type TriageLabelPlan } from './classify.ts'
 import type { TriageLabelSettings } from './settings.ts'
@@ -30,6 +31,7 @@ export class IssueTriageLabel extends Service {
 }
 
 export const name = 'dsh-superagent-triage-label'
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(IssueTriageLabel)
 }

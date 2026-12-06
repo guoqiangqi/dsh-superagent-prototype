@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for developer profiling, rate limiting, and anti-spam/prompt-injection guard. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import type { CorpusStore } from '../../analysis/corpus.ts'
 import { recordDeveloperSignal, touchDeveloperProfile, type ProfileContext } from './profile.ts'
 import { evaluateGuard, type GuardDecision } from './scan.ts'
@@ -48,6 +49,7 @@ export class IntakeGuard extends Service {
 }
 
 export const name = 'dsh-superagent-intake-guard'
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(IntakeGuard)
 }

@@ -130,7 +130,7 @@ interface StoredRow {
 }
 
 const RRF_K = 60
-const CORPUS_SCHEMA_VERSION = 3
+const CORPUS_SCHEMA_VERSION = 4
 
 /** Normalizes any valid ISO timestamp (including +08:00 local offsets from GitCode) to canonical UTC ISO-8601. */
 export function toUtcIso(value: string | null | undefined): string | null {
@@ -301,6 +301,18 @@ export class CorpusStore {
         closed_at TEXT,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (source, repo, kind, number)
+      );
+
+      CREATE TABLE IF NOT EXISTS plugin_cache (
+        source TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        plugin TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (source, repo, plugin, kind, number)
       );
     `)
 
@@ -804,6 +816,30 @@ export class CorpusStore {
       input.source, input.repo, input.plugin, input.kind, input.number, input.outcome,
       input.blocked ? 1 : 0, input.savedWork ? 1 : 0, (input.detail ?? '').slice(0, 300), new Date().toISOString(),
     )
+  }
+
+  /** Reads a persisted content-fingerprint cache entry for a governance plugin. */
+  getPluginCache<T>(source: string, repo: string, plugin: string, kind: 'issue' | 'pull', number: number): { fingerprint: string; result: T } | undefined {
+    if (this.closed) return undefined
+    const row = this.db.prepare(
+      'SELECT fingerprint, result_json FROM plugin_cache WHERE source = ? AND repo = ? AND plugin = ? AND kind = ? AND number = ?',
+    ).get(source, repo, plugin, kind, number) as { fingerprint: string; result_json: string } | undefined
+    if (!row) return undefined
+    try { return { fingerprint: row.fingerprint, result: JSON.parse(row.result_json) as T } }
+    catch { return undefined }
+  }
+
+  /** Persists a content-fingerprint cache entry for a governance plugin so polling rounds never double-count unchanged items. */
+  setPluginCache(source: string, repo: string, plugin: string, kind: 'issue' | 'pull', number: number, fingerprint: string, result: unknown): void {
+    if (this.closed) return
+    this.db.prepare(`
+      INSERT INTO plugin_cache (source, repo, plugin, kind, number, fingerprint, result_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, repo, plugin, kind, number) DO UPDATE SET
+        fingerprint = excluded.fingerprint,
+        result_json = excluded.result_json,
+        updated_at = excluded.updated_at
+    `).run(source, repo, plugin, kind, number, fingerprint, JSON.stringify(result), new Date().toISOString())
   }
 
   getStaleState(source: string, repo: string, kind: 'issue' | 'pull', number: number): StaleStateRecord | undefined {

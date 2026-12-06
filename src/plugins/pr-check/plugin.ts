@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for pre-review PR specification gates and concurrent PR conflict warnings. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import type { ConflictingPullMatch } from '../../analysis/corpus.ts'
 import { evaluatePrCheck, type PrCheckResult } from './check.ts'
 import type { PrCheckSettings } from './settings.ts'
@@ -32,6 +33,7 @@ export class PrCheckService extends Service {
 }
 
 export const name = 'dsh-superagent-pr-check'
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(PrCheckService)
 }

@@ -1,5 +1,6 @@
 /** Independent Cordis plugin for CI failure diagnosis, flaky auto-rerun, and worker self-healing triggers. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import s from '@deepseek-ai/schemastery'
 import { completeAnalysis } from '../../analysis/judge.ts'
 import { diagnoseCiFailure, type CiDiagnosis } from './diagnose.ts'
 import type { CiDoctorSettings } from './settings.ts'
@@ -43,6 +44,8 @@ export class CiDoctorService extends Service {
 }
 
 export const name = 'dsh-superagent-ci-doctor'
+export const inject = ['llm']
+export const Config = s.object({})
 export function apply(ctx: Context): void {
   ctx.plugin(CiDoctorService)
 }
