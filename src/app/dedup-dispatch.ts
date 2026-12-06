@@ -4,7 +4,7 @@ import { CorpusStore, type CorpusStatusEntry } from '../analysis/corpus.ts'
 import { resolveAnalysisModel } from '../analysis/judge.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { CorpusSync, filterChangedPaths } from '../analysis/sync.ts'
-import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
+import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
@@ -58,7 +58,7 @@ export class DedupDispatch {
   }
 
   /** Evaluates Issue or PR `number` on `source`. Fails open (`blocked: false`) when disabled or on transient error. */
-  async run(number: number, pull: boolean, source: ForgeSource = 'github'): Promise<DedupRunOutcome> {
+  async run(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<DedupRunOutcome> {
     const config = this.settings().dedup
     if (!config.enabled) return { verdict: 'accept', blocked: false }
     const lockKey = `${source}:${pull ? 'pull' : 'issue'}:${number}`
@@ -71,7 +71,7 @@ export class DedupDispatch {
     const chainKey = `${forge.source}:${forge.repository}`
     const prev = this.repoChains.get(chainKey) ?? Promise.resolve()
     const next = prev.catch(() => undefined).then(async () => {
-      try { return await this.once(forge, number, pull, config) }
+      try { return await this.once(forge, number, pull, config, preloaded) }
       catch (error) {
         this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
         return { verdict: 'accept' as const, blocked: false }
@@ -116,10 +116,16 @@ export class DedupDispatch {
   /**
    * Starts incremental startup sync (reusing persisted SQLite corpus & watermark without rebuilding)
    * and schedules a low-frequency background backfill timer that automatically stops once all repos finish backfill.
+   * Runs whenever any corpus-backed governance feature (`dedup`, `autoResponder`, `triageLabel`, `prCheck.conflictWarning`, or `stale`) is enabled.
    */
   startBackgroundSync(intervalMs = 120_000): void {
+    const needsCorpus = () => {
+      const s = this.settings()
+      return s.dedup.enabled || s.autoResponder.enabled || s.triageLabel.enabled
+        || (s.prCheck.enabled && s.prCheck.conflictWarning) || s.stale.enabled
+    }
     const step = async () => {
-      if (this.signal.aborted || !this.settings().dedup.enabled) return
+      if (this.signal.aborted || !needsCorpus()) return
       const limit = this.settings().dedup.lookbackLimit
       let allDone = true
       for (const s of this.forges.available()) {
@@ -134,7 +140,7 @@ export class DedupDispatch {
       }
     }
     void step().then(() => {
-      if (this.signal.aborted || this.backfillTimer) return
+      if (this.signal.aborted || this.backfillTimer || !needsCorpus()) return
       const pending = this.corpus.status().some(s => !s.backfillDone)
       if (!pending) return
       this.backfillTimer = setInterval(() => { void step() }, intervalMs)
@@ -151,8 +157,8 @@ export class DedupDispatch {
     if (this.ownsCorpus) this.corpus.close()
   }
 
-  private async once(forge: Forge, number: number, pull: boolean, config: DedupSettings): Promise<DedupRunOutcome> {
-    const item = await forge.load(number, pull, this.signal)
+  private async once(forge: Forge, number: number, pull: boolean, config: DedupSettings, preloaded?: ForgeItem): Promise<DedupRunOutcome> {
+    const item = preloaded ?? await forge.load(number, pull, this.signal)
     if (item.state !== 'open') return { verdict: 'accept', blocked: false }
     const labels = (item.labels ?? []).map(label => label.name)
     if (labels.some(name => name.toLowerCase() === OVERRIDE_LABEL)) return { verdict: 'accept', blocked: false }
@@ -195,7 +201,7 @@ export class DedupDispatch {
     const dedupPlugin = this.ctx.get('superagentDedup') as IntakeDedup | undefined
     const model = dedupPlugin ? await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log) : null
     if (!dedupPlugin || !model) {
-      this.store.set(key, { fingerprint, verdict: 'accept', blocked: false })
+      // Fail open without permanently caching `accept` so transient model/plugin unavailability can be re-evaluated later.
       return { verdict: 'accept', blocked: false }
     }
 

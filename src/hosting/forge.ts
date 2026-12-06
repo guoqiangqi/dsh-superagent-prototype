@@ -36,6 +36,8 @@ export interface ForgeItem {
   /** Whether maintainers may push to an external fork pull request branch. */
   maintainerCanModify?: boolean
   pullRequest?: boolean
+  /** True when a pull request is still in draft state. */
+  draft?: boolean
   /** Last update timestamp (ISO-8601), when returned by the host. */
   updatedAt?: string
 }

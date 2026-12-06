@@ -6,7 +6,7 @@ import type { StaleSettings } from './settings.ts'
 export const STALE_MARKER = '<!-- dsh-superagent-stale -->'
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 
-export type StaleActionKind = 'none' | 'warn' | 'close'
+export type StaleActionKind = 'none' | 'warn' | 'close' | 'unstale'
 
 export interface StaleDecision {
   action: StaleActionKind
@@ -58,15 +58,27 @@ export function evaluateStale(input: {
   const kindText = item.pull ? 'PR' : 'Issue'
   const warnedMs = state?.warnedAt ? Date.parse(state.warnedAt) : Number.NaN
   const hasActiveWarning = Number.isFinite(warnedMs) && item.labels.some(l => l.toLowerCase() === settings.staleLabel.toLowerCase())
+  const graceDays = Math.max(1, closeDays - warnDays)
 
-  // Stage 2: Close only after a warning was already posted AND total inactivity exceeds `closeDays` (and at least 1 day since warning).
-  if (hasActiveWarning && inactiveDays >= closeDays && nowMs - warnedMs >= DAY_MS) {
+  // Activity recovery: if human activity updated the item after our stale warning (beyond a 2-minute tolerance for the warning write itself), remove `stale`.
+  if (hasActiveWarning && updatedMs > warnedMs + 120_000) {
+    return {
+      action: 'unstale',
+      inactiveDays,
+      reason: '检测到新的社区互动，已自动解除陈旧标记',
+    }
+  }
+
+  // Stage 2: Close after the grace window (`closeDays - warnDays`, min 1 day) elapses since `warnedAt` without subsequent activity.
+  // Measuring from `warnedMs` avoids the deadlock where our own warning label/comment refreshes `item.updatedAt` on GitHub/GitCode.
+  if (hasActiveWarning && nowMs - warnedMs >= graceDays * DAY_MS) {
+    const elapsedDays = Math.max(inactiveDays, warnDays + Math.floor((nowMs - warnedMs) / DAY_MS))
     const reason = isCheckFailed
-      ? `规范检查未通过且超过 ${closeDays} 天未补充信息`
-      : `连续 ${inactiveDays} 天无新动态（已超过 ${closeDays} 天阈值）`
+      ? `规范检查未通过且提醒后超过 ${graceDays} 天未补充信息`
+      : `提醒后连续 ${graceDays} 天仍无新动态（累计静默约 ${elapsedDays} 天）`
     return {
       action: 'close',
-      inactiveDays,
+      inactiveDays: elapsedDays,
       reason,
       comment: `${DISCLOSURE}\n\n### 长期未活跃自动关闭\n\n当前 ${kindText} 因${reason}，已自动关闭以保持社区队列整洁。若后续仍需推进，欢迎随时重新打开并补充最新上下文。\n\n${STALE_MARKER}`,
     }

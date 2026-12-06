@@ -33,7 +33,7 @@ import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
-import { ForgeRegistry } from '../hosting/forge.ts'
+import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { pullEndNotices } from '../plugins/github-watch/github-pull.ts'
@@ -101,6 +101,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly dedup: DedupDispatch
   private readonly community: CommunityDispatch
   private readonly mountHttp: boolean
+  private readonly inFlight = new Set<Promise<unknown>>()
+  private readonly itemCache = new Map<string, { item: ForgeItem; at: number }>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(
@@ -153,7 +155,10 @@ export class Runtime extends Service implements SourceHost {
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+        sourceHost: this, setup, requestPass: () => { this.passes.request() },
+        onSettingsSaved: (_block, saved) => {
+          if (this.needsCorpusSync(saved)) this.dedup?.startBackgroundSync()
+        } })
       const tell = (id: string, text: string) => { sessions.relay(id, text) }
       const judge = (action: Parameters<typeof judgeIntent>[2], text: string) => {
         const model = store.settings().eval.model
@@ -230,65 +235,116 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges)
+      const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus)
+      const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges, () => this.paused())
+      const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
+      const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
+        const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
+        const hit = this.itemCache.get(cacheKey)
+        if (hit && Date.now() - hit.at < 10_000) return hit.item
+        const forge = forges.get(host)
+        if (!forge) return undefined
+        const item = await forge.load(number, pull, this.lifetime).catch(() => undefined)
+        if (item) {
+          this.itemCache.set(cacheKey, { item, at: Date.now() })
+          if (this.itemCache.size > 200) {
+            const oldest = this.itemCache.keys().next().value
+            if (oldest !== undefined) this.itemCache.delete(oldest)
+          }
+        }
+        return item
+      }
+      const track = (task: Promise<unknown>): void => {
+        this.inFlight.add(task)
+        void task.finally(() => { this.inFlight.delete(task) })
+      }
+      const runIssueGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
+        if ((await community.guardItem(number, false, host, preloaded)).blocked) return false
+        if ((await dedup.run(number, false, host, preloaded)).blocked) return false
+        return true
+      }
+      const runPullGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
+        if ((await community.guardItem(number, true, host, preloaded)).blocked) return false
+        if ((await dedup.run(number, true, host, preloaded)).blocked) return false
+        if ((await community.checkPull(number, host, preloaded)).blocked) return false
+        return true
+      }
+      const gatedReviewPull = (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => {
+        if (this.paused()) return
+        const host = source === 'gitcode' ? 'gitcode' : 'github'
+        track((async () => {
+          const item = await loadCachedItem(number, true, host)
+          if (await runPullGate(number, host, item)) reviews.pull(number, when, source)
+        })())
+      }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine,
         () => setup.configured() ? (setup.deployment.github?.login ?? setup.deployment.gitcode?.login ?? '') : '', log,
-        (number, when, source) => { reviews.pull(number, when, source) }, tell, (text, place) => {
+        gatedReviewPull, tell, (text, place) => {
           const model = store.settings().eval.model
           return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
         }, undefined, forges, (modules, title, body) => {
           const model = store.settings().eval.model
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
         })
-      const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus)
-      const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges)
-      const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
-      const runIssueGate = async (number: number, host: 'github' | 'gitcode'): Promise<boolean> => {
-        if ((await community.guardItem(number, false, host)).blocked) return false
-        if ((await dedup.run(number, false, host)).blocked) return false
-        return true
-      }
-      const runPullGate = async (number: number, host: 'github' | 'gitcode'): Promise<boolean> => {
-        if ((await community.guardItem(number, true, host)).blocked) return false
-        if ((await dedup.run(number, true, host)).blocked) return false
-        if ((await community.checkPull(number, host)).blocked) return false
-        return true
-      }
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
         receive: trigger => {
           const res = passes.receive(trigger)
-          if (trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
+          if (res === 'stored' && !this.paused() && trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
-            void community.diagnoseCi(trigger.meta.number, trigger.text, host)
+            track(community.diagnoseCi(trigger.meta.number, trigger.text, host))
           }
           return res
         },
-        reviewPull: (number, when, source) => {
-          const host = source === 'gitcode' ? 'gitcode' : 'github'
-          void runPullGate(number, host).then(allowed => {
-            if (allowed) reviews.pull(number, when, source)
-          })
-        },
+        reviewPull: gatedReviewPull,
         checkIssue: async (number, source) => {
+          if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          if (!await runIssueGate(number, host)) return
-          await community.autoRespondIssue(number, host)
+          const item = await loadCachedItem(number, false, host)
+          if (!await runIssueGate(number, host, item)) return
           await checks.run(number, false, host)
+          // Invalidate short-TTL cache because `checks.run` may have updated `issue-check-passed`/`issue-check-failed` labels.
+          this.itemCache.delete(`${host}:issue:${number}`)
         },
         triageIssue: async (number, source) => {
+          if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          if (!await runIssueGate(number, host)) return
-          await community.labelIssue(number, host)
+          const issueCheck = store.settings().issueCheck
+          if (issueCheck.enabled) {
+            const checkKey = host === 'gitcode' ? KV.gitcode.check(String(number)) : KV.issueCheck.result(String(number))
+            if (!store.get(checkKey)?.passed) return
+          }
+          const item = await loadCachedItem(number, false, host)
+          if (!await runIssueGate(number, host, item)) return
+          await community.autoRespondIssue(number, host, item)
+          await community.labelIssue(number, host, item)
           await workflow.triageIssue(number, host)
         },
         triagePull: async (number, source) => {
+          if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
-          if (!await runPullGate(number, host)) return
+          const item = await loadCachedItem(number, true, host)
+          if (!await runPullGate(number, host, item)) return
           await workflow.triagePull(number, host)
         },
-        delegate: trigger => workflow.mention(trigger),
+        delegate: async trigger => {
+          if (this.paused()) return
+          const number = Number(trigger.meta.number)
+          if (number) {
+            const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
+            const decision = await community.guardComment({
+              source: host,
+              number,
+              pull: trigger.meta.isPr === true,
+              login: trigger.actor.id,
+              text: trigger.text,
+            })
+            if (decision.blocked) return
+          }
+          await workflow.mention(trigger)
+        },
         noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
         askMerge: (number, source) => confirmation.askMerge(number, source) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
@@ -346,6 +402,10 @@ export class Runtime extends Service implements SourceHost {
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  private needsCorpusSync(s: ReturnType<Store['settings']>): boolean {
+    return s.dedup.enabled || s.autoResponder.enabled || s.triageLabel.enabled
+      || (s.prCheck.enabled && s.prCheck.conflictWarning) || s.stale.enabled
+  }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     if (this.mountHttp) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
@@ -362,7 +422,7 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
-    if (this.store.settings().dedup.enabled) {
+    if (this.needsCorpusSync(this.store.settings())) {
       this.dedup.startBackgroundSync()
     }
     this.community.startStaleTimer()
@@ -387,7 +447,7 @@ export class Runtime extends Service implements SourceHost {
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.effects.drain(), ...this.inFlight, ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()

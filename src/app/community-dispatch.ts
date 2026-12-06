@@ -4,7 +4,7 @@ import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts
 import { completeAnalysis, resolveAnalysisModel } from '../analysis/judge.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
-import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
+import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { allowedSender, type Settings } from '../policy.ts'
@@ -39,9 +39,6 @@ export interface StaleSweepSummary {
  */
 export class CommunityDispatch {
   private readonly forges: ForgeRegistry
-  private readonly ciReruns = new Map<string, number>()
-  private readonly processedAutoRespond = new Set<string>()
-  private readonly processedTriageLabel = new Set<string>()
   private staleTimer?: ReturnType<typeof setInterval>
 
   constructor(
@@ -53,6 +50,7 @@ export class CommunityDispatch {
     private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void,
     forges?: ForgeRegistry,
+    private readonly paused?: () => boolean,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
   }
@@ -62,14 +60,18 @@ export class CommunityDispatch {
    * Uses persistent `plugin_cache` keyed by content fingerprint so repeated poll cycles or dual check/triage entrypoints
    * never double-count developer profiles or events for unchanged items.
    */
-  async guardItem(number: number, pull: boolean, source: ForgeSource = 'github'): Promise<GuardDecision> {
+  async guardItem(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<GuardDecision> {
     const config = this.settings().guard
     if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     const forge = this.forges.get(source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     try {
-      const item = await forge.load(number, pull, this.signal)
+      const item = preloaded ?? await forge.load(number, pull, this.signal)
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
+      const labels = (item.labels ?? []).map(l => l.name.toLowerCase())
+      if (labels.includes('guard-override')) {
+        return { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
+      }
       const kind = pull ? 'pull' : 'issue'
       const fingerprint = `${item.title}\n${item.body ?? ''}`
       const cached = this.corpus.getPluginCache<GuardDecision>(forge.source, forge.repository, 'intake-guard', kind, number)
@@ -123,15 +125,93 @@ export class CommunityDispatch {
     }
   }
 
-  /** 2. Knowledge-base & resolved-history automatic first response (runs before issue-check so support questions get instant help). */
-  async autoRespondIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
-    if (!this.settings().autoResponder.enabled) return
+  /**
+   * 1b. Comment / `@mention` security & rate-limit guard so attackers cannot bypass `intake-guard` via follow-up comments.
+   */
+  async guardComment(input: {
+    source: ForgeSource
+    number: number
+    pull: boolean
+    login: string
+    text: string
+  }): Promise<GuardDecision> {
+    const config = this.settings().guard
+    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
+    const forge = this.forges.get(input.source)
+    if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
+    try {
+      const isMaintainer = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
+        || config.trustedLogins.some(t => t.toLowerCase() === input.login.toLowerCase())
+      // Block non-maintainer @mentions on items still quarantined by intake-guard so malicious issue bodies cannot be smuggled into LLM context.
+      if (!isMaintainer && !input.pull) {
+        const parent = await forge.load(input.number, false, this.signal).catch(() => undefined)
+        const parentLabels = (parent?.labels ?? []).map(l => l.name.toLowerCase())
+        if (parentLabels.includes(config.quarantineLabel.toLowerCase()) && !parentLabels.includes('guard-override')) {
+          return {
+            outcome: 'prompt_injection',
+            blocked: true,
+            quarantine: true,
+            reason: `当前条目处于 \`${config.quarantineLabel}\` 隔离状态，需由维护者人工核验放行后再 @ 智能体。`,
+          }
+        }
+      }
+      const profileCtx: ProfileContext = {
+        source: forge.source,
+        repo: forge.repository,
+        login: input.login,
+        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login })),
+        trustedLogins: config.trustedLogins,
+      }
+      // Refresh sliding-window rate-limit counters without inflating `issuesOpened`/`prsOpened`.
+      const profile = touchDeveloperProfile(this.corpus, profileCtx, input.pull, Date.now(), false)
+      const decision = evaluateGuard({
+        title: '',
+        body: input.text,
+        pull: input.pull,
+        isComment: true,
+        profile,
+        settings: config,
+      })
+      if (decision.outcome === 'spam') recordDeveloperSignal(this.corpus, profileCtx, { spamHits: 1 })
+      if (decision.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
+      if (decision.blocked) {
+        this.corpus.recordEvent({
+          source: forge.source,
+          repo: forge.repository,
+          plugin: 'intake-guard',
+          kind: input.pull ? 'pull' : 'issue',
+          number: input.number,
+          outcome: decision.outcome,
+          blocked: true,
+          savedWork: true,
+          detail: `mention:${decision.reason}`,
+        })
+        if (decision.comment) {
+          const comments = await forge.comments(input.number, input.pull, this.signal).catch(() => [] as ForgeComment[])
+          await this.publishOnce(forge, input.number, input.pull, comments, GUARD_MARKER, decision.comment)
+        }
+      }
+      return decision
+    } catch (error) {
+      this.log(`intake-guard mention ${input.source} #${input.number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return { outcome: 'allow', blocked: false, quarantine: false, reason: 'error-fail-open' }
+    }
+  }
+
+  /**
+   * 2. Knowledge-base & resolved-history automatic first response.
+   * Runs ONLY after `issue-check` passes (when enabled) so non-compliant issues must be revised before entering community response.
+   */
+  async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
+    const s = this.settings()
+    if (!s.autoResponder.enabled) return
     const forge = this.forges.get(source)
     if (!forge) return
     try {
-      const item = await forge.load(number, false, this.signal)
+      const item = preloaded ?? await forge.load(number, false, this.signal)
       if (item.state !== 'open') return
       const labels = (item.labels ?? []).map(l => l.name)
+      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
@@ -144,13 +224,13 @@ export class CommunityDispatch {
   /**
    * 3. Structured triage labeling & bug root-cause hints (runs after issue-check passes so draft/failed issues aren't mislabeled).
    */
-  async labelIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
+  async labelIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
     const s = this.settings()
     if (!s.triageLabel.enabled) return
     const forge = this.forges.get(source)
     if (!forge) return
     try {
-      const item = await forge.load(number, false, this.signal)
+      const item = preloaded ?? await forge.load(number, false, this.signal)
       if (item.state !== 'open') return
       const labels = (item.labels ?? []).map(l => l.name)
       if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return
@@ -164,17 +244,15 @@ export class CommunityDispatch {
   }
 
   /** Convenience helper running both auto-responder and triage labeling (kept for backwards compatibility & tests). */
-  async enrichIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
-    await this.autoRespondIssue(number, source)
-    await this.labelIssue(number, source)
+  async enrichIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
+    await this.autoRespondIssue(number, source, preloaded)
+    await this.labelIssue(number, source, preloaded)
   }
 
   private async runAutoResponder(forge: Forge, current: CorpusItem): Promise<void> {
     const fingerprint = `${current.title}\n${current.body}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
-    const dedupKey = `${forge.source}:${forge.repository}:${current.number}:${fingerprint}`
-    if (this.processedAutoRespond.has(dedupKey)) return
     const config = this.settings().autoResponder
     if (!isAutoRespondCandidate(current)) return
 
@@ -195,7 +273,6 @@ export class CommunityDispatch {
     }
     const plugin = this.ctx.get('superagentAutoResponder') as AutoResponder | undefined
     const prompt = autoResponderPrompt(current, resolved, docSnippets)
-    this.processedAutoRespond.add(dedupKey)
     const raw = plugin
       ? await plugin.synthesize(model, prompt, this.signal)
       : await completeAnalysis(
@@ -228,9 +305,6 @@ export class CommunityDispatch {
     const fingerprint = `${current.title}\n${current.body}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
-    const dedupKey = `${forge.source}:${forge.repository}:${current.number}:${fingerprint}`
-    if (this.processedTriageLabel.has(dedupKey)) return
-    this.processedTriageLabel.add(dedupKey)
 
     const config = this.settings().triageLabel
     const maintainersText = await forge.maintainers(this.settings().policy.workflow.maintainersFile, this.signal).catch(() => '')
@@ -270,14 +344,18 @@ export class CommunityDispatch {
    * 4. Pre-review PR specification gate & concurrent open-PR file conflict warning.
    * Uses persistent `plugin_cache` keyed by `(title, body, headSha, changedPaths)` so polling rounds never double-count unchanged PRs.
    */
-  async checkPull(number: number, source: ForgeSource = 'github'): Promise<PrCheckResult> {
+  async checkPull(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<PrCheckResult> {
     const config = this.settings().prCheck
     if (!config.enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     const forge = this.forges.get(source)
     if (!forge) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     try {
-      const item = await forge.load(number, true, this.signal)
+      const item = preloaded ?? await forge.load(number, true, this.signal)
       if (item.state !== 'open') return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+      // Exempt Draft PRs and PRs authored by the agent itself so work-in-progress and automated worker PRs are not prematurely blocked.
+      if (item.draft || (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase())) {
+        return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+      }
       const rawPaths = await forge.changedPaths(number, this.signal).catch(() => [])
       const paths = filterChangedPaths(rawPaths)
       const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}\n${paths.join(',')}`
@@ -327,6 +405,7 @@ export class CommunityDispatch {
 
   /**
    * 5. CI failure automatic diagnosis, flaky auto-rerun, and worker self-healing wake-up.
+   * Persists rerun count and diagnosis fingerprint in `plugin_cache` so restarts never reset rerun budgets or double-count events.
    */
   async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false): Promise<void> {
     const config = this.settings().ciDoctor
@@ -336,8 +415,10 @@ export class CommunityDispatch {
     try {
       const pr = await forge.load(number, true, this.signal)
       const headSha = pr.head?.sha ?? 'unknown'
-      const rerunKey = `${forge.source}:${forge.repository}:${number}:${headSha}`
-      const priorReruns = this.ciReruns.get(rerunKey) ?? 0
+      const fingerprint = `${headSha}\n${summary.trim()}`
+      const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
+      if (cached && cached.fingerprint === fingerprint) return
+      const priorReruns = cached && cached.result.headSha === headSha ? cached.result.reruns : 0
 
       const plugin = this.ctx.get('superagentCiDoctor') as CiDoctorService | undefined
       let llmAdvice: string | undefined
@@ -351,10 +432,12 @@ export class CommunityDispatch {
         ? plugin.diagnose({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
         : diagnoseCiFailure({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
 
+      let nextReruns = priorReruns
       if (diagnosis.shouldRerun && forge.rerunFailedChecks) {
         const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
-        if (triggered) this.ciReruns.set(rerunKey, priorReruns + 1)
+        if (triggered) nextReruns = priorReruns + 1
       }
+      this.corpus.setPluginCache(forge.source, forge.repository, 'ci-doctor', 'pull', number, fingerprint, { headSha, reruns: nextReruns })
       const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
 
@@ -421,7 +504,14 @@ export class CommunityDispatch {
         }
 
         const nowIso = new Date(nowMs).toISOString()
-        if (decision.action === 'warn') {
+        if (decision.action === 'unstale') {
+          await forge.setLabels(item.number, '', config.staleLabel, this.signal).catch(() => {})
+          this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { warnedAt: null })
+          this.corpus.recordEvent({
+            source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
+            number: item.number, outcome: 'unstaled', blocked: false, savedWork: false, detail: decision.reason,
+          })
+        } else if (decision.action === 'warn') {
           await forge.setLabels(item.number, config.staleLabel, '', this.signal).catch(() => {})
           if (decision.comment) {
             const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
@@ -453,12 +543,12 @@ export class CommunityDispatch {
     return { scanned, warned, closed }
   }
 
-  /** Starts the periodic stale-lifecycle sweep timer (auto-respects `stale.enabled`). */
+  /** Starts the periodic stale-lifecycle sweep timer (auto-respects `stale.enabled` and `paused`). */
   startStaleTimer(): void {
     if (this.staleTimer) return
     const intervalMs = Math.max(10, this.settings().stale.scanIntervalMinutes) * 60_000
     this.staleTimer = setInterval(() => {
-      if (this.signal.aborted || !this.settings().stale.enabled) return
+      if (this.signal.aborted || this.paused?.() || !this.settings().stale.enabled) return
       void this.sweepStale().catch(err => this.log(`stale-lifecycle sweep failed: ${err instanceof Error ? err.message : String(err)}`))
     }, intervalMs)
     this.staleTimer.unref?.()

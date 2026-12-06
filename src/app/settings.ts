@@ -143,6 +143,8 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
+  /** Optional hook invoked after a settings block is saved (e.g. to dynamically start corpus sync). */
+  onSettingsSaved?(block: SettingsBlock, settings: SettingsValue): void
 }
 
 /**
@@ -203,8 +205,11 @@ export class Settings {
     const { store, sources } = this.host
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
-    const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'review' || block === 'issueCheck' || block === 'dedup' ? settings[block]
-      : instance ? redactSourceConfig(instance.id, { enabled: instance.enabled, config: instance.config }) : undefined
+    const value = block === 'pause' ? { paused: settings.paused }
+      : block === 'policy' || block === 'eval' || block === 'executor' || block === 'review' || block === 'issueCheck' || block === 'dedup'
+        || block === 'guard' || block === 'autoResponder' || block === 'triageLabel' || block === 'prCheck' || block === 'ciDoctor' || block === 'stale'
+        ? settings[block]
+        : instance ? redactSourceConfig(instance.id, { enabled: instance.enabled, config: instance.config }) : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
   }
@@ -230,8 +235,18 @@ export class Settings {
     const restored = kind === 'source' ? restoreSecretConfig(id, value, current.sources[id]?.config) : value
     const parsed = rules.parse(restored, sources, id)
     const candidate = rules.merge(current, parsed, id)
-    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : block === 'issueCheck' ? candidate.issueCheck.model : block === 'dedup' ? candidate.dedup.model : null
-    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : block === 'issueCheck' ? current.issueCheck.model : block === 'dedup' ? current.dedup.model : null
+    const model = block === 'eval' ? candidate.eval.model
+      : block === 'executor' ? candidate.executor.model
+        : block === 'issueCheck' ? candidate.issueCheck.model
+          : block === 'dedup' ? candidate.dedup.model
+            : block === 'autoResponder' ? candidate.autoResponder.model
+              : block === 'ciDoctor' ? candidate.ciDoctor.model : null
+    const previous = block === 'eval' ? current.eval.model
+      : block === 'executor' ? current.executor.model
+        : block === 'issueCheck' ? current.issueCheck.model
+          : block === 'dedup' ? current.dedup.model
+            : block === 'autoResponder' ? current.autoResponder.model
+              : block === 'ciDoctor' ? current.ciDoctor.model : null
     if (block === 'review') {
       for (const agent of candidate.review.agents) {
         if (!agent.model) continue
@@ -273,7 +288,10 @@ export class Settings {
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()
-    else this.host.requestPass()
+    else {
+      this.host.requestPass()
+      this.host.onSettingsSaved?.(block, settings)
+    }
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
   }
   /**

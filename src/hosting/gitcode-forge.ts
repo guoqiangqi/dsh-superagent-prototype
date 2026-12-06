@@ -21,6 +21,8 @@ interface RawItem {
   head?: { sha?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
   maintainer_can_modify?: boolean
   pipeline_status?: string | null
+  draft?: boolean
+  updated_at?: string | null
 }
 interface RawComment {
   id?: number | string
@@ -68,6 +70,8 @@ function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
     ...(raw.head?.repo?.full_name || raw.head?.repo?.path_with_namespace ? { headRepo: raw.head.repo.full_name || raw.head.repo.path_with_namespace } : {}),
     ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
+    ...(raw.draft ? { draft: true } : {}),
+    ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
   }
 }
 function commentsOf(rows: readonly RawComment[]): ForgeComment[] {

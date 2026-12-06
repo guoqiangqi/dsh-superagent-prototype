@@ -20,6 +20,8 @@ const ItemSchema = z.object({
   head: z.object({ sha: z.string(), repo: z.object({ full_name: z.string().optional() }).nullish() }).optional(),
   maintainer_can_modify: z.boolean().optional(),
   pull_request: z.unknown().optional(),
+  draft: z.boolean().optional(),
+  updated_at: z.string().nullish(),
 })
 const PullDetailSchema = z.object({
   number: z.number().int().positive(),
@@ -70,6 +72,8 @@ export class GithubForge implements Forge {
       ...raw.head?.repo?.full_name ? { headRepo: raw.head.repo.full_name } : {},
       ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
+      ...(raw.draft ? { draft: true } : {}),
+      ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
     }
   }
   async comments(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeComment[]> {

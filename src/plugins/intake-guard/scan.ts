@@ -43,10 +43,11 @@ export function evaluateGuard(input: {
   title: string
   body: string
   pull: boolean
+  isComment?: boolean
   profile: DeveloperProfileRecord
   settings: GuardSettings
 }): GuardDecision {
-  const { title, body, pull, profile, settings } = input
+  const { title, body, pull, isComment = false, profile, settings } = input
   const combined = `${title}\n${body}`.trim()
 
   // 1. Prompt-injection detection (blocks automated LLM execution & flags for human review)
@@ -59,7 +60,7 @@ export function evaluateGuard(input: {
           blocked: true,
           quarantine: true,
           reason,
-          comment: `${DISCLOSURE}\n\n### 安全防护提示\n\n${reason}\n\n若为误判（例如正在讨论安全测试用例），请由仓库维护者移除 \`${settings.quarantineLabel}\` 标签或 @ 智能体继续处理。\n\n${GUARD_MARKER}`,
+          comment: `${DISCLOSURE}\n\n### 安全防护提示\n\n${reason}\n\n若为误判（例如正在讨论安全测试用例），请由仓库维护者添加 \`guard-override\` 标签放行或直接 @ 智能体继续处理。\n\n${GUARD_MARKER}`,
         }
       }
     }
@@ -69,7 +70,7 @@ export function evaluateGuard(input: {
   if (settings.blockSpam && profile.trustTier !== 'maintainer' && profile.trustTier !== 'trusted') {
     const spamHit = SPAM_PATTERNS.some(p => p.test(combined))
     const linkFlood = countUrls(combined) >= 8 && combined.replace(/https?:\/\/[^\s)>]+/gi, '').trim().length < 80
-    const gibberish = !pull && title.trim().length < 3 && body.trim().length < 5
+    const gibberish = !pull && !isComment && title.trim().length < 3 && body.trim().length < 5
     if (spamHit || linkFlood || gibberish) {
       const reason = spamHit
         ? '内容命中垃圾广告/推广特征。'
