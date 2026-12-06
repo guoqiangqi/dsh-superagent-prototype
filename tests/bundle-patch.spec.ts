@@ -28,9 +28,15 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-gitcode', 'dsh-superagent-feishu', 'dsh-superagent-issue-check', 'dsh-superagent-intake-dedup', 'dsh-superagent-review',
+  expect(rows.map(row => row.id)).toEqual([
+    'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-gitcode', 'dsh-superagent-feishu',
+    'dsh-superagent-issue-check', 'dsh-superagent-intake-dedup',
+    'dsh-superagent-intake-guard', 'dsh-superagent-auto-responder', 'dsh-superagent-issue-triage-label',
+    'dsh-superagent-pr-check', 'dsh-superagent-ci-doctor', 'dsh-superagent-stale-lifecycle',
+    'dsh-superagent-review',
     'dsh-superagent-reviewer-correctness', 'dsh-superagent-reviewer-security', 'dsh-superagent-reviewer-maintainability',
-    'dsh-superagent-worker-preset', 'dsh-superagent-router-preset'])
+    'dsh-superagent-worker-preset', 'dsh-superagent-router-preset',
+  ])
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)

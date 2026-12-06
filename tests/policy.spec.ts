@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
+import { AutoResponderSettingsSchema } from '../src/plugins/auto-responder/settings.ts'
+import { CiDoctorSettingsSchema } from '../src/plugins/ci-doctor/settings.ts'
 import { DedupSettingsSchema } from '../src/plugins/intake-dedup/settings.ts'
+import { GuardSettingsSchema } from '../src/plugins/intake-guard/settings.ts'
 import { IssueCheckSettingsSchema } from '../src/plugins/issue-check/settings.ts'
+import { TriageLabelSettingsSchema } from '../src/plugins/issue-triage-label/settings.ts'
+import { PrCheckSettingsSchema } from '../src/plugins/pr-check/settings.ts'
+import { StaleSettingsSchema } from '../src/plugins/stale-lifecycle/settings.ts'
 import { ReviewSettingsSchema } from '../src/plugins/review/settings.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
@@ -267,6 +273,12 @@ describe('settings migration', () => {
       review: ReviewSettingsSchema.parse({}),
       issueCheck: IssueCheckSettingsSchema.parse({}),
       dedup: DedupSettingsSchema.parse({}),
+      guard: GuardSettingsSchema.parse({}),
+      autoResponder: AutoResponderSettingsSchema.parse({}),
+      triageLabel: TriageLabelSettingsSchema.parse({}),
+      prCheck: PrCheckSettingsSchema.parse({}),
+      ciDoctor: CiDoctorSettingsSchema.parse({}),
+      stale: StaleSettingsSchema.parse({}),
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

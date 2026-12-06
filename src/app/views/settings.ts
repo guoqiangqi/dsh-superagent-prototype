@@ -23,11 +23,19 @@ function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
  */
 export function settingsView(store: Store, sources: SourceRegistry, health: HealthMap, setup: SetupState, stateDir: string) {
   const settings = store.settings()
-  const block = <V>(name: 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup', value: V) => ({ value, revision: store.blockRevision(name) })
+  const block = <V>(
+    name: 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup' | 'guard' | 'autoResponder' | 'triageLabel' | 'prCheck' | 'ciDoctor' | 'stale',
+    value: V,
+  ) => ({ value, revision: store.blockRevision(name) })
   return {
     policyVersion: policyVersion(settings),
-    blocks: { policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor',
-      settings.executor), review: block('review', settings.review), issueCheck: block('issueCheck', settings.issueCheck), dedup: block('dedup', settings.dedup) },
+    blocks: {
+      policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor', settings.executor),
+      review: block('review', settings.review), issueCheck: block('issueCheck', settings.issueCheck), dedup: block('dedup', settings.dedup),
+      guard: block('guard', settings.guard), autoResponder: block('autoResponder', settings.autoResponder),
+      triageLabel: block('triageLabel', settings.triageLabel), prCheck: block('prCheck', settings.prCheck),
+      ciDoctor: block('ciDoctor', settings.ciDoctor), stale: block('stale', settings.stale),
+    },
     sources: sources.instances(settings).map(instance => {
       const kind = sources.kind(instance.kind)
       const problem = problemOf(instance.id, setup)

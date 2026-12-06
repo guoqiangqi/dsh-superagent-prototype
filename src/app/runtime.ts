@@ -52,6 +52,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { CorpusStore } from '../analysis/corpus.ts'
+import { CommunityDispatch } from './community-dispatch.ts'
 import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
@@ -98,6 +99,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   private readonly corpus: CorpusStore
   private readonly dedup: DedupDispatch
+  private readonly community: CommunityDispatch
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -231,29 +233,51 @@ export class Runtime extends Service implements SourceHost {
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
         })
       const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus)
+      const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
-        receive: trigger => passes.receive(trigger),
-        reviewPull: (number, when, source) => { reviews.pull(number, when, source) },
+        receive: trigger => {
+          const res = passes.receive(trigger)
+          if (trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
+            const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
+            void community.diagnoseCi(trigger.meta.number, trigger.text, host)
+          }
+          return res
+        },
+        reviewPull: (number, when, source) => {
+          const host = source === 'gitcode' ? 'gitcode' : 'github'
+          void community.checkPull(number, host).then(prRes => {
+            if (!prRes.blocked) reviews.pull(number, when, source)
+          })
+        },
         checkIssue: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const guarded = await community.guardItem(number, false, host)
+          if (guarded.blocked) return
           const outcome = await dedup.run(number, false, host)
           if (outcome.blocked) return
+          await community.enrichIssue(number, host)
           await checks.run(number, false, host)
         },
         triageIssue: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const guarded = await community.guardItem(number, false, host)
+          if (guarded.blocked) return
           const outcome = await dedup.run(number, false, host)
           if (outcome.blocked) return
           await workflow.triageIssue(number, host)
         },
         triagePull: async (number, source) => {
           const host = source === 'gitcode' ? 'gitcode' : 'github'
+          const guarded = await community.guardItem(number, true, host)
+          if (guarded.blocked) return
           const outcome = await dedup.run(number, true, host)
           if (outcome.blocked) return
+          const prRes = await community.checkPull(number, host)
+          if (prRes.blocked) return
           await workflow.triagePull(number, host)
         },
         delegate: trigger => workflow.mention(trigger),
@@ -332,12 +356,13 @@ export class Runtime extends Service implements SourceHost {
     if (this.store.settings().dedup.enabled) {
       this.dedup.startBackgroundSync()
     }
+    this.community.startStaleTimer()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes, dedup } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, dedup,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes, dedup, community } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, dedup, community,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
@@ -362,6 +387,7 @@ export class Runtime extends Service implements SourceHost {
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
+      try { this.community.close() } catch { /* ignore */ }
       try { this.dedup.close() } catch { /* ignore */ }
       try { this.corpus.close() } catch { /* ignore */ }
       try { this.store.close() } finally {

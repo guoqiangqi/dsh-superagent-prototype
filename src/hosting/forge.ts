@@ -36,6 +36,8 @@ export interface ForgeItem {
   /** Whether maintainers may push to an external fork pull request branch. */
   maintainerCanModify?: boolean
   pullRequest?: boolean
+  /** Last update timestamp (ISO-8601), when returned by the host. */
+  updatedAt?: string
 }
 
 /** Aggregated CI / pipeline status on a pull request head commit. */
@@ -122,6 +124,8 @@ export interface Forge {
   merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge>
   /** Optional aggregated CI/pipeline status for a pull request's current head commit. */
   checkStatus?(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus>
+  /** Optional hook to re-run failed CI jobs/workflows on a PR head commit (used by ci-doctor for flaky infra errors). */
+  rerunFailedChecks?(number: number, signal?: AbortSignal): Promise<boolean>
   readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined>
   listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]>
   /** Optional recent open & closed issues and pull requests for cross-item analysis plugins (dedup, clustering, etc.). */

@@ -3,8 +3,14 @@
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
 import { LIMITS } from './limits.ts'
+import { AutoResponderSettingsSchema } from './plugins/auto-responder/settings.ts'
+import { CiDoctorSettingsSchema } from './plugins/ci-doctor/settings.ts'
 import { DedupSettingsSchema } from './plugins/intake-dedup/settings.ts'
+import { GuardSettingsSchema } from './plugins/intake-guard/settings.ts'
 import { IssueCheckSettingsSchema } from './plugins/issue-check/settings.ts'
+import { TriageLabelSettingsSchema } from './plugins/issue-triage-label/settings.ts'
+import { PrCheckSettingsSchema } from './plugins/pr-check/settings.ts'
+import { StaleSettingsSchema } from './plugins/stale-lifecycle/settings.ts'
 import { ReviewSettingsSchema } from './plugins/review/settings.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
@@ -127,9 +133,18 @@ export const SettingsSchema = z.object({
   review: ReviewSettingsSchema.default(() => ReviewSettingsSchema.parse({})),
   issueCheck: IssueCheckSettingsSchema.default(() => IssueCheckSettingsSchema.parse({})),
   dedup: DedupSettingsSchema.default(() => DedupSettingsSchema.parse({})),
+  guard: GuardSettingsSchema.default(() => GuardSettingsSchema.parse({})),
+  autoResponder: AutoResponderSettingsSchema.default(() => AutoResponderSettingsSchema.parse({})),
+  triageLabel: TriageLabelSettingsSchema.default(() => TriageLabelSettingsSchema.parse({})),
+  prCheck: PrCheckSettingsSchema.default(() => PrCheckSettingsSchema.parse({})),
+  ciDoctor: CiDoctorSettingsSchema.default(() => CiDoctorSettingsSchema.parse({})),
+  stale: StaleSettingsSchema.default(() => StaleSettingsSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup' | `source:${string}`
+export type SettingsBlock =
+  | 'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup'
+  | 'guard' | 'autoResponder' | 'triageLabel' | 'prCheck' | 'ciDoctor' | 'stale'
+  | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 

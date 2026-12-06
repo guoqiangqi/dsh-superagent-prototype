@@ -21,6 +21,12 @@
     "./reviewer": "./lib/reviewer.js",
     "./issue-check": "./lib/issue-check.js",
     "./intake-dedup": "./lib/intake-dedup.js",
+    "./intake-guard": "./lib/intake-guard.js",
+    "./auto-responder": "./lib/auto-responder.js",
+    "./issue-triage-label": "./lib/issue-triage-label.js",
+    "./pr-check": "./lib/pr-check.js",
+    "./ci-doctor": "./lib/ci-doctor.js",
+    "./stale-lifecycle": "./lib/stale-lifecycle.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

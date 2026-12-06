@@ -2,8 +2,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
+import { AutoResponderSettingsSchema } from '../plugins/auto-responder/settings.ts'
+import { CiDoctorSettingsSchema } from '../plugins/ci-doctor/settings.ts'
 import { DedupSettingsSchema } from '../plugins/intake-dedup/settings.ts'
+import { GuardSettingsSchema } from '../plugins/intake-guard/settings.ts'
 import { IssueCheckSettingsSchema } from '../plugins/issue-check/settings.ts'
+import { TriageLabelSettingsSchema } from '../plugins/issue-triage-label/settings.ts'
+import { PrCheckSettingsSchema } from '../plugins/pr-check/settings.ts'
+import { StaleSettingsSchema } from '../plugins/stale-lifecycle/settings.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import { ReviewSettingsSchema } from '../plugins/review/settings.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
@@ -54,7 +60,12 @@ interface Block {
   merge(settings: SettingsValue, value: unknown, id: string): SettingsValue
   guard?(current: SettingsValue, candidate: SettingsValue, origin: SettingsOrigin): void
 }
-const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup' | 'source', Block> = {
+const BLOCKS: Record<
+  'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 'dedup'
+  | 'guard' | 'autoResponder' | 'triageLabel' | 'prCheck' | 'ciDoctor' | 'stale'
+  | 'source',
+  Block
+> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
@@ -80,6 +91,30 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'review' | 'issueCheck' | 
   dedup: {
     parse: value => DedupSettingsSchema.parse(value),
     merge: (settings, value) => ({ ...settings, dedup: value as SettingsValue['dedup'] }),
+  },
+  guard: {
+    parse: value => GuardSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, guard: value as SettingsValue['guard'] }),
+  },
+  autoResponder: {
+    parse: value => AutoResponderSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, autoResponder: value as SettingsValue['autoResponder'] }),
+  },
+  triageLabel: {
+    parse: value => TriageLabelSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, triageLabel: value as SettingsValue['triageLabel'] }),
+  },
+  prCheck: {
+    parse: value => PrCheckSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, prCheck: value as SettingsValue['prCheck'] }),
+  },
+  ciDoctor: {
+    parse: value => CiDoctorSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, ciDoctor: value as SettingsValue['ciDoctor'] }),
+  },
+  stale: {
+    parse: value => StaleSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, stale: value as SettingsValue['stale'] }),
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),

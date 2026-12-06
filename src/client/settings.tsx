@@ -8,11 +8,12 @@ import { usePanel } from './provider.tsx'
 import { SETTINGS_GROUPS, settingsRoute, type SettingsGroup } from './route.ts'
 import { SettingsProvider } from './settings-kit.tsx'
 import { DedupSettingsPage } from './dedup.tsx'
+import { GovernanceSettingsPage } from './governance.tsx'
 import { IssueCheckSettingsPage } from './issue-check.tsx'
 import { ReviewSettingsPage } from './review.tsx'
 import { SourceSettings } from './source.tsx'
 
-const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', 'dedup', 'check', 'review']
+const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', 'dedup', 'check', 'review', 'governance']
 export function SettingsPage({ group, query, state, deploymentForm }: {
   group: SettingsGroup; query: { source?: string; version?: string }; state: StateView; deploymentForm: DeploymentForm
 }) {
@@ -25,6 +26,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'dedup': return <SettingsProvider><DedupSettingsPage /></SettingsProvider>
       case 'review': return <SettingsProvider><ReviewSettingsPage /></SettingsProvider>
       case 'check': return <SettingsProvider><IssueCheckSettingsPage /></SettingsProvider>
+      case 'governance': return <SettingsProvider><GovernanceSettingsPage /></SettingsProvider>
       case 'prompts': return <PromptsPage />
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} />
     }

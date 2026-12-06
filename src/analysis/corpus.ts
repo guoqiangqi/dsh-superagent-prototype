@@ -39,6 +39,82 @@ export interface DedupMetricDelta {
   reopened?: number
 }
 
+export type TrustTier = 'maintainer' | 'trusted' | 'regular' | 'newcomer' | 'restricted'
+
+export interface DeveloperProfileRecord {
+  source: string
+  repo: string
+  login: string
+  trustTier: TrustTier
+  score: number
+  issuesOpened: number
+  prsOpened: number
+  prsMerged: number
+  duplicates: number
+  spamHits: number
+  injectionHits: number
+  checkFailures: number
+  windowStartAt: string | null
+  windowCount: number
+  burstStartAt: string | null
+  burstCount: number
+  lastSeenAt: string | null
+  updatedAt: string
+}
+
+export interface PipelineEventInput {
+  source: string
+  repo: string
+  plugin: string
+  kind: 'issue' | 'pull'
+  number: number
+  outcome: string
+  blocked: boolean
+  savedWork?: boolean
+  detail?: string
+}
+
+export interface StaleStateRecord {
+  source: string
+  repo: string
+  kind: 'issue' | 'pull'
+  number: number
+  warnedAt: string | null
+  closedAt: string | null
+  updatedAt: string
+}
+
+export interface ConflictingPullMatch {
+  item: CorpusItem
+  sharedPaths: string[]
+}
+
+export interface CommunityInsightsReport {
+  generatedAt: string
+  windowDays: number
+  summary: {
+    indexedItems: number
+    openIssues: number
+    openPulls: number
+    recentItems: number
+    totalEvents: number
+    blockedEvents: number
+    savedDownstreamRuns: number
+    dedupReopenRate: number
+  }
+  byPlugin: {
+    plugin: string
+    total: number
+    blocked: number
+    savedWork: number
+    outcomes: Record<string, number>
+  }[]
+  hotPaths: { path: string; count: number }[]
+  profiles: DeveloperProfileRecord[]
+  repositories: CorpusStatusEntry[]
+  weeklyHighlights: string[]
+}
+
 interface StoredRow {
   rowid: number
   number: number
@@ -54,7 +130,7 @@ interface StoredRow {
 }
 
 const RRF_K = 60
-const CORPUS_SCHEMA_VERSION = 2
+const CORPUS_SCHEMA_VERSION = 3
 
 /** Normalizes any valid ISO timestamp (including +08:00 local offsets from GitCode) to canonical UTC ISO-8601. */
 export function toUtcIso(value: string | null | undefined): string | null {
@@ -177,11 +253,62 @@ export class CorpusStore {
         reopened INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (source, repo)
       );
+
+      CREATE TABLE IF NOT EXISTS developer_profile (
+        source TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        login TEXT NOT NULL,
+        trust_tier TEXT NOT NULL DEFAULT 'newcomer',
+        score INTEGER NOT NULL DEFAULT 50,
+        issues_opened INTEGER NOT NULL DEFAULT 0,
+        prs_opened INTEGER NOT NULL DEFAULT 0,
+        prs_merged INTEGER NOT NULL DEFAULT 0,
+        duplicates INTEGER NOT NULL DEFAULT 0,
+        spam_hits INTEGER NOT NULL DEFAULT 0,
+        injection_hits INTEGER NOT NULL DEFAULT 0,
+        check_failures INTEGER NOT NULL DEFAULT 0,
+        window_start_at TEXT,
+        window_count INTEGER NOT NULL DEFAULT 0,
+        burst_start_at TEXT,
+        burst_count INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (source, repo, login)
+      );
+
+      CREATE TABLE IF NOT EXISTS pipeline_event (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        plugin TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        blocked INTEGER NOT NULL DEFAULT 0,
+        saved_work INTEGER NOT NULL DEFAULT 0,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pipeline_event_time ON pipeline_event (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pipeline_event_plugin ON pipeline_event (plugin, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS stale_state (
+        source TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        warned_at TEXT,
+        closed_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (source, repo, kind, number)
+      );
     `)
 
     const currentVersion = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-    if (currentVersion < CORPUS_SCHEMA_VERSION) {
+    if (currentVersion < 2) {
       this.migrateToV2()
+    }
+    if (currentVersion < CORPUS_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${CORPUS_SCHEMA_VERSION}`)
     }
   }
@@ -501,6 +628,296 @@ export class CorpusStore {
       delta.evaluated ?? 0, delta.duplicate ?? 0, delta.consolidated ?? 0,
       delta.related ?? 0, delta.closed ?? 0, delta.reopened ?? 0,
     )
+  }
+
+  /** Lists all currently open Issues and/or PRs in a repository for lifecycle sweeps and conflict detection. */
+  listOpen(source: string, repo: string, kind?: 'issue' | 'pull', limit = 500): CorpusItem[] {
+    if (this.closed) return []
+    const rows = kind
+      ? this.db.prepare(
+        "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?",
+      ).all(source, repo, kind, limit) as Omit<StoredRow, 'rowid'>[]
+      : this.db.prepare(
+        "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?",
+      ).all(source, repo, limit) as Omit<StoredRow, 'rowid'>[]
+    return rows.map(rowToItem)
+  }
+
+  /** Finds other open PRs whose cached `changedPaths` overlap with `paths` (for concurrent PR conflict warning). */
+  findConflictingPulls(source: string, repo: string, excludeNumber: number, paths: readonly string[], limit = 5): ConflictingPullMatch[] {
+    if (this.closed || !paths.length) return []
+    const normalized = [...new Set(paths.map(p => p.toLowerCase()))].slice(0, 40)
+    const hitPaths = new Map<number, Set<string>>()
+    const querySig = this.db.prepare(
+      "SELECT number FROM corpus_signal WHERE source = ? AND repo = ? AND kind = 'pull' AND sig_type = 'path' AND sig_value = ? LIMIT 25",
+    )
+    for (const p of normalized) {
+      const rows = querySig.all(source, repo, p) as { number: number }[]
+      for (const r of rows) {
+        if (r.number === excludeNumber) continue
+        let set = hitPaths.get(r.number)
+        if (!set) { set = new Set(); hitPaths.set(r.number, set) }
+        set.add(p)
+      }
+    }
+    if (!hitPaths.size) return []
+    const selectPull = this.db.prepare(
+      "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = 'pull' AND number = ? AND state = 'open'",
+    )
+    const matches: ConflictingPullMatch[] = []
+    for (const [num, shared] of [...hitPaths.entries()].sort((a, b) => b[1].size - a[1].size || b[0] - a[0])) {
+      const row = selectPull.get(source, repo, num) as Omit<StoredRow, 'rowid'> | undefined
+      if (!row) continue
+      matches.push({ item: rowToItem(row), sharedPaths: [...shared] })
+      if (matches.length >= limit) break
+    }
+    return matches
+  }
+
+  /** Finds recent merged PRs touching any of `paths` (for Bug root-cause context hints). */
+  recentMergedByPaths(source: string, repo: string, paths: readonly string[], limit = 5): CorpusItem[] {
+    if (this.closed || !paths.length) return []
+    const normalized = [...new Set(paths.map(p => p.toLowerCase()))].slice(0, 20)
+    const nums = new Set<number>()
+    const querySig = this.db.prepare(
+      "SELECT number FROM corpus_signal WHERE source = ? AND repo = ? AND kind = 'pull' AND sig_type = 'path' AND sig_value = ? LIMIT 20",
+    )
+    for (const p of normalized) {
+      const rows = querySig.all(source, repo, p) as { number: number }[]
+      for (const r of rows) nums.add(r.number)
+    }
+    if (!nums.size) return []
+    const selectPull = this.db.prepare(
+      "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = 'pull' AND number = ? AND state = 'merged'",
+    )
+    const found: CorpusItem[] = []
+    for (const num of nums) {
+      const row = selectPull.get(source, repo, num) as Omit<StoredRow, 'rowid'> | undefined
+      if (row) found.push(rowToItem(row))
+    }
+    return found.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || b.number - a.number).slice(0, limit)
+  }
+
+  /** Searches historical resolved (closed/merged) items for knowledge-base auto-response. */
+  searchResolved(source: string, repo: string, target: CorpusItem, limit = 5): ScoredCandidate[] {
+    return this.searchHybrid(source, repo, target, { topK: Math.max(12, limit * 3), minScore: 0.14 })
+      .filter(c => c.item.state !== 'open')
+      .slice(0, limit)
+  }
+
+  /** Reads one developer profile, or undefined when not yet recorded. */
+  getDeveloperProfile(source: string, repo: string, login: string): DeveloperProfileRecord | undefined {
+    if (this.closed) return undefined
+    const row = this.db.prepare(
+      'SELECT * FROM developer_profile WHERE source = ? AND repo = ? AND lower(login) = lower(?)',
+    ).get(source, repo, login) as Record<string, unknown> | undefined
+    if (!row) return undefined
+    return {
+      source: String(row.source),
+      repo: String(row.repo),
+      login: String(row.login),
+      trustTier: row.trust_tier as TrustTier,
+      score: Number(row.score),
+      issuesOpened: Number(row.issues_opened),
+      prsOpened: Number(row.prs_opened),
+      prsMerged: Number(row.prs_merged),
+      duplicates: Number(row.duplicates),
+      spamHits: Number(row.spam_hits),
+      injectionHits: Number(row.injection_hits),
+      checkFailures: Number(row.check_failures),
+      windowStartAt: row.window_start_at ? String(row.window_start_at) : null,
+      windowCount: Number(row.window_count),
+      burstStartAt: row.burst_start_at ? String(row.burst_start_at) : null,
+      burstCount: Number(row.burst_count),
+      lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+      updatedAt: String(row.updated_at),
+    }
+  }
+
+  /** Persists an updated developer profile. */
+  upsertDeveloperProfile(p: DeveloperProfileRecord): void {
+    if (this.closed) return
+    this.db.prepare(`
+      INSERT INTO developer_profile (
+        source, repo, login, trust_tier, score, issues_opened, prs_opened, prs_merged,
+        duplicates, spam_hits, injection_hits, check_failures,
+        window_start_at, window_count, burst_start_at, burst_count, last_seen_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, repo, login) DO UPDATE SET
+        trust_tier = excluded.trust_tier,
+        score = excluded.score,
+        issues_opened = excluded.issues_opened,
+        prs_opened = excluded.prs_opened,
+        prs_merged = excluded.prs_merged,
+        duplicates = excluded.duplicates,
+        spam_hits = excluded.spam_hits,
+        injection_hits = excluded.injection_hits,
+        check_failures = excluded.check_failures,
+        window_start_at = excluded.window_start_at,
+        window_count = excluded.window_count,
+        burst_start_at = excluded.burst_start_at,
+        burst_count = excluded.burst_count,
+        last_seen_at = excluded.last_seen_at,
+        updated_at = excluded.updated_at
+    `).run(
+      p.source, p.repo, p.login.toLowerCase(), p.trustTier, p.score,
+      p.issuesOpened, p.prsOpened, p.prsMerged, p.duplicates, p.spamHits, p.injectionHits, p.checkFailures,
+      p.windowStartAt, p.windowCount, p.burstStartAt, p.burstCount, p.lastSeenAt, p.updatedAt,
+    )
+  }
+
+  /** Lists developer profiles ordered by risk / activity for the governance dashboard. */
+  listDeveloperProfiles(limit = 30): DeveloperProfileRecord[] {
+    if (this.closed) return []
+    const rows = this.db.prepare(
+      'SELECT * FROM developer_profile ORDER BY updated_at DESC, score ASC LIMIT ?',
+    ).all(limit) as Record<string, unknown>[]
+    return rows.map(row => ({
+      source: String(row.source),
+      repo: String(row.repo),
+      login: String(row.login),
+      trustTier: row.trust_tier as TrustTier,
+      score: Number(row.score),
+      issuesOpened: Number(row.issues_opened),
+      prsOpened: Number(row.prs_opened),
+      prsMerged: Number(row.prs_merged),
+      duplicates: Number(row.duplicates),
+      spamHits: Number(row.spam_hits),
+      injectionHits: Number(row.injection_hits),
+      checkFailures: Number(row.check_failures),
+      windowStartAt: row.window_start_at ? String(row.window_start_at) : null,
+      windowCount: Number(row.window_count),
+      burstStartAt: row.burst_start_at ? String(row.burst_start_at) : null,
+      burstCount: Number(row.burst_count),
+      lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+      updatedAt: String(row.updated_at),
+    }))
+  }
+
+  /** Records one pipeline governance event for weekly community reports and ROI observability. */
+  recordEvent(input: PipelineEventInput): void {
+    if (this.closed) return
+    this.db.prepare(`
+      INSERT INTO pipeline_event (source, repo, plugin, kind, number, outcome, blocked, saved_work, detail, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.source, input.repo, input.plugin, input.kind, input.number, input.outcome,
+      input.blocked ? 1 : 0, input.savedWork ? 1 : 0, (input.detail ?? '').slice(0, 300), new Date().toISOString(),
+    )
+  }
+
+  getStaleState(source: string, repo: string, kind: 'issue' | 'pull', number: number): StaleStateRecord | undefined {
+    if (this.closed) return undefined
+    const row = this.db.prepare(
+      'SELECT source, repo, kind, number, warned_at, closed_at, updated_at FROM stale_state WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
+    ).get(source, repo, kind, number) as Record<string, unknown> | undefined
+    if (!row) return undefined
+    return {
+      source: String(row.source),
+      repo: String(row.repo),
+      kind: row.kind as 'issue' | 'pull',
+      number: Number(row.number),
+      warnedAt: row.warned_at ? String(row.warned_at) : null,
+      closedAt: row.closed_at ? String(row.closed_at) : null,
+      updatedAt: String(row.updated_at),
+    }
+  }
+
+  setStaleState(source: string, repo: string, kind: 'issue' | 'pull', number: number, patch: { warnedAt?: string | null; closedAt?: string | null }): void {
+    if (this.closed) return
+    const existing = this.getStaleState(source, repo, kind, number)
+    const warnedAt = patch.warnedAt !== undefined ? patch.warnedAt : (existing?.warnedAt ?? null)
+    const closedAt = patch.closedAt !== undefined ? patch.closedAt : (existing?.closedAt ?? null)
+    this.db.prepare(`
+      INSERT INTO stale_state (source, repo, kind, number, warned_at, closed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, repo, kind, number) DO UPDATE SET
+        warned_at = excluded.warned_at,
+        closed_at = excluded.closed_at,
+        updated_at = excluded.updated_at
+    `).run(source, repo, kind, number, warnedAt, closedAt, new Date().toISOString())
+  }
+
+  /** Aggregates the weekly community operations report, end-to-end ROI metrics, hot paths, and developer profiles. */
+  communityInsights(days = 7): CommunityInsightsReport {
+    const windowDays = Math.min(90, Math.max(1, Math.round(days)))
+    const sinceIso = new Date(Date.now() - windowDays * 86_400_000).toISOString()
+    const repositories = this.status()
+    const profiles = this.listDeveloperProfiles(30)
+    if (this.closed) {
+      return {
+        generatedAt: new Date().toISOString(),
+        windowDays,
+        summary: { indexedItems: 0, openIssues: 0, openPulls: 0, recentItems: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0, dedupReopenRate: 0 },
+        byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+      }
+    }
+
+    const indexedItems = (this.db.prepare('SELECT COUNT(*) as c FROM corpus_item').get() as { c: number }).c
+    const openIssues = (this.db.prepare("SELECT COUNT(*) as c FROM corpus_item WHERE kind = 'issue' AND state = 'open'").get() as { c: number }).c
+    const openPulls = (this.db.prepare("SELECT COUNT(*) as c FROM corpus_item WHERE kind = 'pull' AND state = 'open'").get() as { c: number }).c
+    const recentItems = (this.db.prepare('SELECT COUNT(*) as c FROM corpus_item WHERE updated_at >= ?').get(sinceIso) as { c: number }).c
+
+    const eventRows = this.db.prepare(
+      'SELECT plugin, outcome, blocked, saved_work FROM pipeline_event WHERE created_at >= ?',
+    ).all(sinceIso) as { plugin: string; outcome: string; blocked: number; saved_work: number }[]
+
+    const pluginMap = new Map<string, { plugin: string; total: number; blocked: number; savedWork: number; outcomes: Record<string, number> }>()
+    let blockedEvents = 0
+    let savedDownstreamRuns = 0
+    for (const ev of eventRows) {
+      let bucket = pluginMap.get(ev.plugin)
+      if (!bucket) {
+        bucket = { plugin: ev.plugin, total: 0, blocked: 0, savedWork: 0, outcomes: {} }
+        pluginMap.set(ev.plugin, bucket)
+      }
+      bucket.total += 1
+      if (ev.blocked) { bucket.blocked += 1; blockedEvents += 1 }
+      if (ev.saved_work) { bucket.savedWork += 1; savedDownstreamRuns += 1 }
+      bucket.outcomes[ev.outcome] = (bucket.outcomes[ev.outcome] ?? 0) + 1
+    }
+
+    const hotPaths = this.db.prepare(`
+      SELECT sig_value as path, COUNT(*) as count
+      FROM corpus_signal
+      WHERE sig_type = 'path'
+      GROUP BY sig_value
+      ORDER BY count DESC
+      LIMIT 10
+    `).all() as { path: string; count: number }[]
+
+    let totalClosed = 0
+    let totalReopened = 0
+    for (const r of repositories) {
+      totalClosed += r.metrics.closed
+      totalReopened += r.metrics.reopened
+    }
+    const dedupReopenRate = totalClosed > 0 ? Number((totalReopened / totalClosed).toFixed(4)) : 0
+
+    const weeklyHighlights: string[] = [
+      `近 ${windowDays} 天活跃 Issue/PR ${recentItems} 条（当前累计索引 ${indexedItems} 条，待处理 Open Issue ${openIssues} 条、Open PR ${openPulls} 条）。`,
+      `全链路治理插件共执行 ${eventRows.length} 次检查，前置拦截 ${blockedEvents} 次，直接节省下游高成本评审/检查/CI 算力 ${savedDownstreamRuns} 次。`,
+    ]
+    if (totalClosed > 0) {
+      weeklyHighlights.push(`查重自动关闭 ${totalClosed} 单，人工重开率 ${(dedupReopenRate * 100).toFixed(1)}%（${totalReopened}/${totalClosed}）。`)
+    }
+    if (hotPaths.length) {
+      weeklyHighlights.push(`高频变更/讨论热点路径：${hotPaths.slice(0, 3).map(h => `${h.path} (${h.count})`).join('、')}。`)
+    }
+
+    return {
+      generatedAt: new Date().toISOString(),
+      windowDays,
+      summary: {
+        indexedItems, openIssues, openPulls, recentItems,
+        totalEvents: eventRows.length, blockedEvents, savedDownstreamRuns, dedupReopenRate,
+      },
+      byPlugin: [...pluginMap.values()].sort((a, b) => b.total - a.total),
+      hotPaths,
+      profiles,
+      repositories,
+      weeklyHighlights,
+    }
   }
 
   /** Returns sync progress and dedup metrics for all indexed repositories. */

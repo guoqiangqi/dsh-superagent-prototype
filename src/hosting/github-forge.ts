@@ -156,6 +156,22 @@ export class GithubForge implements Forge {
     }
     return { state: 'success' }
   }
+  async rerunFailedChecks(number: number, signal?: AbortSignal): Promise<boolean> {
+    try {
+      const pr = await this.load(number, true, signal)
+      const sha = pr.head?.sha
+      if (!sha) return false
+      const Runs = z.object({ workflow_runs: z.array(z.object({ id: z.number(), conclusion: z.string().nullable().optional() })).default([]) })
+      const listed = await this.call(signal).api(Runs, `actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=10`)
+      const failed = listed.workflow_runs.filter(r => r.conclusion === 'failure' || r.conclusion === 'timed_out')
+      for (const run of failed.slice(0, 3)) {
+        await this.call(signal).api(z.unknown(), `actions/runs/${run.id}/rerun-failed-jobs`, '-X', 'POST')
+      }
+      return failed.length > 0
+    } catch {
+      return false
+    }
+  }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''

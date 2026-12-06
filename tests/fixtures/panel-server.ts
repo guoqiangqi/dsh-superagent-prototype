@@ -172,7 +172,13 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
     executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 },
     review: { value: server.settings.review, revision: server.revisions.review ?? 0 },
     issueCheck: { value: server.settings.issueCheck, revision: server.revisions.issueCheck ?? 0 },
-    dedup: { value: server.settings.dedup, revision: server.revisions.dedup ?? 0 } },
+    dedup: { value: server.settings.dedup, revision: server.revisions.dedup ?? 0 },
+    guard: { value: server.settings.guard, revision: server.revisions.guard ?? 0 },
+    autoResponder: { value: server.settings.autoResponder, revision: server.revisions.autoResponder ?? 0 },
+    triageLabel: { value: server.settings.triageLabel, revision: server.revisions.triageLabel ?? 0 },
+    prCheck: { value: server.settings.prCheck, revision: server.revisions.prCheck ?? 0 },
+    ciDoctor: { value: server.settings.ciDoctor, revision: server.revisions.ciDoctor ?? 0 },
+    stale: { value: server.settings.stale, revision: server.revisions.stale ?? 0 } },
   sources: sourceSettings(),
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
@@ -383,6 +389,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET dedup/corpus': { answer: () => ({ items: [] }) },
   'POST dedup/corpus/sync': { answer: () => ({ items: [] }) },
   'POST dedup/corpus/reindex': { answer: () => ({ items: [] }) },
+  'GET community/insights': { query: ['days'], answer: () => ({
+    generatedAt: '2026-12-06T00:00:00.000Z', windowDays: 7,
+    summary: { indexedItems: 0, openIssues: 0, openPulls: 0, recentItems: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0, dedupReopenRate: 0 },
+    byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+  }) },
+  'POST community/stale/sweep': { answer: () => ({ scanned: 0, warned: 0, closed: 0 }) },
   'GET prompts': { query: ['revision', 'offset'], answer: () => server.prompts },
   'PUT prompts': { body: true, answer: ({ body }) => {
     const { revision } = server.prompts

@@ -20,6 +20,19 @@
     # Pre-intake duplicate and relation check for Issues and PRs. Runs before issue-check/triage and PR review when enabled in the panel.
     - id: dsh-superagent-intake-dedup
       name: dsh-superagent/intake-dedup
+    # Modular community governance plugins (each controlled by its own panel switch; disabled by default).
+    - id: dsh-superagent-intake-guard
+      name: dsh-superagent/intake-guard
+    - id: dsh-superagent-auto-responder
+      name: dsh-superagent/auto-responder
+    - id: dsh-superagent-issue-triage-label
+      name: dsh-superagent/issue-triage-label
+    - id: dsh-superagent-pr-check
+      name: dsh-superagent/pr-check
+    - id: dsh-superagent-ci-doctor
+      name: dsh-superagent/ci-doctor
+    - id: dsh-superagent-stale-lifecycle
+      name: dsh-superagent/stale-lifecycle
     # Review plugins. Superagent only schedules them; the main Session and workers do not review.
     # The management panel's Review group saves each agent's focus, model and auto-review switch, and when a review runs.
     # These entries install the three agents and the defaults the panel shows until that group is saved.

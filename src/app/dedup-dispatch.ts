@@ -8,7 +8,8 @@ import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
-import type { Settings } from '../policy.ts'
+import { allowedSender, type Settings } from '../policy.ts'
+import { recordDeveloperSignal } from '../plugins/intake-guard/profile.ts'
 import { DEDUP_MARKER, duplicateComment, relatedComment } from '../plugins/intake-dedup/comment.ts'
 import { decideDedup, dedupPrompt, parseDedupJudgment, type DedupDecision, type DedupVerdict } from '../plugins/intake-dedup/decide.ts'
 import type { IntakeDedup } from '../plugins/intake-dedup/plugin.ts'
@@ -236,6 +237,26 @@ export class DedupDispatch {
       ...(decision.verdict === 'related' ? { related: 1 } : {}),
       ...(decision.closeCurrent ? { closed: 1 } : {}),
     })
+    this.corpus.recordEvent({
+      source: forge.source,
+      repo: forge.repository,
+      plugin: 'intake-dedup',
+      kind: pull ? 'pull' : 'issue',
+      number,
+      outcome: decision.verdict,
+      blocked: decision.blocked,
+      savedWork: decision.blocked,
+      detail: decision.reason,
+    })
+    if (decision.verdict === 'duplicate') {
+      recordDeveloperSignal(this.corpus, {
+        source: forge.source,
+        repo: forge.repository,
+        login: item.user.login,
+        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: item.user.login })),
+        trustedLogins: this.settings().guard.trustedLogins,
+      }, { duplicates: 1 })
+    }
 
     const targetNumber = decision.target?.number
     this.store.set(key, {

@@ -1,0 +1,437 @@
+/** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
+import type { Context } from '@deepseek-ai/cordis'
+import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
+import { resolveAnalysisModel } from '../analysis/judge.ts'
+import type { CorpusItem } from '../analysis/retrieve.ts'
+import { filterChangedPaths } from '../analysis/sync.ts'
+import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
+import { GithubForge } from '../hosting/github-forge.ts'
+import type { Commands } from '../infra/commands.ts'
+import { allowedSender, type Settings } from '../policy.ts'
+import {
+  AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
+  type AutoResponder,
+} from '../plugins/auto-responder/plugin.ts'
+import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService } from '../plugins/ci-doctor/plugin.ts'
+import {
+  GUARD_MARKER, evaluateGuard, recordDeveloperSignal, touchDeveloperProfile,
+  type GuardDecision, type IntakeGuard, type ProfileContext,
+} from '../plugins/intake-guard/plugin.ts'
+import {
+  TRIAGE_CONTEXT_MARKER, buildTriageLabelPlan, type IssueTriageLabel,
+} from '../plugins/issue-triage-label/plugin.ts'
+import {
+  PR_CHECK_MARKER, evaluatePrCheck, type PrCheckResult, type PrCheckService,
+} from '../plugins/pr-check/plugin.ts'
+import {
+  STALE_MARKER, evaluateStale, type StaleLifecycleService,
+} from '../plugins/stale-lifecycle/plugin.ts'
+
+export interface StaleSweepSummary {
+  scanned: number
+  warned: number
+  closed: number
+}
+
+/**
+ * Coordinates the modular community governance plugins on top of the shared `CorpusStore` and `ForgeRegistry`.
+ * Every capability is guarded by its own independent settings switch and fails open on transient errors.
+ */
+export class CommunityDispatch {
+  private readonly forges: ForgeRegistry
+  private readonly ciReruns = new Map<string, number>()
+  private readonly processedAutoRespond = new Set<string>()
+  private readonly processedTriageLabel = new Set<string>()
+  private staleTimer?: ReturnType<typeof setInterval>
+
+  constructor(
+    private readonly ctx: Context,
+    commands: () => Commands,
+    private readonly corpus: CorpusStore,
+    private readonly settings: () => Settings,
+    private readonly signal: AbortSignal,
+    private readonly log: (message: string) => void,
+    private readonly tell?: (id: string, text: string) => void,
+    forges?: ForgeRegistry,
+  ) {
+    this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+  }
+
+  /**
+   * 1. Pre-intake developer profile + rate-limit + anti-spam/prompt-injection guard.
+   * Runs BEFORE `intake-dedup`, `issue-check`, `triage`, and `review`.
+   */
+  async guardItem(number: number, pull: boolean, source: ForgeSource = 'github'): Promise<GuardDecision> {
+    const config = this.settings().guard
+    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
+    const forge = this.forges.get(source)
+    if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
+    try {
+      const item = await forge.load(number, pull, this.signal)
+      if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
+      const login = item.user.login
+      const profileCtx: ProfileContext = {
+        source: forge.source,
+        repo: forge.repository,
+        login,
+        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: login })),
+        trustedLogins: config.trustedLogins,
+      }
+      const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
+      const decision = plugin
+        ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull }, config).decision
+        : (() => {
+          const profile = touchDeveloperProfile(this.corpus, profileCtx, pull)
+          const res = evaluateGuard({ title: item.title, body: item.body ?? '', pull, profile, settings: config })
+          if (res.outcome === 'spam') recordDeveloperSignal(this.corpus, profileCtx, { spamHits: 1 })
+          if (res.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
+          return res
+        })()
+
+      this.corpus.recordEvent({
+        source: forge.source,
+        repo: forge.repository,
+        plugin: 'intake-guard',
+        kind: pull ? 'pull' : 'issue',
+        number,
+        outcome: decision.outcome,
+        blocked: decision.blocked,
+        savedWork: decision.blocked,
+        detail: decision.reason,
+      })
+
+      if (decision.blocked) {
+        if (decision.quarantine && !pull) {
+          await forge.setLabels(number, config.quarantineLabel, '', this.signal).catch(() => {})
+        }
+        if (decision.comment) {
+          const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+          await this.publishOnce(forge, number, pull, comments, GUARD_MARKER, decision.comment)
+        }
+      }
+      return decision
+    } catch (error) {
+      this.log(`intake-guard ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return { outcome: 'allow', blocked: false, quarantine: false, reason: 'error-fail-open' }
+    }
+  }
+
+  /**
+   * 2 & 3. Knowledge-base auto-responder + structured triage labeling & bug root-cause hints.
+   * Runs after an Issue passes `intake-guard` and `intake-dedup`.
+   */
+  async enrichIssue(number: number, source: ForgeSource = 'github'): Promise<void> {
+    const s = this.settings()
+    if (!s.autoResponder.enabled && !s.triageLabel.enabled) return
+    const forge = this.forges.get(source)
+    if (!forge) return
+    try {
+      const item = await forge.load(number, false, this.signal)
+      if (item.state !== 'open') return
+      const labels = (item.labels ?? []).map(l => l.name)
+      const corpusItem: CorpusItem = {
+        number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
+      }
+      if (s.autoResponder.enabled) await this.runAutoResponder(forge, corpusItem)
+      if (s.triageLabel.enabled) await this.runTriageLabel(forge, corpusItem)
+    } catch (error) {
+      this.log(`enrichIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private async runAutoResponder(forge: Forge, current: CorpusItem): Promise<void> {
+    const dedupKey = `${forge.source}:${forge.repository}:${current.number}`
+    if (this.processedAutoRespond.has(dedupKey)) return
+    const config = this.settings().autoResponder
+    if (!isAutoRespondCandidate(current)) return
+
+    const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
+    const docSnippets: { path: string; excerpt: string }[] = []
+    if (config.scanDocs) {
+      for (const docPath of ['README.md', 'SETUP.md']) {
+        const text = await forge.readFile(docPath, undefined, this.signal).catch(() => undefined)
+        if (text) docSnippets.push({ path: docPath, excerpt: text.slice(0, 1500) })
+      }
+    }
+    if (!resolved.length && !docSnippets.length) return
+
+    const plugin = this.ctx.get('superagentAutoResponder') as AutoResponder | undefined
+    const model = plugin ? await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log) : null
+    if (!plugin || !model) return
+
+    this.processedAutoRespond.add(dedupKey)
+    const raw = await plugin.synthesize(model, autoResponderPrompt(current, resolved, docSnippets), this.signal)
+    const draft = parseAutoResponse(raw, resolved)
+    if (!draft || !draft.answerable || draft.confidence === 'low' || !draft.summary) {
+      this.corpus.recordEvent({
+        source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
+        number: current.number, outcome: 'skipped', blocked: false, savedWork: false,
+      })
+      return
+    }
+    const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
+    const body = formatAutoResponseComment(draft, resolved, docSnippets.map(d => d.path))
+    await this.publishOnce(forge, current.number, false, comments, AUTO_RESPONDER_MARKER, body)
+    this.corpus.recordEvent({
+      source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
+      number: current.number, outcome: 'answered', blocked: false, savedWork: true, detail: draft.summary,
+    })
+  }
+
+  private async runTriageLabel(forge: Forge, current: CorpusItem): Promise<void> {
+    const dedupKey = `${forge.source}:${forge.repository}:${current.number}`
+    if (this.processedTriageLabel.has(dedupKey)) return
+    this.processedTriageLabel.add(dedupKey)
+
+    const config = this.settings().triageLabel
+    const maintainersText = await forge.maintainers(this.settings().policy.workflow.maintainersFile, this.signal).catch(() => '')
+    const moduleNames = [...maintainersText.matchAll(/^##?\s+([A-Za-z0-9._/-]+)/gm)].map(m => m[1]!).slice(0, 30)
+
+    const plugin = this.ctx.get('superagentTriageLabel') as IssueTriageLabel | undefined
+    const preliminary = plugin
+      ? plugin.plan({ item: current, moduleNames, settings: config })
+      : buildTriageLabelPlan({ item: current, moduleNames, settings: config })
+
+    const recentMerged = preliminary.suspectPaths.length
+      ? this.corpus.recentMergedByPaths(forge.source, forge.repository, preliminary.suspectPaths, 4)
+      : []
+
+    const plan = recentMerged.length
+      ? (plugin
+        ? plugin.plan({ item: current, moduleNames, recentMerged, settings: config })
+        : buildTriageLabelPlan({ item: current, moduleNames, recentMerged, settings: config }))
+      : preliminary
+
+    for (const label of plan.labelsToAdd) {
+      await forge.setLabels(current.number, label, '', this.signal).catch(() => {})
+    }
+    if (plan.rootCauseComment) {
+      const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
+      await this.publishOnce(forge, current.number, false, comments, TRIAGE_CONTEXT_MARKER, plan.rootCauseComment)
+    }
+    this.corpus.recordEvent({
+      source: forge.source, repo: forge.repository, plugin: 'issue-triage-label', kind: 'issue',
+      number: current.number, outcome: plan.kind, blocked: false, savedWork: plan.labelsToAdd.length > 0 || Boolean(plan.rootCauseComment),
+      detail: plan.labelsToAdd.join(','),
+    })
+  }
+
+  /**
+   * 4. Pre-review PR specification gate & concurrent open-PR file conflict warning.
+   * Returns `{ blocked: true }` when mandatory checks fail and `blockReviewOnFail` is enabled.
+   */
+  async checkPull(number: number, source: ForgeSource = 'github'): Promise<PrCheckResult> {
+    const config = this.settings().prCheck
+    if (!config.enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    const forge = this.forges.get(source)
+    if (!forge) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    try {
+      const item = await forge.load(number, true, this.signal)
+      if (item.state !== 'open') return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+      const rawPaths = await forge.changedPaths(number, this.signal).catch(() => [])
+      const paths = filterChangedPaths(rawPaths)
+      const conflicts = config.conflictWarning
+        ? this.corpus.findConflictingPulls(forge.source, forge.repository, number, paths, 5)
+        : []
+
+      const plugin = this.ctx.get('superagentPrCheck') as PrCheckService | undefined
+      const result = plugin
+        ? plugin.check({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config })
+        : evaluatePrCheck({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config })
+
+      await forge.setLabels(
+        number,
+        result.passed ? config.passedLabel : config.failedLabel,
+        result.passed ? config.failedLabel : config.passedLabel,
+        this.signal,
+      ).catch(() => {})
+
+      if (result.comment) {
+        const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
+        await this.publishOnce(forge, number, true, comments, PR_CHECK_MARKER, result.comment)
+      }
+      if (!result.passed) {
+        recordDeveloperSignal(this.corpus, {
+          source: forge.source, repo: forge.repository, login: item.user.login,
+          isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: item.user.login })),
+          trustedLogins: this.settings().guard.trustedLogins,
+        }, { checkFailures: 1 })
+      }
+      this.corpus.recordEvent({
+        source: forge.source, repo: forge.repository, plugin: 'pr-check', kind: 'pull',
+        number, outcome: result.passed ? (result.conflicts.length ? 'passed_with_conflict' : 'passed') : 'failed',
+        blocked: result.blocked, savedWork: result.blocked || result.conflicts.length > 0,
+        detail: result.failures[0] ?? result.warnings[0] ?? '',
+      })
+      return result
+    } catch (error) {
+      this.log(`pr-check ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    }
+  }
+
+  /**
+   * 5. CI failure automatic diagnosis, flaky auto-rerun, and worker self-healing wake-up.
+   */
+  async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false): Promise<void> {
+    const config = this.settings().ciDoctor
+    if (!config.enabled) return
+    const forge = this.forges.get(source)
+    if (!forge) return
+    try {
+      const pr = await forge.load(number, true, this.signal)
+      const headSha = pr.head?.sha ?? 'unknown'
+      const rerunKey = `${forge.source}:${forge.repository}:${number}:${headSha}`
+      const priorReruns = this.ciReruns.get(rerunKey) ?? 0
+
+      const plugin = this.ctx.get('superagentCiDoctor') as CiDoctorService | undefined
+      let llmAdvice: string | undefined
+      if (plugin) {
+        const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
+        if (model) {
+          llmAdvice = await plugin.advise(model, summary, this.signal).catch(() => undefined)
+        }
+      }
+      const diagnosis = plugin
+        ? plugin.diagnose({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
+        : diagnoseCiFailure({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
+
+      if (diagnosis.shouldRerun && forge.rerunFailedChecks) {
+        const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
+        if (triggered) this.ciReruns.set(rerunKey, priorReruns + 1)
+      }
+      const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
+      await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
+
+      if (diagnosis.shouldWakeWorker && this.tell) {
+        this.tell(`ci-doctor:${source}:${number}:${headSha}`, JSON.stringify({
+          kind: 'ci_doctor_self_heal',
+          source,
+          number,
+          headSha,
+          summary: diagnosis.summary,
+          errorSignals: diagnosis.errorSignals,
+        }))
+      }
+      this.corpus.recordEvent({
+        source: forge.source, repo: forge.repository, plugin: 'ci-doctor', kind: 'pull',
+        number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker,
+        detail: diagnosis.summary,
+      })
+    } catch (error) {
+      this.log(`ci-doctor ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * 6. Periodic stale-lifecycle sweep across open Issues and PRs on all configured Forges.
+   * Performs live `forge.load()` verification before closing so recently active items are never closed by mistake.
+   */
+  async sweepStale(nowMs = Date.now()): Promise<StaleSweepSummary> {
+    const config = this.settings().stale
+    if (!config.enabled) return { scanned: 0, warned: 0, closed: 0 }
+    const checkFailedLabel = this.settings().issueCheck.failedLabel
+    const plugin = this.ctx.get('superagentStale') as StaleLifecycleService | undefined
+
+    let scanned = 0
+    let warned = 0
+    let closed = 0
+
+    for (const source of this.forges.available()) {
+      const forge = this.forges.get(source)
+      if (!forge) continue
+      const openItems = this.corpus.listOpen(forge.source, forge.repository)
+      for (const item of openItems) {
+        if (this.signal.aborted || warned + closed >= config.maxActionsPerRun) break
+        scanned += 1
+        const kind = item.pull ? 'pull' : 'issue'
+        const state = this.corpus.getStaleState(forge.source, forge.repository, kind, item.number)
+        const decision = plugin
+          ? plugin.evaluate({ item, ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs })
+          : evaluateStale({ item, ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs })
+        if (decision.action === 'none') continue
+
+        // Live verification before warning/closing so recent human activity never gets overridden by a stale cache.
+        const live = await forge.load(item.number, item.pull, this.signal).catch(() => undefined)
+        if (!live || live.state !== 'open') continue
+        if (live.updatedAt) {
+          const liveDecision = evaluateStale({
+            item: { ...item, labels: (live.labels ?? []).map(l => l.name), updatedAt: live.updatedAt },
+            ...(state ? { state } : {}),
+            checkFailedLabel,
+            settings: config,
+            nowMs,
+          })
+          if (liveDecision.action !== decision.action) continue
+        }
+
+        const nowIso = new Date(nowMs).toISOString()
+        if (decision.action === 'warn') {
+          await forge.setLabels(item.number, config.staleLabel, '', this.signal).catch(() => {})
+          if (decision.comment) {
+            const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
+            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, decision.comment)
+          }
+          this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { warnedAt: nowIso })
+          this.corpus.recordEvent({
+            source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
+            number: item.number, outcome: 'warned', blocked: false, savedWork: true, detail: decision.reason,
+          })
+          warned += 1
+        } else if (decision.action === 'close') {
+          if (decision.comment) {
+            const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
+            await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, decision.comment)
+          }
+          if (item.pull) await forge.closePull(item.number, this.signal)
+          else await forge.closeIssue(item.number, 'not_planned', this.signal)
+          this.corpus.upsert(forge.source, forge.repository, [{ ...item, state: 'closed', updatedAt: nowIso }])
+          this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { closedAt: nowIso })
+          this.corpus.recordEvent({
+            source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
+            number: item.number, outcome: 'closed', blocked: true, savedWork: true, detail: decision.reason,
+          })
+          closed += 1
+        }
+      }
+    }
+    return { scanned, warned, closed }
+  }
+
+  /** Starts the periodic stale-lifecycle sweep timer (auto-respects `stale.enabled`). */
+  startStaleTimer(): void {
+    if (this.staleTimer) return
+    const intervalMs = Math.max(10, this.settings().stale.scanIntervalMinutes) * 60_000
+    this.staleTimer = setInterval(() => {
+      if (this.signal.aborted || !this.settings().stale.enabled) return
+      void this.sweepStale().catch(err => this.log(`stale-lifecycle sweep failed: ${err instanceof Error ? err.message : String(err)}`))
+    }, intervalMs)
+    this.staleTimer.unref?.()
+  }
+
+  /** Returns the unified weekly community report, ROI metrics, hot paths, and developer profiles. */
+  insights(days = 7): CommunityInsightsReport {
+    return this.corpus.communityInsights(days)
+  }
+
+  close(): void {
+    if (this.staleTimer) {
+      clearInterval(this.staleTimer)
+      this.staleTimer = undefined
+    }
+  }
+
+  private async publishOnce(
+    forge: Forge,
+    number: number,
+    pull: boolean,
+    comments: readonly ForgeComment[],
+    marker: string,
+    body: string,
+  ): Promise<void> {
+    const ours = comments.filter(c => c.text.includes(marker))
+    const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
+    if (latest) await forge.updateComment(latest.rawId ?? latest.id, body, pull, this.signal)
+    else await forge.comment(number, body, pull, this.signal)
+  }
+}

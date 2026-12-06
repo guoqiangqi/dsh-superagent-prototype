@@ -1,6 +1,7 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { CorpusStatusEntry } from '../analysis/corpus.ts'
+import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/corpus.ts'
+import type { StaleSweepSummary } from './community-dispatch.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -44,6 +45,8 @@ export interface Api {
   'GET dedup/corpus': { response: { items: CorpusStatusEntry[] } }
   'POST dedup/corpus/sync': { response: { items: CorpusStatusEntry[] } }
   'POST dedup/corpus/reindex': { response: { items: CorpusStatusEntry[] } }
+  'GET community/insights': { query?: { days?: number }; response: CommunityInsightsReport }
+  'POST community/stale/sweep': { response: StaleSweepSummary }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }

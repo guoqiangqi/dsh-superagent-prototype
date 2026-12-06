@@ -9,6 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import type { CommunityDispatch } from './community-dispatch.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -40,6 +41,7 @@ export interface HttpHost {
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly dedup?: Pick<DedupDispatch, 'corpusStatus' | 'syncNow' | 'reindex'>
+  readonly community?: Pick<CommunityDispatch, 'insights' | 'sweepStale'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -155,7 +157,10 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
-const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'review', 'issueCheck', 'dedup']), SourceBlock])
+const SettingsBlockSchema = z.union([
+  z.enum(['policy', 'eval', 'executor', 'review', 'issueCheck', 'dedup', 'guard', 'autoResponder', 'triageLabel', 'prCheck', 'ciDoctor', 'stale']),
+  SourceBlock,
+])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
 function routes(runtime: HttpHost): Routes {
@@ -217,6 +222,15 @@ function routes(runtime: HttpHost): Routes {
     'GET dedup/corpus': () => ({ items: runtime.dedup?.corpusStatus() ?? [] }),
     'POST dedup/corpus/sync': async () => ({ items: await (runtime.dedup?.syncNow() ?? Promise.resolve([])) }),
     'POST dedup/corpus/reindex': async () => ({ items: await (runtime.dedup?.reindex() ?? Promise.resolve([])) }),
+    'GET community/insights': ({ query }) => {
+      const days = query.days ? Number(query.days) : 7
+      return runtime.community?.insights(Number.isFinite(days) ? days : 7) ?? {
+        generatedAt: new Date().toISOString(), windowDays: 7,
+        summary: { indexedItems: 0, openIssues: 0, openPulls: 0, recentItems: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0, dedupReopenRate: 0 },
+        byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+      }
+    },
+    'POST community/stale/sweep': async () => await (runtime.community?.sweepStale() ?? Promise.resolve({ scanned: 0, warned: 0, closed: 0 })),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {
       const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative() }).parse(await promptBody(input))
