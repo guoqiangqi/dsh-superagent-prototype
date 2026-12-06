@@ -382,8 +382,12 @@ export class CommunityDispatch {
     try {
       const item = preloaded ?? await forge.load(number, true, this.signal)
       if (item.state !== 'open') return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
-      // Exempt Draft PRs and PRs authored by the agent itself so work-in-progress and automated worker PRs are not prematurely blocked.
-      if (item.draft || (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase())) {
+      // Silently hold Draft PRs (no failure label/comment, but block premature triage & AI review until ready for review).
+      if (item.draft) {
+        return { passed: true, blocked: true, failures: [], warnings: [], conflicts: [] }
+      }
+      // Exempt PRs authored by the agent itself so automated worker PRs proceed directly to review.
+      if (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase()) {
         return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
       }
       const rawPaths = await forge.changedPaths(number, this.signal).catch(() => [])

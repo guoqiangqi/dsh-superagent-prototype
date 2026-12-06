@@ -542,15 +542,17 @@ describe('CommunityManager multi-repo control plane', () => {
     expect(okMention.blocked).toBe(false)
     expect(corpus.getDeveloperProfile('github', 'acme/app', 'charlie')?.issuesOpened).toBe(0)
 
-    // 5. pr-check exempts Draft PRs and agent-authored PRs
+    // 5. pr-check silently holds Draft PRs (no fail label, blocks premature review) and allows agent-authored PRs
     const draftRes = await dispatch.checkPull(404, 'github', {
       number: 404, title: 'wip', body: '', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], draft: true,
     })
     expect(draftRes.passed).toBe(true)
+    expect(draftRes.blocked).toBe(true)
     const botRes = await dispatch.checkPull(405, 'github', {
       number: 405, title: 'auto fix', body: 'short', state: 'open', user: { login: 'bot' }, labels: [], assignees: [],
     })
     expect(botRes.passed).toBe(true)
+    expect(botRes.blocked).toBe(false)
     corpus.close()
   })
 
