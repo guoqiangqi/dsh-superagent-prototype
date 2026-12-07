@@ -17,11 +17,12 @@
 %%{init: {'theme': 'neutral', 'flowchart': {'curve': 'stepAfter'}}}%%
 flowchart TD
   subgraph IssueFlow["一、Issue 准入、整改与分诊协作链路"]
-    IN_I["提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像 (intake-guard)"]
+    direction LR
+    IN_I["提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像<br/>(intake-guard)"]
     G_I -->|"Prompt 注入 / 垃圾 / 频控<br/>(可加 guard-override 放行)"| STOP_G["打 needs-human-review 隔离<br/>短路后续所有 LLM 流程"]
-    G_I -->|"放行"| D_I["② 前置查重与归并 (intake-dedup)<br/>(可加 dedup-override 放行)"]
+    G_I -->|"放行"| D_I["② 前置查重与归并<br/>(intake-dedup)<br/>(可加 dedup-override 放行)"]
     D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
-    D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
+    D_I -->|"accept / related"| CHK["③ Issue 规范检查<br/>(issue-check)"]
     CHK -->|"未通过: 打 issue-check-failed"| IN_I
     CHK -->|"通过: 切 issue-check-passed"| RESP["④ 社区自动响应与结构化分诊<br/>auto-responder (知识库首响)<br/>→ issue-triage-label (打标 + 根因初诊)<br/>→ triageIssue (指派 MAINTAINERS)"]
     RESP --> MNT["⑤ @superagent 交互协作<br/>先过 guardComment (防注入/隔离拦截/频控)<br/>再按角色权限矩阵校验"]
@@ -33,6 +34,7 @@ flowchart TD
   end
 
   subgraph PRFlow["二、PR 门禁、评审、CI 自愈与合入链路"]
+    direction LR
     EXT["外部 / Agent 提交 PR"] --> G_P["① 安全风控与开发者画像 (intake-guard)<br/>→ ② PR 查重关联 (intake-dedup)"]
     G_P -->|"拦截 / 高置信重复 PR<br/>(可加 guard-override / dedup-override 放行)"| STOP_P["打 needs-human-review / duplicate<br/>隔离并暂缓自动评审"]
     G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警 (pr-check)<br/>描述/关联Issue/密钥/DCO/并发冲突<br/>(受限画像强制严控)"]
@@ -52,6 +54,7 @@ flowchart TD
   end
 
   subgraph BgGov["三、后台长尾治理与量化运营"]
+    direction LR
     BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
     BG -.-> RPT["社区运行周报 & 多仓 ROI 看板<br/>(community/insights & community/overview)"]
   end
