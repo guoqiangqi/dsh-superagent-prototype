@@ -133,7 +133,7 @@ export class CommunityDispatch {
 
       if (decision.blocked) {
         if (decision.quarantine) {
-          await forge.setLabels(number, config.quarantineLabel, '', this.signal).catch(() => {})
+          await forge.setLabels(number, config.quarantineLabel, '', this.signal, pull).catch(() => {})
         }
         if (decision.comment) {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
@@ -414,6 +414,7 @@ export class CommunityDispatch {
         result.passed ? config.passedLabel : config.failedLabel,
         result.passed ? config.failedLabel : config.passedLabel,
         this.signal,
+        true,
       ).catch(() => {})
 
       if (result.comment) {
@@ -549,7 +550,7 @@ export class CommunityDispatch {
 
         const nowIso = new Date(nowMs).toISOString()
         if (effectiveDecision.action === 'unstale') {
-          await forge.setLabels(item.number, '', config.staleLabel, this.signal).catch(() => {})
+          await forge.setLabels(item.number, '', config.staleLabel, this.signal, item.pull).catch(() => {})
           const nextLabels = liveLabels.filter(l => l.toLowerCase() !== config.staleLabel.toLowerCase())
           this.corpus.upsert(forge.source, forge.repository, [{ ...item, labels: nextLabels, updatedAt: live.updatedAt ?? nowIso }])
           this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { warnedAt: null })
@@ -558,7 +559,7 @@ export class CommunityDispatch {
             number: item.number, outcome: 'unstaled', blocked: false, savedWork: false, detail: effectiveDecision.reason,
           })
         } else if (effectiveDecision.action === 'warn') {
-          await forge.setLabels(item.number, config.staleLabel, '', this.signal).catch(() => {})
+          await forge.setLabels(item.number, config.staleLabel, '', this.signal, item.pull).catch(() => {})
           if (effectiveDecision.comment) {
             const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
             await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, effectiveDecision.comment)

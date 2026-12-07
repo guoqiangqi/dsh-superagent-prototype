@@ -226,7 +226,7 @@ export class DedupDispatch {
     }
 
     if (decision.addDuplicateLabel) {
-      await forge.setLabels(number, config.duplicateLabel, '', this.signal).catch(err =>
+      await forge.setLabels(number, config.duplicateLabel, '', this.signal, pull).catch(err =>
         this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
     }
     if (decision.targetComment && decision.target) {

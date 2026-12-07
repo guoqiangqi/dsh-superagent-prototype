@@ -120,7 +120,7 @@ export interface Forge {
   comment(number: number, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void>
-  setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void>
+  setLabels(number: number, add: string, remove: string, signal?: AbortSignal, pull?: boolean): Promise<void>
   closeIssue(number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal): Promise<void>
   closePull(number: number, signal?: AbortSignal): Promise<void>
   merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge>

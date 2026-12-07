@@ -30,7 +30,7 @@ export function evaluatePrCheck(input: {
   authorTrustTier?: string
   authorScore?: number
 }): PrCheckResult {
-  const { title, body, changedPaths, conflicts, settings, authorTrustTier, authorScore } = input
+  const { title, body, changedPaths, conflicts, settings, authorTrustTier } = input
   const failures: string[] = []
   const warnings: string[] = []
 
