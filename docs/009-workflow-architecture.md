@@ -16,44 +16,47 @@
 ```mermaid
 %%{init: {'theme': 'neutral', 'flowchart': {'curve': 'stepAfter'}}}%%
 flowchart TD
-  %% Issue 链路
-  IN_I["提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像 (intake-guard)"]
-  G_I -->|"Prompt 注入 / 垃圾 / 频控<br/>(可加 guard-override 放行)"| STOP_G["打 needs-human-review 隔离<br/>短路后续所有 LLM 流程"]
-  G_I -->|"放行"| D_I["② 前置查重与归并 (intake-dedup)<br/>(可加 dedup-override 放行)"]
-  D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
-  D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
-  CHK -->|"未通过: 打 issue-check-failed"| IN_I
-  CHK -->|"通过: 切 issue-check-passed"| RESP["④ 社区自动响应与结构化分诊<br/>auto-responder (知识库首响)<br/>→ issue-triage-label (打标 + Bug 根因初诊)<br/>→ triageIssue (匹配 MAINTAINERS 指派负责人)"]
+  subgraph IssueFlow["一、Issue 准入、整改与分诊协作链路"]
+    IN_I["提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像 (intake-guard)"]
+    G_I -->|"Prompt 注入 / 垃圾 / 频控<br/>(可加 guard-override 放行)"| STOP_G["打 needs-human-review 隔离<br/>短路后续所有 LLM 流程"]
+    G_I -->|"放行"| D_I["② 前置查重与归并 (intake-dedup)<br/>(可加 dedup-override 放行)"]
+    D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
+    D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
+    CHK -->|"未通过: 打 issue-check-failed"| IN_I
+    CHK -->|"通过: 切 issue-check-passed"| RESP["④ 社区自动响应与结构化分诊<br/>auto-responder (知识库首响)<br/>→ issue-triage-label (打标 + 根因初诊)<br/>→ triageIssue (指派 MAINTAINERS)"]
+    RESP --> MNT["⑤ @superagent 交互协作<br/>先过 guardComment (防注入/隔离拦截/频控)<br/>再按角色权限矩阵校验"]
+    MNT -->|"创建者/负责人: 解释"| T_EXP["只读 explain 工单"]
+    MNT -->|"负责人/管理员: 方案"| T_DES["只读 design 工单"]
+    MNT -->|"负责人/管理员: 转派 @xxx"| RESP
+    MNT -->|"创建者/负责人/管理员: 关闭"| END_I["关闭 Issue"]
+    MNT -->|"负责人/管理员: 启动开发"| T_CODE["代码开发工单 (code)<br/>自动编码、提交并开 PR"]
+  end
 
-  %% @mention 交互链路
-  RESP --> MNT["⑤ @superagent 交互协作<br/>先过 guardComment (防注入/隔离单拦截/滑窗频控)<br/>再按角色权限矩阵校验"]
-  MNT -->|"创建者/负责人: 解释"| T_EXP["只读 explain 工单"]
-  MNT -->|"负责人/管理员: 方案"| T_DES["只读 design 工单"]
-  MNT -->|"负责人/管理员: 转派 @xxx"| RESP
-  MNT -->|"创建者/负责人/管理员: 关闭"| END_I["关闭 Issue"]
-  MNT -->|"负责人/管理员: 启动开发"| T_CODE["代码开发工单 (code)<br/>自动编码、提交并开 PR"]
+  subgraph PRFlow["二、PR 门禁、评审、CI 自愈与合入链路"]
+    EXT["外部 / Agent 提交 PR"] --> G_P["① 安全风控与开发者画像 (intake-guard)<br/>→ ② PR 查重关联 (intake-dedup)"]
+    G_P -->|"拦截 / 高置信重复 PR<br/>(可加 guard-override / dedup-override 放行)"| STOP_P["打 needs-human-review / duplicate<br/>隔离并暂缓自动评审"]
+    G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警 (pr-check)<br/>描述/关联Issue/密钥/DCO/并发冲突<br/>(受限画像强制严控)"]
+    PRC -->|"Draft PR"| HOLD["静默暂缓 (无失败标签/不跑评审)<br/>待 Ready for review 重检"]
+    PRC -->|"未通过且阻断"| STOP_PRC["打 pr-check-failed<br/>短路跳过多专家评审"]
+    PRC -->|"通过 (Bot PR 自动豁免)"| TP["自动 PR 分诊 (triagePull)<br/>按改动路径指派模块维护人"]
+    TP --> REV["⑦ 多专家自动 Code Review<br/>Correctness / Security / Maintainability"]
+    REV --> ITER["⑧ PR 迭代与 CI 收敛<br/>(@superagent 同步受 guardComment 隔离校验)"]
+    ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
+    CID --> ITER
+    ITER -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
+    ITER -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
+    ITER -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
+    CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue<br/>幂等累加作者 prsMerged 信用分"]
+  end
 
-  %% PR 链路
-  EXT["外部 / Agent 提交 PR"] --> G_P["① 安全风控与开发者画像 (intake-guard)<br/>→ ② PR 查重关联 (intake-dedup)"]
-  G_P -->|"拦截 / 高置信重复 PR<br/>(可加 guard-override / dedup-override 放行)"| STOP_P["打 needs-human-review / duplicate<br/>隔离并暂缓自动评审"]
-  G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警 (pr-check)<br/>描述/关联Issue/敏感文件密钥/DCO/并发文件重叠<br/>(受限画像强制严控)"]
-  PRC -->|"Draft PR"| HOLD["静默暂缓 (无失败标签/不跑评审)<br/>待 Ready for review 重检"]
-  PRC -->|"未通过且阻断"| STOP_PRC["打 pr-check-failed<br/>短路跳过多专家评审"]
-  PRC -->|"通过 (Bot PR 自动豁免)"| TP["自动 PR 分诊 (triagePull)<br/>按改动路径指派模块维护人"]
-  T_CODE --> REV["⑦ 多专家自动 Code Review<br/>Correctness / Security / Maintainability"]
-  TP --> REV
-  REV --> ITER["⑧ PR 迭代与 CI 收敛<br/>(@superagent 同步受 guardComment 隔离校验)"]
-  ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
-  CID --> ITER
-  ITER -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
+  subgraph BgGov["三、后台长尾治理与量化运营"]
+    BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
+    BG -.-> RPT["社区运行周报 & 多仓 ROI 看板<br/>(community/insights & community/overview)"]
+  end
+
+  %% 跨泳道联动
+  T_CODE --> REV
   ITER -->|"负责人/维护者/管理员: 修改/优化"| T_CODE
-  ITER -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
-  ITER -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
-  CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue<br/>幂等累加作者 prsMerged 信用分"]
-
-  %% 后台治理
-  BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
-  BG -.-> RPT["社区运行周报 & 多仓 ROI 看板<br/>(community/insights & community/overview)"]
 ```
 
 ---
