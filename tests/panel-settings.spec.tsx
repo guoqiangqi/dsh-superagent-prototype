@@ -128,7 +128,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['多仓项目', '社区看板', '来源', '评估', '执行', '治理策略', '查重与归并', 'Issue 检查', '评审', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['多仓项目', '社区看板', '来源', '评估', '执行', '治理策略', '查重与归并', '规范检查', '代码评审', '提示词', '部署'])
   expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCommunity, zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
@@ -153,7 +153,6 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   await click(tab(zh['tab.settings']))
   // Open dedicated Community Insights page under Community & Multi-repo dimension.
   await click(find(zh['settingsGroup.insights'], '.dt-settings-link'))
-  expect(document.querySelector('.dt-project-select')).not.toBeNull()
   expect(all('.dt-pipeline-node')).toHaveLength(9)
   expect(all('.dt-kpi-card')).toHaveLength(6)
   expect(all('.dt-donut-card')).toHaveLength(3)
@@ -185,8 +184,11 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   await click(zh.save)
   expect(server.settings.stale.exemptLabels).toEqual(['pinned', 'vip'])
   expect(server.settings.stale.scanIntervalMinutes).toBe(120)
-  // Clicking the top header multi-repo shortcut jumps directly to the dedicated Projects settings page.
-  await click(find(zh.projectManage, '.dt-project-manage'))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.projects'])
+  // Spec Checks combines both Issue spec check and PR pre-review gate.
+  await click(find(zh['settingsGroup.check'], '.dt-settings-link'))
+  expect(text()).toContain(zh.checkTitle)
+  expect(text()).toContain(zh.govPrCheckTitle)
+  // Projects page is directly accessible from the top-level Community & Multi-repo group.
+  await click(find(zh['settingsGroup.projects'], '.dt-settings-link'))
   expect(text()).toContain(zh.govProjectAddCard)
 })

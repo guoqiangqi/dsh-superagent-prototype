@@ -135,7 +135,7 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab?: GovSubtab; on
     { id: 'check', label: t('govStageCheck'), enabled: blocks.issueCheck.value.enabled, target: { kind: 'route', group: 'check' } },
     { id: 'autoResponder', label: t('govStageAutoResponder'), enabled: blocks.autoResponder.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
     { id: 'triageLabel', label: t('govStageTriage'), enabled: blocks.triageLabel.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
-    { id: 'prCheck', label: t('govStagePrCheck'), enabled: blocks.prCheck.value.enabled, target: { kind: 'subtab', tab: 'pr_ci' } },
+    { id: 'prCheck', label: t('govStagePrCheck'), enabled: blocks.prCheck.value.enabled, target: { kind: 'route', group: 'check' } },
     { id: 'review', label: t('govStageReview'), enabled: blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled), target: { kind: 'route', group: 'review' } },
     { id: 'ciDoctor', label: t('govStageCiDoctor'), enabled: blocks.ciDoctor.value.enabled, target: { kind: 'subtab', tab: 'pr_ci' } },
     { id: 'stale', label: t('govStageStale'), enabled: blocks.stale.value.enabled, target: { kind: 'subtab', tab: 'lifecycle' } },
@@ -676,7 +676,7 @@ function TriageLabelBlock() {
   </form>
 }
 
-function PrCheckBlock() {
+export function PrCheckBlock() {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.prCheck
   const draft = useBlockDraft('prCheck', block.value, block.revision)
@@ -851,10 +851,7 @@ export function GovernanceSettingsPage({ initialTab }: { initialTab?: string }) 
       <AutoResponderBlock />
       <TriageLabelBlock />
     </>}
-    {subtab === 'pr_ci' && <>
-      <PrCheckBlock />
-      <CiDoctorBlock />
-    </>}
+    {subtab === 'pr_ci' && <CiDoctorBlock />}
     {subtab === 'lifecycle' && <StaleBlock />}
   </>
 }

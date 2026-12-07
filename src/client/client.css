@@ -435,11 +435,9 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 @container (max-width: 640px) {
   .dt-kpi-grid, .dt-kpi-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-/* First-class multi-repo header switcher and project cards */
-.dt-project-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+/* Multi-repo header selector and project cards */
 .dt-project-select { height: 28px; max-width: 260px; padding: 0 8px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; cursor: pointer; }
 .dt-project-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.dt-project-manage { height: 26px; font-weight: 500; }
 .dt-project-card[data-active='true'] { border-color: var(--dsw-alias-brand-primary); box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
 .dt-project-repos { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
 /* SVG donut ring summary charts */
