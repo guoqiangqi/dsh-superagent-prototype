@@ -298,7 +298,8 @@ export class Runtime extends Service implements SourceHost {
           const res = passes.receive(trigger)
           if (res === 'stored' && !this.paused() && trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
-            track(community.diagnoseCi(trigger.meta.number, trigger.text, host))
+            const jobName = typeof trigger.meta.jobName === 'string' ? trigger.meta.jobName : undefined
+            track(community.diagnoseCi(trigger.meta.number, trigger.text, host, false, jobName))
           }
           return res
         },

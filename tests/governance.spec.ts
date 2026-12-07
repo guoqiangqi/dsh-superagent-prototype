@@ -645,4 +645,66 @@ describe('CommunityManager multi-repo control plane', () => {
     expect(prCheckRes.comment).not.toContain('restricted')
     corpus.close()
   })
+
+  it('ci-doctor integrates optional gate-rules-db for 3-way routing (flaky_infra / code_failure / eng_infra_fault) and fails open on error', async () => {
+    const settings = SettingsSchema.parse({ ciDoctor: { enabled: true, autoRerunFlaky: true, maxReruns: 2, autoWakeWorker: true } }).ciDoctor
+
+    // 1. code category -> code_failure + wake worker (no rerun)
+    const codeDiag = diagnoseCiFailure({
+      number: 701, summary: 'conflicting declaration of C function', priorReruns: 0, isAgentPr: true, settings,
+      gateHit: { category: 'code', categoryLabel: '代码问题', subcategory: 'compile_error', subcategoryLabel: '编译错误', via: 'log', pattern: 'conflicting declaration', description: '函数声明冲突' },
+    })
+    expect(codeDiag.kind).toBe('code_failure')
+    expect(codeDiag.shouldRerun).toBe(false)
+    expect(codeDiag.shouldWakeWorker).toBe(true)
+    expect(codeDiag.comment).toContain('代码问题 / 编译错误')
+
+    // 2. retryable eng/env subcategory (rate_limit) -> flaky_infra + auto rerun (no worker wake)
+    const retryDiag = diagnoseCiFailure({
+      number: 702, summary: 'GitCode API rate limit exceeded', priorReruns: 0, isAgentPr: true, settings,
+      gateHit: { category: 'eng', categoryLabel: '工程问题', subcategory: 'rate_limit', subcategoryLabel: 'GitCode平台限流', via: 'log', pattern: 'rate limit', description: '平台限流' },
+    })
+    expect(retryDiag.kind).toBe('flaky_infra')
+    expect(retryDiag.shouldRerun).toBe(true)
+    expect(retryDiag.shouldWakeWorker).toBe(false)
+
+    // 3. non-retryable eng/env subcategory (config_error) -> eng_infra_fault (neither rerun nor code worker wake)
+    const engDiag = diagnoseCiFailure({
+      number: 703, summary: 'invalid yaml pipeline config', priorReruns: 0, isAgentPr: true, settings,
+      gateHit: { category: 'eng', categoryLabel: '工程问题', subcategory: 'config_error', subcategoryLabel: '配置错误', via: 'log', pattern: 'invalid yaml', description: '流水线配置错误' },
+    })
+    expect(engDiag.kind).toBe('eng_infra_fault')
+    expect(engDiag.shouldRerun).toBe(false)
+    expect(engDiag.shouldWakeWorker).toBe(false)
+    expect(engDiag.comment).toContain('工程问题 / 配置错误')
+
+    // 4. CommunityDispatch queries ctx.get('gateRules') and fails open if gateRules throws
+    const corpus = new CorpusStore(':memory:')
+    let reruns = 0
+    const posted: string[] = []
+    const fakeForge = {
+      source: 'github' as const, hostLabel: 'GitHub', repository: 'acme/app', login: 'bot',
+      load: async () => ({ number: 704, title: 'pr', body: '', state: 'open', user: { login: 'bot' }, labels: [], assignees: [], head: { sha: 'sha704' } }),
+      comments: async () => [], comment: async (_n: number, b: string) => { posted.push(b) }, updateComment: async () => {},
+      rerunFailedChecks: async () => { reruns += 1; return true },
+    }
+    const forges = new ForgeRegistry({ github: () => fakeForge as never })
+    const fakeCtx = {
+      get: (name: string) => name === 'gateRules'
+        ? { findFirst: () => ({ category: 'env', categoryLabel: '环境问题', subcategory: 'device', subcategoryLabel: '设备/NPU异常', via: 'log', pattern: 'NPU', description: 'NPU 设备不可用' }) }
+        : undefined,
+    } as never
+    const dispatch = new CommunityDispatch(fakeCtx, () => ({}) as never, corpus, () => SettingsSchema.parse({ ciDoctor: { enabled: true, autoRerunFlaky: true, maxReruns: 2 } }), new AbortController().signal, () => {}, undefined, forges)
+    await dispatch.diagnoseCi(704, 'NPU device error 507001', 'github', true, 'Smoke (NPU)')
+    expect(reruns).toBe(1)
+    expect(posted[0]).toContain('环境问题 / 设备/NPU异常')
+    expect(corpus.communityInsights(7).byPlugin.find(p => p.plugin === 'ci-doctor')?.outcomes.flaky_infra).toBe(1)
+
+    // Fail-open when gateRules throws
+    const brokenCtx = { get: (name: string) => name === 'gateRules' ? { findFirst: () => { throw new Error('db busy') } } : undefined } as never
+    const dispatch2 = new CommunityDispatch(brokenCtx, () => ({}) as never, corpus, () => SettingsSchema.parse({ ciDoctor: { enabled: true, autoRerunFlaky: true, maxReruns: 2 } }), new AbortController().signal, () => {}, undefined, forges)
+    await dispatch2.diagnoseCi(704, '503 Service Unavailable ETIMEDOUT', 'github', false)
+    expect(reruns).toBe(2)
+    corpus.close()
+  })
 })

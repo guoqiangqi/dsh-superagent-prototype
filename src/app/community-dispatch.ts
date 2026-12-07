@@ -12,7 +12,7 @@ import {
   AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
   type AutoResponder,
 } from '../plugins/auto-responder/plugin.ts'
-import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService } from '../plugins/ci-doctor/plugin.ts'
+import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
 import {
   GUARD_MARKER, evaluateGuard, recordDeveloperSignal, touchDeveloperProfile,
   type GuardDecision, type IntakeGuard, type ProfileContext,
@@ -444,9 +444,10 @@ export class CommunityDispatch {
 
   /**
    * 5. CI failure automatic diagnosis, flaky auto-rerun, and worker self-healing wake-up.
-   * Persists rerun count and diagnosis fingerprint in `plugin_cache` so restarts never reset rerun budgets or double-count events.
+   * Queries optional `ctx.gateRules` (`@local/gate-rules-db`, 440 rules across code/eng/env) when installed,
+   * falling back seamlessly to built-in regex patterns. Persists rerun count & fingerprint in `plugin_cache`.
    */
-  async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false): Promise<void> {
+  async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false, jobName?: string): Promise<void> {
     const config = this.settings().ciDoctor
     if (!config.enabled) return
     const forge = this.forges.get(source)
@@ -454,10 +455,26 @@ export class CommunityDispatch {
     try {
       const pr = await forge.load(number, true, this.signal)
       const headSha = pr.head?.sha ?? 'unknown'
-      const fingerprint = `${headSha}\n${summary.trim()}`
+      const fingerprint = `${headSha}\n${jobName ?? ''}\n${summary.trim()}`
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
       const priorReruns = cached && cached.result.headSha === headSha ? cached.result.reruns : 0
+
+      // Optional `@local/gate-rules-db` integration (fail-open if not installed or on transient error).
+      // Prefer exact log/override matches (`via !== 'job'`) over weak job-name fallback hits (`via === 'job'`)
+      // so a `code` job_pattern fallback never shadows an exact `env`/`eng` log match (e.g. disk full in a Build job).
+      let gateHit: GateRuleHit | null = null
+      try {
+        const gateRules = this.ctx.get('gateRules') as GateRulesService | undefined
+        if (gateRules && typeof gateRules.match === 'function') {
+          const matches = gateRules.match(summary, jobName ? { jobName } : undefined)
+          gateHit = matches.find(m => m.via !== 'job') ?? matches[0] ?? null
+        } else if (gateRules && typeof gateRules.findFirst === 'function') {
+          gateHit = gateRules.findFirst(summary, jobName ? { jobName } : undefined)
+        }
+      } catch (err) {
+        this.log(`gate-rules-db lookup failed (falling back to built-in rules): ${err instanceof Error ? err.message : String(err)}`)
+      }
 
       const plugin = this.ctx.get('superagentCiDoctor') as CiDoctorService | undefined
       let llmAdvice: string | undefined
@@ -467,9 +484,16 @@ export class CommunityDispatch {
           llmAdvice = await plugin.advise(model, summary, this.signal).catch(() => undefined)
         }
       }
-      const diagnosis = plugin
-        ? plugin.diagnose({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
-        : diagnoseCiFailure({ number, summary, priorReruns, isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(), settings: config, ...(llmAdvice ? { llmAdvice } : {}) })
+      const diagInput = {
+        number,
+        summary,
+        priorReruns,
+        isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(),
+        settings: config,
+        ...(llmAdvice ? { llmAdvice } : {}),
+        ...(gateHit ? { gateHit } : {}),
+      }
+      const diagnosis = plugin ? plugin.diagnose(diagInput) : diagnoseCiFailure(diagInput)
 
       let nextReruns = priorReruns
       if (diagnosis.shouldRerun && forge.rerunFailedChecks) {
@@ -488,12 +512,16 @@ export class CommunityDispatch {
           headSha,
           summary: diagnosis.summary,
           errorSignals: diagnosis.errorSignals,
+          ...(diagnosis.gateHit ? { gateHit: diagnosis.gateHit } : {}),
         }))
       }
+      const detail = diagnosis.gateHit
+        ? `[${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}] ${diagnosis.gateHit.description}`
+        : diagnosis.summary
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'ci-doctor', kind: 'pull',
-        number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker,
-        detail: diagnosis.summary,
+        number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker || diagnosis.kind === 'eng_infra_fault',
+        detail,
       })
     } catch (error) {
       this.log(`ci-doctor ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)

@@ -4,6 +4,7 @@ import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/inde
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimGitcodePull, gitcodePullsOf, linkTicketGitcodePull, readGitcodePull } from '../../plugins/gitcode-watch/gitcode-pr.ts'
 import { claimPull, linkTicketPull, pullsOf, readPull } from '../../plugins/github-watch/github-pull.ts'
+import type { GateRulesService } from '../../plugins/ci-doctor/plugin.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
@@ -134,5 +135,24 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         return reported.body
       },
     }),
+    ...(host.resources.context?.get?.('gateRules')
+      ? [tool({
+        name: 'orchestrator_classify_gate_log',
+        description: 'Classify a CI/gate failure log using the installed gate-rules-db service (code vs engineering vs environment failure with exact rule description).',
+        schema: z.object({
+          log: z.string().min(1).max(20_000).describe('Raw CI or gate failure log excerpt to classify.'),
+          job_name: z.string().trim().min(1).max(200).optional().describe('Optional CI job name used for job-pattern fallback or override.'),
+          include_generic: z.boolean().optional().describe('Include lower-priority generic summary rules when specific rules do not match.'),
+        }).strict(),
+        execute: async args => {
+          const gateRules = host.resources.context.get('gateRules') as GateRulesService | undefined
+          if (!gateRules) return { available: false, hit: null, matches: [] }
+          const opts = { ...(args.job_name ? { jobName: args.job_name } : {}), ...(args.include_generic ? { includeGeneric: true } : {}) }
+          const matches = gateRules.match(args.log, opts)
+          const hit = matches.find(m => m.via !== 'job') ?? matches[0] ?? null
+          return { available: true, hit, matches: matches.slice(0, 5) }
+        },
+      })]
+      : []),
   ]
 }

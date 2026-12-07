@@ -2,19 +2,20 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { completeAnalysis } from '../../analysis/judge.ts'
-import { diagnoseCiFailure, type CiDiagnosis } from './diagnose.ts'
+import { diagnoseCiFailure, type CiDiagnosis, type GateRuleHit, type GateRulesService } from './diagnose.ts'
 import type { CiDoctorSettings } from './settings.ts'
 
-export { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDiagnosis, type CiFailureKind } from './diagnose.ts'
+export { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDiagnosis, type CiFailureKind, type GateRuleHit, type GateRulesService } from './diagnose.ts'
 export { CiDoctorSettingsSchema, type CiDoctorSettings } from './settings.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     superagentCiDoctor: CiDoctorService
+    gateRules?: GateRulesService
   }
 }
 
-/** Cordis service diagnosing CI failures, distinguishing flaky infrastructure from code defects, and advising fixes. */
+/** Cordis service diagnosing CI failures, distinguishing flaky infrastructure from code defects and engineering faults, and advising fixes. */
 export class CiDoctorService extends Service {
   constructor(ctx: Context) {
     super(ctx, 'superagentCiDoctor')
@@ -38,6 +39,7 @@ export class CiDoctorService extends Service {
     isAgentPr: boolean
     settings: CiDoctorSettings
     llmAdvice?: string
+    gateHit?: GateRuleHit | null
   }): CiDiagnosis {
     return diagnoseCiFailure(input)
   }

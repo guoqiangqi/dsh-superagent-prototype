@@ -108,9 +108,10 @@ flowchart LR
 
 ### 2.4 PR 前置门禁、并发冲突预警与 CI 自动诊断自愈
 - **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**，并与开发者画像联动（`restricted` 受限账号提交的 PR 附加风控提醒并在检查未通过时强制阻断评审；PR 命中 `intake-guard` 隔离时与 Issue 对齐打 `needs-human-review` 标签并拦截非维护者跟评 `@superagent`）。**Draft PR 静默暂缓，Agent 自身提交的 PR 自动豁免**；未通过且阻断时短路跳过所有路径触发的多专家 AI Review（含 `WorkflowDispatch` 触发的 `gatedReviewPull`）。
-- **`ci-doctor`**：仅响应新入库（`res === 'stored'`）的 PR CI 失败事件，并将诊断指纹与 `headSha` 重跑额度持久化于 `plugin_cache`（重启不丢计数），区分：
-  - `flaky_infra`（网络超时、502/503、镜像拉取失败、Runner 掉线）：在 `maxReruns` 上限内自动调用 `forge.rerunFailedChecks` 触发重跑；
-  - `code_failure`（TS/编译/单测/Lint 报错）：提取错误特征与涉及文件，结合可选 LLM 给出修复建议；若为 Agent 提交的 PR 且开启 `autoWakeWorker`，自动投递自愈通知唤醒执行器修复。
+- **`ci-doctor`**：仅响应新入库（`res === 'stored'`）的 PR CI 失败事件，并将诊断指纹与 `headSha` 重跑额度持久化于 `plugin_cache`（重启不丢计数）；运行时可选自动接入 `@local/gate-rules-db`（`ctx.gateRules`，3 大类 / 31 小类 / 440 条门禁判据，优先日志精确命中 `via !== 'job'`，未安装或未命中时平滑回退内置正则），实现三分类精准分流：
+  - `flaky_infra`（网络超时、502/503、镜像/依赖下载失败、Runner/NPU 设备抖动、GitCode 限流等可重试子类）：在 `maxReruns` 上限内自动调用 `forge.rerunFailedChecks` 触发重跑；
+  - `code_failure`（编译、静态检查、LLT/冒烟测试、覆盖率等 `code` 14 小类）：提取错误特征、涉事文件与门禁规则说明，结合可选 LLM 给出修复建议；若为 Agent 提交的 PR 且开启 `autoWakeWorker`，携带 `gateHit` 精准根因唤醒执行器修复（Worker 同时可通过可选工具 `orchestrator_classify_gate_log` 零 Token 查规则库）；
+  - `eng_infra_fault`（CI 脚本/配置错误、存量基线问题、OOM/磁盘满/依赖缺失等不可重试工程或硬环境故障）：不盲目重跑、不误唤醒代码 Worker，直接输出精准归因并提示 CI/工程维护者介入。
 
 ### 2.5 Issue & PR 生命周期防腐化巡检（`stale-lifecycle`）
 - 后台按 `scanIntervalMinutes` 定时巡检全部托管仓库的 Open Issue 与 Open PR（受 `paused()` 与单次 `maxActionsPerRun` 保护，巡检前按 60s 冷却按需增量刷新语料），支持差异化阈值：
