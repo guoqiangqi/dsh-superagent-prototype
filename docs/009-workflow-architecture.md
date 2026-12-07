@@ -11,6 +11,7 @@
 - **非 `@` 评论静默原则**：在 GitHub / GitCode 的 Issue 与 PR 评论区，不 `@superagent` 的普通人类讨论**不会**触发任何回复或自动建单。
 - **阶段可跳过原则**：各阶段非强制串行，任意阶段创建者、责任人或管理员均可通过 `@superagent 关闭 / 拒绝` 终止 Issue 或 PR（且豁免规范检查门禁）。
 - **失败放行原则（Fail-Open）**：所有辅助治理插件（风控、查重、首响、打标、PR 门禁、CI 诊断）在遇到模型不可用或瞬时接口异常时均默认放行并记录日志，不阻断社区正常研发协作。
+- **公开评论脱敏原则**：对外评论保持中性、友好且可执行，仅展示整改项与放行标签（`guard-override` / `dedup-override`），**绝不在公开评论区暴露内部开发者信用分、信任分层或精确滑窗频控阈值**（此类明细仅在内部管理看板展示给维护者）。
 
 ```mermaid
 flowchart TD
@@ -20,7 +21,7 @@ flowchart TD
   G_I -->|"放行"| D_I["② 前置查重与归并 (intake-dedup)<br/>(可加 dedup-override 放行)"]
   D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
   D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
-  CHK -->|"未通过: 打 issue-check-failed<br/>暂不进入社区响应流程"| IN_I
+  CHK -->|"未通过: 打 issue-check-failed"| IN_I
   CHK -->|"通过: 切 issue-check-passed"| RESP["④ 社区自动响应与结构化分诊<br/>auto-responder (知识库首响)<br/>→ issue-triage-label (打标 + Bug 根因初诊)<br/>→ triageIssue (匹配 MAINTAINERS 指派负责人)"]
 
   %% @mention 交互链路
@@ -29,27 +30,25 @@ flowchart TD
   MNT -->|"负责人/管理员: 方案"| T_DES["只读 design 工单"]
   MNT -->|"负责人/管理员: 转派 @xxx"| RESP
   MNT -->|"创建者/负责人/管理员: 关闭"| END_I["关闭 Issue"]
-  MNT -->|"负责人/管理员: 启动开发"| T_CODE["代码开发工单 (code)<br/>自动编码、提交并开 PR<br/>正文关联 Fixes #N 且复制责任人"]
+  MNT -->|"负责人/管理员: 启动开发"| T_CODE["代码开发工单 (code)<br/>自动编码、提交并开 PR"]
 
   %% PR 链路
   EXT["外部 / Agent 提交 PR"] --> G_P["① 安全风控与开发者画像 (intake-guard)<br/>→ ② PR 查重关联 (intake-dedup)"]
   G_P -->|"拦截 / 高置信重复 PR<br/>(可加 guard-override / dedup-override 放行)"| STOP_P["打 needs-human-review / duplicate<br/>隔离并暂缓自动评审"]
-  G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警 (pr-check)<br/>描述/关联Issue/密钥/DCO/并发冲突 + 受限画像严控"]
+  G_P -->|"放行"| PRC["⑥ PR 前置规范门禁 + 冲突预警 (pr-check)<br/>描述/关联Issue/敏感文件密钥/DCO/并发文件重叠<br/>(受限画像强制严控)"]
   PRC -->|"Draft PR"| HOLD["静默暂缓 (无失败标签/不跑评审)<br/>待 Ready for review 重检"]
   PRC -->|"未通过且阻断"| STOP_PRC["打 pr-check-failed<br/>短路跳过多专家评审"]
   PRC -->|"通过 (Bot PR 自动豁免)"| TP["自动 PR 分诊 (triagePull)<br/>按改动路径指派模块维护人"]
-  T_CODE --> REV["⑦ 多专家自动 Code Review (ReviewDispatch)<br/>Correctness / Security / Maintainability"]
+  T_CODE --> REV["⑦ 多专家自动 Code Review<br/>Correctness / Security / Maintainability"]
   TP --> REV
-  REV --> ITER["⑧ PR 交流、迭代与 CI 收敛<br/>@superagent 同样先过 guardComment 隔离校验"]
+  REV --> ITER["⑧ PR 迭代与 CI 收敛<br/>(@superagent 同步受 guardComment 隔离校验)"]
   ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
   CID --> ITER
   ITER -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
-  ITER -->|"负责人/维护者/管理员: 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 降级为 Patch 建议)"]
-  H1 --> REV
+  ITER -->|"负责人/维护者/管理员: 修改/优化"| T_CODE
   ITER -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
   ITER -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
-  CI_G -->|"失败 / 运行中"| ITER
-  CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue (completed)<br/>幂等累加作者 prsMerged 信用分"]
+  CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue<br/>幂等累加作者 prsMerged 信用分"]
 
   %% 后台治理
   BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
@@ -72,9 +71,9 @@ flowchart TD
     - `restricted`（命中注入 ≥ 1、垃圾 ≥ 2 或信用分 < 25）：收紧至 **0.4×** 配额。
 - **安全与频控规则**：
   - **Prompt Injection 防护与显式放行**：检测试图覆盖系统指令、套取密钥/系统提示词、绕过 CI/评审门禁的中英文攻击特征；命中后打 `quarantineLabel`（默认 `needs-human-review`）并阻断后续所有 LLM 环节，转交人工审核。维护者核验为误判时，可添加 `guard-override` 标签显式放行（与 `dedup-override` 一致，避免标签写入失败意外绕过隔离）。
-  - **`@mention` 评论防护（`guardComment`）**：所有 `@superagent` 评论同样经过 Prompt Injection、垃圾与滑窗频控检查（且不虚增 `issuesOpened`/`prsOpened` 计数）；处于 `quarantineLabel` 隔离且未加 `guard-override` 的 Issue 禁止非维护者通过跟评 `@superagent` 绕过隔离。
+  - **`@mention` 评论防护（`guardComment`）**：所有 `@superagent` 评论同样经过 Prompt Injection、垃圾与滑窗频控检查（且不虚增 `issuesOpened`/`prsOpened` 计数）；处于 `quarantineLabel` 隔离且未加 `guard-override` 的 **Issue / PR** 均禁止非维护者通过跟评 `@superagent` 绕过隔离。
   - **反垃圾灌水**：检测推广广告、多外链低技术密度、极短无意义噪音，命中后隔离并扣减画像信用分。
-  - **双窗口滑动频控与正向成长闭环**：按 10 分钟突发窗口（`burstLimitPerTenMin`）与 1 小时窗口（`rateLimitPerHour`）乘以画像倍率执行限流；PR 合入（Agent 自动合入或人工合入同步）后幂等累加作者 `prsMerged`，支持贡献者自动晋升至 `trusted`。
+  - **双窗口滑动频控、公开脱敏与正向成长闭环**：按 10 分钟突发窗口（`burstLimitPerTenMin`）与 1 小时窗口（`rateLimitPerHour`）乘以画像倍率执行限流；对外频控/复核评论统一脱敏，不暴露内部信用分、分层或精确配额；PR 合入（Agent 自动合入或人工合入同步）后幂等累加作者 `prsMerged`，支持贡献者自动晋升至 `trusted`。
 
 ### 2.2 前置查重、归并与关联分析（`intake-dedup`）
 - **四分类判定与确定性安全护栏**：

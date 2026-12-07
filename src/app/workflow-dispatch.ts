@@ -280,12 +280,13 @@ export class WorkflowDispatch {
       if (action === 'code' || action === 'design') return `当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
       return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入或拒绝；外部提交者不能处理自己的 PR。'
     }
-    if (action === 'assign') return `只有 ${who} 可以添加负责人。`
+    if (action === 'assign') return `只有 ${who}、仓库维护者或管理员可以添加负责人。`
     if (action === 'explain' || action === 'close' || (place === 'pull' && action === 'design')) {
       return `只有创建者、仓库维护者或 ${who} 可以 @ 智能体做这件事。`
     }
+    if (action === 'code' && place === 'pull') return `只有 ${who}、仓库维护者或管理员可以建立代码开发工单。`
     if (action === 'code' || action === 'design') return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
-    return `只有 ${who} 可以 @ 智能体合入或拒绝。外部提交者不能处理自己的 PR。`
+    return `只有 ${who} 或管理员可以 @ 智能体合入或拒绝。外部提交者不能处理自己的 PR。`
   }
   private async addAssignee(forge: Forge, number: number, text: string, said: string, actor: string, trigger: string, pull: boolean): Promise<void> {
     const names = namedAssignees(text, this.account(forge))

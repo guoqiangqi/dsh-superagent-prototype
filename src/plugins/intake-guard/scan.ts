@@ -99,7 +99,7 @@ export function evaluateGuard(input: {
         blocked: true,
         quarantine: false,
         reason,
-        comment: `${DISCLOSURE}\n\n### 提交频控提示\n\n${reason}\n\n为保护社区评审与 CI 资源，本单暂缓进入自动化处理队列，请稍后再试或等待维护者处理。\n\n${GUARD_MARKER}`,
+        comment: `${DISCLOSURE}\n\n### 提交频控提示\n\n检测到当前账号短时间内提交较为频繁。为保障社区评审与 CI 资源平稳运行，本单已暂缓进入自动化处理队列，请稍后再试或等待维护者处理。\n\n${GUARD_MARKER}`,
       }
     }
   }

@@ -74,9 +74,9 @@ export function evaluatePrCheck(input: {
     }
   }
 
-  // 7. Developer-profile risk alignment (restricted authors receive stricter enforcement & explicit maintainer notice)
+  // 7. Developer-profile risk alignment (restricted authors receive stricter enforcement & neutral public review notice without leaking internal scores)
   if (authorTrustTier === 'restricted') {
-    warnings.push(`提交者当前开发者画像处于受限等级（\`restricted\`${authorScore !== undefined ? `，信用分 ${authorScore}` : ''}），建议维护者重点复核变更安全性。`)
+    warnings.push('为保障代码库安全，本 PR 已标记为需维护者重点复核，请确保变更说明与验证步骤完整清晰。')
   }
 
   const passed = failures.length === 0

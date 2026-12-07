@@ -22,10 +22,10 @@ export function duplicateComment(input: {
 }): string {
   const kind = input.pull ? 'PR' : 'Issue'
   const action = input.closed
-    ? `为减少重复跟踪，当前 ${kind} 已自动关闭，请移步至 ${refLabel(input.target)} 继续讨论与跟进。若认为属于误判，请重新打开或由维护者/管理员 @ 智能体介入。`
+    ? `为减少重复跟踪，当前 ${kind} 已自动关闭，请移步至 ${refLabel(input.target)} 继续讨论与跟进。若认为属于误判，请重新打开并由维护者添加 \`dedup-override\` 标签豁免查重，或由维护者/管理员 @ 智能体介入。`
     : input.pull
-      ? `当前 PR 已标记为重复并暂缓自动评审；如需继续合入或关闭，请由负责人或管理员 @ 智能体处理。`
-      : `当前 ${kind} 已标记为重复；若确认为同一问题，可关闭此单并移步至 ${refLabel(input.target)} 继续跟进。`
+      ? `当前 PR 已标记为重复并暂缓自动评审；若属于误判，可由维护者添加 \`dedup-override\` 标签放行，或由负责人/管理员 @ 智能体处理。`
+      : `当前 ${kind} 已标记为重复；若确认为同一问题，可关闭此单并移步至 ${refLabel(input.target)} 继续跟进；若属于误判，维护者可添加 \`dedup-override\` 标签豁免查重。`
   return wrap([
     `### 重复内容检测：与 #${input.target.number} 重复`,
     `检测到当前 ${kind} 与 ${refLabel(input.target)} 高度重复：${input.reason}`,
