@@ -16,8 +16,8 @@ import {
   type AutoResponder,
 } from '../plugins/auto-responder/plugin.ts'
 import {
-  ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification, verdictLabel,
-  type IssueVerificationDraft, type SandboxVerificationOutcome,
+  ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification,
+  redactSandboxOutput, sanitizedSandboxEnv, verdictLabel, type IssueVerificationDraft, type SandboxVerificationOutcome,
 } from '../plugins/auto-responder/verify.ts'
 import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
 import {
@@ -345,12 +345,12 @@ export class CommunityDispatch {
           const { stdout, stderr } = await execFileAsync('sh', ['-lc', cmd], {
             timeout: config.sandboxTimeoutSeconds * 1000,
             maxBuffer: 256 * 1024,
-            env: { ...process.env, ISSUE_NUMBER: String(current.number), ISSUE_TITLE: current.title.slice(0, 200) },
+            env: sanitizedSandboxEnv(current.number),
           })
-          sandbox = { status: 'not_reproduced', exitCode: 0, output: `${stdout}\n${stderr}`.trim().slice(0, 1200) }
+          sandbox = { status: 'not_reproduced', exitCode: 0, output: redactSandboxOutput(`${stdout}\n${stderr}`.trim()).slice(0, 1200) }
         } catch (err) {
           const e = err as { code?: number | string; killed?: boolean; stdout?: string; stderr?: string; message?: string }
-          const out = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || ''
+          const out = redactSandboxOutput(`${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || '')
           sandbox = e.killed
             ? { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
             : { status: 'reproduced', exitCode: typeof e.code === 'number' ? e.code : 1, output: out.slice(0, 1200) }
@@ -377,7 +377,8 @@ export class CommunityDispatch {
     this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, ...(draft ? { draft } : {}) })
     if (!draft) return null
 
-    if (draft.confidence !== 'low') {
+    // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
+    if (draft.confidence === 'high') {
       await forge.setLabels(current.number, verdictLabel(draft.verdict), '', this.signal).catch(() => {})
     }
     if (publishStandalone) {

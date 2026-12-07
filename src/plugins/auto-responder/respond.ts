@@ -103,7 +103,7 @@ export function formatAutoResponseComment(
       '',
       '### Issue 有效性验证与归因分析',
       '',
-      `- **有效性判定**：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）`,
+      `- **初步验证建议（AI Hypothesis）**：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）`,
       `- **核验结论**：${verification.summary}`,
     )
     if (verification.rootCause) lines.push(`- **源码归因分析**：${verification.rootCause}`)
@@ -111,15 +111,13 @@ export function formatAutoResponseComment(
     if (verification.relatedPrs.length) lines.push(`- **相关已合入 PR**：${verification.relatedPrs.map(n => `#${n}`).join('、')}`)
     if (verification.reproduction && verification.reproduction.status !== 'skipped') {
       const statusLabel = verification.reproduction.status === 'reproduced'
-        ? '已复现（命令返回非零退出码）'
+        ? `已复现（退出码：${verification.reproduction.exitCode ?? 1}）`
         : verification.reproduction.status === 'not_reproduced'
-          ? '当前主干未复现（命令执行通过）'
+          ? '当前主干未复现（退出码：0）'
           : '执行异常/超时'
-      lines.push(`- **沙箱复现验证**：${statusLabel}`)
-      if (verification.reproduction.output?.trim()) {
-        lines.push('', '<details><summary>验证输出摘要</summary>', '', '```', cleanSummary(verification.reproduction.output, 600), '```', '</details>')
-      }
+      lines.push(`- **沙箱复现验证**：${statusLabel}（原始命令输出仅留存本地控制面，不直接外发公开评论）`)
     }
+    lines.push('', '> 以上验证结论属于 AI 辅助推断建议（Hypothesis），最终有效性裁决以仓库维护者确认为准。')
   }
 
   if (draft && draft.answerable && draft.summary) {

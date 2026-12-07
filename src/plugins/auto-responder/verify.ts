@@ -26,6 +26,33 @@ export interface IssueVerificationDraft {
   reproduction?: SandboxVerificationOutcome
 }
 
+const SAFE_SANDBOX_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'TMPDIR', 'HOME', 'USER', 'NODE_ENV'] as const
+
+/**
+ * Builds a credential-free minimal environment for optional reproduction commands.
+ * Never passes `...process.env` (which holds platform write tokens and LLM API keys)
+ * and never injects untrusted user-authored `ISSUE_TITLE` into shell variables.
+ */
+export function sanitizedSandboxEnv(issueNumber: number, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = { ISSUE_NUMBER: String(issueNumber) }
+  for (const key of SAFE_SANDBOX_ENV_KEYS) {
+    const val = baseEnv[key]
+    if (typeof val === 'string' && val.length > 0) env[key] = val
+  }
+  return env
+}
+
+/** Redacts common token, API key, Bearer, env-assignment, and URL credential patterns from sandbox output. */
+export function redactSandboxOutput(raw: string): string {
+  return raw
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]')
+    .replace(/([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL)[A-Z0-9_]*\s*[=:]\s*)([^\s'"`]+)/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, '$1[REDACTED]:[REDACTED]@')
+}
+
 export function verdictLabel(verdict: ValidityVerdict): string {
   switch (verdict) {
     case 'valid': return 'confirmed'
@@ -125,7 +152,7 @@ export function formatIssueVerificationComment(draft: IssueVerificationDraft): s
     '',
     '### Issue 有效性验证与归因分析',
     '',
-    `- **有效性判定**：${VERDICT_TITLE[draft.verdict]}（置信度：${draft.confidence}）`,
+    `- **初步验证建议（AI Hypothesis）**：${VERDICT_TITLE[draft.verdict]}（置信度：${draft.confidence}）`,
     `- **核验结论**：${draft.summary}`,
   ]
   if (draft.rootCause) {
@@ -139,15 +166,12 @@ export function formatIssueVerificationComment(draft: IssueVerificationDraft): s
   }
   if (draft.reproduction && draft.reproduction.status !== 'skipped') {
     const statusLabel = draft.reproduction.status === 'reproduced'
-      ? '已复现（命令返回非零退出码）'
+      ? `已复现（退出码：${draft.reproduction.exitCode ?? 1}）`
       : draft.reproduction.status === 'not_reproduced'
-        ? '当前主干未复现（命令执行通过）'
+        ? '当前主干未复现（退出码：0）'
         : '执行异常/超时'
-    lines.push(`- **沙箱复现验证**：${statusLabel}`)
-    if (draft.reproduction.output?.trim()) {
-      lines.push('', '<details><summary>验证输出摘要</summary>', '', '```', cleanSummary(draft.reproduction.output, 600), '```', '</details>')
-    }
+    lines.push(`- **沙箱复现验证**：${statusLabel}（原始命令输出仅留存本地控制面，不直接外发公开评论）`)
   }
-  lines.push('', ISSUE_VERIFY_MARKER)
+  lines.push('', '> 以上结论属于 AI 辅助推断建议（Hypothesis），最终有效性裁决与关单操作以仓库维护者确认为准。', '', ISSUE_VERIFY_MARKER)
   return lines.join('\n')
 }

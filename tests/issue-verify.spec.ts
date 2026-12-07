@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { AutoResponderSettingsSchema } from '../src/plugins/auto-responder/settings.ts'
 import { AUTO_RESPONDER_MARKER, formatAutoResponseComment } from '../src/plugins/auto-responder/respond.ts'
 import {
-  ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification, verdictLabel,
+  ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification,
+  redactSandboxOutput, sanitizedSandboxEnv, verdictLabel,
 } from '../src/plugins/auto-responder/verify.ts'
 
 describe('issue validity verification & attribution', () => {
@@ -70,5 +71,36 @@ describe('issue validity verification & attribution', () => {
     )
     expect(kbOnly).not.toContain('### Issue 有效性验证与归因分析')
     expect(kbOnly).toContain('### 自助排查与参考方案')
+
+    // Security redlines: public comments must never expose raw sandbox stdout/stderr and must carry Hypothesis framing
+    expect(standalone).toContain('AI Hypothesis')
+    expect(standalone).not.toContain('All tests passed')
+    expect(merged).toContain('AI Hypothesis')
+    expect(merged).not.toContain('All tests passed')
+  })
+
+  it('strips platform tokens and API keys from sandbox env and redacts secret patterns in output', () => {
+    const env = sanitizedSandboxEnv(63, {
+      PATH: '/usr/bin',
+      HOME: '/tmp/home',
+      GITHUB_TOKEN: 'ghp_secret1234567890abcdef',
+      GITCODE_TOKEN: 'secret-gitcode-token',
+      MOARK_API_KEY: 'sk-secretapikey1234567890',
+      DEEPSEEK_API_KEY: 'sk-deepseek1234567890',
+      CUSTOM_SECRET: 'top-secret',
+    })
+    expect(env).toEqual({ ISSUE_NUMBER: '63', PATH: '/usr/bin', HOME: '/tmp/home' })
+    expect(env).not.toHaveProperty('GITHUB_TOKEN')
+    expect(env).not.toHaveProperty('MOARK_API_KEY')
+    expect(env).not.toHaveProperty('ISSUE_TITLE')
+
+    const redacted = redactSandboxOutput(
+      'GITHUB_TOKEN=abc123 Bearer eyJhbGciOiJIUzI1NiJ9.payload ghp_1234567890abcdefghij sk-1234567890abcdefghij https://user:pass@example.com/repo',
+    )
+    expect(redacted).not.toContain('abc123')
+    expect(redacted).not.toContain('eyJhbGci')
+    expect(redacted).not.toContain('ghp_1234567890')
+    expect(redacted).not.toContain('sk-1234567890')
+    expect(redacted).not.toContain('user:pass')
   })
 })
