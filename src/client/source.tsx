@@ -4,6 +4,7 @@ import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
+import { CommunityProjectsSection } from './governance.tsx'
 import { sourceMark } from './marks.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
@@ -59,10 +60,27 @@ function SourceCard({ source }: { source: SourceView }) {
 }
 
 export function SourceSettings({ focus }: { focus?: string }) {
+  const { t } = usePanel()
   const { sources } = useSettings().settings
-  useEffect(() => { if (focus) document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' }) }, [focus])
+  const [subtab, setSubtab] = useState<'sources' | 'projects'>('sources')
+  useEffect(() => {
+    if (focus) {
+      setSubtab('sources')
+      document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' })
+    }
+  }, [focus])
   return <div className="dt-form">
-    {sources.map(source => <SourceCard key={source.id} source={source} />)}
+    <div className="dt-subtabs" role="tablist" aria-label={t('settingsGroup.source')}>
+      <button type="button" role="tab" className="dt-subtab" aria-selected={subtab === 'sources'} onClick={() => setSubtab('sources')}>
+        {t('sourceSubtabSources')}
+      </button>
+      <button type="button" role="tab" className="dt-subtab" aria-selected={subtab === 'projects'} onClick={() => setSubtab('projects')}>
+        {t('sourceSubtabProjects')}
+      </button>
+    </div>
+    {subtab === 'sources'
+      ? sources.map(source => <SourceCard key={source.id} source={source} />)
+      : <CommunityProjectsSection />}
     <ConfigHistory blocks={['source:']} />
   </div>
 }

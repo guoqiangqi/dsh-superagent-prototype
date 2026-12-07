@@ -359,7 +359,7 @@ export function CommunityProjectsSection() {
   </section>
 }
 
-function InsightsDashboard() {
+export function InsightsDashboard() {
   const { t, call } = usePanel()
   const [days, setDays] = useState<7 | 30>(7)
   const [report, setReport] = useState<Insights | null>(null)
@@ -414,9 +414,9 @@ function InsightsDashboard() {
     <div className="dt-status-head">
       <h3 className="dt-block-title">{t('govInsightsTitle')}</h3>
       <div className="dt-actions">
-        <div className="dt-tabs dt-window-switch" role="tablist" aria-label={t('govInsightsTitle')}>
-          <button type="button" role="tab" className="dt-segment" aria-selected={days === 7} onClick={() => setDays(7)}>{t('govWindow7d')}</button>
-          <button type="button" role="tab" className="dt-segment" aria-selected={days === 30} onClick={() => setDays(30)}>{t('govWindow30d')}</button>
+        <div className="dt-tabs dt-window-switch" role="group" aria-label={t('govInsightsTitle')}>
+          <button type="button" className="dt-segment" aria-pressed={days === 7} onClick={() => setDays(7)}>{t('govWindow7d')}</button>
+          <button type="button" className="dt-segment" aria-pressed={days === 30} onClick={() => setDays(30)}>{t('govWindow30d')}</button>
         </div>
         <Button type="button" disabled={sweeping} onClick={() => { void runSweep() }}>{t('govStaleSweepNow')}</Button>
       </div>
@@ -808,13 +808,6 @@ function StaleBlock() {
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
-}
-
-export function InsightsPage() {
-  return <>
-    <PipelineFlowBar />
-    <InsightsDashboard />
-  </>
 }
 
 export function GovernanceSettingsPage({ initialTab }: { initialTab?: string }) {

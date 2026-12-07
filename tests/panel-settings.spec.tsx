@@ -128,8 +128,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['多仓项目', '社区看板', '来源', '评估', '执行', '治理策略', '查重与归并', '规范检查', '代码评审', '提示词', '部署'])
-  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCommunity, zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '治理策略', '查重与归并', '规范检查', '代码评审', '提示词', '部署'])
+  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
@@ -150,14 +150,13 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
 it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves complete guard/ci-doctor/stale fields with recommended defaults',
   async () => {
   await mount()
-  await click(tab(zh['tab.settings']))
-  // Open dedicated Community Insights page under Community & Multi-repo dimension.
-  await click(find(zh['settingsGroup.insights'], '.dt-settings-link'))
-  expect(all('.dt-pipeline-node')).toHaveLength(9)
+  // Community Insights (6 KPI cards + 3 SVG donut charts) now lives directly on the Overview tab.
   expect(all('.dt-kpi-card')).toHaveLength(6)
   expect(all('.dt-donut-card')).toHaveLength(3)
-  // Switch to Governance Rules page and verify the 4 pipeline rule sub-tabs.
+  await click(tab(zh['tab.settings']))
+  // Switch to Governance Rules page and verify the 9-stage pipeline strip & 4 rule sub-tabs.
   await click(find(zh['settingsGroup.governance'], '.dt-settings-link'))
+  expect(all('.dt-pipeline-node')).toHaveLength(9)
   expect(all('.dt-gov-subtabs [role="tab"]').map(el => el.textContent)).toEqual([
     zh.govSubtabIntake, zh.govSubtabTriage, zh.govSubtabPrCi, zh.govSubtabLifecycle,
   ])
@@ -188,7 +187,8 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   await click(find(zh['settingsGroup.check'], '.dt-settings-link'))
   expect(text()).toContain(zh.checkTitle)
   expect(text()).toContain(zh.govPrCheckTitle)
-  // Projects page is directly accessible from the top-level Community & Multi-repo group.
-  await click(find(zh['settingsGroup.projects'], '.dt-settings-link'))
+  // Multi-repo Projects is unified inside Source settings as a dedicated sub-tab.
+  await click(find(zh['settingsGroup.source'], '.dt-settings-link'))
+  await click(find(zh.sourceSubtabProjects, '[role="tab"]'))
   expect(text()).toContain(zh.govProjectAddCard)
 })

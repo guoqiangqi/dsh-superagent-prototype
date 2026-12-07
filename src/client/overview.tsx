@@ -2,6 +2,7 @@
 import type { ReactNode } from 'react'
 import { usePoll, type Problem } from './api.ts'
 import { Button, Icon } from './controls.tsx'
+import { InsightsDashboard } from './governance.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
@@ -118,5 +119,6 @@ export function OverviewPage() {
         </div>}
       </>}
     </Section>
+    <InsightsDashboard />
   </>
 }
