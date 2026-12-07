@@ -6,7 +6,7 @@ import type { T } from './text.ts'
 
 export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'settings'] as const
 export type Tab = typeof TABS[number]
-export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'dedup', 'check', 'review', 'governance', 'prompts', 'deployment'] as const
+export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'guard', 'dedup', 'check', 'triage', 'review', 'ci', 'stale', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
 export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
@@ -40,8 +40,11 @@ export function parseRoute(value: unknown): Route | undefined {
     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
       window: query?.window === '24h' ? '24h' as const : undefined }) }
     case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(TICKET_FILTERS, query?.filter) }) }
-    case 'settings': return { page, query: { group: pick(SETTINGS_GROUPS, query?.group) ?? 'source',
-      ...compact({ source: text('source'), version: text('version'), tab: text('tab') }) } }
+    case 'settings': {
+      const rawGroup = query?.group === 'governance' ? 'guard' : query?.group
+      return { page, query: { group: pick(SETTINGS_GROUPS, rawGroup) ?? 'source',
+        ...compact({ source: text('source'), version: text('version'), tab: text('tab') }) } }
+    }
     default: return undefined
   }
 }

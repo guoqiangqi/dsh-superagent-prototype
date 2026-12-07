@@ -394,7 +394,6 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-pipeline-node[data-enabled='true'] { color: var(--dsw-alias-label-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l3)); }
 .dt-pipeline-node[data-active='true'] { background: var(--dsw-alias-button-ghost-active-fill); border-color: var(--dsw-alias-brand-primary); font-weight: 500; }
 .dt-pipeline-arrow { font-size: 11px; color: var(--dsw-alias-label-caption); user-select: none; }
-.dt-gov-subtabs { flex-wrap: wrap; gap: 14px; }
 .dt-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .dt-gov-banner { padding: 10px 12px; border-radius: 10px; border-left: 3px solid var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-module-platform); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .dt-window-switch { display: inline-flex; padding: 2px; border-radius: 9px; }

@@ -11,8 +11,7 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
 type CorpusEntry = ApiResponse<'GET dedup/corpus'>['items'][number]
-type GovSubtab = 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
-const GOV_SUBTABS: readonly GovSubtab[] = ['intake', 'triage', 'pr_ci', 'lifecycle']
+export type GovernanceStageGroup = 'guard' | 'dedup' | 'check' | 'triage' | 'review' | 'ci' | 'stale'
 
 const RECOMMENDED_GUARD: Settings['guard'] = {
   enabled: true,
@@ -122,24 +121,57 @@ function CommaListInput({ value, onChange, placeholder, id, 'aria-describedby': 
   />
 }
 
-function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab?: GovSubtab; onSelectTab?: (tab: GovSubtab) => void }) {
+export function PipelineFlowBar({ activeGroup }: { activeGroup: GovernanceStageGroup }) {
   const { t, navigate } = usePanel()
   const { blocks } = useSettings().settings
   const stages: readonly {
-    id: string
+    group: GovernanceStageGroup
     label: string
     enabled: boolean
-    target: { kind: 'subtab'; tab: GovSubtab } | { kind: 'route'; group: 'dedup' | 'check' | 'review' }
+    detail: string
   }[] = [
-    { id: 'guard', label: t('govStageGuard'), enabled: blocks.guard.value.enabled, target: { kind: 'subtab', tab: 'intake' } },
-    { id: 'dedup', label: t('govStageDedup'), enabled: blocks.dedup.value.enabled, target: { kind: 'route', group: 'dedup' } },
-    { id: 'check', label: t('govStageCheck'), enabled: blocks.issueCheck.value.enabled, target: { kind: 'route', group: 'check' } },
-    { id: 'autoResponder', label: t('govStageAutoResponder'), enabled: blocks.autoResponder.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
-    { id: 'triageLabel', label: t('govStageTriage'), enabled: blocks.triageLabel.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
-    { id: 'prCheck', label: t('govStagePrCheck'), enabled: blocks.prCheck.value.enabled, target: { kind: 'route', group: 'check' } },
-    { id: 'review', label: t('govStageReview'), enabled: blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled), target: { kind: 'route', group: 'review' } },
-    { id: 'ciDoctor', label: t('govStageCiDoctor'), enabled: blocks.ciDoctor.value.enabled, target: { kind: 'subtab', tab: 'pr_ci' } },
-    { id: 'stale', label: t('govStageStale'), enabled: blocks.stale.value.enabled, target: { kind: 'subtab', tab: 'lifecycle' } },
+    {
+      group: 'guard',
+      label: t('govStageGuard'),
+      enabled: blocks.guard.value.enabled,
+      detail: `${t('govStageGuard')} · ${blocks.guard.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'dedup',
+      label: t('govStageDedup'),
+      enabled: blocks.dedup.value.enabled,
+      detail: `${t('govStageDedup')} · ${blocks.dedup.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'check',
+      label: t('govStageCheck'),
+      enabled: blocks.issueCheck.value.enabled || blocks.prCheck.value.enabled,
+      detail: `Issue: ${blocks.issueCheck.value.enabled ? t('govStageOn') : t('govStageOff')} · PR: ${blocks.prCheck.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'triage',
+      label: t('govStageTriage'),
+      enabled: blocks.autoResponder.value.enabled || blocks.triageLabel.value.enabled,
+      detail: `首响: ${blocks.autoResponder.value.enabled ? t('govStageOn') : t('govStageOff')} · 打标: ${blocks.triageLabel.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'review',
+      label: t('govStageReview'),
+      enabled: blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled),
+      detail: `${t('govStageReview')} · ${blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled) ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'ci',
+      label: t('govStageCiDoctor'),
+      enabled: blocks.ciDoctor.value.enabled,
+      detail: `${t('govStageCiDoctor')} · ${blocks.ciDoctor.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
+    {
+      group: 'stale',
+      label: t('govStageStale'),
+      enabled: blocks.stale.value.enabled,
+      detail: `${t('govStageStale')} · ${blocks.stale.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+    },
   ]
   const enabledCount = stages.filter(s => s.enabled).length
   return <section className="dt-card dt-pipeline-card" aria-label={t('govPipelineTitle')}>
@@ -150,30 +182,20 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab?: GovSubtab; on
       </span>
     </div>
     <div className="dt-pipeline-strip">
-      {stages.map((stage, idx) => {
-        const isSelected = activeTab !== undefined && stage.target.kind === 'subtab' && stage.target.tab === activeTab
-        return <div key={stage.id} className="dt-pipeline-item">
-          <button
-            type="button"
-            className="dt-pipeline-node"
-            data-enabled={stage.enabled ? 'true' : 'false'}
-            data-active={isSelected ? 'true' : undefined}
-            title={`${stage.label} · ${stage.enabled ? t('govStageOn') : t('govStageOff')}`}
-            onClick={() => {
-              if (stage.target.kind === 'subtab') {
-                if (onSelectTab) onSelectTab(stage.target.tab)
-                else navigate(settingsRoute('governance', { tab: stage.target.tab }), true)
-              } else {
-                navigate(settingsRoute(stage.target.group), true)
-              }
-            }}
-          >
-            <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
-            <span>{stage.label}</span>
-          </button>
-          {idx < stages.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
-        </div>
-      })}
+      {stages.map((stage, idx) => <div key={stage.group} className="dt-pipeline-item">
+        <button
+          type="button"
+          className="dt-pipeline-node"
+          data-enabled={stage.enabled ? 'true' : 'false'}
+          data-active={stage.group === activeGroup ? 'true' : undefined}
+          title={stage.detail}
+          onClick={() => navigate(settingsRoute(stage.group), true)}
+        >
+          <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
+          <span>{stage.label}</span>
+        </button>
+        {idx < stages.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
+      </div>)}
     </div>
   </section>
 }
@@ -923,41 +945,23 @@ function StaleBlock() {
   </form>
 }
 
-export function GovernanceSettingsPage({ initialTab }: { initialTab?: string }) {
-  const { t } = usePanel()
-  const resolved = GOV_SUBTABS.find(item => item === initialTab) ?? 'intake'
-  const [subtab, setSubtab] = useState<GovSubtab>(resolved)
-  useEffect(() => {
-    if (initialTab && GOV_SUBTABS.includes(initialTab as GovSubtab)) {
-      setSubtab(initialTab as GovSubtab)
-    }
-  }, [initialTab])
-  const tabs: readonly { id: GovSubtab; label: string }[] = [
-    { id: 'intake', label: t('govSubtabIntake') },
-    { id: 'triage', label: t('govSubtabTriage') },
-    { id: 'pr_ci', label: t('govSubtabPrCi') },
-    { id: 'lifecycle', label: t('govSubtabLifecycle') },
-  ]
+export function GuardSettingsPage() {
+  return <GuardBlock />
+}
 
+export function TriageSettingsPage() {
+  const { t } = usePanel()
   return <>
-    <PipelineFlowBar activeTab={subtab} onSelectTab={setSubtab} />
-    <div className="dt-subtabs dt-gov-subtabs" role="tablist" aria-label={t('settingsGroup.governance')}>
-      {tabs.map(item => <button
-        key={item.id}
-        type="button"
-        role="tab"
-        className="dt-subtab"
-        aria-selected={subtab === item.id}
-        onClick={() => setSubtab(item.id)}
-      >{item.label}</button>)}
-    </div>
-    {subtab === 'intake' && <GuardBlock />}
-    {subtab === 'triage' && <>
-      <div className="dt-gov-banner">{t('govTriageOrderBanner')}</div>
-      <AutoResponderBlock />
-      <TriageLabelBlock />
-    </>}
-    {subtab === 'pr_ci' && <CiDoctorBlock />}
-    {subtab === 'lifecycle' && <StaleBlock />}
+    <div className="dt-gov-banner">{t('govTriageOrderBanner')}</div>
+    <AutoResponderBlock />
+    <TriageLabelBlock />
   </>
+}
+
+export function CiDoctorSettingsPage() {
+  return <CiDoctorBlock />
+}
+
+export function StaleSettingsPage() {
+  return <StaleBlock />
 }

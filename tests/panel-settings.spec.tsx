@@ -128,7 +128,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '治理策略', '查重与归并', '规范检查', '代码评审', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '首响与打标', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
   expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
@@ -157,13 +157,10 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   expect(all('.dt-donut-card')).toHaveLength(3)
   expect(text()).toContain(zh.dedupCorpusTitle)
   await click(tab(zh['tab.settings']))
-  // Switch to Governance Rules page and verify the 9-stage pipeline strip & 4 rule sub-tabs.
-  await click(find(zh['settingsGroup.governance'], '.dt-settings-link'))
-  expect(all('.dt-pipeline-node')).toHaveLength(9)
-  expect(all('.dt-gov-subtabs [role="tab"]').map(el => el.textContent)).toEqual([
-    zh.govSubtabIntake, zh.govSubtabTriage, zh.govSubtabPrCi, zh.govSubtabLifecycle,
-  ])
-  // Intake Guard sub-tab is active by default; apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
+  // Open Intake Guard directly at top peer level and verify the unified 7-stage Governance Pipeline bar.
+  await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
+  expect(all('.dt-pipeline-node')).toHaveLength(7)
+  // Apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
   await click(zh.govRestoreDefaults)
   await type(field<HTMLInputElement>(zh.govGuardQuarantineLabel), 'quarantine-review')
   await type(field<HTMLInputElement>(zh.govGuardTrustedLogins), 'alice, bob')
@@ -173,21 +170,22 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
     quarantineLabel: 'quarantine-review',
     trustedLogins: ['alice', 'bob'],
   })
-  // Switch to PR Gate & CI sub-tab and verify ci-doctor maxReruns + gate-rules-db note.
-  await click(find(zh.govSubtabPrCi, '[role="tab"]'))
+  // Jump to CI Doctor directly from the Governance Pipeline bar and verify maxReruns + gate-rules-db note.
+  await click(find(zh.govStageCiDoctor, '.dt-pipeline-node'))
   expect(text()).toContain('gate-rules-db')
   await type(field<HTMLInputElement>(zh.govCiDoctorMaxReruns), '3')
   await click(zh.save)
   expect(server.settings.ciDoctor.maxReruns).toBe(3)
-  // Switch to Stale Lifecycle sub-tab and save exemptLabels & scanIntervalMinutes.
-  await click(find(zh.govSubtabLifecycle, '[role="tab"]'))
+  // Jump to Stale Lifecycle and save exemptLabels & scanIntervalMinutes.
+  await click(find(zh.govStageStale, '.dt-pipeline-node'))
   await type(field<HTMLInputElement>(zh.govStaleExemptLabels), 'pinned, vip')
   await type(field<HTMLInputElement>(zh.govStaleScanInterval), '120')
   await click(zh.save)
   expect(server.settings.stale.exemptLabels).toEqual(['pinned', 'vip'])
   expect(server.settings.stale.scanIntervalMinutes).toBe(120)
-  // Spec Checks combines both Issue spec check and PR pre-review gate.
-  await click(find(zh['settingsGroup.check'], '.dt-settings-link'))
+  // Spec Checks combines both Issue spec check and PR pre-review gate and also displays the Governance Pipeline bar.
+  await click(find(zh.govStageCheck, '.dt-pipeline-node'))
+  expect(all('.dt-pipeline-node')).toHaveLength(7)
   expect(text()).toContain(zh.checkTitle)
   expect(text()).toContain(zh.govPrCheckTitle)
   // Multi-repo Projects is unified inside Source settings as a dedicated sub-tab.

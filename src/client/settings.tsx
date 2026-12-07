@@ -9,15 +9,16 @@ import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
 import { SettingsProvider } from './settings-kit.tsx'
 import { DedupSettingsPage } from './dedup.tsx'
-import { GovernanceSettingsPage } from './governance.tsx'
+import { CiDoctorSettingsPage, GuardSettingsPage, PipelineFlowBar, StaleSettingsPage, TriageSettingsPage, type GovernanceStageGroup } from './governance.tsx'
 import { IssueCheckSettingsPage } from './issue-check.tsx'
 import { ReviewSettingsPage } from './review.tsx'
 import { SourceSettings } from './source.tsx'
 
-const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', 'dedup', 'check', 'review', 'governance']
+const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'triage', 'review', 'ci', 'stale']
+const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', ...GOVERNANCE_STAGES]
 const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
   { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
-  { label: 'settingsNavGovernance', items: ['governance', 'dedup', 'check', 'review'] },
+  { label: 'settingsNavGovernance', items: GOVERNANCE_STAGES },
   { label: 'settingsNavSystem', items: ['prompts', 'deployment'] },
 ]
 
@@ -25,15 +26,24 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
   group: SettingsGroup; query: { source?: string; version?: string; tab?: string }; state: StateView; deploymentForm: DeploymentForm
 }) {
   const { t, navigate } = usePanel()
+  const renderGovernance = (stage: GovernanceStageGroup, body: React.ReactNode) => (
+    <SettingsProvider>
+      <PipelineFlowBar activeGroup={stage} />
+      {body}
+    </SettingsProvider>
+  )
   const content = (() => {
     switch (group) {
       case 'source': return <SettingsProvider><SourceSettings {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
       case 'eval': return <SettingsProvider><EvalSettings version={query.version} /></SettingsProvider>
       case 'execution': return <SettingsProvider><ExecutionSettings /></SettingsProvider>
-      case 'dedup': return <SettingsProvider><DedupSettingsPage /></SettingsProvider>
-      case 'review': return <SettingsProvider><ReviewSettingsPage /></SettingsProvider>
-      case 'check': return <SettingsProvider><IssueCheckSettingsPage /></SettingsProvider>
-      case 'governance': return <SettingsProvider><GovernanceSettingsPage initialTab={query.tab} /></SettingsProvider>
+      case 'guard': return renderGovernance('guard', <GuardSettingsPage />)
+      case 'dedup': return renderGovernance('dedup', <DedupSettingsPage />)
+      case 'check': return renderGovernance('check', <IssueCheckSettingsPage />)
+      case 'triage': return renderGovernance('triage', <TriageSettingsPage />)
+      case 'review': return renderGovernance('review', <ReviewSettingsPage />)
+      case 'ci': return renderGovernance('ci', <CiDoctorSettingsPage />)
+      case 'stale': return renderGovernance('stale', <StaleSettingsPage />)
       case 'prompts': return <PromptsPage />
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} />
     }
