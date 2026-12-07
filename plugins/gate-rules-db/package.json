@@ -1,0 +1,25 @@
+{
+  "name": "@local/gate-rules-db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Imports the gate-failure rule set (rules.json v105) into SQLite and exposes it as ctx.gateRules.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "data",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

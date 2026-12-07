@@ -1,0 +1,2357 @@
+{
+  "version": 105,
+  "description": "门禁流水线失败判据库: 大类 → 小类 → 规则(顺序即优先级, 从上到下首次命中生效)。job_pattern: 日志未命中时按 Job 名兜底判定; job_overrides: 命中后按 Job 名细化改判; fallback_only: 仅兜底(回溯时跳过, 无真实错误才判定); generic: 总结性报错(是果不是根因), 仅在未找到具体根因时兜底, 证据优先取最近的具体错误行",
+  "categories": [
+    {
+      "id": "code",
+      "label": "代码问题",
+      "color": "#f85149",
+      "hint": "PR 变更代码导致, 需提交者修复",
+      "subcategories": [
+        {
+          "id": "compile_error",
+          "label": "编译错误",
+          "job_pattern": "(?i)^(?:Compile|Build)(?:[-_\\s]|$)",
+          "job_overrides": [
+            {
+              "job_pattern": "(?i)^(?:UT|ST)(?:[_\\s\\d]|$)",
+              "to": "llt_compile_fail",
+              "desc": "UT/ST 任务中的编译错误"
+            }
+          ],
+          "rules": [
+            {
+              "pattern": "conflicting declaration of C function",
+              "desc": "函数声明冲突(与 CANN 头文件已有声明不兼容, 版本兼容性问题: 改签名/加版本宏守卫)"
+            },
+            {
+              "pattern": "No rule to make target '([^']+)'",
+              "desc": "make 目标缺失: {0}(构建规则/生成目标被改, 检查 cmake 生成规则)"
+            },
+            {
+              "pattern": "Argument list too long",
+              "desc": "编译命令行参数超长"
+            },
+            {
+              "pattern": "fatal error: ([^:]+): No such file or directory",
+              "desc": "缺头文件: {0}(检查 include 路径/依赖是否引入)"
+            },
+            {
+              "pattern": "(?:\\S+\\.(?:c|cpp|cc|cxx|h|hpp|td)):\\d+:\\d+:\\s*(?:fatal\\s+)?error",
+              "desc": "源文件编译报错(含 .td TableGen)"
+            },
+            {
+              "pattern": "ERROR:\\s*please check inc_dirs",
+              "desc": "编译器 include 目录错误"
+            },
+            {
+              "pattern": "ERROR:\\s*please check (\\S+)",
+              "desc": "编译器检查失败"
+            },
+            {
+              "pattern": "redefinition of ['‘\\\"]?(\\w+)",
+              "desc": "重复定义: {0}(同一编译单元内符号/函数重定义, hcomm RsUbApiDeinit 案例)"
+            },
+            {
+              "pattern": "multiple definition of `([^']+)'",
+              "desc": "符号重复定义: {0}(链接错误)"
+            },
+            {
+              "pattern": "(\\S+\\.so) has \\d+ illegal header-file dependence",
+              "desc": "头文件依赖合法性检查失败: {0} 存在非法头文件依赖(检查新增 include 是否在该 so 的允许清单)"
+            },
+            {
+              "pattern": "undefined reference to ['‘\\\"]\\S*l0op::([^'’\\\"\\s]+)",
+              "desc": "冒烟示例链接失败: 算子 {0} 符号未定义(检查是否打进 single.tar.gz 或 CMakeLists DEPENDENCIES)"
+            },
+            {
+              "pattern": "undefined reference to",
+              "desc": "链接符号未定义"
+            },
+            {
+              "pattern": "cannot find -l(\\S+)",
+              "desc": "链接库缺失: -l{0}(链接配置引用了不存在的库)"
+            },
+            {
+              "pattern": "library not found for -l(\\S+)",
+              "desc": "链接库缺失: {0}(链接配置引用了不存在的库)"
+            },
+            {
+              "pattern": "undefined symbol: (\\S+)",
+              "desc": "动态符号未定义: {0}(库与代码版本不匹配或符号缺失)"
+            },
+            {
+              "pattern": "unresolved symbol or dependency detected",
+              "desc": "依赖库存在未解析符号",
+              "generic": true
+            },
+            {
+              "pattern": "collect\\d*: error: ld returned",
+              "desc": "链接失败"
+            },
+            {
+              "pattern": "compilation terminated",
+              "desc": "编译中止(致命错误后终止)"
+            },
+            {
+              "pattern": "(?:clang|bisheng): error: \\S* ?frontend command failed with exit code (\\d+)",
+              "desc": "编译器前端崩溃(exit code {0}=SIGABRT, 真实错误行在其上方, 需回溯; 多与 OOM/内联爆炸相关)"
+            },
+            {
+              "pattern": "(?:ccec|bisheng|(?<![\\w.-])clang(?![_-]?format))\\S*\\s.*error",
+              "desc": "编译器报错"
+            },
+            {
+              "pattern": "internal compiler error",
+              "desc": "编译器内部错误(崩溃)"
+            },
+            {
+              "pattern": "get intri format error",
+              "desc": "AscendC intrinsic 格式错误(内置函数调用格式不合规, openaaa 指纹)"
+            },
+            {
+              "pattern": "[Ff]ailed to compile \\S+",
+              "desc": "编译失败: {0}(RuntimeError 抛出, gch_path 预编译头案例, openaaa 指纹)"
+            },
+            {
+              "pattern": "Exception occured, \\(\\{'errCode': '[^']*', 'op_name': '(\\w+)'",
+              "desc": "算子 {0} 编译失败: TBE 参数校验异常(具体参数/类型错误见证据行)"
+            },
+            {
+              "pattern": "Op\\[(\\w+)\\] of index\\[\\d+\\] compile failed",
+              "desc": "算子 {0} 编译失败(TBE 报错)",
+              "generic": true
+            },
+            {
+              "pattern": "exe_task: build kernel FAILED, op name: (\\S+)\\.",
+              "desc": "算子 kernel 编译失败: {0}",
+              "generic": true
+            },
+            {
+              "pattern": "(?:cc1plus?|cicc|ccec|bisheng|clang|gcc|g\\+\\+)[^\\n]{0,80}[Ss]egmentation fault",
+              "desc": "编译器段错误崩溃"
+            },
+            {
+              "pattern": "CMake Error at ([^:\\s]+):\\d+:",
+              "desc": "CMake 脚本解析/执行错误: {0}(检查该 cmake 文件语法, 如 Parse error/未闭合引号括号)"
+            },
+            {
+              "pattern": "CMake Error at \\S+:\\d+ \\(message\\)",
+              "desc": "CMake message 主动失败(真实文案在下一行, 如 Cannot find ascendc_kernel_cmake/缺依赖/环境不满足)",
+              "generic": true
+            },
+            {
+              "pattern": "make\\[?\\d*\\]?:\\s*\\*\\*\\*.{0,240}Error",
+              "desc": "make/gmake 构建目标失败(窗口扩至240, 容纳 CMake 长路径目标)",
+              "generic": true
+            },
+            {
+              "pattern": "cp: cannot stat '([^']+)'",
+              "desc": "构建产物未生成: {0}(上游编译/生成步骤未产出)"
+            },
+            {
+              "pattern": "invalid use of incomplete type ['‘“](?:class |struct )?([^\\s'’”]+)",
+              "desc": "类型不完整: {0}(类定义未闭合或缺实现, 检查头文件包含与类定义结尾)"
+            },
+            {
+              "pattern": "Failed to checkout tag: '(\\w+)'",
+              "desc": "依赖仓库 checkout 失败: commit {0} 在远端不存在(cmake/依赖指向的 fork 与 tag/commit 未推送或已删)"
+            },
+            {
+              "pattern": "\\[-Werror",
+              "desc": "-Werror 下警告即错误(首个 warning 在上方, 回溯定位类型不匹配/未初始化等)"
+            },
+            {
+              "pattern": "sorry, unimplemented: (.+)",
+              "desc": "GCC 不支持该语法: {0}(sorry, unimplemented, 需改写代码)"
+            },
+            {
+              "pattern": "CMake Error: File (\\S+) does not exist",
+              "desc": "CMake 配置模板文件缺失: {0}(PR 未提交该文件或路径错误)"
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+src/coll_communicator_mgr/dfx/taskException/host/CMakeLists\\.txt:\\d+\\s+\\(target_sources\\):\\s+Cannot\\s+find\\s+source\\s+file:\\s+\\.\\.\\./dfx/taskException/host/ndaTaskEception\\.cc",
+              "desc": "【自动】PR 在 src/coll_communicator_mgr/dfx/taskException/host/CMakeL(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+src/base_comm/dfx/esched_listener/CMakeLists\\.txt:\\d+\\s+\\(target_link_libraries\\):\\s+The\\s+plain\\s+signature\\s+for\\s+target_link_libraries\\s+has\\s+already\\s+been\\s+used\\s+with\\s+the\\s+target\\s+\"hcomm_base_obj\"\\.\\s+All\\s+uses\\s+of\\s+target_link_libraries\\s+with\\s+a\\s+target\\s+must\\s+be\\s+either\\s+all\\-keyword\\s+or\\s+all\\-plain",
+              "desc": "【自动】PR 新增 src/base_comm/dfx/esched_listener/CMakeLists.txt:19 对 (提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+model_specialization/src/CMakeLists\\.txt:\\d+\\s+\\(target_include_directories\\):\\s+Cannot\\s+specify\\s+include\\s+directories\\s+for\\s+target\\s+\"aclrtc_compile_worker\"\\s+which\\s+is\\s+not\\s+built\\s+by\\s+this\\s+project",
+              "desc": "【自动】PR 将 model_specialization/src/CMakeLists.txt 中 add_executabl(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "repack\\]\\[ERROR\\]\\s+kernel\\s+交付件目录为空:\\s+\\.\\.\\./kernel_pkg/ascend\\d+/bin;\\s+\\-\\-\\s+no\\s+operator\\s+info\\s+to\\s+generate",
+              "desc": "【自动】新增二级目录 mc2/asc_moonep 在 950 增量构建中未被识别（ASCEND_OP_NAME=asc_moo(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+src/legacy/ascend\\d+/framework/topo/CMakeLists\\.txt:\\d+\\s+\\(add_subdirectory\\):\\s+add_subdirectory\\s+given\\s+source\\s+\"topo_addr_info\"\\s+which\\s+is\\s+not\\s+an\\s+existing\\s+directory",
+              "desc": "【自动】PR 将 topo_addr_info 模块从 src/legacy/ascend950/framework/topo/(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "code_check",
+          "label": "代码检查错误",
+          "job_pattern": "(?i)codecheck|代码检查|antipoison|杀毒|staticcheck|静态检查",
+          "rules": [
+            {
+              "pattern": "存在.{0,8}文件格式错误",
+              "desc": "precommit 格式不合规",
+              "generic": true,
+              "context": [
+                {
+                  "pattern": "([\\w-]+(?: [\\w-]+)*)\\.{5,}Failed",
+                  "label": "失败检查项",
+                  "window": 120,
+                  "max_items": 3
+                },
+                {
+                  "pattern": "(?:Formatting \\[\\d+/\\d+\\]|would reformat|Fixing) (\\S+)",
+                  "label": "格式错误文件",
+                  "window": 120,
+                  "max_items": 8
+                }
+              ]
+            },
+            {
+              "pattern": "(\\S+) 被修改了，但 (\\S+) 未在.{0,10}同步修改",
+              "desc": "双语文档未同步: {0} 已修改但 {1} 未同步修改"
+            },
+            {
+              "pattern": "双语配对.{0,20}失败",
+              "desc": "双语配对修改检查失败(中英文文档需成对修改)",
+              "context": [
+                {
+                  "pattern": "(\\S+) 被修改了，但 (\\S+) 未在.{0,10}同步修改",
+                  "label": "未同步文件",
+                  "window": 30,
+                  "max_items": 5
+                }
+              ]
+            },
+            {
+              "pattern": "md_check result: NO PASS",
+              "desc": "markdown 检查不通过"
+            },
+            {
+              "pattern": "Discovered \\d+ warnings",
+              "desc": "静态检查有告警"
+            },
+            {
+              "pattern": "codecheck result: no pass",
+              "desc": "codecheck 检查不通过"
+            },
+            {
+              "pattern": "([\\w-]+(?: [\\w-]+)*)\\.{10,}Failed",
+              "desc": "pre-commit 检查项不通过: {0}(本地执行 pre-commit run {0} 修复)"
+            },
+            {
+              "pattern": "结果.*不通过|check.*no pass",
+              "desc": "检查不通过"
+            },
+            {
+              "pattern": "check_oss_dep",
+              "desc": "check-pr 依赖白名单校验拒绝(引入未受控的外部 URL/依赖, 加入受控白名单或移除)"
+            },
+            {
+              "pattern": "check empty file is failed",
+              "desc": "check-pr 空文件检查失败(PR 引入空文件(如空 __init__.py), 删除或补内容)"
+            },
+            {
+              "pattern": "check_example_failed=lp_norm_reduce\\(examples\\+ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及算子 norm/lp_norm_reduce 同时缺失 examp(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=rms_norm_quant_v\\d+\\(examples",
+              "desc": "【自动】Check_Example 门禁检查发现 PR 直接涉及算子 norm/rms_norm_quant_v2 的 exam(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=scatter_non_aliasing_add\\(examples",
+              "desc": "【自动】Check_Example 门禁检测到 PR 触碰的算子 index/scatter_non_aliasing_add (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+index/map_index\\s+\\.\\.\\.\\s+check_example_failed=map_index\\(examples",
+              "desc": "【自动】PR 新增算子 index/map_index 未提供 examples 目录, Check_Example 门禁判定缺(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=inplace_index_add\\(examples\\),sorted_sparse_segment_mean_grad\\(examples",
+              "desc": "【自动】Check_Example 门禁失败: PR 涉及的 index/inplace_index_add 与 index/s(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=ascend_dequant\\(examples\\),ascend_quant\\(examples\\),scatter\\(examples\\);\\s+缺\\s+examples:\\s+\\[门禁\\]\\s+index/scatter,\\s+\\[门禁\\]\\s+quant/ascend_dequant,\\s+\\[门禁\\]\\s+quant/ascend_quant",
+              "desc": "【自动】Check_Example 门禁失败: PR 直接涉及的 35 个算子中 3 个(index/scatter、quant(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=multi_add_rms_norm_dynamic_quant\\(examples",
+              "desc": "【自动】算子 multi_add_rms_norm_dynamic_quant 的 examples 目录仅含 arch35, (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=embedding_hash_table_export\\(examples",
+              "desc": "【自动】[代码检查错误]: Check_Example 门禁失败: PR 直接涉及算子 hash/embedding_hash_(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=gemm_v\\d+\\(examples\\);\\s+::error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+gemm_v\\d+\\(examples",
+              "desc": "【自动】PR 直接涉及算子 matmul/gemm_v3, 其 examples 目录仅含 arch35 子目录, 未提供标准架(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+index/index_fill\\s+/\\s+check_example_failed=index_fill\\(examples",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及的算子 index/index_fill 缺失/为空 exampl(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=scatter_nd_add\\(examples\\),scatter_sub\\(examples\\),unsorted_segment_min\\(ut",
+              "desc": "【自动】PR#11501直接涉及算子缺失examples/UT被Check_Example门禁拦截: index/scatter(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=extend_conv_transpose\\(examples",
+              "desc": "【自动】Check_Example 检查失败: PR 直接涉及的算子 conv/extend_conv_transpose 的 (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "算子总数:\\s+\\d+,\\s+正常:\\s+\\d+,\\s+异常:\\s+\\d+\\s+\\|\\s+examples\\s+缺失/为空:\\s+\\d+\\s+\\|\\s+门禁失败\\(直接涉及\\):\\s+\\d+\\s+\\|\\s+\\[ERROR\\]\\s+check\\s+example\\s+Check_Example\\s+is\\s+failed",
+              "desc": "【自动】PR新增21个experimental mlp_*算子(1110个变更文件)全部未提供examples, Check_E(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=unsorted_segment_sum\\(ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及算子 index/unsorted_segment_sum 的 U(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+ascend_dequant\\(examples\\),ascend_quant\\(examples\\),scatter\\(examples",
+              "desc": "【自动】Check_Example 门禁失败: PR 直接涉及的 3 个算子缺 examples: index/scatter,(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=inplace_index_fill\\(examples\\+ut\\),scatter_add_with_sorted\\(examples",
+              "desc": "【自动】PR#11592 变更算子 index/inplace_index_fill 缺 examples 和 ut、index(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=inplace_index_fill\\(examples\\+ut\\),scatter_add_with_sorted\\(examples",
+              "desc": "【自动】Check_Example 门禁失败: PR 直接涉及算子 inplace_index_fill 缺 examples (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ut\\s+缺失/为空:\\s+\\d+\\s+\\s+缺\\s+ut:\\s+\\[门禁\\]\\s+experimental/matmul/weight_quant_batch_matmul_experiment\\s+\\s+check_example_failed=weight_quant_batch_matmul_experiment\\(ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及算子 experimental/matmul/weight_qua(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=gather_elements_v\\d+\\(ut",
+              "desc": "【自动】Check_Example 门禁失败: PR 涉及的 experimental/index/gather_element(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=scatter_add_with_sorted\\(examples",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及算子 index/scatter_add_with_sorted (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "算子总数:\\s+\\d+,\\s+正常:\\s+\\d+,\\s+异常:\\s+\\d+;\\s+examples\\s+缺失/为空:\\s+\\d+;\\s+check_example_failed=ascend_dequant\\(examples\\),ascend_quant\\(examples\\),scatter\\(examples",
+              "desc": "【自动】Check_Example 门禁: PR 直接涉及的 3 个算子(index/scatter、quant/ascend_(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=fused_bias_leaky_relu_grad\\(ut\\);\\s+缺\\s+ut:\\s+\\[门禁\\]\\s+activation/fused_bias_leaky_relu_grad",
+              "desc": "【自动】PR修改算子activation/fused_bias_leaky_relu_grad(op_graph头文件)，Che(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=resize_nearest_neighbor_v\\d+_grad\\(examples",
+              "desc": "【自动】PR#2098 修改算子 resize_nearest_neighbor_v2_grad 的 proto 头文件触发 C(提炼自 agent 定界, ops-cv 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+index/scatter;\\s+check_example_failed=scatter\\(examples",
+              "desc": "【自动】PR 直接涉及算子 index/scatter 的 examples 目录缺失/为空, Check_Example 门禁(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=avg_pool_grad\\(examples",
+              "desc": "【自动】PR#12105 修改算子 pooling/avg_pool_grad(3 个文件)但未提供 examples, Che(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=gemm_v\\d+\\(examples\\);\\s+examples\\s+仅含arch\\d+目录:\\s+\\[门禁\\]\\s+matmul/gemm_v",
+              "desc": "【自动】Check_Example 门禁检查发现 PR 涉及算子 matmul/gemm_v3 的 examples 目录仅含 (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+nms_with_mask\\(examples",
+              "desc": "【自动】PR 修改算子 image/nms_with_mask(tiling NaN 校验+UT 用例)但该算子 example(提炼自 agent 定界, ops-cv 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "examples\\s+仅含arch\\d+目录:\\s+\\[门禁\\]\\s+pooling/adaptive_avg_pool\\d+d_grad;\\s+check_example_failed=adaptive_avg_pool\\d+d_grad\\(examples",
+              "desc": "【自动】Check_Example 门禁: PR 直接涉及的算子 pooling/adaptive_avg_pool3d_gra(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "examples\\s+仅含arch\\d+目录:\\s+\\[门禁\\]\\s+matmul/gemm_v\\d+\\s+\\|\\s+check_example_failed=gemm_v\\d+\\(examples",
+              "desc": "【自动】Check_Example 门禁不通过: PR#12221 为 matmul/gemm_v3 注册 ascend960d(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=fatrelu_mul\\(examples\\),situ_glu\\(ut\\),situ_glu_grad\\(ut",
+              "desc": "【自动】Check_Example 检查旧版 PR 涉及 92 算子中 3 个不完整: fatrelu_mul 的 exampl(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=scatter\\(examples",
+              "desc": "【自动】Check_Example门禁: 本次run的PR旧版本(filelist涉及6算子)中 index/scatter 的(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+scatter\\(examples",
+              "desc": "【自动】Check_Example门禁检查发现run触发版本(旧head 1695cc57)涉及的index/scatter算子(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+index/map_index,\\s+\\[门禁\\]\\s+index/sparse_slice\\s+\\|\\s+check_example_failed=map_index\\(examples\\),sparse_slice\\(examples\\)\\s+\\|\\s+::error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+map_index\\(examples\\),sparse_slice\\(examples",
+              "desc": "【自动】Check_Example 门禁: PR 直接涉及的 34 个算子中 index/map_index 与 index/s(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+softmax_grad_ext\\(examples",
+              "desc": "【自动】Check_Example 完整性门禁检测到 PR 直接涉及算子 activation/softmax_grad_ext(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=ascend_requant\\(examples",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及的算子 quant/ascend_requant 缺失 examp(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=ascend_dequant\\(examples\\),ascend_quant\\(examples",
+              "desc": "【自动】Check_Example 门禁示例检查失败: PR 直接涉及的算子 quant/ascend_dequant 与 qu(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+conv/conv\\d+d_backprop_input;\\s+check_example_failed=conv\\d+d_backprop_input\\(examples\\);\\s+\\[ERROR\\]\\s+\\d+\\-\\d+\\s+check\\s+example\\s+Check_Example\\s+is\\s+failed",
+              "desc": "【自动】Check_Example 门禁检查失败: PR 直接修改的算子 conv/conv2d_backprop_input (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=quant_batch_mat_mul_v\\d+\\(examples\\+ut\\);\\s+缺\\s+examples:\\s+\\[门禁\\]\\s+experimental/matmul/quant_batch_mat_mul_v\\d+;\\s+缺\\s+ut:\\s+\\[门禁\\]\\s+experimental/matmul/quant_batch_mat_mul_v",
+              "desc": "【自动】Check_Example 门禁失败: PR 直接涉及的新增算子 experimental/matmul/quant_b(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+examples:\\s+\\[门禁\\]\\s+experimental/loss/ctc_loss;\\s+缺\\s+ut:\\s+\\[门禁\\]\\s+experimental/loss/ctc_loss;\\s+check_example_failed=ctc_loss\\(examples\\+ut",
+              "desc": "【自动】PR#12300 新增算子 experimental/loss/ctc_loss(8 个变更文件全部位于该算子目录)未提(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=inplace_update\\(examples\\+ut\\);\\s+::error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+inplace_update\\(examples\\+ut",
+              "desc": "【自动】PR 新增算子 experimental/index/inplace_update 同时缺失 examples 和 UT(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+unsorted_segment_max\\(ut\\),unsorted_segment_prod\\(ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及的算子 index/unsorted_segment_max 与 (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=confidence_head_fused\\(examples\\+ut",
+              "desc": "【自动】PR#11677 新增算子 matmul/confidence_head_fused 未提供 examples/ 目录与(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=linear_index_v\\d+\\(examples",
+              "desc": "【自动】Check_Example 门禁失败: PR 直接涉及算子 index/linear_index_v2 的 exampl(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "缺\\s+ut:\\s+\\[门禁\\]\\s+quant/fake_quant_with_min_max_vars_per_channel_gradient\\s+\\.\\.\\.\\s+check_example_failed=fake_quant_with_min_max_vars_per_channel_gradient\\(ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR 直接涉及算子 quant/fake_quant_with_min_max_(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ut\\s+缺失/为空:\\s+\\d+\\s+\\|\\s+缺\\s+ut:\\s+\\[门禁\\]\\s+quant/fake_quant_with_min_max_vars_per_channel_gradient\\s+\\|\\s+check_example_failed=fake_quant_with_min_max_vars_per_channel_gradient\\(ut",
+              "desc": "【自动】PR#11985 变更算子 quant/fake_quant_with_min_max_vars_per_channel(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::\\[Check_Example\\]\\s+the\\s+following\\s+ops\\s+involved\\s+in\\s+this\\s+PR\\s+are\\s+missing\\s+examples\\s+or\\s+UT\\s+\\(see\\s+details\\):\\s+sorted_nms\\(ut",
+              "desc": "【自动】Check_Example 门禁检测到 PR#2130 直接涉及算子 objdetect/sorted_nms(仅改动 (提炼自 agent 定界, ops-cv 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "check_example_failed=(\\S+)",
+              "desc": "Check_Example 门禁: 算子 {0} UT 缺失/为空(需补充对应算子的 UT; ops-nn/ops-cv 多案例, agent 定界代码/代码检查)"
+            },
+            {
+              "pattern": "License Header Invalid|InvalidLicense",
+              "desc": "OAT 合规: license header 不合规(新增文件缺少合规许可证头; agent 定界代码/代码检查)"
+            },
+            {
+              "pattern": "ERROR\\]\\s+\\d+\\-\\d+\\s+Binary\\s+file\\s+not\\s+allowed\\s+in\\s+this\\s+path:\\s+skills/tool\\-fault\\-diagnosis/eval\\-skill/references/source\\-code/runtime\\-v\\d+\\.\\d+\\.\\d+\\-beta\\.\\d+\\.json\\.gz",
+              "desc": "【自动】PR#826 向 skills/tool-fault-diagnosis/eval-skill/references/ (提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Binary file not allowed in this path: (\\S+)",
+              "desc": "check-pr 二进制文件路径校验: {0}(仅允许 docs*/ 下的 png/jpg, 其余路径禁止提交二进制; oam-tools 案例, agent 定界代码/代码检查)"
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+clang\\-tidy\\s+analysis\\s+failed\\s+on\\s+\\d+\\s+changed\\s+source\\s+file\\(s\\),\\s+interception\\s+incomplete:\\s+src/ops/all_reduce/algorithm/template/aiv/aiv_temp_all_reduce_mesh_\\d+D_twoshot\\.cc,\\s+src/ops/reduce/algorithm/template/aiv/aiv_temp_reduce_mesh_\\d+D\\.cc",
+              "desc": "【自动】增量 clang-tidy 检查在 PR 变更的 2 个 AIV 源文件上 analysis failure(exit (提炼自 agent 定界, hccl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+\\.\\.\\.\\s+\\[readability\\-function\\-size\\]\\s+\\.\\.\\.\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed",
+              "desc": "【自动】PR 新增代码触发 clang-tidy readability-function-size 复杂度违规 10 处(ep(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+src/base_comm/resources/comm_engine_res/threads/aicpu_ts_thread\\.cc:\\d+\\s+\\[readability\\-function\\-size\\]\\s+\\.\\.\\.\\s+thread_entity_resources\\.cc:\\d+\\s+\\[readability\\-function\\-size\\]\\s+/\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed",
+              "desc": "【自动】PR 变更代码未通过 clang-tidy 增量检查，新增代码 10 处 readability-function-si(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+src/base_comm/resources/ccu/ccu_device/ccu_comp/ccu_comp\\.cc:\\d+\\s+\\[readability\\-function\\-size\\]\\s+\\.\\.\\.\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed\\s+\\(violation\\s+or\\s+interception\\s+incomplete",
+              "desc": "【自动】clang-tidy 增量检查对 PR 新增代码报 12 处复杂度违规(readability-function-siz(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+\\.\\.\\.\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed",
+              "desc": "【自动】clang-tidy 增量检查发现 48 处新增代码复杂度违规（readability-function-size），集(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+src/base_comm/resources/ccu/ccu_device/ccu_comp/ccu_comp\\.cc:\\d+\\s+\\[readability\\-function\\-size\\]\\s+\\.\\.\\.\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed\\s+\\(violation\\s+or\\s+interception\\s+incomplete",
+              "desc": "【自动】PR 新增代码触发 clang-tidy 增量检查 readability-function-size，3 个文件共 1(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+\\d+\\s+new\\-code\\s+complexity\\s+violation\\(s\\):\\s+src/base_comm/resources/endpoint_pairs/channels/aicpu/aicpu_ts_urma_channel\\.cc:\\d+\\s+\\[readability\\-function\\-size\\]\\s+\\.\\.\\.\\s+Error:\\s+clang\\-tidy\\s+incremental\\s+check\\s+failed",
+              "desc": "【自动】clang-tidy 新增代码复杂度检查报 13 处 readability-function-size 违规，集中在 (提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Markdown\\s+check\\]\\s+FAILED:\\s+\\d+\\s+failed\\s+item\\(s\\),\\s+\\d+\\s+warning\\s+item\\(s\\),\\s+\\d+\\s+file\\(s\\)\\s+checked,\\s+duration=\\d+s\\.\\s+/\\s+docs/en/guide/cross_gen_migration_guide/\\d+_arch_migration/\\d+_to_\\d+_arch_changes\\.md:\\s+\\[ERROR\\]\\s+\\.\\.\\./docs/en/api/SIMD\\-API/basic_api/cube_compute_ISASI/cube_compute_load/DataCopy_UBToL\\d+_continuous\\.md\\s+\\|\\s+Cannot\\s+find\\s+file",
+              "desc": "【自动】precommit markdown-link-check 失败: 315 个失效本地链接(57 文件), 新增 doc(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+check_simt_cpp_api:\\s+blocked\\s+SIMT\\s+C\\+\\+\\s+API\\s+usage\\s+in\\s+ops\\-nn:\\s+foreach/foreach_exp/op_kernel/arch\\d+/foreach_exp_simt\\.h:\\d+:\\s+AscendC::Simt::VF_CALL",
+              "desc": "【自动】PR 新增 foreach_exp SIMT kernel 使用非白名单 Simt C++ API(GetThreadI(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+check_simt_cpp_api:\\s+newly\\s+added\\s+non\\-whitelisted\\s+Simt\\s+namespace\\s+APIs\\s+are\\s+not\\s+allowed;\\s+please\\s+use\\s+SIMT\\s+C\\s+APIs\\s+instead",
+              "desc": "【自动】check_simt_cpp_api 拦截 foreach_maximum_scalar_list_simt.h 中新增(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "llt_fail",
+          "label": "LLT测试失败",
+          "job_pattern": "(?i)^(?:UT|ST)(?:[_\\s\\d]|$)",
+          "job_overrides": [
+            {
+              "job_pattern": "(?i)(?:(?:^|_)(?:compile|build)(?:[-_\\s\\d]|$)|^PreSmoke_)",
+              "to": "compile_error",
+              "desc": "编译任务中的 UT 配置检查失败"
+            }
+          ],
+          "rules": [
+            {
+              "pattern": "The following tests FAILED:",
+              "desc": "gtest 存在失败用例",
+              "context": [
+                {
+                  "pattern": "\\d+ - (\\S+) \\((\\w+)\\)",
+                  "label": "失败用例",
+                  "direction": "after",
+                  "window": 10,
+                  "max_items": 5
+                }
+              ]
+            },
+            {
+              "pattern": "\\[\\s*FAILED\\s*\\]\\s*(\\S+)",
+              "desc": "用例失败: {0}"
+            },
+            {
+              "pattern": "FAILED (\\S+::\\S+)",
+              "desc": "pytest 用例失败: {0}"
+            },
+            {
+              "pattern": "(\\d+) FAILED TEST",
+              "desc": "{0} 个用例失败",
+              "generic": true
+            },
+            {
+              "pattern": "Subprocess aborted",
+              "desc": "UT 子进程异常终止(段错误/断言)"
+            },
+            {
+              "pattern": "ERROR: \\w*Sanitizer: (.{0,60})",
+              "desc": "Sanitizer 检测到内存问题: {0}",
+              "context": [
+                {
+                  "pattern": "(?:Direct|Indirect) leak of (\\d+) byte",
+                  "label": "泄漏量",
+                  "direction": "after",
+                  "window": 30,
+                  "max_items": 3
+                },
+                {
+                  "pattern": "TestBody\\(\\) (\\S+\\.cpp:\\d+)",
+                  "label": "用例定位",
+                  "direction": "after",
+                  "window": 60,
+                  "max_items": 2,
+                  "shorten": true
+                }
+              ]
+            },
+            {
+              "pattern": "Tracer caught signal (\\d+)",
+              "desc": "用例进程崩溃: Tracer 捕获信号 {0}(11=SIGSEGV 段错误, pypto tile_fwk_utest 案例)"
+            },
+            {
+              "pattern": "Segmentation fault(\\s+\\(core dumped\\))?",
+              "desc": "进程段错误崩溃(用例执行崩溃)"
+            },
+            {
+              "pattern": "exp->.{0,60}act->.{0,60}diff ratio->",
+              "desc": "数值精度比对失败: 期望与实际输出不一致(见 diff/零点统计)"
+            },
+            {
+              "pattern": "failed at index \\d+",
+              "desc": "数值比对失败(cblas 用例 expected/actual 在 index 处不一致, openaaa 指纹)"
+            },
+            {
+              "pattern": "\\[ERROR\\] exp=\\S+ act=(?!0\\b)\\S+ (\\S+)",
+              "desc": "用例数值校验失败: {0}(exp/act 不一致, pto-isa TMUL/TMINS 指纹)"
+            },
+            {
+              "pattern": "mere\\s*<\\s*threshold|mare\\s*<\\s*\\S+\\s*\\*threshold",
+              "desc": "精度阈值校验失败(mere/mare 超阈值)"
+            },
+            {
+              "pattern": "munmap_chunk\\(\\): invalid pointer|double free or corruption|free\\(\\): invalid pointer",
+              "desc": "UT 进程堆内存错误崩溃(多为用例执行/清理阶段内存问题)"
+            },
+            {
+              "pattern": "Aborted \\(core dumped\\)",
+              "desc": "UT 进程 abort 崩溃",
+              "generic": true
+            },
+            {
+              "pattern": "UT (\\S+) timed out after",
+              "desc": "UT {0} 执行超时(疑似用例挂死)"
+            },
+            {
+              "pattern": "(?:ERROR:root:|RuntimeError:\\s*)(\\S+) is not exists",
+              "desc": "UT 依赖解析失败: {0} 不存在(算子改名/缺失或配置未同步)"
+            },
+            {
+              "pattern": "UT build/test failed",
+              "desc": "UT 构建/测试失败",
+              "generic": true
+            },
+            {
+              "pattern": "UTest failed",
+              "desc": "UTest 执行失败(总结行, 具体失败用例见上方日志)",
+              "generic": true
+            },
+            {
+              "pattern": "run (?:test_\\w+|eager example) failed",
+              "desc": "用例执行失败(总结行, 具体报错见上方日志; presmoke eager example 指纹)",
+              "generic": true
+            },
+            {
+              "pattern": "\\[ERROR\\].*?Run (?:ST|UT) testcase is failed",
+              "desc": "ST/UT 用例失败",
+              "generic": true
+            },
+            {
+              "pattern": "Entry Run\\[\\] function is invalid",
+              "desc": "run 函数校验失败",
+              "generic": true
+            },
+            {
+              "pattern": "space_registry is nullptr",
+              "desc": "空指针访问(UT)"
+            },
+            {
+              "pattern": "param must (?:be positive|not be null)",
+              "desc": "参数校验失败(UT)"
+            },
+            {
+              "pattern": "FuncErrorReason: (\\S+) execution failed",
+              "desc": "UT 用例 API 执行失败: {0}"
+            },
+            {
+              "pattern": "\\[api_error\\.cc:\\d+\\]",
+              "desc": "UT API 错误注入用例失败"
+            },
+            {
+              "pattern": "ABSL_INTERNAL_AT_LEAST.{0,60}(?:失败|failed|error)",
+              "desc": "ABSL 版本断言失败"
+            },
+            {
+              "pattern": "((?:[\\w./-]+/)?[\\w.-]+\\.cpp) is a common \\S*(?: )?framework plugin, but \\S+ is not found",
+              "desc": "框架插件 {0} 缺少配套 UT 测试文件(补充对应 test_*.cpp)"
+            },
+            {
+              "pattern": "(aclnn\\w+|aclrt\\w+) failed\\.? error \\d+",
+              "desc": "acl 接口 {0} 调用失败(查错误码对应原因: 资源/参数/同步)"
+            },
+            {
+              "pattern": "(?i)rectify the fault based on the error information",
+              "desc": "CANN 框架包装错误(真实根因见 ascend log 上文)",
+              "generic": true
+            },
+            {
+              "pattern": "check_slow_tests.{0,40}exceed threshold",
+              "desc": "修改的测试用例超耗时阈值(check_slow_tests, 优化用例或同步阈值基线)"
+            },
+            {
+              "pattern": "\\*{10,} TEST '(.+?)' FAILED",
+              "desc": "lit 用例失败: {0}(详见上方测试输出)"
+            },
+            {
+              "pattern": "Assert \\(\\((\\w+)\\) != nullptr\\) failed",
+              "desc": "GE 运行期断言失败: {0} 为空(C++ assert, ge GeApiWrapper 案例, agent 定界 LLT测试失败)"
+            },
+            {
+              "pattern": "ReadProtoFromText: ErrorNo",
+              "desc": "GE proto 文件读取失败(路径不存在/文件损坏, ge 案例)"
+            },
+            {
+              "pattern": "json\\.exception\\.parse_error",
+              "desc": "运行期 JSON 解析失败(engine_conf.json 等生成文件损坏, ge 案例)"
+            },
+            {
+              "pattern": "AttributeError: '([^']+)' object has no attribute",
+              "desc": "Python 属性缺失: {0}(pypto TupleType 案例, agent 定界 LLT测试失败)",
+              "auto": true
+            },
+            {
+              "pattern": "AttributeError: '([^']+)' object has no attribute",
+              "desc": "Python 属性缺失: {0}(pypto TupleType 案例, agent 定界 LLT测试失败)"
+            },
+            {
+              "pattern": "\\[VERDICT\\] FAILED",
+              "desc": "测试框架判定 FAILED(hcomm ST 案例, agent 定界 LLT测试失败)",
+              "generic": true
+            },
+            {
+              "pattern": "malloc_consolidate\\(\\):\\s+unaligned\\s+fastbin\\s+chunk\\s+detected\\s+\\|\\s+\\[\\s+\\s+PASSED\\s+\\s+\\]\\s+\\d+\\s+tests\\.\\s+\\|\\s+ERROR:\\s+UT\\s+msprofiler_utest\\s+failed,\\s+exit\\s+code",
+              "desc": "【自动】msprofiler_utest 全部 845 个用例 PASSED，进程退出阶段 glibc 报 malloc_con(提炼自 agent 定界, runtime 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "❌\\s+已评测质量\\s+FAIL，仍阻断\\s+PR\\s+/\\s+用例归属:\\s+\\d+\\s+通过\\s+/\\s+\\d+\\s+质量失败\\s+/\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】ST_test 技能评测 14 个用例中用例#12(CTest零测试与交付状态一致性)质量未通过：答案未要求用 ctes(提炼自 agent 定界, cannbot-skills 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "AddressSanitizer:\\s+CHECK\\s+failed:\\s+asan_interceptors\\.cpp:\\d+\\s+\\(\\(__interception::real___cxa_throw\\)\\)\\s+!=\\s+\\(\\d+\\)\\s+\\.\\.\\.\\s+\\#\\d+\\s+llm::LLMTensor::BuildTensor\\s+\\.\\.\\.\\s+llm_tensor\\.cc:\\d+\\s+\\.\\.\\.\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】PR 在 llm_tensor.cc BuildTensor 新增 throw std::invalid_argumen(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "sca_fail",
+          "label": "SCA检查失败",
+          "job_pattern": "(?i)(?:^|[_\\s-])sca(?:[_\\s-]|$)",
+          "rules": [
+            {
+              "pattern": "code sca.*no pass",
+              "desc": "SCA 扫描不通过"
+            },
+            {
+              "pattern": "\\[sca check[^\\]]*\\].*开源合规检查未通过",
+              "desc": "SCA 开源合规检查未通过(见扫描报告)"
+            },
+            {
+              "pattern": "聚合静态门禁未通过",
+              "desc": "静态安全门禁未通过(bandit/semgrep 存在真实安全结论, 见报告)",
+              "context": [
+                {
+                  "pattern": "-\\s+(\\S+)\\s+BLOCKED",
+                  "label": "BLOCKED门禁",
+                  "window": 20,
+                  "max_items": 5
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "llt_compile_fail",
+          "label": "LLT编译失败",
+          "rules": [
+            {
+              "pattern": "add_library cannot create target",
+              "desc": "UT target 重复定义(CMake CMP0002, 目标名在日志下一行)"
+            },
+            {
+              "pattern": "another target with the same name already exists",
+              "desc": "CMake target 重复定义(CMP0002), 检查 tests/ut CMakeLists"
+            },
+            {
+              "pattern": "No SOURCES given to target: (\\S+)",
+              "desc": "UT target 无源文件: {0}(CMake 配置/依赖缺失)"
+            },
+            {
+              "pattern": "build.{0,30}(?:ut|llt).{0,20}(?:is failed|失败)",
+              "desc": "UT 目标编译失败",
+              "generic": true
+            },
+            {
+              "pattern": "编译 UT 失败",
+              "desc": "UT 编译失败",
+              "generic": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+test/CMakeLists\\.txt:\\d+\\s+\\(add_subdirectory\\):\\s+The\\s+source\\s+directory\\s+/usr\\d+/runner/workers/\\*\\*\\*\\.version/worker_dir/cann/hcomm/test/host\\s+does\\s+not\\s+contain\\s+a\\s+CMakeLists\\.txt\\s+file\\.\\s+\\-\\-\\s+Configuring\\s+incomplete,\\s+errors\\s+occurred!",
+              "desc": "【自动】PR#5988 在 test/CMakeLists.txt:18 新增 add_subdirectory(host)，但(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+test/CMakeLists\\.txt:\\d+\\s+\\(add_subdirectory\\):\\s+The\\s+source\\s+directory\\s+\\.\\.\\./hcomm/test/host\\s+does\\s+not\\s+contain\\s+a\\s+CMakeLists\\.txt\\s+file",
+              "desc": "【自动】PR触发时版本(bf6b7ac2)在test/CMakeLists.txt:18新增add_subdirectory(h(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+test/ut_new/base_comm/CMakeLists\\.txt:\\d+\\s+\\(target_sources\\):\\s+Cannot\\s+find\\s+source\\s+file:\\s+/usr\\d+/runner/workers/\\*\\*\\*\\.version/worker_dir/cann/hcomm/src/base_comm/dfx/hcclCommOp\\.cc",
+              "desc": "【自动】PR新增UT框架的 test/ut_new/base_comm/CMakeLists.txt:70 target_sou(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+test/legacy/ut/all_source_code/CMakeLists\\.txt:\\d+\\s+\\(target_sources\\):\\s+Cannot\\s+find\\s+source\\s+file:\\s+\\.\\.\\./src/legacy/ascend\\d+/framework/communicator/diff_rank_updater\\.cc",
+              "desc": "【自动】PR 将 diff_rank_updater.cc 迁至 src/coll_communicator_mgr/rank_(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Cannot\\s+locate\\s+kernel_operator_data_copy_intf_impl\\.h\\s+in\\s+any\\s+known\\s+CANN\\s+layout,\\s+checked:\\s+/home/jenkins/Ascend/cann\\-\\d+\\.\\d+\\.\\d+/aarch\\d+\\-linux/asc/impl/basic_api/kernel_operator_data_copy_intf_impl\\.h\\s+\\.\\.\\.\\s+CMake\\s+Error\\s+at\\s+autofuse/mlir/test/e\\d+e/cpu/CMakeLists\\.txt:\\d+\\s+\\(execute_process\\):\\s+Child\\s+return\\s+code",
+              "desc": "【自动】PR新增的CPU E2E CMake在configure阶段调用prepare_reg_base_sdk.py时硬编码a(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Cannot\\s+locate\\s+kernel_operator_data_copy_intf_impl\\.h\\s+in\\s+any\\s+known\\s+CANN\\s+layout,\\s+checked:\\s+\\.\\.\\.;\\s+CMake\\s+Error\\s+at\\s+autofuse/mlir/test/e\\d+e/cpu/CMakeLists\\.txt:\\d+\\s+\\(execute_process\\):\\s+\\d+:\\s+\"Child\\s+return\\s+code:\\s+\\d+\"",
+              "desc": "【自动】PR#2795 新增的 CPU E2E SDK 准备脚本在 CI 的 CANN 9.3.0 安装中找不到 kernel_(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+autofuse/mlir/test/e\\d+e/cpu/cases/transpose_generalization/CMakeLists\\.txt:\\d+\\s+\\(target_compile_definitions\\):\\s+Cannot\\s+specify\\s+compile\\s+definitions\\s+for\\s+target\\s+\"MlirE\\d+eCpu_transpose_add_reg_base_\\d+x\\d+x\\d+\"\\s+which\\s+is\\s+not\\s+built\\s+by\\s+this\\s+project",
+              "desc": "【自动】PR 新增 transpose_generalization/CMakeLists.txt 在 L22 对 reg_ba(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+utils/src/aicpu/CMakeLists\\.txt:\\d+\\s+\\(target_sources\\):\\s+Cannot\\s+find\\s+source\\s+file:\\s+\\.\\.\\./src/ops/scatter/algorithm/template/aicpu/ins_v\\d+_scatter_omnipipe_executor\\.cc",
+              "desc": "【自动】PR#3901 在 test/st/algorithm/utils/src/aicpu/CMakeLists.txt 将(提炼自 agent 定界, hccl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+tests/ut/runtime/runtime/test/platform/\\d+/CMakeLists\\.txt:\\d+\\s+\\(get_target_property\\):\\s+get_target_property\\(\\)\\s+called\\s+with\\s+non\\-existent\\s+target\\s+\"runtime_ut_david_static_lib\"",
+              "desc": "【自动】PR 新增 tests/ut/runtime/runtime/test/platform/950/CMakeLists.(提炼自 agent 定界, runtime 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+math/kl_div/CMakeLists\\.txt:\\d+\\s+\\(target_link_libraries\\):\\s+Cannot\\s+specify\\s+link\\s+libraries\\s+for\\s+target\\s+\"math_op_tiling_ut_cases_obj\"\\s+which\\s+is\\s+not\\s+built\\s+by\\s+this\\s+project",
+              "desc": "【自动】PR 修改的 math/kl_div/CMakeLists.txt:25 对未定义目标 math_op_tiling_u(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+objdetect/to_absolute_b_box/tests/ut/op_host/CMakeLists\\.txt:\\d+\\s+\\(target_link_libraries\\):\\s+Cannot\\s+specify\\s+link\\s+libraries\\s+for\\s+target\\s+\"cv_op_tiling_ut_cases_obj\"\\s+which\\s+is\\s+not\\s+built\\s+by\\s+this\\s+project",
+              "desc": "【自动】PR 修改 objdetect/to_absolute_b_box/tests/ut/op_host/CMakeList(提炼自 agent 定界, ops-cv 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+tests/api/adv_api/CMakeLists\\.txt:\\d+\\s+\\(target_link_libraries\\):\\s+Target\\s+\"ascendc_ut_adv_api_kernel_kirin\\d+\"\\s+links\\s+to:\\s+tikicpulib::kirin\\d+\\s+but\\s+the\\s+target\\s+was\\s+not\\s+found",
+              "desc": "【自动】PR 新增的 kirin9050 UT target 链接 tikicpulib::kirin9050，但 CANN 9(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+cmake/third_party/asc\\-comm\\.cmake:\\d+\\s+\\(install\\):\\s+install\\s+TARGETS\\s+given\\s+target\\s+\"asccomm_ccu_profiling_broker\"\\s+which\\s+does\\s+not\\s+exist",
+              "desc": "【自动】PR#8184 在 cmake/third_party/asc-comm.cmake 新增 install/link 未(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "smoke_fail",
+          "label": "冒烟用例失败",
+          "job_pattern": "^(?:PreSmoke_|Smoke_|冒烟)",
+          "rules": [
+            {
+              "pattern": "(?:Python )?Examples? failed",
+              "desc": "examples 冒烟失败",
+              "generic": true
+            },
+            {
+              "pattern": "smoke.{0,20}fail",
+              "desc": "冒烟测试失败",
+              "generic": true
+            },
+            {
+              "pattern": "golden与实际输出.{0,15}不一致",
+              "desc": "冒烟 golden 比对失败(输出文件数量不一致)"
+            },
+            {
+              "pattern": "GetWorkspaceSize failed\\.? ERROR: (\\d+)",
+              "desc": "算子 WorkspaceSize 检查失败, 错误码 {0}"
+            },
+            {
+              "pattern": "Run (?:eager )?example failed, op_name: ([^,]+)",
+              "desc": "示例运行失败: {0}(若日志含 'only supports Ascend...' 则为缺 SOC 守卫, 参照同类示例补 aclrtGetSocName 守卫)",
+              "generic": true,
+              "context": [
+                {
+                  "pattern": "only supports (Ascend\\S+), current SOC '(Ascend\\S+)' is not supported",
+                  "label": "SOC",
+                  "window": 10,
+                  "direction": "before"
+                }
+              ]
+            },
+            {
+              "pattern": "\\[FAIL\\] (\\S+) \\(exit code: \\d+\\)",
+              "desc": "用例 {0} 执行失败(exit code 非零)",
+              "context": [
+                {
+                  "pattern": "Failed:\\s+\\d+ - (\\S.*)",
+                  "label": "失败汇总",
+                  "window": 40,
+                  "max_items": 3
+                }
+              ]
+            },
+            {
+              "pattern": "\\[FAIL \\] Failed cases: (\\d+) file",
+              "desc": "失败用例文件 {0} 个(见列表)",
+              "context": [
+                {
+                  "pattern": "\\s\\d+\\. (\\S+)\\s*$",
+                  "label": "失败文件",
+                  "window": 15,
+                  "max_items": 5,
+                  "direction": "after"
+                }
+              ]
+            },
+            {
+              "pattern": "SUMMARY: (\\d+) item\\(s\\) failed",
+              "desc": "构建/测试项失败 {0} 个",
+              "context": [
+                {
+                  "pattern": "\\[FAIL\\] (\\S+)",
+                  "label": "失败项",
+                  "window": 80,
+                  "max_items": 5
+                }
+              ]
+            },
+            {
+              "pattern": "run test case failed",
+              "desc": "冒烟用例执行失败(总结行, 具体用例见上方日志; 单点偶发失败 agent 或定界为环境/设备, 以归档报告为准)",
+              "generic": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Unknown\\s+argument:\\s+\\-\\-ci_st_check",
+              "desc": "【自动】PR#12823 删除 scripts/ci/ops_st_test.sh 的 --ci_st_check 参数与 ru(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "threshold_v\\d+\\s+kernel:\\s+\\d+/\\d+\\s+passed\\s+/\\s+\\|\\s+threshold_v\\d+\\s+\\|\\s+threshold_v\\d+_uint\\d+_nd_\\d+\\s+\\|\\s+kernel\\s+\\|\\s+FAIL\\s+\\|\\s+/\\s+\\[ERROR\\]\\s+Some\\s+tests\\s+or\\s+precision\\s+checks\\s+failed",
+              "desc": "【自动】threshold_v2 ST kernel 用例 threshold_v2_uint8_nd_002703 失败（4/(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+batch_norm_ext\\d+,\\s+testcase:\\s+ttk_kernel_batch_norm_ext\\d+_generalization;\\s+batch_norm_ext\\d+\\s+kernel:\\s+\\d+/\\d+\\s+passed;\\s+TOTAL:\\s+\\d+\\s+PASSED:\\s+\\d+\\s+FAILED",
+              "desc": "【自动】PreSmoke_A5 中 batch_norm_ext2 kernel generalization 用例 973/9(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+l\\d+_loss_grad,\\s+testcase:\\s+ttk_kernel_l\\d+_loss_grad_st,\\s+elapsed:\\s+\\d+s;\\s+\\|\\s+l\\d+_loss_grad\\s+\\|\\s+l\\d+_loss_grad_fuzz_[0-9a-f]+_\\d+\\s+\\|\\s+kernel\\s+\\|\\s+FAIL\\s+\\|;\\s+TOTAL:\\s+\\d+\\s+PASSED:\\s+\\d+\\s+FAILED",
+              "desc": "【自动】PreSmoke_A5 执行 l1_loss_grad(ascend950) kernel 用例 99 个中 fuzz (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "aclnnMaskedScatterV\\d+GetWorkspaceSize\\s+failed\\.\\s+/\\s+\\[\\d+\\-\\d+\\-\\d+\\s+\\d+:\\d+:\\d+\\]\\s+Run\\s+test_aclnn_masked_scatter_v\\d+\\s+failed",
+              "desc": "【自动】PreSmoke_A2 冒烟执行示例 test_aclnn_masked_scatter_v2 失败: aclnnMas(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+hardtanh_grad,\\s+testcase:\\s+ttk_kernel_hardtanh_grad_st\\s+\\|\\s+hardtanh_grad/hardtanh_grad_fp\\d+_\\d+\\s+kernel\\s+FAIL\\s+\\|\\s+TOTAL:\\s+\\d+\\s+PASSED:\\s+\\d+\\s+FAILED",
+              "desc": "【自动】ST 精度测试 hardtanh_grad kernel 用例 hardtanh_grad_fp16_001 在 asc(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+foreach_erf,\\s+testcase:\\s+ttk_kernel_foreach_erf_st;\\s+foreach_erf\\s+kernel:\\s+\\d+/\\d+\\s+passed;\\s+foreach_erf\\s+aclnn:\\s+\\d+/\\d+\\s+passed;\\s+TOTAL:\\s+\\d+\\s+\\|\\s+PASSED:\\s+\\d+\\s+\\|\\s+FAILED",
+              "desc": "【自动】PR 新增算子 foreach_erf 的 ST 精度用例 45/200 失败（kernel 33/100、aclnn (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "deformable_offsets_grad\\s+\\|\\s+dog_bf\\d+_base\\s+\\|\\s+kernel\\s+\\|\\s+FAIL\\s+\\|\\s+\\|\\s+TOTAL:\\s+\\d+\\s+\\|\\s+PASSED:\\s+\\d+\\s+\\|\\s+FAILED:\\s+\\d+\\s+\\|\\s+PASS\\s+RATE:\\s+\\d+\\.\\d+%",
+              "desc": "【自动】PR 修改的算子 deformable_offsets_grad 在 ascend950 上 bf16 kernel S(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+leaky_relu,\\s+testcase:\\s+ttk_kernel_leaky_relu_st\\s+/\\s+TOTAL:\\s+\\d+\\s+PASSED:\\s+\\d+\\s+FAILED",
+              "desc": "【自动】PreSmoke_A5 按 PR 改动自动测 leaky_relu, 15 个 ST 用例仅 2 个通过: 3 个 NH(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+median,\\s+testcase:\\s+ttk_kernel_median_st\\s+\\|\\s+median\\s+\\|\\s+median_sch\\d+_fp\\d+_negative_subnormal\\s+\\|\\s+kernel\\s+\\|\\s+FAIL\\s+\\|\\s+TOTAL:\\s+\\d+\\s+PASSED:\\s+\\d+\\s+FAILED",
+              "desc": "【自动】PreSmoke_A5 中 median kernel ST 用例 median_sch02_fp32_negative(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+kernel\\s+test\\s+failed\\s+for\\s+apply_adagrad_d,\\s+testcase:\\s+ttk_kernel_apply_adagrad_d,\\s+elapsed:\\s+\\d+s\\s+/\\s+apply_adagrad_d\\s+kernel:\\s+\\d+/\\d+\\s+passed\\s+/\\s+TOTAL:\\s+\\d+\\s+\\|\\s+PASSED:\\s+\\d+\\s+\\|\\s+FAILED:\\s+\\d+\\s+\\|\\s+PASS\\s+RATE:\\s+\\d+\\.\\d+%",
+              "desc": "【自动】算子 apply_adagrad_d 的 ST kernel 用例 80/80 全部失败(ttk_kernel_appl(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+\\[\\d+\\s+MP\\s+e\\d+e_gemm_syrk_bf\\d+_\\d+_\\d+_\\d+\\]\\s+\\[testcase\\.py:\\d+\\]:\\s+API\\s+\\[torch\\.ops\\.cann_ops_nn\\.gemm_syrk\\]\\s+requires\\s+at\\s+least\\s+\\d+\\s+input\\s+tensor\\s+parameters\\s+\\(excluding\\s+out\\),\\s+but\\s+testcase\\s+configured\\s+\\d+\\.\\s+\\(source:\\s+cann_ops_nn\\._schemas",
+              "desc": "【自动】PreSmoke_A5 执行 gemm_syrk ST: kernel 10/10 通过, e2e 2 个用例参数校验即(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\[DRIVER\\-ENV\\]\\s+driver\\s+version\\s+is\\s+unavailable:\\s+/usr/local/Ascend/driver/version\\.info\\s+is\\s+missing\\s+or\\s+unreadable\\.\\s+\\.\\.\\.\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】PR#3259 将 AOT 驱动缺失时的跳过(skip=成功)改为 [ERROR][DRIVER-ENV]+exit 1(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ge\\.error\\.GeError:\\s+GEInitialize\\s+failed;\\s+\\.\\.\\.\\s+Inner_Error_Failed_Send_OPP_To_Device\\(E\\d+\\):\\s+Failed\\s+to\\s+send\\s+the\\s+OPP\\s+to\\s+the\\s+device\\.\\s+\\|\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\s+\\|\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error",
+              "desc": "【自动】PreSmoke_A5 冒烟样例 GEInitialize 失败(E39006 Failed to send OPP t(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Connect\\s+failed,\\s+status_a=\\d+,\\s+status_b=\\d+\\\\nExecution\\s+failed\\.\\\\n::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】PreSmoke_A2 中 hixl_example_d2rh version=1 连接失败: Connect fail(提炼自 agent 定界, hixl 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "api_check_fail",
+          "label": "API_CHECK检查失败",
+          "job_pattern": "(?i)^API_Check",
+          "rules": [
+            {
+              "pattern": "接口有变更（(新增:\\d+\\s*删除:\\d+\\s*修改:\\d+)",
+              "desc": "API 接口有变更 {0}, 兼容性检查未通过"
+            },
+            {
+              "pattern": "\\*\\*\\*API兼容性\\*\\*\\*",
+              "desc": "API 兼容性检查项"
+            },
+            {
+              "pattern": "包内接口调用",
+              "desc": "包内接口调用管控(调用方/被调用方见 context; 改用已开放接口或走接口评审/豁免登记)",
+              "context": [
+                {
+                  "pattern": "--调用方:(\\S+)",
+                  "label": "调用方",
+                  "window": 5,
+                  "direction": "after"
+                }
+              ]
+            },
+            {
+              "pattern": "hardcode-filename",
+              "desc": "API_Check: 硬编码库名(asc-tools aclsan_trace_runtime 案例, agent 定界代码/API_CHECK)"
+            }
+          ]
+        },
+        {
+          "id": "doc_check",
+          "label": "文档检查失败",
+          "rules": [
+            {
+              "pattern": "link_validity_check.{0,30}(?:fail|未通过|不通过)",
+              "desc": "文档链接有效性检查未通过"
+            },
+            {
+              "pattern": "(?:doc|文档).{0,15}(?:check|检查).{0,10}fail",
+              "desc": "文档检查失败"
+            },
+            {
+              "pattern": "link.{0,10}validity.{0,10}fail",
+              "desc": "链接有效性检查失败"
+            },
+            {
+              "pattern": "om\\d+_doc_check\\]\\s+ERROR:\\s+字段\\s+GertModelLoadConfig\\.external_allocator\\s+/\\s+GertModelRunConfig\\.external_allocator:\\s+未在兼容性资料中出现",
+              "desc": "【自动】inc/framework/om2 新增字段 GertModelLoadConfig.external_allocato(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "om\\d+_doc_check\\]\\s+ERROR:\\s+\\s+\\s+\\-\\s+字段\\s+GertModelLoadCallbacks\\.create_args_handler:\\s+未在兼容性资料中出现",
+              "desc": "【自动】om2 兼容性资料未覆盖新增字段 GertModelLoadCallbacks.create_args_handler (提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+inc/framework/om\\d+\\s+的\\s+struct/字段必须在兼容性资料\\(docs/zh/design/features/om\\d+_model_api\\.md\\)中体现",
+              "desc": "【自动】Om2DocCheck 检查失败: inc/framework/om2 中 14 个 struct/字段/枚举未在兼容性(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "coverage_low",
+          "label": "LLT覆盖率不足",
+          "rules": [
+            {
+              "pattern": "[Cc]overage is below (\\d+)%",
+              "desc": "Diff 覆盖率低于阈值 {0}%"
+            },
+            {
+              "pattern": "(?i)coverage.{0,20}(?:low|below)",
+              "desc": "覆盖率低于阈值"
+            },
+            {
+              "pattern": "覆盖率.{0,10}(?:不足|低于)",
+              "desc": "覆盖率不足"
+            }
+          ]
+        },
+        {
+          "id": "issue_link",
+          "label": "issue未关联",
+          "rules": [
+            {
+              "pattern": "未关联\\s*issue|issue\\s*未关联",
+              "desc": "PR 未关联 issue"
+            },
+            {
+              "pattern": "请关联\\s*issue",
+              "desc": "需关联 issue 后重新提交"
+            },
+            {
+              "pattern": "PR\\((\\d+)\\) is not linked to any issue",
+              "desc": "PR#{0} 未关联 issue(关联开放 issue 后重触发)"
+            }
+          ]
+        },
+        {
+          "id": "test_fail",
+          "label": "测试失败",
+          "job_pattern": "(?i)^(?:Test|测试)(?:[_\\s]|$)",
+          "rules": [
+            {
+              "pattern": "ModuleNotFoundError:\\s*No module named '([\\w.]+)'",
+              "desc": "PR 代码引用了不存在的模块: {0}(import 报错)"
+            },
+            {
+              "pattern": "ImportError:\\s*cannot import name '([^']+)'",
+              "desc": "import 了不存在的符号: {0}(需甄别: PR 代码错误还是环境包损坏)",
+              "generic": true
+            },
+            {
+              "pattern": "AssertionError|AssertionFailedError|assertion failed",
+              "desc": "断言失败"
+            },
+            {
+              "pattern": "\\[ERROR\\] (S-CON-\\d+: [^\\n]{0,100})",
+              "desc": "skill 描述规范错误: {0}(SKILL.md 的 Description 需补触发关键词/触发条件)",
+              "context": [
+                {
+                  "pattern": "\\[FAIL\\] (\\S+): \\d+ error",
+                  "label": "失败skill",
+                  "window": 30,
+                  "max_items": 8
+                }
+              ]
+            },
+            {
+              "pattern": "\\[FAIL\\] (\\S+): \\d+ error",
+              "desc": "skill 内容检查失败: {0}(SKILL.md 描述需补触发关键词/触发条件, 明细见规范错误)",
+              "context": [
+                {
+                  "pattern": "\\[ERROR\\] (S-CON-\\d+: [^\\n]{0,100})",
+                  "label": "规范错误",
+                  "window": 40,
+                  "max_items": 5,
+                  "direction": "after"
+                }
+              ]
+            },
+            {
+              "pattern": "[Ee]xpected.{0,80}(?:but was|actual)",
+              "desc": "断言预期与实际不符"
+            },
+            {
+              "pattern": "collecting tests",
+              "desc": "pytest 用例收集失败(import/语法/夹具错误, 详见 traceback, openaaa 指纹)"
+            },
+            {
+              "pattern": "no comm [Ss][Tt] runs executed",
+              "desc": "无通信 ST 用例被执行(检查 rank/设备数限制与用例过滤配置, openaaa 指纹)"
+            },
+            {
+              "pattern": "(?:Integration|集成|接口|功能)测试.{0,20}(?:失败|未通过)",
+              "desc": "集成/功能测试未通过"
+            },
+            {
+              "pattern": "One or more simulator suites failed",
+              "desc": "SIM 仿真测试套件失败(具体套件见上方日志)",
+              "generic": true
+            },
+            {
+              "pattern": "import file mismatch:",
+              "desc": "pytest 测试文件同名冲突(不同目录同 basename, 需改名或清 __pycache__)",
+              "context": [
+                {
+                  "pattern": "(\\S+\\.py)\\s*$",
+                  "label": "冲突文件",
+                  "window": 12,
+                  "max_items": 4
+                }
+              ]
+            },
+            {
+              "pattern": "Interrupted: \\d+ error during collection",
+              "desc": "pytest 收集阶段出错(见上方明细)",
+              "generic": true
+            }
+          ]
+        },
+        {
+          "id": "install_verify_fail",
+          "label": "包安装卸载验证失败",
+          "rules": [
+            {
+              "pattern": "uninstall failed: (\\S+) not empty",
+              "desc": "包卸载验证失败: 卸载后 {0} 目录残留非空(安装脚本卸载不彻底, 检查打包清单/清理逻辑)"
+            },
+            {
+              "pattern": "uninstall\\s+failed",
+              "desc": "包卸载验证失败(依赖残留)"
+            },
+            {
+              "pattern": "(?:安装|卸载)验证失败",
+              "desc": "包安装/卸载验证失败"
+            },
+            {
+              "pattern": "Oam\\-Tools\\]\\s+\\[ERROR\\]:\\s+'/root/selfgz\\d+'\\s+is\\s+not\\s+an\\s+oam_tools\\s+install\\s+directory,\\s+cleanup\\s+skipped\\.\\s+→\\s+find\\s+key\\s+word\\s+'ERROR'\\s+in\\s+logs\\s+→\\s+::error::verify_package\\.sh\\s+异常退出:\\s+exit\\s+code=",
+              "desc": "【自动】PR#819 修改 cleanup.sh 新增安装目录名校验: makeself 安装器在自解压临时目录 /root/s(提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "is not an? \\S+ install directory",
+              "desc": "安装器目录名校验失败(oam-tools makeself 自解压临时目录不匹配, agent 定界代码/包安装验证)"
+            }
+          ]
+        },
+        {
+          "id": "pr_conflict",
+          "label": "PR冲突",
+          "rules": [
+            {
+              "pattern": "(?:检出代码不正确|PR 可能存在冲突)",
+              "desc": "merge_commit_sha为空(评论触发时PR可能有冲突, 排队期间冲突可能已被修掉); 排查解决冲突后重新触发; 多次重试仍失败可能是GitCode平台Note事件传参问题(转CI维护者)"
+            },
+            {
+              "pattern": "argument --commit_id: expected one argument",
+              "desc": "Note触发时PR可能有冲突致merge_commit_sha为空→commit_id未注入; 先检查并解决PR冲突后重试; 若冲突已解决仍反复失败, 可能是GitCode平台Note事件传递commit的问题(转CI维护者)"
+            },
+            {
+              "pattern": "conflict_passed=[Ff]alse|PR 冲突检测不通过",
+              "desc": "PR与目标分支存在冲突(Note触发时可能已被修掉, conflict_passed=True不代表触发时无冲突); 提交者解决冲突后重新推送; 多次重试仍失败可能是GitCode Note事件merge_commit_sha传递问题"
+            }
+          ]
+        },
+        {
+          "id": "permission_config",
+          "label": "门禁权限配置",
+          "rules": [
+            {
+              "pattern": "目标仓库权限检查不通过: 触发者 \\*\\*(\\S+?)\\*\\* 对目标仓库",
+              "desc": "门禁权限拦截: 触发者 {0} 对目标仓库无写权限, 需 PR 创建者本人或 push 权限成员触发"
+            },
+            {
+              "pattern": "目标仓库权限检查不通过: 触发者 \\*\\*(\\S+?)\\*\\* 非仓库成员",
+              "desc": "门禁权限拦截: 触发者 {0} 非目标仓库成员(需 push 及以上), 需 PR 创建者本人或 push 权限成员触发"
+            },
+            {
+              "pattern": "目标仓库权限检查不通过: 触发者 \\*\\*(\\S+?)\\*\\* 仅有",
+              "desc": "门禁权限拦截: 触发者 {0} 权限不足(需 push 及以上), 需 PR 创建者本人或 push 权限成员触发"
+            },
+            {
+              "pattern": "目标仓库权限检查不通过",
+              "desc": "门禁前置权限检查不通过(触发者权限不足/非成员), 需 PR 创建者本人或 push 权限成员触发"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "eng",
+      "label": "工程问题",
+      "color": "#d29922",
+      "hint": "CI 配置/脚本/依赖配置问题, 需 CI 维护者修复",
+      "subcategories": [
+        {
+          "id": "package_download",
+          "label": "依赖包下载失败",
+          "rules": [
+            {
+              "pattern": "无法从obs.{0,30}下载 (\\S+) 包",
+              "desc": "OBS 下载 {0} 包失败(构建产物缺失或路径错误)"
+            },
+            {
+              "pattern": "下载 (\\S+) 包.{0,20}失败",
+              "desc": "下载 {0} 包失败"
+            },
+            {
+              "pattern": "(?:wget|curl).{0,40}(?:fail|error).{0,20}'(\\S+)'",
+              "desc": "下载失败: {0}，检查 URL 或预缓存"
+            },
+            {
+              "pattern": "ERROR\\s+\\d+:\\s+Forbidden\\.\\s+\\(wget\\s+https://ascend\\-ci\\.obs\\.cn\\-north\\-\\d+\\.myhuaweicloud\\.com/pto\\-isa/daily/cann\\-pto\\-isa_linux\\-aarch\\d+\\.run",
+              "desc": "【自动】compile.sh 依赖的 OBS 下载源 ascend-ci.obs.cn-north-4.myhuaweiclou(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Forbidden\\s+/\\s+\\d+\\-\\d+\\-\\d+\\s+\\d+:\\d+:\\d+\\s+ERROR\\s+\\d+:\\s+Forbidden\\.\\s+\\(wget\\s+https://ascend\\-ci\\.obs\\.cn\\-north\\-\\d+\\.myhuaweicloud\\.com/pto\\-isa/daily/cann\\-pto\\-isa_linux\\-x\\d+_\\d+\\.run",
+              "desc": "【自动】编译脚本 wget 下载 cann-pto-isa daily 预编译包(ascend-ci OBS 桶 pto-isa(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\s+\\d+:\\s+Forbidden",
+              "desc": "【自动】compile.sh 从 OBS 下载 cann-pto-isa daily 依赖包(pto-isa/daily/can(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "https://ascend\\-ci\\.obs\\.cn\\-north\\-\\d+\\.myhuaweicloud\\.com/pto\\-isa/daily/cann\\-pto\\-isa_linux\\-x\\d+_\\d+\\.run\\s+\\.\\.\\.\\s+\\d+\\s+Forbidden\\s+\\|\\s+\\d+\\-\\d+\\-\\d+\\s+\\d+:\\d+:\\d+\\s+ERROR\\s+\\d+:\\s+Forbidden",
+              "desc": "【自动】compile.sh 从 OBS(ascend-ci.obs.cn-north-4.myhuaweicloud.com/(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "错误:\\s+无法解析目录列表，未找到日期文件夹\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】Kirin_PreSmoke 冒烟前准备最新 Ascend-cann-toolkit 时，获取版本信息报“无法解析目录列(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "code_download",
+          "label": "代码下载失败",
+          "rules": [
+            {
+              "pattern": "Clone (\\S+) failed",
+              "desc": "克隆 {0} 失败(仓库/网络异常)"
+            },
+            {
+              "pattern": "gitcode\\.com.{0,60}(?:解析失败|DNS|timeout|超时)",
+              "desc": "gitcode.com 域名解析/访问异常"
+            },
+            {
+              "pattern": "(?:git clone|checkout|fatal:).{0,60}(?:fail|error|失败|timeout)",
+              "desc": "git 拉取失败"
+            },
+            {
+              "pattern": "submodule.{0,30}(?:fail|error|失败)",
+              "desc": "子模块更新失败"
+            },
+            {
+              "pattern": "PR #\\d+ (?:已有新提交|已 closed|已 merged|源分支已删除)",
+              "desc": "PR 预检拦截: 源失效/过期(见证据说明)"
+            },
+            {
+              "pattern": "run git command exitcode --> (\\d+)",
+              "desc": "git 命令失败(exitcode {0}, 详见 stderr; 克隆/checkout 目标不可达或网络异常)"
+            },
+            {
+              "pattern": "remote:\\s+<CH\\.\\d+>\\s+can\\s+not\\s+read\\s+project\\.\\s+user:\\s+cannteam\\.\\s+Request\\-id\\s+is\\s+kL\\d+Fgu\\d+e\\d+\\.\\s+/\\s+fatal:\\s+repository\\s+'https://gitcode\\.com/opencann/\\.gitcode\\.git/'\\s+not\\s+found\\s+/\\s+::error::Command\\s+failed:\\s+git\\s+clone\\s+\\-b\\s+cann\\-robot\\s+https://gitcode\\.com/opencann/\\.gitcode\\.git\\s+cann\\-ci\\s+\\-\\-depth",
+              "desc": "【自动】Test_image 的 revise_image 步骤克隆 CI 配置仓 https://gitcode.com/op(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "remote:\\s+<CH\\.\\d+>\\s+can\\s+not\\s+read\\s+project\\.\\s+user:\\s+cannteam\\.\\s+Request\\-id\\s+is\\s+jwssUzeiWn\\.\\s+/\\s+fatal:\\s+repository\\s+'https://gitcode\\.com/opencann/\\.gitcode\\.git/'\\s+not\\s+found",
+              "desc": "【自动】Test_image 的 revise_image 步骤克隆 CI 配置仓 https://gitcode.com/op(提炼自 agent 定界, asc-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "remote:\\s+<CH\\.\\d+>\\s+can\\s+not\\s+read\\s+project\\.\\s+user:\\s+cannteam\\.\\s+Request\\-id\\s+is\\s+jIxLxLwPMY\\.\\s+/\\s+fatal:\\s+repository\\s+'https://gitcode\\.com/opencann/\\.gitcode\\.git/'\\s+not\\s+found",
+              "desc": "【自动】Test_image 的 revise_image 步骤克隆 CI 配置仓 opencann/.gitcode(分支 c(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "fatal:\\s+repository\\s+'https://gitcode\\.com/opencann/\\.gitcode\\.git/'\\s+not\\s+found",
+              "desc": "【自动】Test_image 的 revise_image 步骤克隆 CI 配置仓 https://gitcode.com/op(提炼自 agent 定界, runtime 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "image_pull",
+          "label": "镜像拉取失败",
+          "rules": [
+            {
+              "pattern": "ImagePullBackOff|ErrImagePull",
+              "desc": "镜像拉取失败(ImagePullBackOff)"
+            },
+            {
+              "pattern": "(?:Failed to pull|拉取)(?: the)? ?image\\s+(\\S+)",
+              "desc": "拉取镜像 {0} 失败"
+            },
+            {
+              "pattern": "docker.{0,20}pull.{0,60}(?:fail|error|超时|timeout)",
+              "desc": "docker 拉取镜像失败"
+            },
+            {
+              "pattern": "manifest for (\\S+) not found",
+              "desc": "镜像 {0} 不存在"
+            },
+            {
+              "pattern": "InvalidImageName",
+              "desc": "镜像名无效(InvalidImageName, 检查 workflow 镜像配置)"
+            },
+            {
+              "pattern": "InvalidImageName|invalid reference format|couldn't parse image name",
+              "desc": "镜像配置错误: 镜像名无效/缺有效 tag(检查 runner_set/workflow 的 image 配置, 重试无效, 需维护者修配置)",
+              "context": [
+                {
+                  "pattern": "image: (\\S+)",
+                  "label": "镜像",
+                  "window": 80,
+                  "direction": "before"
+                }
+              ]
+            },
+            {
+              "pattern": "No image for (.+)",
+              "desc": "Job {0} 无预构建镜像(Test_image 预检, 检查镜像生成流水线是否覆盖该 Job/规格)"
+            }
+          ]
+        },
+        {
+          "id": "config_error",
+          "label": "配置错误",
+          "rules": [
+            {
+              "pattern": "unable to access 'https?://(\\S+?)'",
+              "desc": "外部仓库访问失败: {0}(网络不通/pre-commit 配置引用不可达地址)"
+            },
+            {
+              "pattern": "YAML.{0,20}(?:error|invalid|解析失败)",
+              "desc": "YAML 配置解析错误"
+            },
+            {
+              "pattern": "(?:\\.github/workflows|\\.gitlab-ci|Jenkinsfile|\\.ci\\.(?:ya?ml)).{0,50}(?:error|错误|invalid|失败)",
+              "desc": "CI 配置文件错误"
+            },
+            {
+              "pattern": "(?:workflow|流水线).{0,20}(?:语法|syntax|配置).{0,10}(?:错误|error|invalid)",
+              "desc": "CI/CD 流水线配置错误"
+            },
+            {
+              "pattern": "(?i)invalid.{0,20}(?:workflow|pipeline|job) file",
+              "desc": "流水线配置文件无效"
+            },
+            {
+              "pattern": "Duplicate object key detected.{0,80}artifact-path",
+              "desc": "产物上传对象键重复(artifact-path/prefix 配置冲突)"
+            },
+            {
+              "pattern": "Artifact path not found: (\\S+)",
+              "desc": "产物未生成: {0}(根因通常在上游执行步骤)",
+              "generic": true
+            },
+            {
+              "pattern": "tar exiting with failure status",
+              "desc": "tar 归档失败(上游错误所致, 见日志)",
+              "generic": true
+            },
+            {
+              "pattern": "getopt: unrecognized option '([^']+)'",
+              "desc": "脚本不支持参数 {0}(命令/参数拼写错误或脚本版本不匹配)"
+            },
+            {
+              "pattern": "ops_analyser\\.py: error: unrecognized arguments: --diff_file",
+              "desc": "api-check 插件与 runner 侧 ops_analyser.py 版本不兼容(--diff_file 未支持), 检查 CI 仓 api-check 脚本版本"
+            },
+            {
+              "pattern": "failed to install (\\S+) wheel",
+              "desc": "wheel 包安装失败: {0}(pip 被 PEP 668 externally-managed 拦截, CI 环境需 venv 或 --break-system-packages)"
+            },
+            {
+              "pattern": "插件运行异常[：:]Input required and not supplied: (\\S+)",
+              "desc": "CI 插件缺少必需输入参数: {0}(workflow 未传该参数, 转 CI 维护者修流水线配置)"
+            },
+            {
+              "pattern": "插件运行异常[：:](.{0,80})",
+              "desc": "CI 插件运行异常: {0}(插件侧报错, 转 CI 维护者)"
+            },
+            {
+              "pattern": "lcov: ERROR: \\(empty\\) no \\.gcda files found",
+              "desc": "lcov 覆盖率收集无 .gcda 文件(测试通过但未产出覆盖数据, 构建配置问题, 与PR无关; ge 案例)"
+            },
+            {
+              "pattern": "Formal gate requires (\\w+)",
+              "desc": "正式门禁变量 {0} 未配置(仓库级 Actions 变量缺失, 需 CI 维护者配置; ops-df 案例)"
+            },
+            {
+              "pattern": "Remote branch (\\S+) not found in upstream",
+              "desc": "远端分支不存在: {0}(CI 配置仓库分支名无效/分支已删, 与PR无关; ops-math 案例, agent 定界工程/配置错误)"
+            },
+            {
+              "pattern": "ops_analyser\\.py:\\s+error:\\s+unrecognized\\s+arguments:\\s+\\-\\-pathcheck_api_url\\s+http://\\*\\*\\*:\\d+/api/scan/path",
+              "desc": "【自动】Compile Job 的 api-check 步骤调用 ops_analyser.py 传入未支持的 --pathch(提炼自 agent 定界, hccl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+\\s+\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】Test_image Job 解析 cann-ci 基础设施仓镜像配置 image-conf/master/images(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】Test_image 解析中央镜像配置 cann-ci/image-conf/master/images.yaml(来自(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】CI 镜像配置文件 cann-ci/image-conf/master/images.yaml 第1473行第11列含 (提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】CI 基础设施仓 cann/.gitcode 的 image-conf/master/images.yaml 第1473(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+/\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+/\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】CI 配置仓库 cann-ci(cann/.gitcode)的 image-conf/master/images.yam(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+/\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+/\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】Test_image Job 解析 cann-ci 配置仓 image-conf/master/images.yaml (提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "yaml\\.scanner\\.ScannerError:\\s+while\\s+scanning\\s+for\\s+the\\s+next\\s+token\\s+/\\s+found\\s+character\\s+'\\\\t'\\s+that\\s+cannot\\s+start\\s+any\\s+token\\s+/\\s+in\\s+\"cann\\-ci/image\\-conf/master/images\\.yaml\",\\s+line\\s+\\d+,\\s+column",
+              "desc": "【自动】CI配置仓cann/.gitcode的image-conf/master/images.yaml第1473行第11列含Y(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "/bin/sh:\\s+\\-c:\\s+line\\s+\\d+:\\s+syntax\\s+error\\s+near\\s+unexpected\\s+token\\s+`\\('\\s+\\s+→\\s+\\s+git\\s+clone\\s+\\-b\\s+Leewis\\]\\(https://gitcode\\.com/Leewis\\)\\s+https://gitcode\\.com/opencann/\\.gitcode\\.git\\s+cann\\-ci\\s+\\-\\-depth",
+              "desc": "【自动】触发评论在 /compile 命令后紧跟 Markdown 提及链接 [@Leewis](https://gitcode(提炼自 agent 定界, hcomm 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code\\s+\\d+\\s+::error::verify_package\\.sh\\s+异常退出:\\s+exit\\s+code=\\d+,\\s+signal=null",
+              "desc": "【自动】CI verify-package 包安装校验系统性回归: 编译成功后该步骤瞬时 exit 1 且无安装输出; run#(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code\\s+\\d+\\s+/\\s+::error::verify_package\\.sh\\s+异常退出:\\s+exit\\s+code=\\d+,\\s+signal=null",
+              "desc": "【自动】CI组件verify_package.sh对experimental自解压包执行安装验证时命令立即退出(exit 1),(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】experimental 包安装校验(verify_package)失败: .run 包打印 Usage 后 exit (提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】2026-10-19 21:11(北京)起门禁Compile统一切换experimental模式构建, cann-ops(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+Unsupported\\s+module\\s+'multistream'\\.\\s+Currently\\s+supported\\s+values:\\s+all,\\s+superkernel\\s+autofuse_framework\\s+autofuse_ascendc_api\\s+autofuse_e\\d+e",
+              "desc": "【自动】流水线 UT 矩阵包含模块 multistream, 但仓库 UT 启动脚本不支持该模块(仅支持 all/superke(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+覆盖率收集失败\\(rc=\\d+\\)，仓库参数\\s+UT_SOFT_FAIL_REPOS\\s+未配置或为\\s+false，拦截",
+              "desc": "【自动】3 个 ut Job(kernel/opapi/opgraph)全部失败于 5_ut_cov 覆盖率收集步骤: opap(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+覆盖率收集失败\\(rc=\\d+\\)，仓库参数\\s+UT_SOFT_FAIL_REPOS\\s+未配置或为\\s+false，拦截",
+              "desc": "【自动】PR仅变更公共头common/inc/op_host/tiling_util.h, UT按filelist过滤后零测试匹(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+覆盖率收集失败\\(rc=\\d+\\)，仓库参数\\s+UT_SOFT_FAIL_REPOS\\s+未配置或为\\s+false，拦截",
+              "desc": "【自动】UT门禁以ENABLE_EXPERIMENTAL=FALSE构建, PR仅新增experimental/loss/ctc(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "OpType\\s+\\[MatMulV\\d+\\]\\s+is\\s+not\\s+configured\\s+in\\s+binary_info_config\\.json\\.\\s+SimplifiedKey\\s+mode\\s+is\\s+not\\s+supported\\.\\s+/\\s+Binary\\s+kernel\\s+match\\s+failed\\.\\s+/\\s+In\\s+the\\s+dynamic\\s+shape\\s+scenario,\\s+the\\s+JSON\\s+configuration\\s+file\\s+of\\s+operator\\s+aclnnMatmul_\\d+_MatMulV\\d+Common\\s+cannot\\s+be\\s+found",
+              "desc": "【自动】A5(ascend950) 的 mat_mul_v3 全部 33 例在加载阶段失败：950 包缺少 MatMulV3 b(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "om\\d+_ut_check\\]\\s+ERROR:\\s+OM\\d+\\s+头文件全部缺失,\\s+无法提取符号\\s+/\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】OM2 检查脚本硬编码 inc/framework/om2/ 下 3 个头文件路径，检出树中该目录不存在（OM2 代码现(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "clang\\-tidy\\]\\s+FAIL:\\s+clang\\-tidy\\s+analysis\\s+failed\\s+on\\s+\\d+\\s+changed\\s+source\\s+file\\(s\\),\\s+interception\\s+incomplete",
+              "desc": "【自动】clang-tidy 增量检查对 8 个改动文件全部报 analysis failure 且未产出任何违规明细，属检查工(提炼自 agent 定界, hccl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "om\\d+_ut_check\\]\\s+WARNING:\\s+头文件不存在,\\s+跳过:\\s+inc/framework/om\\d+/model_api/om\\d+_model_api\\.h\\s+\\.\\.\\.\\s+\\[om\\d+_ut_check\\]\\s+ERROR:\\s+OM\\d+\\s+头文件全部缺失,\\s+无法提取符号",
+              "desc": "【自动】om2 检查脚本硬编码 inc/framework/om2 下三个头文件路径, 而基线分支 9.2.0 无 om2 目录(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+Unsupported\\s+module\\s+'autofuse_v\\d+_\\d+'\\.\\s+Currently\\s+supported\\s+values:\\s+all,\\s+superkernel\\s+autofuse_framework\\s+autofuse_ascendc_api\\s+autofuse_e\\d+e",
+              "desc": "【自动】门禁下发 autofuse_v35_1/2/3 三个 UT 分片, 但 PR 目标分支 9.2.0 的 build.sh(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+Unsupported\\s+module\\s+'autofuse_v\\d+_\\d+'\\.\\s+Currently\\s+supported\\s+values:\\s+all,\\s+superkernel\\s+autofuse_framework\\s+autofuse_ascendc_api\\s+autofuse_e\\d+e",
+              "desc": "【自动】目标分支 9.2.0 仍被调度 v35 分片 UT 任务，但该分支 build.sh 不支持 autofuse_v35_(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "根因:\\s+oidc_url\\s+输入为空\\s+/\\s+::error::oidc_url\\s+输入为空\\s+/\\s+PluginError:\\s+ID:\\s+ATOMGIT\\.P",
+              "desc": "【自动】v35 ST 分片 Job 在 huaweicloud-oidc-auth 步骤报 oidc_url 输入为空, 无法获(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+oidc_url\\s+输入为空\\s+\\|\\s+::error::oidc_url\\s+输入为空",
+              "desc": "【自动】3 个 v35 ST 任务(JOB_ST_TEST_autofuse_v35_1/2/3_0)均在 oidc_auth (提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "error::oidc_url\\s+输入为空\\s+/\\s+\\[ERROR\\]\\s+根因:\\s+oidc_url\\s+输入为空\\s+/\\s+ID:\\s+ATOMGIT\\.P",
+              "desc": "【自动】v35 子流水线(workflow_call)内 UT 任务在 oidc_auth 步骤报 oidc_url 输入为空((提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+ID:\\s+ATOMGIT\\.P\\d+\\s+\\[ERROR\\]\\s+根因:\\s+oidc_url\\s+输入为空\\s+::error::oidc_url\\s+输入为空",
+              "desc": "【自动】3 条 ST 子流水线内的 UT 任务在 oidc_auth 步骤失败：ATOMGIT.P1070010 接口请求失败，(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+oidc_url\\s+输入为空\\s+::error::oidc_url\\s+输入为空",
+              "desc": "【自动】3 个 UT 任务在 oidc_auth 步骤失败, 插件报 ATOMGIT.P1070010 'oidc_url 输入(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+oidc_url\\s+输入为空\\s+/\\s+::error::oidc_url\\s+输入为空",
+              "desc": "【自动】PreSmoke_A5 的 oidc_auth 步骤未传入 oidc_url 入参，插件报 ATOMGIT.P10700(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+at\\s+image/rgb\\d+_yuv\\d+/tests/ut/op_host/CMakeLists\\.txt:\\d+\\s+\\(target_link_libraries\\):\\s+Cannot\\s+specify\\s+link\\s+libraries\\s+for\\s+target\\s+\"cv_op_tiling_ut_cases_obj\"\\s+which\\s+is\\s+not\\s+built\\s+by\\s+this\\s+project",
+              "desc": "【自动】master 提交 8450156 在 image/rgb2_yuv422/tests/ut/op_host/CMake(提炼自 agent 定界, ops-cv 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "错误:\\s+未配置\\s+agent\\-hub\\s+token（环境变量\\s+AGENT_HUB_TOKEN）",
+              "desc": "【自动】CodeCheck_check-pr 执行 secrets leak 检查时运行环境未配置 AGENT_HUB_TOKE(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "错误:\\s+未配置\\s+agent\\-hub\\s+token（环境变量\\s+AGENT_HUB_TOKEN）",
+              "desc": "【自动】CI 环境缺失 agent-hub 令牌: check-pr 步骤的 secrets 泄漏检视需要 AGENT_HUB_(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "ci_script_error",
+          "label": "CI脚本错误",
+          "rules": [
+            {
+              "pattern": "wget: missing URL|curl: no URL specified",
+              "desc": "CI 脚本命令参数缺失(空 URL, 脚本变量未展开/传参错误, 修 ci/package 脚本)"
+            },
+            {
+              "pattern": "(\\S+\\.sh): line \\d+: syntax error",
+              "desc": "CI 脚本语法错误: {0}(修脚本语法)"
+            },
+            {
+              "pattern": "(\\S+\\.sh): line \\d+: \\S+: command not found",
+              "desc": "CI 脚本调用不存在的命令: {0}(脚本依赖未安装或路径错误)"
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code\\s+\\d+\\s+/\\s+::error::verify_package\\.sh\\s+异常退出:\\s+exit\\s+code=\\d+,\\s+signal:null",
+              "desc": "【自动】verify_package.sh 对 experimental .run 包执行安装校验时被直接拒绝(打印 Usage(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code\\s+\\d+\\s+\\|\\s+::error::verify_package\\.sh\\s+异常退出,\\s+exit\\s+code",
+              "desc": "【自动】verify-package CI公共组件对 experimental .run 包执行安装验证失败: 安装命令触发 m(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code\\s+\\d+\\s+/\\s+::error::verify_package\\.sh\\s+异常退出:\\s+exit\\s+code=\\d+,\\s+signal=null",
+              "desc": "【自动】verify-package CI 组件对 experimental .run 包执行安装验证时安装命令静默退出(exi(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】verify-package 步骤对 experimental/A5 变体包执行安装命令时在 makeself 选项解析(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】编译打包成功后, CI基础设施verify_package.sh安装.run包失败exit 1; 该故障于21:02-2(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+package\\s+installation\\s+command\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】verify-package CI环节对experimental/mobile_station变体包安装校验批量失败(安(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "File\\s+\"\\.\\.\\./ut\\-cov\\-report/dist/ut/count_files\\.py\",\\s+line\\s+\\d+,\\s+in\\s+count_yaml\\s+\\.\\.\\.\\s+KeyError:\\s+'opkernel@opkernel'\\s+\\[ERROR\\]\\s+覆盖率收集失败\\(rc=\\d+\\)，仓库参数\\s+UT_SOFT_FAIL_REPOS\\s+未配置或为\\s+false，拦截",
+              "desc": "【自动】UT覆盖率收集公共组件ut-cov-report的count_files.py读取分类规则yaml时KeyError: (提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "File\\s+\"\\.\\.\\./skills/tool\\-ops\\-optimize/tools/filter_md_inputs\\.py\",\\s+line\\s+\\d+,\\s+in\\s+filter_filelist\\s+/\\s+filelist\\.write_text\\(\"\"\\.join\\(retained\\),\\s+encoding=\"utf\\-\\d+\",\\s+newline=\"\\\\n\"\\)\\s+/\\s+TypeError:\\s+write_text\\(\\)\\s+got\\s+an\\s+unexpected\\s+keyword\\s+argument\\s+'newline'",
+              "desc": "【自动】CI 脚本 filter_md_inputs.py 调用 Path.write_text(..., newline='\\(提炼自 agent 定界, asc-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "TypeError:\\s+write_text\\(\\)\\s+got\\s+an\\s+unexpected\\s+keyword\\s+argument\\s+'newline'",
+              "desc": "【自动】门禁脚本 skills/tool-ops-optimize/tools/filter_md_inputs.py:34 使(提炼自 agent 定界, asc-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment\\s+/\\s+::error::ut_cov\\.sh\\s+异常退出:\\s+exit\\s+code=\\d+,\\s+signal=null",
+              "desc": "【自动】ut Job 的 ut_cov 步骤中 CI 公共组件 ut-cov-report 脚本崩溃：count_files.p(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "File\\s+ut/count_files\\.py\\s+line\\s+\\d+\\s+\\->\\s+KeyError:\\s+'opkernel@opkernel';\\s+File\\s+ut/get_ai_inc_cov\\.py\\s+line\\s+\\d+\\s+\\->\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment",
+              "desc": "【自动】UT 执行通过，但覆盖率统计步骤 ut_cov.sh 崩溃：count_files.py 归类新增算子目录失败回退到不存(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "File\\s+\"\\.\\.\\./ut\\-cov\\-report/dist/ut/count_files\\.py\",\\s+line\\s+\\d+,\\s+in\\s+count_yaml\\s+/\\s+file_path\\s+=\\s+content\\[component\\]\\[\"src\"\\]\\[\"release\"\\]\\s+/\\s+KeyError:\\s+'opkernel@opkernel'",
+              "desc": "【自动】UT执行步骤5_ut_acc已通过(ret=0)，失败在6_ut_cov覆盖率收集：公共组件ut-cov-report的(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "realpath:\\s+missing\\s+operand\\s+/\\s+group_norm\\s+kernel\\s+ut\\s+fail\\s+/\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment",
+              "desc": "【自动】ut任务ASCEND_3RD_LIB_PATH为空, build.sh中realpath报错退出, group_norm(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "KeyError:\\s+'ut_package@ut_package'\\s+\\|\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment\\s+\\|\\s+::error::ut_cov\\.sh\\s+异常退出:\\s+exit\\s+code=",
+              "desc": "【自动】UT用例全部通过后，覆盖率公共组件ut-cov-report失败：classify_rule.yaml缺ut_packa(提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "KeyError:\\s+'ut_package@ut_package'\\s+/\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment\\s+/\\s+::error::ut_cov\\.sh\\s+异常退出:\\s+exit\\s+code=",
+              "desc": "【自动】UT用例全部通过(install_st 42/upgrade_st 11/uninstall_st 11 passed)(提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "File\\s+\"\\.\\.\\./ut\\-cov\\-report/dist/ut/count_files\\.py\",\\s+line\\s+\\d+,\\s+in\\s+count_yaml\\s+\\.\\.\\.\\s+KeyError:\\s+'ut_package@ut_package'\\s+/\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment\\s+/\\s+::error::ut_cov\\.sh\\s+异常退出:\\s+exit\\s+code=",
+              "desc": "【自动】UT 用例全部通过(install/upgrade/uninstall ST 共 64 例 PASS)，失败在 ut_c(提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "KeyError:\\s+'ut_package@ut_package'\\s+/\\s+UnboundLocalError:\\s+local\\s+variable\\s+'info_path'\\s+referenced\\s+before\\s+assignment\\s+/\\s+::error::ut_cov\\.sh\\s+异常退出:\\s+exit\\s+code=",
+              "desc": "【自动】UT Job 的 ut_cov 覆盖率步骤调用公共组件 ut-cov-report 失败：count_files.py (提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "repack\\]\\[ERROR\\]\\s+kernel\\s+交付件目录为空:\\s+\\.\\.\\./kernel_pkg/ascend\\d+b/bin\\s+/\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】Pre_compile_package_910B 的 repackage 步骤对空 kernel 交付件直接报错: 增量(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "repack\\]\\[ERROR\\]\\s+kernel\\s+交付件目录为空:\\s+/usr\\d+/runner/workers/\\*\\*\\*\\.version/worker_dir/cann/ops\\-transformer/kernel_pkg/ascend\\d+b/bin",
+              "desc": "【自动】Pre_compile_package_910B 的 repack 在 host 交付件非空、kernel 交付件为空时(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "rate_limit",
+          "label": "GitCode平台限流",
+          "rules": [
+            {
+              "pattern": "TOO_MANY_REQUESTS|HTTP 429",
+              "desc": "API 限流"
+            },
+            {
+              "pattern": "invokes this API is too large",
+              "desc": "调用频次超限"
+            }
+          ]
+        },
+        {
+          "id": "api_error",
+          "label": "API调用错误",
+          "rules": [
+            {
+              "pattern": "command not found:?(\\S+)",
+              "desc": "命令不存在"
+            },
+            {
+              "pattern": "argument \\S+: expected one argument",
+              "desc": "CI 脚本调用参数缺失(argparse 报错)"
+            },
+            {
+              "pattern": "RequestTimeTooSkewed",
+              "desc": "OBS 时间戳校验失败(runner 时钟漂移, 实为环境问题: 重试或 runner NTP 对时; 非 AK/SK 错误, 不要改密钥)"
+            },
+            {
+              "pattern": "HTTP [45]\\d\\d\\b|[Cc]ode[:：]\\s*HTTP|[Aa][Pp][Ii] (?:call|request|invocation)s?[^\\n]{0,20}(?:fail|error)|api调用失败|API调用错误",
+              "desc": "HTTP/API 错误"
+            },
+            {
+              "pattern": "permission.{0,10}invalid|should belong to root",
+              "desc": "权限校验失败"
+            },
+            {
+              "pattern": "parse_changed_files\\.py:\\s+error:\\s+argument\\s+\\-f/\\-\\-file:\\s+expected\\s+\\d+\\s+argument",
+              "desc": "【自动】UT Job 用例选择阶段 ci/package 脚本链(build.sh --PR_UT → parse_change(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "baseline_issue",
+          "label": "存量基线问题",
+          "rules": [
+            {
+              "pattern": "OpType\\s+\\[BatchMatMulV\\d+\\]\\s+is\\s+not\\s+configured\\s+in\\s+binary_info_config\\.json\\.\\s+SimplifiedKey\\s+mode\\s+is\\s+not\\s+supported\\.\\s+/\\s+\\[ERROR\\]\\s+Binary\\s+kernel\\s+match\\s+failed",
+              "desc": "【自动】PreSmoke_A5(ascend950/arch35) 环境 ops_nn 未注册 BatchMatMulV3 ke(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+\\[base\\.py:\\d+\\]:\\s+Field\\s+\\[output_formats\\]\\s+of\\s+\\[AvgPoolV\\d+_bf\\d+_NCHW_random_\\d+\\]\\s+is\\s+invalid\\.\\s+/\\s+precision_status=CASE_FIELD_AMBIGUOUS\\s+/\\s+\\d+\\.\\d+%\\s+\\(\\d+/",
+              "desc": "【自动】avg_pool_v2_grad ST 用例 CSV 的 output_ori_formats/output_forma(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "om\\d+_ut_check\\]\\s+ERROR:\\s+UT\\s+未覆盖符号清单\\(\\d+\\s+条\\):\\s+struct\\s+GertModelLaunchCustomKernelParams\\s+/\\s+字段\\s+launch_kernel_v\\d+_params\\s+/\\s+launch_stars_task_params\\s+/\\s+launch_custom_kernel_params\\s+/\\s+枚举项\\s+ACL_RT_LAUNCH_CUSTOM_KERNEL",
+              "desc": "【自动】分支 9.3.0-beta.1 的 inc/framework/om2 有 5 个存量 ABI 符号未在兼容性 UT 中(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "TypeError:\\s+write_text\\(\\)\\s+got\\s+an\\s+unexpected\\s+keyword\\s+argument\\s+'newline'\\s+\\s+\\(filter_md_inputs\\.py:\\d+,\\s+\\d+_filter_frozen_markdown\\s+步骤",
+              "desc": "【自动】主分支基线提交 2bc2e51（2026-11-13 21:54 新增 AProf 技能）引入的 skills/tool(提炼自 agent 定界, asc-tools 案例)",
+              "auto": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "env",
+      "label": "环境问题",
+      "color": "#39c5cf",
+      "hint": "运行环境异常, 区分可否重试",
+      "subcategories": [
+        {
+          "id": "runner",
+          "label": "Runner机器异常",
+          "rules": [
+            {
+              "pattern": "No runner found for labels",
+              "desc": "无匹配标签的 Runner(Job 因标签(os/arch/repo)无可用执行机而失败, 空日志, 平台资源池/标签配置问题, 可重试; shmem 案例)"
+            },
+            {
+              "pattern": "Sub-pipeline execution failed",
+              "desc": "子流水线执行失败(平台调度异常)【总结性: 平台侧果非因, 更早的具体错误优先】",
+              "generic": true
+            },
+            {
+              "pattern": "(?i)queued state timeout|任务排队超时",
+              "desc": "任务排队超时(平台调度, 可重试; pto-as CP.COMP1105 案例, 兼容大小写)"
+            },
+            {
+              "pattern": "runner offline|Runner.{0,20}(?:离线|不可达|unreachable)",
+              "desc": "Runner 离线/不可达"
+            },
+            {
+              "pattern": "error_details: unknown",
+              "desc": "平台错误详情未知(基础设施异常)"
+            },
+            {
+              "pattern": "CP\\.COMP\\d+\\]?.{0,40}(?:弹性资源|elastic resource)",
+              "desc": "平台弹性资源状态异常(CP错误码)【总结性: pod 起不来时资源状态才异常, 若日志中有更早的镜像名非法/拉取失败等具体错误以那为准(ge c2fb08 案例: ci_cann/ 缺 tag 镜像配置错误)】",
+              "generic": true
+            },
+            {
+              "pattern": "CP\\.COMP\\d+\\]?.{0,60}(?:内部错误|[Ii]nternal error)",
+              "desc": "平台内部错误(CP错误码, runner 调度/资源异常)【总结性: 平台侧果非因, 更早的具体错误优先】",
+              "generic": true
+            },
+            {
+              "pattern": "CP\\.COMP\\d+\\]?.{0,40}任务申请资源错误",
+              "desc": "平台任务申请资源错误(CP错误码)【总结性: 平台侧果非因, 更早的具体错误优先】",
+              "generic": true
+            },
+            {
+              "pattern": "Builtin (?:depended )?(?:job|apply job) (?:startup )?failed",
+              "desc": "平台内置任务启动/申请失败【总结性: 多为 pod 起不来的果, 若日志中有更早的镜像名非法等具体错误以那为准(ge c2fb08 案例)】",
+              "generic": true
+            },
+            {
+              "pattern": "Pod failed with status",
+              "desc": "运行 Pod 异常终止"
+            },
+            {
+              "pattern": "Failed to download and load the plugin",
+              "desc": "平台插件下载失败(初始化环境异常)"
+            },
+            {
+              "pattern": "CP\\.\\d+\\].{0,40}文件不存在",
+              "desc": "平台文件不存在(CP错误码)【总结性: 平台侧果非因, 更早的具体错误优先】",
+              "generic": true
+            },
+            {
+              "pattern": "job_run_id.{0,40}(?:failed|异常)",
+              "desc": "平台 job 启动/调度异常【总结性: 平台侧果非因, 更早的具体错误优先】",
+              "generic": true
+            },
+            {
+              "pattern": "(?:TypeError|ReferenceError): Cannot read (?:properties|access) of (?:undefined|null)(?: \\(reading '([^']+)'\\))?",
+              "desc": "CI 组件 JS 空引用崩溃(字段: {0}, 平台/组件问题, 可重试, 持续失败报维护者)"
+            },
+            {
+              "pattern": "Self-hosted的执行机未注册|Self-hosted runner not registered",
+              "desc": "自托管执行机未注册(平台执行机掉线, 需平台侧重新注册, 联系 CI 维护者)"
+            },
+            {
+              "pattern": "AttributeError: 'NoneType' object has no attribute '(\\w+)'",
+              "desc": "CI 组件 Python 空引用崩溃(访问 None.{0}, 组件缺陷需维护者修; 常见于配置缺失/解析为空未校验)"
+            },
+            {
+              "pattern": "query resource status.{0,60}status failed|wait to release resource with failure",
+              "desc": "平台弹性资源状态异常/释放失败(资源池调度问题, 可重试, openaaa 指纹)"
+            },
+            {
+              "pattern": "apply resource timeout",
+              "desc": "平台资源申请超时(弹性资源池, 可重试; openaaa 指纹)"
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+ACTIONS_RUNTIME_TOKEN\\s+环境变量未设置",
+              "desc": "【自动】Test_pre_pipeline 的 associate-pr-comment 平台插件(v1.0.4)启动时 run(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+\\[server\\]\\s+\\-\\s+Query\\s+resource\\s+status\\s+with\\s+failure,\\s+reason:\\s+\\[CP\\.COMP\\d+\\]\\[Description\\]\\s+用户自接入k\\d+s集群连接失败。\\[Description_en\\]\\s+Failed\\s+to\\s+connect\\s+to\\s+user\\-defined\\s+k\\d+s\\s+cluster",
+              "desc": "【自动】UT任务两次执行均被平台资源错误中途杀死: 首次为CP.COMP1001内部错误(不支持系统重试), 重试为CP.COM(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+\\[server\\]\\s+\\-\\s+Query\\s+resource\\s+status\\s+with\\s+failure,\\s+reason:\\s+\\[CP\\.COMP\\d+\\]\\[Description\\]\\s+用户自接入k\\d+s集群连接失败。",
+              "desc": "【自动】3个UT分片pod启动失败: k8s集群连接失败(CP.COMP1076)致容器状态UNKNOWN、弹性资源状态异常(C(提炼自 agent 定界, pypto 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "错误:\\s+在\\s+\\.\\.\\./version/image/mobile\\s+中未找到包含\\s+'ops\\-legacy'\\s+的安装包\\s+/\\s+/etc/Ascend/ascend_cann_install\\.info\\s+exists\\s+!\\s+/\\s+The\\s+old\\s+files\\s+will\\s+be\\s+moved\\s+in\\s+/etc/Ascend/\\d+_\\d+\\s+/\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】Kirin_PreSmoke 所在 runner 残留 CANN 安装信息，Toolkit 安装时迁移旧目录，清掉了预拷(提炼自 agent 定界, ops-transformer 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "platform_error",
+          "label": "平台内部错误",
+          "fallback_only": true,
+          "rules": [
+            {
+              "pattern": "DEV-CODECI-\\d+",
+              "desc": "平台内部错误码(结果是果不是根因)"
+            },
+            {
+              "pattern": "查询\\s*step\\s*status\\s*失败",
+              "desc": "平台查询 step 状态失败(结果是果不是根因)"
+            },
+            {
+              "pattern": "构建任务执行失败",
+              "desc": "平台构建任务失败(结果是果不是根因)"
+            },
+            {
+              "pattern": "ERR99999",
+              "desc": "设备侧 UNKNOWN 异常包装(应用崩溃的总括信号, 非根因)"
+            }
+          ]
+        },
+        {
+          "id": "codecheck_service",
+          "label": "Codecheck服务问题",
+          "rules": [
+            {
+              "pattern": "codecheck sync failed",
+              "desc": "CodeCheck 服务同步失败"
+            },
+            {
+              "pattern": "codecheck.{0,30}(?:service|服务).{0,20}(?:error|unavailable|异常)",
+              "desc": "codecheck 服务异常"
+            },
+            {
+              "pattern": "sca.{0,30}(?:service|服务).{0,20}(?:error|unavailable|异常)",
+              "desc": "SCA 服务异常"
+            },
+            {
+              "pattern": "(?:create (?:codecheck |sca )?task failed|missing scanId|获取PR信息失败)",
+              "desc": "扫描服务创建任务失败(服务端异常, 可重试, 持续失败联系服务维护者)"
+            },
+            {
+              "pattern": "anti posion get task result failed",
+              "desc": "反投毒扫描服务结果获取超时(任务创建成功但服务端不返回, 服务端异常与PR无关, 可重试; ops-nn/hcomm 案例)"
+            }
+          ]
+        },
+        {
+          "id": "timeout",
+          "label": "超时被杀",
+          "rules": [
+            {
+              "pattern": "signal.{0,5}SIGTERM|Timed out|timed out|TimeoutExpired",
+              "desc": "超时终止"
+            },
+            {
+              "pattern": "context deadline exceeded",
+              "desc": "上下文超时(Go 风格 deadline 超时)"
+            },
+            {
+              "pattern": "signal.{0,5}SIGKILL|Killed\\s*$",
+              "desc": "强杀"
+            },
+            {
+              "pattern": "TIMEOUT=\\d+.{0,20}FAIL=0|FAIL=0.{0,20}TIMEOUT=\\d+",
+              "desc": "PTODSL ST 分片超时且零断言失败(资源挤占/重负载模块, 可重试; 若持续复现联系 CI 维护者调分片与超时阈值)"
+            }
+          ]
+        },
+        {
+          "id": "oom",
+          "label": "内存不足",
+          "rules": [
+            {
+              "pattern": "out of memory|Cannot allocate memory|OOM",
+              "desc": "OOM"
+            },
+            {
+              "pattern": "Killed process \\d+",
+              "desc": "内核 OOM killer 终止进程"
+            },
+            {
+              "pattern": "cgroup.{0,20}oom|oom-kill",
+              "desc": "cgroup OOM(容器内存超限)"
+            }
+          ]
+        },
+        {
+          "id": "network",
+          "label": "网络异常",
+          "rules": [
+            {
+              "pattern": "getaddrinfo.{0,20}failed.{0,20}for (\\S+)",
+              "desc": "DNS 失败"
+            },
+            {
+              "pattern": "(?i)linkllmclusters failed,?\\s*ret\\s*=?\\s*(\\w+)\\s*,?\\s*errmsg[:\\s]*(e\\d+)",
+              "desc": "LLM 集群链接失败(服务/网络异常, 见 errmsg 错误码)"
+            },
+            {
+              "pattern": "(?i)wait decoder unlink done timeout",
+              "desc": "LLM 解码器释放等待超时(集群服务异常)"
+            },
+            {
+              "pattern": "Connection (?:refused|reset|timed out)",
+              "desc": "连接异常/超时"
+            },
+            {
+              "pattern": "SSH.{0,30}(?:fail|error|超时|timeout)",
+              "desc": "SSH 连接失败"
+            },
+            {
+              "pattern": "(?:wget|curl).{0,40}(?:fail|error).{0,20}'(\\S+)'",
+              "desc": "下载失败"
+            },
+            {
+              "pattern": "curl \\d+ transfer closed|early EOF|RPC failed",
+              "desc": "git fetch 传输中断(网络瞬断, 可重试)"
+            },
+            {
+              "pattern": "Max retries exceeded with url: (\\S+)",
+              "desc": "pip 下载重试耗尽: {0}(镜像/网络瞬时故障, 可重试)"
+            },
+            {
+              "pattern": "502 error responses|502 Server Error|502 Bad Gateway",
+              "desc": "pypi/镜像服务 502(服务端瞬时故障, 可重试)"
+            },
+            {
+              "pattern": "请确认远端分支是否存在",
+              "desc": "Checkout 取码失败(源分支不可达或网络异常): 先重新触发流水线; 持续失败则由提交者检查 PR 源分支(被删/改名/force-push/冲突)后重新推送",
+              "generic": true
+            },
+            {
+              "pattern": "CHECKOUT\\.\\d+",
+              "desc": "Checkout 取码失败(先重新触发流水线; 持续失败则由提交者检查 PR 源分支/冲突后重新推送)"
+            },
+            {
+              "pattern": "下载固定 (\\S+) 包.{0,10}失败",
+              "desc": "下载固定 {0} 依赖包失败(预置依赖获取瞬时故障, 先重试; 持续失败检查 OBS 固定包源)"
+            },
+            {
+              "pattern": "sca get task result failed\\. timeout",
+              "desc": "SCA 任务结果获取超时(SCA 平台 429 限流, 可重试)"
+            },
+            {
+              "pattern": "report_url is null",
+              "desc": "SCA 任务报告为空(常因 SCA 平台限流, 可重试)"
+            },
+            {
+              "pattern": "ECONNRESET|Connection reset by peer",
+              "desc": "网络连接被重置(依赖下载中断, 可重试; npm @prisma/engines postinstall 案例)"
+            },
+            {
+              "pattern": "E:\\s+Failed\\s+to\\s+fetch\\s+http://ports\\.ubuntu\\.com/ubuntu\\-ports/dists/noble\\-security/main/binary\\-arm\\d+/Packages\\.gz\\s+\\s+File\\s+has\\s+unexpected\\s+size\\s+\\(\\d+\\s+!=\\s+\\d+\\)\\.\\s+Mirror\\s+sync\\s+in\\s+progress",
+              "desc": "【自动】compile_arm 任务在 apt update 阶段失败(exit 100): 上游 Ubuntu ports 镜(提炼自 agent 定界, pyasc 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+API返回状态码\\s+\\d+:\\s+\\{\"code\":\"internal\",\"msg\":\"<html>\\.\\.\\.<h\\d+>\\d+\\s+Gateway\\s+Time\\-out</h\\d+>\\.\\.\\.openresty\",\"trace_id\":\"[0-9a-f]+\"",
+              "desc": "【自动】平台API网关瞬时故障: associate-pr-comment 插件调平台API返回500(openresty 50(提炼自 agent 定界, graph-autofusion 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+ID:\\s+CP\\.P\\d+\\s+描述:\\s+API请求失败\\.\\s+根因:\\s+API返回状态码\\s+\\d+:\\s+\\{code:internal,\\s+msg:\\.\\.\\.\\d+\\s+Gateway\\s+Time\\-out\\.\\.\\.openresty\\.\\.\\.,\\s+trace_id",
+              "desc": "【自动】Test_pre_pipeline 的 associate-pr-comment 插件调用后端 API 返回 500(内(提炼自 agent 定界, asc-devkit 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Http\\s+request\\s+failed\\s+to\\s+save\\s+file,\\s+url:\\s+https://cloudpipeline\\-ext\\.cn\\-north\\-\\d+\\.myhuaweicloud\\.com/gitcode/v\\d+/\\.\\.\\./agent\\-plugin/download\\?name_and_version=checkout@\\d+\\.\\d+\\.\\d+,\\s+status:\\s+\\d+,\\s+Incorrect\\s+IAM\\s+authentication\\s+information:\\s+decrypt\\s+token\\s+fail\\s+\\(APIGW\\.\\d+\\);\\s+API返回状态码\\s+\\d+:\\s+\\d+\\s+Gateway\\s+Time\\-out\\s+\\(openresty",
+              "desc": "【自动】CI平台服务侧瞬时故障: Test_get-pr初始化下载checkout@1.0.11插件时cloudpipeline(提炼自 agent 定界, runtime 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR:\\s+Could\\s+not\\s+install\\s+packages\\s+due\\s+to\\s+an\\s+OSError:\\s+\\('Connection\\s+broken:\\s+IncompleteRead\\(\\d+\\s+bytes\\s+read,\\s+\\d+\\s+more\\s+expected\\)',\\s+IncompleteRead\\(\\d+\\s+bytes\\s+read,\\s+\\d+\\s+more\\s+expected",
+              "desc": "【自动】PreSmoke_A5 安装 smoke 依赖时 pip 下载中断(IncompleteRead), 属网络瞬断(提炼自 agent 定界, amct 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Connect\\s+failed,\\s+status_a=\\d+,\\s+status_b=\\d+\\s+Execution\\s+failed",
+              "desc": "【自动】PreSmoke_A2 冒烟用例 hixl_example_d2rh --version=1 双端 ROCE 建链失败((提炼自 agent 定界, hixl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Connect\\s+failed,\\s+status_a=\\d+,\\s+status_b=",
+              "desc": "【自动】PreSmoke_A2 冒烟样例 hixl_example_d2rh(version=1, roce:device) d(提炼自 agent 定界, hixl 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+根因:\\s+请求错误:\\s+getaddrinfo\\s+ENOTFOUND\\s+sts\\.cn\\-north\\-\\d+\\.myhuaweicloud\\.com",
+              "desc": "【自动】PreSmoke_A5 换取临时凭证时 DNS 解析失败: getaddrinfo ENOTFOUND sts.cn-n(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "device",
+          "label": "设备/NPU异常",
+          "rules": [
+            {
+              "pattern": "(?i)acl(?:rt)?\\w*(?:\\s+\\w+){0,2}\\s*failed[.,:]?\\s*error\\s*\\S*",
+              "desc": "ACL 运行时接口执行失败(设备/驱动/AICPU 内核加载, 见错误码)"
+            },
+            {
+              "pattern": "rtSetDevice.{0,20}invalid|devId.{0,20}invalid",
+              "desc": "设备ID越界"
+            },
+            {
+              "pattern": "driver error|EE9999|AICore.{0,10}error|device.{0,10}not found",
+              "desc": "驱动/NPU异常"
+            },
+            {
+              "pattern": "npu device probe failed|no candidate device id can be opened",
+              "desc": "NPU 设备探测失败(无可用设备/设备被占, 驱动或占用问题, openaaa 指纹)"
+            },
+            {
+              "pattern": "\\[ERROR\\] exp=\\S+ act=0\\b",
+              "desc": "数值校验 act=0: 疑似卡间通信/数据未收到(openaaa 确认指纹归 NPU 卡间通信)"
+            },
+            {
+              "pattern": "Inner_Error_Failed_Load_Package_To_Device\\(E\\d+\\):\\s+Failed\\s+to\\s+load\\s+the\\s+package\\s+Ascend\\-aicpu_legacy\\.tar\\.gz\\s+on\\s+the\\s+device",
+              "desc": "【自动】A5 设备 GEInitialize 阶段加载 Ascend-aicpu_legacy.tar.gz 失败(E39011(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\[FUNC:PrintfTsdError\\]\\[FILE:runtime\\.cc\\]\\[LINE:\\d+\\];\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error",
+              "desc": "【自动】A5 冒烟容器内 GEInitialize 打开设备失败: TsdOpen failed(devId=0, tdt er(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "IR\\s+run\\s+log\\]\\s+\\-\\s+INFO\\s+\\-\\s+\\[XIR\\]:\\s+Initialize\\s+ge\\s+using\\s+ge\\s+global\\s+options\\s+failed\\s+/\\s+Error:\\s+run\\s+sample\\s+'tc_ge_irrun_open_api_\\d+'\\s+failed\\s+with\\s+exit\\s+code",
+              "desc": "【自动】PreSmoke_A5 运行冒烟示例 tc_ge_irrun_open_api_0014 时 ge::GEInitial(提炼自 agent 定界, metadef 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Received\\s+invalid\\s+runtime\\s+error\\s+code:\\d+x\\d+a\\d+fa,\\s+trying\\s+to\\s+allocate\\s+\\d+\\s+bytes",
+              "desc": "【自动】PreSmoke_A5 在 golden op 环境自检阶段 Device runtime 返回无效错误码(0x1a1f(提炼自 agent 定界, oam-tools 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ge\\.error\\.GeError:\\s+GEInitialize\\s+failed;\\s+Inner_Error_TSDaemon_Process_Abnormal\\(E\\d+\\):\\s+The\\s+TSDaemon\\s+process\\s+initialization\\s+is\\s+abnormal\\.\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=",
+              "desc": "【自动】PreSmoke_A5 冒烟用例 ge_initialize 时 rtSetDevice 失败, TSDaemon 初始(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Inner_Error_TSDaemon_Process_Abnormal\\(E\\d+\\):\\s+The\\s+TSDaemon\\s+process\\s+initialization\\s+is\\s+abnormal\\.\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error",
+              "desc": "【自动】PreSmoke_A5 执行样例时 GEInitialize 失败: TSDaemon 进程初始化异常(E39005),(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ge\\.error\\.GeError:\\s+GEInitialize\\s+failed;\\s+Inner_Error_Failed_Load_Package_To_Device\\(E\\d+\\):\\s+Failed\\s+to\\s+load\\s+the\\s+package\\s+asccomm_aicpu\\.tar\\.gz\\s+on\\s+the\\s+device\\.\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error",
+              "desc": "【自动】PreSmoke_A5 执行 sample 时 GEInitialize 失败: 设备侧包 asccomm_aicpu.(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\[FUNC:PrintfTsdError\\]\\[FILE:runtime\\.cc\\]\\[LINE:\\d+\\]\\s+/\\s+Check\\s+param\\s+failed,\\s+dev\\s+can\\s+not\\s+be\\s+NULL!\\[FUNC:DeviceRetain\\]\\[FILE:runtime\\.cc\\]\\[LINE:\\d+\\]\\s+/\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error",
+              "desc": "【自动】PreSmoke_A5 运行 sample 时 GEInitialize 失败: rtSetDevice->Device(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "E\\d+:\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.;\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error;\\s+GEInitialize\\s+failed;\\s+E\\d+:\\s+Internal\\s+error!",
+              "desc": "【自动】PreSmoke_A5 容器内无可用 NPU 设备，GEInitialize 初始化时 TsdOpen 失败（devId(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+TDT\\(\\.\\.\\.\\)\\[hdc_client\\.cpp:\\d+\\]\\[CommCreateSession\\]\\s+deviceId:\\s+\\d+\\s+drvHdcSessionConnect\\s+failed,\\s+ret\\s+=\\s+\\d+\\s+\\|\\s+\\[ERROR\\]\\s+RUNTIME\\(\\.\\.\\.\\)\\s+rtSetDevice:ErrCode=\\d+,\\s+desc=\\[device\\s+retain\\s+error",
+              "desc": "【自动】PreSmoke_A5 冒烟用例 tc_ge_irrun_open_api_0014 在 GEInitialize 阶段(提炼自 agent 定界, metadef 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\s+\\.\\.\\.\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error\\s+\\.\\.\\.\\s+GEInitialize\\s+failed;\\s+Inner_Error_Failed_Send_OPP_To_Device\\(E",
+              "desc": "【自动】PreSmoke_A5 冒烟用例 GEInitialize 初始化设备失败：E39006 发送 OPP 到设备失败，底层(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+DRV\\(\\d+,python\\d+\\):\\d+\\-\\d+\\-\\d+\\-\\d+:\\d+:\\d+\\.\\d+\\.\\d+\\s+\\[hdc_file_common\\.c:\\d+\\]\\[drv\\]\\[hdc\\]\\[process_reply\\]There\\s+is\\s+no\\s+space\\s+on\\s+the\\s+destination\\s+side,\\s+exit",
+              "desc": "【自动】PreSmoke_A5 执行 make_add_graph.py 时 GEInitialize 失败(E39006)：下(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ge\\.error\\.GeError:\\s+GEInitialize\\s+failed;\\s+\\[PID:\\s+\\d+\\]\\s+\\.\\.\\.\\s+Inner_Error_Failed_Send_OPP_To_Device\\(E\\d+\\):\\s+Failed\\s+to\\s+send\\s+the\\s+OPP\\s+to\\s+the\\s+device\\.\\s+/\\s+TsdOpen\\s+failed\\.\\s+devId=\\d+,\\s+tdt\\s+error=\\d+\\.\\[FUNC:PrintfTsdError\\]\\[FILE:runtime\\.cc\\]\\[LINE:\\d+\\]\\s+/\\s+rtSetDevice\\s+execution\\s+failed,\\s+reason=device\\s+retain\\s+error\\[FUNC:FuncErrorReason\\]\\[FILE:error_message_manage\\.cc\\]\\[LINE",
+              "desc": "【自动】PreSmoke_A5 执行 examples/es/operator_overload_async sample 时 (提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+Failed\\s+to\\s+detect\\s+SOC\\s+version\\s+via\\s+'python\\d+\\s+\\-m\\s+ttk\\s+info'\\s+or\\s+'asys\\s+info\\s+\\-r=status'\\.\\s+Please\\s+specify\\s+\\-\\-soc_version\\s+manually",
+              "desc": "【自动】PreSmoke_A5 的 ST 测试流程在环境准备阶段无法自动探测 SOC 版本(ttk info 与 asys in(提炼自 agent 定界, ops-math 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+GE\\(\\.\\.\\.\\)\\[gelib\\.cc:\\d+\\]SetRTSocVersion:\\s+ErrorNo:\\s+[0-9a-f]+\\(failed\\)\\[Get\\]\\[SocVersion\\]aclrtGetSocName\\s+failed\\s+\\|\\s+\\[WARNING\\]\\s+DRV\\(\\.\\.\\.\\)\\[devdrv_manager\\.c:\\d+\\]The\\s+device\\s+is\\s+busy\\.\\s+\\(ret=\\d+\\)\\s+\\|\\s+\\[ERROR\\]\\s+DRV\\(\\.\\.\\.\\)\\[drv_share_log\\.c:\\d+\\]Hotreset\\s+is\\s+running\\.\\s+\\(dev_id=\\d+;\\s+flag=",
+              "desc": "【自动】A5执行机NPU热复位/被占用(dev_id=1 Hotreset running; dev_id=0 device b(提炼自 agent 定界, metadef 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "ERROR\\]\\s+DRV\\s+\\[drv\\]\\[devmng\\]Hotreset\\s+is\\s+running\\.\\s+\\(dev_id=\\d+;\\s+flag=\\d+\\)\\s+Hotreset\\s+task\\s+cnt\\s+increase\\s+failed\\.\\s+\\(dev_id=\\d+;\\s+ret=\\-\\d+\\)\\s+/\\s+\\[WARNING\\]\\s+DRV\\s+\\[drvGetDevInfo\\]The\\s+device\\s+is\\s+busy\\.\\s+\\(ret=",
+              "desc": "【自动】PreSmoke_A5 运行 sample tc_ge_irrun_open_api_0014 时 GEInitiali(提炼自 agent 定界, metadef 案例)",
+              "auto": true
+            }
+          ]
+        },
+        {
+          "id": "disk",
+          "label": "磁盘问题",
+          "rules": [
+            {
+              "pattern": "No space left",
+              "desc": "磁盘满"
+            },
+            {
+              "pattern": "disk quota exceeded",
+              "desc": "磁盘配额超限"
+            }
+          ]
+        },
+        {
+          "id": "dependency",
+          "label": "依赖缺失",
+          "rules": [
+            {
+              "pattern": "error: subprocess-exited-with-error|Getting requirements to build wheel did not run|Failed to build 'file://",
+              "desc": "pip 构建依赖包失败(环境包版本不兼容/缓存损坏), 清理 pre-commit 缓存或修环境"
+            },
+            {
+              "pattern": "CalledProcessError: command: \\(\\S+pip",
+              "desc": "pip 安装命令失败(环境依赖构建问题)",
+              "generic": true
+            },
+            {
+              "pattern": "No such file or directory",
+              "desc": "文件/产物不存在(常为上游失败的果, 仅无具体报错时定界为依赖缺失)",
+              "generic": true
+            },
+            {
+              "pattern": "error while loading shared libraries: (\\S+)",
+              "desc": "动态库加载失败: {0}"
+            },
+            {
+              "pattern": "library not found$",
+              "desc": "动态库加载失败"
+            },
+            {
+              "pattern": "ASCEND_3RD_LIB_PATH is unavailable: (\\S+)",
+              "desc": "依赖库路径不可用: {0}(三方库未部署)"
+            },
+            {
+              "pattern": "CUDA_TOOLKIT_ROOT_DIR not found",
+              "desc": "CUDA Toolkit 未安装或未配置(构建机缺 CUDA 依赖)"
+            },
+            {
+              "pattern": "npm\\s+ERR!",
+              "desc": "npm 依赖安装失败"
+            },
+            {
+              "pattern": "pip.{0,30}(?:install|download).{0,40}(?:fail|error)",
+              "desc": "pip 依赖安装失败"
+            },
+            {
+              "pattern": "update-alternatives: error",
+              "desc": "工具链未注册(环境配置问题)"
+            },
+            {
+              "pattern": "uninstall\\.sh: No such file or directory",
+              "desc": "runner 预装 CANN 缺 uninstall.sh(环境不完整, 联系 CI 维护者)"
+            },
+            {
+              "pattern": "CMake\\s+Error\\s+in\\s+base/CMakeLists\\.txt:\\s+Imported\\s+target\\s+'aicpu_headers'\\s+includes\\s+non\\-existent\\s+path\\s+'/home/jenkins/Ascend/cann\\-\\d+\\.\\d+\\.\\d+/pkg_inc/aicpu/cpu_kernels'\\s+in\\s+its\\s+INTERFACE_INCLUDE_DIRECTORIES",
+              "desc": "【自动】全部12个编译Job在CMake配置生成阶段失败: imported target aicpu_headers 引用不存(提炼自 agent 定界, ge 案例)",
+              "auto": true
+            },
+            {
+              "pattern": "Toolkit\\]\\s+\\[ERROR\\]\\s+cann\\-oam\\-tools_\\d+\\.\\d+\\.\\d+_linux\\-x\\d+_\\d+\\.run\\s+install\\s+failed\\s+/\\s+\\[Toolkit\\]\\s+\\[ERROR\\]\\s+package\\s+install\\s+failed,\\s+Please\\s+refer\\s+to\\s+the\\s+log\\s+for\\s+more\\s+details:\\s+/var/log/ascend_seclog/ascend_toolkit_install\\.log\\s+/\\s+::error::Process\\s+exited\\s+with\\s+code",
+              "desc": "【自动】Kirin_PreSmoke 安装 Ascend-cann-toolkit 9.3.0 weekly 时子包 cann-(提炼自 agent 定界, ops-nn 案例)",
+              "auto": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

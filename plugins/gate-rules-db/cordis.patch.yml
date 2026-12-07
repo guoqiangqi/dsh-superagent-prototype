@@ -1,0 +1,7 @@
+# gate-rules-db bundle: inserts the rule-database service row.
+# Optional config:
+#   dbPath:   SQLite file (default <profile>/storages/gate-rules.db)
+#   dataPath: rules.json to import (default the bundled data/rules.json)
+- insert:
+    - id: gate-rules-db
+      name: '@local/gate-rules-db'

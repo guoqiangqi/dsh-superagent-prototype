@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "门禁失败判据库",
+    "description": "把门禁失败判据 rules.json（v105：3 个大类、31 个小类、440 条规则）导入 SQLite，并提供 ctx.gateRules 用于浏览、搜索与首条命中分类。",
+    "detail": "docs/DETAIL.md"
+  }
+}

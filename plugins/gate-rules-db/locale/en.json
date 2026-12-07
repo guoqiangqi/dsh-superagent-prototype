@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Gate failure rules database",
+    "description": "Imports the gate-failure judgement rule set (rules.json v105: 3 categories, 31 subcategories, 440 rules) into SQLite and provides ctx.gateRules for browsing, searching and first-match classification.",
+    "detail": "docs/DETAIL.md"
+  }
+}
