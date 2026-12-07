@@ -44,6 +44,8 @@ flowchart TD
     ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
     CID --> ITER
     ITER -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
+    ITER -->|"负责人/维护者/管理员: 修改/优化"| H1["复用/引导 code 工单迭代修改<br/>(外部无权限 Fork 降级为 Patch 建议)"]
+    H1 --> REV
     ITER -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
     ITER -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
     CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue<br/>幂等累加作者 prsMerged 信用分"]
@@ -54,9 +56,9 @@ flowchart TD
     BG -.-> RPT["社区运行周报 & 多仓 ROI 看板<br/>(community/insights & community/overview)"]
   end
 
-  %% 跨泳道联动
+  %% 严格自上而下分层锚定：IssueFlow (上) → PRFlow (中) → BgGov (下)
   T_CODE --> REV
-  ITER -->|"负责人/维护者/管理员: 修改/优化"| T_CODE
+  PRFlow ~~~ BgGov
 ```
 
 ---
