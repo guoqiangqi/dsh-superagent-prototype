@@ -14,6 +14,7 @@
 - **公开评论脱敏原则**：对外评论保持中性、友好且可执行，仅展示整改项与放行标签（`guard-override` / `dedup-override`），**绝不在公开评论区暴露内部开发者信用分、信任分层或精确滑窗频控阈值**（此类明细仅在内部管理看板展示给维护者）。
 
 ```mermaid
+%%{init: {'theme': 'neutral', 'flowchart': {'curve': 'stepAfter'}}}%%
 flowchart TD
   %% Issue 链路
   IN_I["提交 / 编辑 Issue"] --> G_I["① 安全风控与开发者画像 (intake-guard)"]
@@ -138,6 +139,7 @@ flowchart TD
 系统采用 **「社区多仓库控制平面（`CommunityManager`）+ 嵌入式单仓库核心引擎（`Runtime`）+ 公共分析底座（`src/analysis/`）+ 独立 Cordis 插件生态（`src/plugins/`）」** 四层解耦架构。
 
 ```mermaid
+%%{init: {'theme': 'neutral', 'flowchart': {'curve': 'stepAfter'}}}%%
 flowchart TB
   subgraph ControlPlane["社区多仓库控制平面 (单进程 · 单端口统一托管)"]
     UI["Web 管理面板 (src/client/*.tsx)<br/>多仓切换器 · 社区总览/周报 · 12 个独立配置块"]
