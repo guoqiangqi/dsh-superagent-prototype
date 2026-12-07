@@ -140,12 +140,6 @@ function PolicyBlock() {
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const workflow = {
-    maintainersFile: policy.workflow?.maintainersFile ?? 'MAINTAINERS',
-    prByPath: policy.workflow?.prByPath ?? true,
-    requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
-    fallbackToRoot: policy.workflow?.fallbackToRoot ?? false,
-  }
   const parts = sources.filter(source => source.installed && source.policy)
   const [tab, setTab] = useState<string>()
   const current = parts.find(source => source.id === tab) ?? parts[0]
@@ -168,27 +162,6 @@ function PolicyBlock() {
         <LabelValue label={t('policyVersion')} value={<span className="dt-mono">{policyVersion.slice(0, 8)}</span>} /><InfoTip
           text={t('policyVersionHint')} />
       </p>
-      <Section title={t('workflowTriage')} hint={t('workflowTriageHint')}>
-        <Field label={t('workflowMaintainersFile')} hint={t('workflowMaintainersFileHint')}>
-          <Input className="dt-mono" required spellCheck={false} value={workflow.maintainersFile}
-            onChange={event => edit({ workflow: { ...workflow, maintainersFile: event.target.value } })} />
-        </Field>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
-          <Switch checked={workflow.prByPath} onChange={prByPath => edit({ workflow: { ...workflow, prByPath } })}
-            label={t('workflowPrByPath')} />
-        </div>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('workflowFallbackToRoot')}<InfoTip text={t('workflowFallbackToRootHint')} /></div>
-          <Switch checked={workflow.fallbackToRoot} onChange={fallbackToRoot => edit({ workflow: { ...workflow, fallbackToRoot } })}
-            label={t('workflowFallbackToRoot')} />
-        </div>
-        <div className="dt-switch-row">
-          <div className="dt-field-head">{t('workflowRequireCiForMerge')}<InfoTip text={t('workflowRequireCiForMergeHint')} /></div>
-          <Switch checked={workflow.requireCiForMerge} onChange={requireCiForMerge => edit({ workflow: { ...workflow, requireCiForMerge } })}
-            label={t('workflowRequireCiForMerge')} />
-        </div>
-      </Section>
       {current && <Section title={t('policyPerSource')} hint={t('policyPerSourceHint')}>
         {parts.length > 1 && <div className="dt-subtabs" role="tablist" aria-label={t('policyPerSource')}>
           {parts.map(source => <button key={source.id} type="button" role="tab" aria-selected={source === current} className="dt-subtab"

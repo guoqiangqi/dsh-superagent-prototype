@@ -110,11 +110,14 @@ it('adds, copies, renames, disables and deletes rules in Policy without touching
   await click('启用规则：文案修改')
   const removeButtons = all('button').filter(button => button.textContent === '删除')
   await click(removeButtons.at(-1)!)
-  await click(zh.workflowFallbackToRoot)
   await click(zh.save)
   expect(server.settings.policy.rules.map(rule => [rule.name, rule.enabled])).toEqual([['文案修改', false], ['文档', true]])
+  // Workflow triage settings live under Governance Pipeline -> Triage & routing and save against the policy block.
+  await click(find(zh['settingsGroup.workflow'], '.dt-settings-link'))
+  await click(zh.workflowFallbackToRoot)
+  await click(zh.save)
   expect(server.settings.policy.workflow.fallbackToRoot).toBe(true)
-  expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/policy'])
+  expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/policy', 'settings/policy'])
 })
 
 it('shows the current Policy version once, explains what makes it up, and opens a Mandate\'s version in the Policy history', async () => {

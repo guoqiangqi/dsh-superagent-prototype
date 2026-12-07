@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { getActiveProject, setActiveProject, type Settings } from './api.ts'
-import { Button, Input, Switch } from './controls.tsx'
+import { Button, InfoTip, Input, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
@@ -11,7 +11,7 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
 type CorpusEntry = ApiResponse<'GET dedup/corpus'>['items'][number]
-export type GovernanceStageGroup = 'guard' | 'dedup' | 'check' | 'triage' | 'review' | 'ci' | 'stale'
+export type GovernanceStageGroup = 'guard' | 'dedup' | 'check' | 'triage' | 'workflow' | 'review' | 'ci' | 'stale'
 
 const RECOMMENDED_GUARD: Settings['guard'] = {
   enabled: true,
@@ -124,77 +124,94 @@ function CommaListInput({ value, onChange, placeholder, id, 'aria-describedby': 
 export function PipelineFlowBar({ activeGroup }: { activeGroup: GovernanceStageGroup }) {
   const { t, navigate } = usePanel()
   const { blocks } = useSettings().settings
-  const stages: readonly {
-    group: GovernanceStageGroup
-    label: string
-    enabled: boolean
-    detail: string
-  }[] = [
-    {
-      group: 'guard',
-      label: t('govStageGuard'),
-      enabled: blocks.guard.value.enabled,
-      detail: `${t('govStageGuard')} · ${blocks.guard.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'dedup',
-      label: t('govStageDedup'),
-      enabled: blocks.dedup.value.enabled,
-      detail: `${t('govStageDedup')} · ${blocks.dedup.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'check',
-      label: t('govStageCheck'),
-      enabled: blocks.issueCheck.value.enabled || blocks.prCheck.value.enabled,
-      detail: `Issue: ${blocks.issueCheck.value.enabled ? t('govStageOn') : t('govStageOff')} · PR: ${blocks.prCheck.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'triage',
-      label: t('govStageTriage'),
-      enabled: blocks.autoResponder.value.enabled || blocks.triageLabel.value.enabled,
-      detail: `首响: ${blocks.autoResponder.value.enabled ? t('govStageOn') : t('govStageOff')} · 打标: ${blocks.triageLabel.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'review',
-      label: t('govStageReview'),
-      enabled: blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled),
-      detail: `${t('govStageReview')} · ${blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled) ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'ci',
-      label: t('govStageCiDoctor'),
-      enabled: blocks.ciDoctor.value.enabled,
-      detail: `${t('govStageCiDoctor')} · ${blocks.ciDoctor.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
-    {
-      group: 'stale',
-      label: t('govStageStale'),
-      enabled: blocks.stale.value.enabled,
-      detail: `${t('govStageStale')} · ${blocks.stale.value.enabled ? t('govStageOn') : t('govStageOff')}`,
-    },
+  type StageNode = { group: GovernanceStageGroup; label: string; enabled: boolean; detail: string }
+  const workflowCfg = blocks.policy.value.workflow
+  const guardNode: StageNode = {
+    group: 'guard',
+    label: t('govStageGuard'),
+    enabled: blocks.guard.value.enabled,
+    detail: `${t('govStageGuard')} · ${blocks.guard.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const dedupNode: StageNode = {
+    group: 'dedup',
+    label: t('govStageDedup'),
+    enabled: blocks.dedup.value.enabled,
+    detail: `${t('govStageDedup')} · ${blocks.dedup.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const checkNode: StageNode = {
+    group: 'check',
+    label: t('govStageCheck'),
+    enabled: blocks.issueCheck.value.enabled || blocks.prCheck.value.enabled,
+    detail: `Issue: ${blocks.issueCheck.value.enabled ? t('govStageOn') : t('govStageOff')} · PR: ${blocks.prCheck.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const triageNode: StageNode = {
+    group: 'triage',
+    label: t('govStageTriage'),
+    enabled: blocks.autoResponder.value.enabled || blocks.triageLabel.value.enabled,
+    detail: `首响: ${blocks.autoResponder.value.enabled ? t('govStageOn') : t('govStageOff')} · 打标: ${blocks.triageLabel.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const workflowNode: StageNode = {
+    group: 'workflow',
+    label: t('govStageWorkflow'),
+    enabled: true,
+    detail: `MAINTAINERS: ${workflowCfg?.maintainersFile ?? 'MAINTAINERS'} · CI门禁: ${workflowCfg?.requireCiForMerge ?? true ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const reviewEnabled = blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled)
+  const reviewNode: StageNode = {
+    group: 'review',
+    label: t('govStageReview'),
+    enabled: reviewEnabled,
+    detail: `${t('govStageReview')} · ${reviewEnabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const ciNode: StageNode = {
+    group: 'ci',
+    label: t('govStageCiDoctor'),
+    enabled: blocks.ciDoctor.value.enabled,
+    detail: `${t('govStageCiDoctor')} · ${blocks.ciDoctor.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const staleNode: StageNode = {
+    group: 'stale',
+    label: t('govStageStale'),
+    enabled: blocks.stale.value.enabled,
+    detail: `${t('govStageStale')} · ${blocks.stale.value.enabled ? t('govStageOn') : t('govStageOff')}`,
+  }
+  const allNodes = [guardNode, dedupNode, checkNode, triageNode, workflowNode, reviewNode, ciNode, staleNode]
+  const enabledCount = allNodes.filter(s => s.enabled).length
+  const steps: readonly (readonly StageNode[])[] = [
+    [guardNode],
+    [dedupNode],
+    [checkNode],
+    [triageNode, workflowNode],
+    [reviewNode],
+    [ciNode],
+    [staleNode],
   ]
-  const enabledCount = stages.filter(s => s.enabled).length
+  const renderNode = (stage: StageNode) => <button
+    key={stage.group}
+    type="button"
+    className="dt-pipeline-node"
+    data-enabled={stage.enabled ? 'true' : 'false'}
+    data-active={stage.group === activeGroup ? 'true' : undefined}
+    title={stage.detail}
+    onClick={() => navigate(settingsRoute(stage.group), true)}
+  >
+    <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
+    <span>{stage.label}</span>
+  </button>
+
   return <section className="dt-card dt-pipeline-card" aria-label={t('govPipelineTitle')}>
     <div className="dt-status-head">
       <strong className="dt-pipeline-heading">{t('govPipelineTitle')}</strong>
-      <span className="dt-tag" data-tone={enabledCount === stages.length ? 'success' : 'neutral'}>
-        {enabledCount}/{stages.length} {t('govStageOn')}
+      <span className="dt-tag" data-tone={enabledCount === allNodes.length ? 'success' : 'neutral'}>
+        {enabledCount}/{allNodes.length} {t('govStageOn')}
       </span>
     </div>
     <div className="dt-pipeline-strip">
-      {stages.map((stage, idx) => <div key={stage.group} className="dt-pipeline-item">
-        <button
-          type="button"
-          className="dt-pipeline-node"
-          data-enabled={stage.enabled ? 'true' : 'false'}
-          data-active={stage.group === activeGroup ? 'true' : undefined}
-          title={stage.detail}
-          onClick={() => navigate(settingsRoute(stage.group), true)}
-        >
-          <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
-          <span>{stage.label}</span>
-        </button>
-        {idx < stages.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
+      {steps.map((group, idx) => <div key={group.map(s => s.group).join('+')} className="dt-pipeline-item">
+        {group.length > 1
+          ? <div className="dt-pipeline-parallel">{group.map(renderNode)}</div>
+          : renderNode(group[0]!)}
+        {idx < steps.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
       </div>)}
     </div>
   </section>
@@ -956,6 +973,47 @@ export function TriageSettingsPage() {
     <AutoResponderBlock />
     <TriageLabelBlock />
   </>
+}
+
+export function WorkflowTriageSettingsPage() {
+  const { t } = usePanel()
+  const block = useSettings().settings.blocks.policy
+  const draft = useBlockDraft('policy', block.value, block.revision)
+  const policy = draft.value
+  const workflow = {
+    maintainersFile: policy.workflow?.maintainersFile ?? 'MAINTAINERS',
+    prByPath: policy.workflow?.prByPath ?? true,
+    requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
+    fallbackToRoot: policy.workflow?.fallbackToRoot ?? false,
+  }
+  const editWorkflow = (next: Partial<typeof workflow>) => draft.edit({ ...policy, workflow: { ...workflow, ...next } })
+  return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
+    <Fields disabled={draft.busy}>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('workflowTriage')}<InfoTip text={t('workflowTriageHint')} /></h3>
+        <Button type="button" onClick={() => editWorkflow({ maintainersFile: 'MAINTAINERS', prByPath: true, fallbackToRoot: false, requireCiForMerge: true })}>
+          {t('govRestoreDefaults')}
+        </Button>
+      </div>
+      <Field label={t('workflowMaintainersFile')} hint={t('workflowMaintainersFileHint')}>
+        <Input className="dt-mono" required spellCheck={false} value={workflow.maintainersFile}
+          onChange={e => editWorkflow({ maintainersFile: e.target.value })} />
+      </Field>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>
+        <Switch checked={workflow.prByPath} onChange={prByPath => editWorkflow({ prByPath })} label={t('workflowPrByPath')} />
+      </div>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('workflowFallbackToRoot')}<InfoTip text={t('workflowFallbackToRootHint')} /></div>
+        <Switch checked={workflow.fallbackToRoot} onChange={fallbackToRoot => editWorkflow({ fallbackToRoot })} label={t('workflowFallbackToRoot')} />
+      </div>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('workflowRequireCiForMerge')}<InfoTip text={t('workflowRequireCiForMergeHint')} /></div>
+        <Switch checked={workflow.requireCiForMerge} onChange={requireCiForMerge => editWorkflow({ requireCiForMerge })} label={t('workflowRequireCiForMerge')} />
+      </div>
+    </Fields>
+    <SaveBar {...draft} onDiscard={draft.discard} />
+  </form>
 }
 
 export function CiDoctorSettingsPage() {
