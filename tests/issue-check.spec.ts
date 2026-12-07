@@ -2,7 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
 import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
-import { ForgeRegistry, type Forge } from '../src/hosting/forge.ts'
+import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeComment } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { analysisOf, buildSnapshot, checkBlocksAccept, decide, issueCheckPrompt, overlaySnapshot } from '../src/plugins/issue-check/decide.ts'
@@ -369,4 +369,41 @@ it('preserves unchanged answered sections via AssessmentSnapshot and relays main
   expect(overlaid?.fields.find(f => f.label === '需求描述')?.status).toBe('answered')
   const relay = JSON.parse(issueCheckRelay(9, 'no_match', true, undefined, undefined, 'gitcode', '建议新增文档反馈模板').text) as Record<string, unknown>
   expect(relay).toMatchObject({ kind: 'issue_check_report', source: 'gitcode', number: 9, maintainer: '建议新增文档反馈模板' })
+})
+
+it('updates marked governance comments in-place only when newest, and appends chronologically after intervening discussion', async () => {
+  const created: string[] = []
+  const updated: { id: number | string; body: string }[] = []
+  const forge = {
+    comment: async (_n: number, body: string) => { created.push(body) },
+    updateComment: async (id: number | string, body: string) => { updated.push({ id, body }) },
+  }
+  const marker = '<!-- dsh-superagent-issue-check -->'
+
+  // 1. Marked comment is the newest comment -> updates in-place (avoids spam)
+  const solo: ForgeComment[] = [
+    { id: 101, actor: 'bot', text: `未通过\n${marker}`, at: '2026-12-07T12:44:02Z' },
+  ]
+  expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: solo, marker, body: `通过\n${marker}` })).toBe('updated')
+  expect(updated).toEqual([{ id: 101, body: `通过\n${marker}` }])
+  expect(created).toHaveLength(0)
+
+  // 2. Identical content -> skipped (no redundant write)
+  expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: solo, marker, body: `未通过\n${marker}` })).toBe('skipped')
+  expect(updated).toHaveLength(1)
+  expect(created).toHaveLength(0)
+
+  // 3. Newer discussion/refusal exists after the failed check -> appends a new comment at the bottom to preserve timeline chronology!
+  const withDiscussion: ForgeComment[] = [
+    { id: 101, actor: 'bot', text: `未通过\n${marker}`, at: '2026-12-07T12:44:02Z' },
+    { id: 102, actor: 'dev', text: '@bot 请分析', at: '2026-12-07T12:44:43Z' },
+    { id: 103, actor: 'bot', text: '规范检查还没通过，通过之后再 @ 智能体。', at: '2026-12-07T12:46:35Z' },
+  ]
+  expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: withDiscussion, marker, body: `通过\n${marker}` })).toBe('created')
+  expect(created).toEqual([`通过\n${marker}`])
+  expect(updated).toHaveLength(1)
+
+  // 4. onlyIfExisting skips when no prior marked comment exists
+  expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: [], marker, body: `放行\n${marker}`, onlyIfExisting: true })).toBe('skipped')
+  expect(created).toHaveLength(1)
 })

@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
-import { ForgeRegistry, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
+import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeComment, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { CHECK_MARKER, analysisOf, buildSnapshot, decide, issueCheckPrompt, overlaySnapshot, type Analysis } from '../plugins/issue-check/decide.ts'
 import type { IssueCheck } from '../plugins/issue-check/plugin.ts'
@@ -149,10 +149,7 @@ export class IssueCheckDispatch {
     catch (error) { this.log(`issue check model failed: ${error instanceof Error ? error.message : String(error)}`); return null }
   }
   private async publish(forge: Forge, number: number, comments: readonly ForgeComment[], text: string): Promise<void> {
-    const ours = comments.filter(comment => comment.text.includes(CHECK_MARKER))
-    const latest = ours.sort((left, right) => (left.at ?? '').localeCompare(right.at ?? '')).at(-1)
-    if (latest) await forge.updateComment(latest.rawId ?? latest.id, text, false, this.signal)
-    else await forge.comment(number, text, false, this.signal)
+    await publishMarkedComment({ forge, number, pull: false, comments, marker: CHECK_MARKER, body: text, signal: this.signal })
   }
   private resultFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.check : KV.issueCheck.result }
   private relayFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.checkRelay : KV.issueCheck.relay }

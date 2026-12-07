@@ -8,7 +8,7 @@ import { extractSignals } from '../analysis/normalize.ts'
 import { formatGovernanceReport } from '../analysis/report.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
-import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
+import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { allowedSender, type Settings } from '../policy.ts'
@@ -869,13 +869,10 @@ export class CommunityDispatch {
     marker: string,
     body: string,
   ): Promise<void> {
-    const ours = comments.filter(c => c.text.includes(marker))
-    const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
-    if (latest) await forge.updateComment(latest.rawId ?? latest.id, body, pull, this.signal)
-    else await forge.comment(number, body, pull, this.signal)
+    await publishMarkedComment({ forge, number, pull, comments, marker, body, signal: this.signal })
   }
 
-  /** Updates an existing marked comment in-place without creating a new comment if none exists. */
+  /** Publishes a status update when a prior marked comment exists (in-place if newest, otherwise appended chronologically). */
   private async updateExisting(
     forge: Forge,
     number: number,
@@ -884,8 +881,6 @@ export class CommunityDispatch {
     body: string,
   ): Promise<void> {
     const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
-    const ours = comments.filter(c => c.text.includes(marker))
-    const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
-    if (latest) await forge.updateComment(latest.rawId ?? latest.id, body, pull, this.signal).catch(() => {})
+    await publishMarkedComment({ forge, number, pull, comments, marker, body, signal: this.signal, onlyIfExisting: true }).catch(() => {})
   }
 }

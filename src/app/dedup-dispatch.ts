@@ -4,7 +4,7 @@ import { CorpusStore, type CorpusStatusEntry } from '../analysis/corpus.ts'
 import { resolveAnalysisModel } from '../analysis/judge.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { CorpusSync, filterChangedPaths } from '../analysis/sync.ts'
-import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
+import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
@@ -373,10 +373,7 @@ export class DedupDispatch {
   }
 
   private async publishComment(forge: Forge, number: number, pull: boolean, comments: readonly ForgeComment[], text: string): Promise<void> {
-    const ours = comments.filter(comment => comment.text.includes(DEDUP_MARKER))
-    const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
-    if (latest) await forge.updateComment(latest.rawId ?? latest.id, text, pull, this.signal)
-    else await forge.comment(number, text, pull, this.signal)
+    await publishMarkedComment({ forge, number, pull, comments, marker: DEDUP_MARKER, body: text, signal: this.signal })
   }
 
   private recordKey(source: ForgeSource, pull: boolean, number: number) {

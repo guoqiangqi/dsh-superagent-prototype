@@ -9,7 +9,7 @@ import { checkBlocksAccept } from '../plugins/issue-check/decide.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
 import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, resolveOwners, withoutModulesSection, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
 import { workflowRelay } from './notices.ts'
-import { ForgeRegistry, type Forge, type ForgeItem } from '../hosting/forge.ts'
+import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
 import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
@@ -386,12 +386,7 @@ export class WorkflowDispatch {
   }
   private async publishTriage(forge: Forge, number: number, pull: boolean, body: string): Promise<void> {
     const comments = await forge.comments(number, pull).catch(() => [])
-    const latest = comments.filter(c => c.text.includes(MARKER)).sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
-    if (latest) {
-      try { await forge.updateComment(latest.rawId ?? latest.id, body, pull); return }
-      catch { /* fall back to posting a fresh comment if editing the old comment is unsupported */ }
-    }
-    await forge.comment(number, body, pull)
+    await publishMarkedComment({ forge, number, pull, comments, marker: MARKER, body })
   }
   private async reply(number: number, text: string, marker = '<!-- dsh-superagent-delegation -->', request = '', source = 'github', pull = false): Promise<void> {
     const body = `${withQuotedRequest(`${DISCLOSURE}\n\n${text}`, request)}\n\n${marker}`

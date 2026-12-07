@@ -165,3 +165,44 @@ export class ForgeRegistry {
     return (['github', 'gitcode'] as const).filter(source => this.get(source) !== undefined)
   }
 }
+
+/**
+ * Publishes or updates a marker-tagged governance comment while preserving thread chronology:
+ * - Updates the latest matching comment in-place ONLY when it is still the newest comment in the thread.
+ * - Posts a fresh comment at the bottom whenever newer comments exist after it (e.g. a human reply or refusal),
+ *   so earlier discussion never appears to contradict a rewritten status comment above it.
+ * - Skips redundant writes when the latest marked comment already has identical content, or when `onlyIfExisting` is set and none exists.
+ */
+export async function publishMarkedComment(input: {
+  forge: Pick<Forge, 'comment' | 'updateComment'>
+  number: number
+  pull: boolean
+  comments: readonly ForgeComment[]
+  marker: string
+  body: string
+  signal?: AbortSignal
+  onlyIfExisting?: boolean
+}): Promise<'created' | 'updated' | 'skipped'> {
+  const { forge, number, pull, comments, marker, body, signal, onlyIfExisting = false } = input
+  const ordered = comments
+    .map((comment, index) => ({ comment, index }))
+    .sort((a, b) => (a.comment.at ?? '').localeCompare(b.comment.at ?? '') || (a.comment.id - b.comment.id) || (a.index - b.index))
+  const latestMarked = ordered.filter(entry => entry.comment.text.includes(marker)).at(-1)
+  if (!latestMarked) {
+    if (onlyIfExisting) return 'skipped'
+    await forge.comment(number, body, pull, signal)
+    return 'created'
+  }
+  if (latestMarked.comment.text.trim() === body.trim()) return 'skipped'
+  const isNewest = ordered.at(-1) === latestMarked
+  if (isNewest) {
+    try {
+      await forge.updateComment(latestMarked.comment.rawId ?? latestMarked.comment.id, body, pull, signal)
+      return 'updated'
+    } catch {
+      /* fall back to posting a fresh comment when editing is unsupported */
+    }
+  }
+  await forge.comment(number, body, pull, signal)
+  return 'created'
+}
