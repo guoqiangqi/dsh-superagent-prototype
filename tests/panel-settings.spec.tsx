@@ -128,7 +128,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
   expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
@@ -157,10 +157,10 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   expect(all('.dt-donut-card')).toHaveLength(3)
   expect(text()).toContain(zh.dedupCorpusTitle)
   await click(tab(zh['tab.settings']))
-  // Open Intake Guard directly at top peer level and verify the unified 8-node Governance Pipeline bar (with parallel Reply & Triage / Triage & Routing).
+  // Open Intake Guard directly at top peer level and verify the unified 9-node Governance Pipeline bar (with parallel Verify & Analyze / Reply & Triage / Triage & Routing).
   await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
-  expect(all('.dt-pipeline-node')).toHaveLength(8)
-  expect(all('.dt-pipeline-parallel .dt-pipeline-node').map(el => el.textContent)).toEqual([zh.govStageTriage, zh.govStageWorkflow])
+  expect(all('.dt-pipeline-node')).toHaveLength(9)
+  expect(all('.dt-pipeline-parallel .dt-pipeline-node').map(el => el.textContent)).toEqual([zh.govStageVerify, zh.govStageTriage, zh.govStageWorkflow])
   // Apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
   await click(zh.govRestoreDefaults)
   await type(field<HTMLInputElement>(zh.govGuardQuarantineLabel), 'quarantine-review')
@@ -184,9 +184,22 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   await click(zh.save)
   expect(server.settings.stale.exemptLabels).toEqual(['pinned', 'vip'])
   expect(server.settings.stale.scanIntervalMinutes).toBe(120)
+  // Verify & Analyze exposes default-OFF Issue validity verification, read-only source attribution, and sandbox verification.
+  await click(find(zh.govStageVerify, '.dt-pipeline-node'))
+  await click(zh.govVerifyValidity)
+  await click(zh.govVerifySourceAttr)
+  await click(zh.govVerifySandbox)
+  await type(field<HTMLInputElement>(zh.govVerifySandboxTimeout), '90')
+  await click(zh.save)
+  expect(server.settings.autoResponder).toMatchObject({
+    verifyValidity: true,
+    sourceAttribution: true,
+    sandboxVerify: true,
+    sandboxTimeoutSeconds: 90,
+  })
   // Spec Checks combines both Issue spec check and PR pre-review gate and also displays the Governance Pipeline bar.
   await click(find(zh.govStageCheck, '.dt-pipeline-node'))
-  expect(all('.dt-pipeline-node')).toHaveLength(8)
+  expect(all('.dt-pipeline-node')).toHaveLength(9)
   expect(text()).toContain(zh.checkTitle)
   expect(text()).toContain(zh.govPrCheckTitle)
   // Multi-repo Projects is unified inside Source settings as a dedicated sub-tab.

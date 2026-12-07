@@ -9,12 +9,12 @@ import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
 import { SettingsProvider } from './settings-kit.tsx'
 import { DedupSettingsPage } from './dedup.tsx'
-import { CiDoctorSettingsPage, GuardSettingsPage, PipelineFlowBar, StaleSettingsPage, TriageSettingsPage, WorkflowTriageSettingsPage, type GovernanceStageGroup } from './governance.tsx'
+import { CiDoctorSettingsPage, GuardSettingsPage, IssueVerifySettingsPage, PipelineFlowBar, StaleSettingsPage, TriageSettingsPage, WorkflowTriageSettingsPage, type GovernanceStageGroup } from './governance.tsx'
 import { IssueCheckSettingsPage } from './issue-check.tsx'
 import { ReviewSettingsPage } from './review.tsx'
 import { SourceSettings } from './source.tsx'
 
-const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'triage', 'workflow', 'review', 'ci', 'stale']
+const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale']
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', ...GOVERNANCE_STAGES]
 const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
   { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
@@ -40,6 +40,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'guard': return renderGovernance('guard', <GuardSettingsPage />)
       case 'dedup': return renderGovernance('dedup', <DedupSettingsPage />)
       case 'check': return renderGovernance('check', <IssueCheckSettingsPage />)
+      case 'verify': return renderGovernance('verify', <IssueVerifySettingsPage />)
       case 'triage': return renderGovernance('triage', <TriageSettingsPage />)
       case 'workflow': return renderGovernance('workflow', <WorkflowTriageSettingsPage />)
       case 'review': return renderGovernance('review', <ReviewSettingsPage />)

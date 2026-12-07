@@ -397,7 +397,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/plugins/intake-dedup/decide.ts` | Dedup prompt builder, strict candidate-grounded JSON validation, confidence downgrade, and action planner |
 | `src/plugins/intake-dedup/plugin.ts` | The intake-dedup plugin, exported as `./intake-dedup`: semantic duplicate/relation judge |
 | `src/plugins/intake-guard/settings.ts`, `src/plugins/intake-guard/profile.ts`, `src/plugins/intake-guard/scan.ts`, `src/plugins/intake-guard/plugin.ts` | Independent Cordis plugin (`./intake-guard`): developer reputation profiling, tiered rate limiting, anti-spam, and prompt-injection defense |
-| `src/plugins/auto-responder/settings.ts`, `src/plugins/auto-responder/respond.ts`, `src/plugins/auto-responder/plugin.ts` | Independent Cordis plugin (`./auto-responder`): knowledge-base and historical resolved-item automatic first response |
+| `src/plugins/auto-responder/settings.ts`, `src/plugins/auto-responder/respond.ts`, `src/plugins/auto-responder/verify.ts`, `src/plugins/auto-responder/plugin.ts` | Independent Cordis plugin (`./auto-responder`): Issue validity verification, read-only source attribution, optional sandbox reproduction, and knowledge-base automatic first response |
 | `src/plugins/issue-triage-label/settings.ts`, `src/plugins/issue-triage-label/classify.ts`, `src/plugins/issue-triage-label/plugin.ts` | Independent Cordis plugin (`./issue-triage-label`): structured kind/area/priority/good-first-issue labeling and bug root-cause hints |
 | `src/plugins/pr-check/settings.ts`, `src/plugins/pr-check/check.ts`, `src/plugins/pr-check/plugin.ts` | Independent Cordis plugin (`./pr-check`): pre-review PR specification gates and concurrent open-PR file conflict warnings |
 | `src/plugins/ci-doctor/settings.ts`, `src/plugins/ci-doctor/diagnose.ts`, `src/plugins/ci-doctor/plugin.ts` | Independent Cordis plugin (`./ci-doctor`): CI failure classification, flaky auto-rerun, and worker self-healing triggers |
@@ -474,6 +474,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/issue-check.spec.ts` | Issue template scanning, the pass and fail reminder, and the accept block |
 | `tests/dedup.spec.ts` | Shared analysis normalization/retrieval, intake dedup decision guardrails, and `DedupDispatch` duplicate/consolidate/related/accept execution |
 | `tests/governance.spec.ts` | Developer profiling, intake-guard, auto-responder, issue-triage-label, pr-check/conflicts, ci-doctor, stale-lifecycle, and weekly community insights |
+| `tests/issue-verify.spec.ts` | Issue validity verification defaults, grounded prompt/parser, verdict labeling, and formatted verification comment |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |

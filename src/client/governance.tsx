@@ -11,7 +11,7 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
 type CorpusEntry = ApiResponse<'GET dedup/corpus'>['items'][number]
-export type GovernanceStageGroup = 'guard' | 'dedup' | 'check' | 'triage' | 'workflow' | 'review' | 'ci' | 'stale'
+export type GovernanceStageGroup = 'guard' | 'dedup' | 'check' | 'verify' | 'triage' | 'workflow' | 'review' | 'ci' | 'stale'
 
 const RECOMMENDED_GUARD: Settings['guard'] = {
   enabled: true,
@@ -28,6 +28,11 @@ const RECOMMENDED_AUTO_RESPONDER: Settings['autoResponder'] = {
   model: null,
   maxRefs: 3,
   scanDocs: true,
+  verifyValidity: false,
+  sourceAttribution: false,
+  sandboxVerify: false,
+  sandboxTimeoutSeconds: 60,
+  sandboxCommand: '',
 }
 
 const RECOMMENDED_TRIAGE_LABEL: Settings['triageLabel'] = {
@@ -144,6 +149,12 @@ export function PipelineFlowBar({ activeGroup }: { activeGroup: GovernanceStageG
     enabled: blocks.issueCheck.value.enabled || blocks.prCheck.value.enabled,
     detail: `Issue: ${blocks.issueCheck.value.enabled ? t('govStageOn') : t('govStageOff')} · PR: ${blocks.prCheck.value.enabled ? t('govStageOn') : t('govStageOff')}`,
   }
+  const verifyNode: StageNode = {
+    group: 'verify',
+    label: t('govStageVerify'),
+    enabled: blocks.autoResponder.value.verifyValidity,
+    detail: `有效性验证: ${blocks.autoResponder.value.verifyValidity ? t('govStageOn') : t('govStageOff')} · 源码归因: ${blocks.autoResponder.value.sourceAttribution ? t('govStageOn') : t('govStageOff')} · 沙箱复现: ${blocks.autoResponder.value.sandboxVerify ? t('govStageOn') : t('govStageOff')}`,
+  }
   const triageNode: StageNode = {
     group: 'triage',
     label: t('govStageTriage'),
@@ -175,13 +186,13 @@ export function PipelineFlowBar({ activeGroup }: { activeGroup: GovernanceStageG
     enabled: blocks.stale.value.enabled,
     detail: `${t('govStageStale')} · ${blocks.stale.value.enabled ? t('govStageOn') : t('govStageOff')}`,
   }
-  const allNodes = [guardNode, dedupNode, checkNode, triageNode, workflowNode, reviewNode, ciNode, staleNode]
+  const allNodes = [guardNode, dedupNode, checkNode, verifyNode, triageNode, workflowNode, reviewNode, ciNode, staleNode]
   const enabledCount = allNodes.filter(s => s.enabled).length
   const steps: readonly (readonly StageNode[])[] = [
     [guardNode],
     [dedupNode],
     [checkNode],
-    [triageNode, workflowNode],
+    [verifyNode, triageNode, workflowNode],
     [reviewNode],
     [ciNode],
     [staleNode],
@@ -964,6 +975,46 @@ function StaleBlock() {
 
 export function GuardSettingsPage() {
   return <GuardBlock />
+}
+
+export function IssueVerifySettingsPage() {
+  const { t } = usePanel()
+  const block = useSettings().settings.blocks.autoResponder
+  const draft = useBlockDraft('autoResponder', block.value, block.revision)
+  const v = draft.value
+  const edit = (next: Partial<Settings['autoResponder']>) => draft.edit({ ...v, ...next })
+  return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
+    <Fields disabled={draft.busy}>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govVerifySectionTitle')}</h3>
+        <Button type="button" onClick={() => edit({ verifyValidity: false, sourceAttribution: false, sandboxVerify: false, sandboxTimeoutSeconds: 60, sandboxCommand: '' })}>
+          {t('govRestoreDefaults')}
+        </Button>
+      </div>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('govVerifyValidity')}<InfoTip text={t('govVerifyValidityHint')} /></div>
+        <Switch checked={v.verifyValidity} onChange={verifyValidity => edit({ verifyValidity })} label={t('govVerifyValidity')} />
+      </div>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('govVerifySourceAttr')}<InfoTip text={t('govVerifySourceAttrHint')} /></div>
+        <Switch checked={v.sourceAttribution} onChange={sourceAttribution => edit({ sourceAttribution })} label={t('govVerifySourceAttr')} />
+      </div>
+      <div className="dt-switch-row">
+        <div className="dt-field-head">{t('govVerifySandbox')}<InfoTip text={t('govVerifySandboxHint')} /></div>
+        <Switch checked={v.sandboxVerify} onChange={sandboxVerify => edit({ sandboxVerify })} label={t('govVerifySandbox')} />
+      </div>
+      {v.sandboxVerify && <>
+        <Field label={t('govVerifySandboxTimeout')}>
+          <Input type="number" min={10} max={300} value={v.sandboxTimeoutSeconds} onChange={e => edit({ sandboxTimeoutSeconds: Number(e.target.value) })} />
+        </Field>
+        <Field label={t('govVerifySandboxCmd')} hint={t('govVerifySandboxCmdHint')}>
+          <Input className="dt-mono" placeholder="pnpm test -- --run" value={v.sandboxCommand} onChange={e => edit({ sandboxCommand: e.target.value })} />
+        </Field>
+      </>}
+      <ModelField id="dt-issue-verify" value={v.model} onChange={model => edit({ model })} />
+    </Fields>
+    <SaveBar {...draft} onDiscard={draft.discard} />
+  </form>
 }
 
 export function TriageSettingsPage() {

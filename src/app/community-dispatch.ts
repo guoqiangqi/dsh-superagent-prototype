@@ -1,7 +1,10 @@
 /** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
 import { completeAnalysis, resolveAnalysisModel } from '../analysis/judge.ts'
+import { extractSignals } from '../analysis/normalize.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
@@ -12,6 +15,10 @@ import {
   AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
   type AutoResponder,
 } from '../plugins/auto-responder/plugin.ts'
+import {
+  ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification, verdictLabel,
+  type SandboxVerificationOutcome,
+} from '../plugins/auto-responder/verify.ts'
 import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
 import {
   GUARD_MARKER, evaluateGuard, recordDeveloperSignal, touchDeveloperProfile,
@@ -26,6 +33,8 @@ import {
 import {
   STALE_MARKER, evaluateStale, type StaleLifecycleService,
 } from '../plugins/stale-lifecycle/plugin.ts'
+
+const execFileAsync = promisify(execFile)
 
 export interface StaleSweepSummary {
   scanned: number
@@ -226,7 +235,7 @@ export class CommunityDispatch {
    */
   async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
     const s = this.settings()
-    if (!s.autoResponder.enabled) return
+    if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return
     const forge = this.forges.get(source)
     if (!forge) return
     try {
@@ -237,7 +246,12 @@ export class CommunityDispatch {
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
-      await this.runAutoResponder(forge, corpusItem)
+      if (s.autoResponder.verifyValidity) {
+        await this.runIssueVerification(forge, corpusItem)
+      }
+      if (s.autoResponder.enabled) {
+        await this.runAutoResponder(forge, corpusItem)
+      }
     } catch (error) {
       this.log(`autoRespondIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -269,6 +283,83 @@ export class CommunityDispatch {
   async enrichIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
     await this.autoRespondIssue(number, source, preloaded)
     await this.labelIssue(number, source, preloaded)
+  }
+
+  private async runIssueVerification(forge: Forge, current: CorpusItem): Promise<void> {
+    const config = this.settings().autoResponder
+    const fingerprint = `${current.title}\n${current.body}\nattr=${config.sourceAttribution}\nsandbox=${config.sandboxVerify}:${config.sandboxCommand}`
+    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return
+
+    await this.ensureCorpusFresh?.(forge.source).catch(() => {})
+    const sig = extractSignals(current.title, current.body)
+    const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
+    const recentMerged = sig.paths.length
+      ? this.corpus.recentMergedByPaths(forge.source, forge.repository, sig.paths, 4)
+      : []
+
+    const sourceSnippets: { path: string; excerpt: string }[] = []
+    if (config.sourceAttribution && sig.paths.length > 0) {
+      for (const relPath of sig.paths.slice(0, 4)) {
+        const content = await forge.readFile(relPath, undefined, this.signal).catch(() => undefined)
+        if (content) sourceSnippets.push({ path: relPath, excerpt: content.slice(0, 2500) })
+      }
+    }
+
+    let sandbox: SandboxVerificationOutcome | undefined
+    if (config.sandboxVerify) {
+      const cmd = config.sandboxCommand.trim()
+      if (!cmd) {
+        sandbox = { status: 'skipped' }
+      } else {
+        try {
+          const { stdout, stderr } = await execFileAsync('sh', ['-lc', cmd], {
+            timeout: config.sandboxTimeoutSeconds * 1000,
+            maxBuffer: 256 * 1024,
+            env: { ...process.env, ISSUE_NUMBER: String(current.number), ISSUE_TITLE: current.title.slice(0, 200) },
+          })
+          sandbox = { status: 'not_reproduced', exitCode: 0, output: `${stdout}\n${stderr}`.trim().slice(0, 1200) }
+        } catch (err) {
+          const e = err as { code?: number | string; killed?: boolean; stdout?: string; stderr?: string; message?: string }
+          const out = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || ''
+          sandbox = e.killed
+            ? { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
+            : { status: 'reproduced', exitCode: typeof e.code === 'number' ? e.code : 1, output: out.slice(0, 1200) }
+        }
+      }
+    }
+
+    const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
+    if (!model) {
+      this.log(`issue-verify ${forge.source} #${current.number}: no analysis model available`)
+      return
+    }
+    const prompt = issueVerificationPrompt({ current, sourceSnippets, recentMerged, resolved, sandbox })
+    const raw = await completeAnalysis(
+      this.ctx,
+      model,
+      '你是开源社区资深维护者，严格基于给定的源码片段、历史 PR 和沙箱输出进行 Issue 有效性验证与归因，只输出 JSON，绝不编造文件或 PR。',
+      prompt,
+      1200,
+      this.signal,
+    )
+    const allowedPrs = [...recentMerged.map(p => p.number), ...resolved.filter(c => c.item.pull).map(c => c.item.number)]
+    const draft = parseIssueVerification(raw, allowedPrs, sandbox)
+    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true })
+    if (!draft) return
+
+    const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
+    await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft))
+    if (draft.confidence !== 'low') {
+      await forge.setLabels(current.number, verdictLabel(draft.verdict), '', this.signal).catch(() => {})
+    }
+    this.corpus.recordEvent({
+      source: forge.source, repo: forge.repository, plugin: 'issue-verify', kind: 'issue',
+      number: current.number, outcome: draft.verdict,
+      blocked: draft.verdict === 'already_fixed' || draft.verdict === 'out_of_scope',
+      savedWork: draft.verdict !== 'needs_more_info',
+      detail: draft.summary,
+    })
   }
 
   private async runAutoResponder(forge: Forge, current: CorpusItem): Promise<void> {
