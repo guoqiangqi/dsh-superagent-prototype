@@ -1,9 +1,9 @@
 /** Deterministic + gate-rules-db + optional-LLM CI failure classifier (flaky infra vs code failure vs engineering/infra fault) and diagnosis renderer. */
 import { cleanSummary, extractSignals } from '../../analysis/normalize.ts'
+import { formatGovernanceReport } from '../../analysis/report.ts'
 import type { CiDoctorSettings } from './settings.ts'
 
 export const CI_DOCTOR_MARKER = '<!-- dsh-superagent-ci-doctor -->'
-const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 export type CiFailureKind = 'flaky_infra' | 'code_failure' | 'eng_infra_fault'
 
@@ -95,51 +95,57 @@ export function diagnoseCiFailure(input: {
 
   const excerpt = cleanSummary(summary, 500)
   const heading = kind === 'flaky_infra'
-    ? '### CI 失败诊断：疑似基础设施/环境抖动'
+    ? 'CI 失败诊断：疑似基础设施/环境抖动'
     : kind === 'eng_infra_fault'
-      ? '### CI 失败诊断：疑似 CI 工程配置或硬环境故障'
-      : '### CI 失败诊断：疑似代码/测试错误'
-  const lines = [DISCLOSURE, '', heading, '']
+      ? 'CI 失败诊断：疑似 CI 工程配置或硬环境故障'
+      : 'CI 失败诊断：疑似代码/测试错误'
+  const resultLabel = kind === 'flaky_infra'
+    ? (shouldRerun ? `环境抖动（已自动触发第 ${priorReruns + 1}/${settings.maxReruns} 次重跑）` : '环境抖动（建议手动重跑）')
+    : kind === 'eng_infra_fault'
+      ? '工程配置 / 硬环境故障（暂缓重跑与自愈）'
+      : (shouldWakeWorker ? '代码/测试错误（已唤醒 Worker 自愈）' : '代码/测试错误（需人工修复）')
+  const conclusion = kind === 'flaky_infra'
+    ? `检测到 PR #${number} 的 CI 失败特征偏向偶发网络/环境抖动。`
+    : kind === 'eng_infra_fault'
+      ? `检测到 PR #${number} 的 CI 失败属于 CI 脚本、工程配置、存量基线或环境资源类故障，重跑通常无法解决。`
+      : `检测到 PR #${number} 的 CI 失败属于编译、静态检查或单元测试报错。`
 
+  const details: string[] = []
   if (gateHit) {
-    lines.push(`- **门禁规则归因**：\`${gateHit.categoryLabel} / ${gateHit.subcategoryLabel}\`（\`${gateHit.category}:${gateHit.subcategory}\`，命中方式：\`${gateHit.via}\`）`)
-    if (gateHit.description) {
-      lines.push(`- **判据说明**：${gateHit.description}`)
-    }
-    lines.push('')
+    details.push(`**门禁规则归因**：\`${gateHit.categoryLabel} / ${gateHit.subcategoryLabel}\`（\`${gateHit.category}:${gateHit.subcategory}\`，命中方式：\`${gateHit.via}\`）`)
+    if (gateHit.description) details.push(`**判据说明**：${gateHit.description}`)
   }
-
-  if (kind === 'flaky_infra') {
-    lines.push(
-      shouldRerun
-        ? `检测到 PR #${number} 的 CI 失败特征偏向偶发网络/环境抖动，已自动触发第 ${priorReruns + 1}/${settings.maxReruns} 次失败任务重跑。`
-        : `检测到 PR #${number} 的 CI 失败特征偏向偶发环境抖动（已达自动重跑上限或未开启自动重跑），建议手动 Re-run。`,
-    )
-  } else if (kind === 'eng_infra_fault') {
-    lines.push(`检测到 PR #${number} 的 CI 失败属于 CI 脚本、工程配置、存量基线或环境资源类故障，重跑通常无法解决，已暂缓自动重跑与代码修复唤醒，建议由 CI/工程维护者排查处理。`)
-    if (llmAdvice) {
-      lines.push('', `**排查建议：**\n${llmAdvice}`)
-    }
-  } else {
-    lines.push(`检测到 PR #${number} 的 CI 失败属于编译、静态检查或单元测试报错：`)
-    if (sig.errors.length) {
-      lines.push('', `- **关键错误特征**：${sig.errors.slice(0, 5).map(e => `\`${e}\``).join('、')}`)
-    }
-    if (sig.paths.length) {
-      lines.push(`- **涉及文件**：${sig.paths.slice(0, 5).map(p => `\`${p}\``).join('、')}`)
-    }
-    if (llmAdvice) {
-      lines.push('', `**修复建议：**\n${llmAdvice}`)
-    }
-    if (shouldWakeWorker) {
-      lines.push('', '已自动通知关联执行器（Worker）根据上述报错尝试自愈修复并重新推送。')
-    }
+  if (kind === 'code_failure') {
+    if (sig.errors.length) details.push(`**关键错误特征**：${sig.errors.slice(0, 5).map(e => `\`${e}\``).join('、')}`)
+    if (sig.paths.length) details.push(`**涉及文件**：${sig.paths.slice(0, 5).map(p => `\`${p}\``).join('、')}`)
   }
-
+  const extraBlocks: string[] = []
+  if (llmAdvice) {
+    extraBlocks.push(kind === 'eng_infra_fault' ? `**排查建议：**\n${llmAdvice}` : `**修复建议：**\n${llmAdvice}`)
+  }
   if (excerpt) {
-    lines.push('', `> 摘要：${excerpt}`)
+    extraBlocks.push(`> 摘要：${excerpt}`)
   }
-  lines.push('', CI_DOCTOR_MARKER)
+  const nextStep = kind === 'flaky_infra'
+    ? (shouldRerun
+      ? `已自动触发第 ${priorReruns + 1}/${settings.maxReruns} 次失败任务重跑，请等待新一次 CI 结果。`
+      : '已达自动重跑上限或未开启自动重跑，建议手动 Re-run 或排查环境稳定性。')
+    : kind === 'eng_infra_fault'
+      ? '已暂缓自动重跑与代码修复唤醒，建议由 CI/工程维护者排查处理。'
+      : (shouldWakeWorker
+        ? '已自动通知关联执行器（Worker）根据上述报错尝试自愈修复并重新推送。'
+        : '请 PR 作者根据上述报错与涉及文件修复代码并重新推送触发 CI。')
+
+  const comment = formatGovernanceReport({
+    heading,
+    checkName: 'CI 失败诊断（ci-doctor）',
+    result: resultLabel,
+    summary: conclusion,
+    details,
+    extraBlocks,
+    nextStep,
+    marker: CI_DOCTOR_MARKER,
+  })
 
   return {
     kind,
@@ -148,6 +154,6 @@ export function diagnoseCiFailure(input: {
     summary: excerpt,
     errorSignals: sig.errors,
     ...(gateHit ? { gateHit } : {}),
-    comment: lines.join('\n'),
+    comment,
   }
 }

@@ -5,6 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
 import { completeAnalysis, resolveAnalysisModel } from '../analysis/judge.ts'
 import { extractSignals } from '../analysis/normalize.ts'
+import { formatGovernanceReport } from '../analysis/report.ts'
 import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
 import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
@@ -109,7 +110,14 @@ export class CommunityDispatch {
           this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
           await this.updateExisting(
             forge, number, pull, GUARD_MARKER,
-            `This is by an automated agent, not a human.\n\n### 风控状态更新：已放行\n\n维护者已添加 \`guard-override\` 标签放行，本单已重新进入自动化处理队列。\n\n${GUARD_MARKER}`,
+            formatGovernanceReport({
+              heading: '准入安全风控：已放行',
+              checkName: '准入安全风控（intake-guard）',
+              result: '已放行（维护者豁免）',
+              summary: '维护者已添加 `guard-override` 标签放行，本单已重新进入自动化处理队列。',
+              nextStep: '系统将自动继续执行后续查重、规范检查与治理流程。',
+              marker: GUARD_MARKER,
+            }),
           )
         }
         return allow
@@ -159,7 +167,14 @@ export class CommunityDispatch {
       } else if (cached?.result.blocked) {
         await this.updateExisting(
           forge, number, pull, GUARD_MARKER,
-          `This is by an automated agent, not a human.\n\n### 风控状态更新：已放行\n\n本单已通过放行复检，重新进入自动化处理队列。\n\n${GUARD_MARKER}`,
+          formatGovernanceReport({
+            heading: '准入安全风控：已放行',
+            checkName: '准入安全风控（intake-guard）',
+            result: '已放行（复检通过）',
+            summary: '本单已通过放行复检，重新进入自动化处理队列。',
+            nextStep: '系统将自动继续执行后续查重、规范检查与治理流程。',
+            marker: GUARD_MARKER,
+          }),
         )
       }
       return decision
@@ -544,7 +559,14 @@ export class CommunityDispatch {
       } else if (result.passed && cached && !cached.result.passed) {
         await this.updateExisting(
           forge, number, true, PR_CHECK_MARKER,
-          `This is by an automated agent, not a human.\n\n### PR 前置规范检查：已通过\n\n前置规范复检已通过，已自动切换为 \`${config.passedLabel}\` 标签并继续进入分诊与代码评审流程。\n\n${PR_CHECK_MARKER}`,
+          formatGovernanceReport({
+            heading: 'PR 前置规范检查：已通过',
+            checkName: 'PR 前置规范检查（pr-check）',
+            result: '通过',
+            summary: `前置规范复检已通过，已自动切换为 \`${config.passedLabel}\` 标签。`,
+            nextStep: '当前 PR 已解除暂缓，继续进入分诊与多专家代码评审流程。',
+            marker: PR_CHECK_MARKER,
+          }),
         )
       }
       if (!result.passed) {

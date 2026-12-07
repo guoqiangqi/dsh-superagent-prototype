@@ -1,10 +1,10 @@
 /** Deterministic stale-lifecycle evaluator for both open Issues and open PRs (two-stage warn -> close). */
 import type { StaleStateRecord } from '../../analysis/corpus.ts'
+import { formatGovernanceReport } from '../../analysis/report.ts'
 import type { CorpusItem } from '../../analysis/retrieve.ts'
 import type { StaleSettings } from './settings.ts'
 
 export const STALE_MARKER = '<!-- dsh-superagent-stale -->'
-const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 export type StaleActionKind = 'none' | 'warn' | 'close' | 'unstale'
 
@@ -80,7 +80,14 @@ export function evaluateStale(input: {
       action: 'close',
       inactiveDays: elapsedDays,
       reason,
-      comment: `${DISCLOSURE}\n\n### 长期未活跃自动关闭\n\n当前 ${kindText} 因${reason}，已自动关闭以保持社区队列整洁。若后续仍需推进，欢迎随时重新打开并补充最新上下文。\n\n${STALE_MARKER}`,
+      comment: formatGovernanceReport({
+        heading: '陈旧单生命周期巡检：已自动关闭',
+        checkName: '陈旧单生命周期巡检（stale-lifecycle）',
+        result: '长期未活跃（已自动关闭）',
+        summary: `当前 ${kindText} 因${reason}，已自动关闭以保持社区队列整洁。`,
+        nextStep: '若后续仍需推进，欢迎随时重新打开并补充最新上下文。',
+        marker: STALE_MARKER,
+      }),
     }
   }
 
@@ -94,7 +101,14 @@ export function evaluateStale(input: {
       action: 'warn',
       inactiveDays,
       reason,
-      comment: `${DISCLOSURE}\n\n### 活跃度提醒（Stale）\n\n当前 ${kindText} ${reason}，已标记 \`${settings.staleLabel}\`。若在接下来 ${remaining} 天内仍无新回复或提交，系统将自动关闭本单；如需长期保留，请添加 \`${settings.exemptLabels[0] ?? 'keep-open'}\` 标签或留言说明。\n\n${STALE_MARKER}`,
+      comment: formatGovernanceReport({
+        heading: '陈旧单生命周期巡检：活跃度提醒（Stale）',
+        checkName: '陈旧单生命周期巡检（stale-lifecycle）',
+        result: `陈旧预警（预计 ${remaining} 天后关闭）`,
+        summary: `当前 ${kindText} ${reason}，已标记 \`${settings.staleLabel}\`。`,
+        nextStep: `若在接下来 ${remaining} 天内有新回复或提交，系统将自动解除陈旧标记；如需长期保留，请添加 \`${settings.exemptLabels[0] ?? 'keep-open'}\` 标签或留言说明。`,
+        marker: STALE_MARKER,
+      }),
     }
   }
 

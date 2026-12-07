@@ -76,8 +76,9 @@ describe('issue-triage-label & root-cause hints', () => {
       },
       moduleNames: ['hosting'],
       recentMerged: [{ number: 42, pull: true, state: 'merged', author: 'bob', labels: [], title: 'fix gitcode pagination', body: '' }],
-      settings,
+      settings: { ...settings, rootCauseHints: true },
     })
+    expect(settings.rootCauseHints).toBe(false)
     expect(bugPlan.kind).toBe('kind/bug')
     // Must NOT misclassify "Source" as "rce" (P0) and must NOT extract "github.com/..." URL as area/github.com
     expect(bugPlan.priority).toBe('priority/P1')

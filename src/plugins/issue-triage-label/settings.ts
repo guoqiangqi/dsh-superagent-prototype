@@ -15,7 +15,7 @@ export const TriageLabelSettingsSchema = z.object({
   autoPriority: z.boolean().default(true),
   /** Identify self-contained docs/small-fix issues as `good-first-issue`. */
   autoGoodFirstIssue: z.boolean().default(true),
-  /** Post a root-cause context hint comment referencing suspect file paths & recent merged PRs for bug reports. */
-  rootCauseHints: z.boolean().default(true),
+  /** Legacy static root-cause hint comment; defaults to false because root-cause attribution belongs to issue-verify. */
+  rootCauseHints: z.boolean().default(false),
 }).strict()
 export type TriageLabelSettings = z.infer<typeof TriageLabelSettingsSchema>

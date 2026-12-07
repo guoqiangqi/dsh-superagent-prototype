@@ -2,10 +2,10 @@
 import { z } from 'zod'
 import { parseJsonObject } from '../../analysis/judge.ts'
 import { cleanSummary } from '../../analysis/normalize.ts'
+import { formatGovernanceReport } from '../../analysis/report.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
 
 export const ISSUE_VERIFY_MARKER = '<!-- dsh-superagent-issue-verify -->'
-const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 export const VALIDITY_VERDICTS = ['valid', 'already_fixed', 'expected_behavior', 'out_of_scope', 'needs_more_info'] as const
 export type ValidityVerdict = typeof VALIDITY_VERDICTS[number]
@@ -147,31 +147,26 @@ export function parseIssueVerification(
 }
 
 export function formatIssueVerificationComment(draft: IssueVerificationDraft): string {
-  const lines = [
-    DISCLOSURE,
-    '',
-    '### Issue 有效性验证与归因分析',
-    '',
-    `- **初步验证建议（AI Hypothesis）**：${VERDICT_TITLE[draft.verdict]}（置信度：${draft.confidence}）`,
-    `- **核验结论**：${draft.summary}`,
-  ]
-  if (draft.rootCause) {
-    lines.push(`- **源码归因分析**：${draft.rootCause}`)
-  }
-  if (draft.suspectFiles.length) {
-    lines.push(`- **关联源码位置**：${draft.suspectFiles.map(f => `\`${f}\``).join('、')}`)
-  }
-  if (draft.relatedPrs.length) {
-    lines.push(`- **相关已合入 PR**：${draft.relatedPrs.map(n => `#${n}`).join('、')}`)
-  }
+  const details: string[] = []
+  if (draft.rootCause) details.push(`**源码归因分析**：${draft.rootCause}`)
+  if (draft.suspectFiles.length) details.push(`**关联源码位置**：${draft.suspectFiles.map(f => `\`${f}\``).join('、')}`)
+  if (draft.relatedPrs.length) details.push(`**相关已合入 PR**：${draft.relatedPrs.map(n => `#${n}`).join('、')}`)
   if (draft.reproduction && draft.reproduction.status !== 'skipped') {
     const statusLabel = draft.reproduction.status === 'reproduced'
       ? `已复现（退出码：${draft.reproduction.exitCode ?? 1}）`
       : draft.reproduction.status === 'not_reproduced'
         ? '当前主干未复现（退出码：0）'
         : '执行异常/超时'
-    lines.push(`- **沙箱复现验证**：${statusLabel}（原始命令输出仅留存本地控制面，不直接外发公开评论）`)
+    details.push(`**沙箱复现验证**：${statusLabel}（原始命令输出仅留存本地控制面，不直接外发公开评论）`)
   }
-  lines.push('', '> 以上结论属于 AI 辅助推断建议（Hypothesis），最终有效性裁决与关单操作以仓库维护者确认为准。', '', ISSUE_VERIFY_MARKER)
-  return lines.join('\n')
+  return formatGovernanceReport({
+    heading: 'Issue 有效性验证与归因分析',
+    checkName: 'Issue 有效性验证（issue-verify）',
+    result: `AI Hypothesis：${VERDICT_TITLE[draft.verdict]}（置信度：${draft.confidence}）`,
+    summary: draft.summary,
+    details,
+    nextStep: '若以上归因已解答您的疑问，欢迎直接关闭本 Issue；如需继续排查，请补充上下文以便维护者进一步处理。',
+    note: '以上结论属于 AI 辅助推断建议（Hypothesis），最终有效性裁决与关单操作以仓库维护者确认为准。',
+    marker: ISSUE_VERIFY_MARKER,
+  })
 }

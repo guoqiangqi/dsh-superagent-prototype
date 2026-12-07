@@ -103,8 +103,11 @@ export function formatAutoResponseComment(
       '',
       '### Issue 有效性验证与归因分析',
       '',
-      `- **初步验证建议（AI Hypothesis）**：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）`,
-      `- **核验结论**：${verification.summary}`,
+      '| 检查项 | 检查结果 |',
+      '| --- | --- |',
+      `| **Issue 有效性验证（issue-verify）** | **AI Hypothesis：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）** |`,
+      '',
+      `- **结论说明**：${verification.summary}`,
     )
     if (verification.rootCause) lines.push(`- **源码归因分析**：${verification.rootCause}`)
     if (verification.suspectFiles.length) lines.push(`- **关联源码位置**：${verification.suspectFiles.map(f => `\`${f}\``).join('、')}`)

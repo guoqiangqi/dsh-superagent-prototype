@@ -1,9 +1,9 @@
 /** Deterministic pre-review PR specification gate and concurrent open-PR file conflict warning. */
 import type { ConflictingPullMatch } from '../../analysis/corpus.ts'
+import { formatGovernanceReport } from '../../analysis/report.ts'
 import type { PrCheckSettings } from './settings.ts'
 
 export const PR_CHECK_MARKER = '<!-- dsh-superagent-pr-check -->'
-const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 export interface PrCheckResult {
   passed: boolean
@@ -84,23 +84,28 @@ export function evaluatePrCheck(input: {
 
   let comment: string | undefined
   if (!passed || warnings.length > 0) {
-    const lines = [
-      DISCLOSURE,
-      '',
-      passed ? '### PR 前置检查通过（附风险提醒）' : '### PR 前置规范检查未通过',
-      '',
-    ]
+    const details: string[] = []
     if (failures.length) {
-      lines.push('**待修正项：**', ...failures.map(f => `- ${f}`), '')
-      if (blocked) {
-        lines.push('为节省评审与 CI 算力，已暂缓多专家自动评审；请修正上述问题并更新 PR 后自动重检。', '')
-      }
+      details.push('**待修正项：**', ...failures.map(f => `  - ${f}`))
     }
     if (warnings.length) {
-      lines.push('**协作与风险提醒：**', ...warnings.map(w => `- ${w}`), '')
+      details.push('**协作与风险提醒：**', ...warnings.map(w => `  - ${w}`))
     }
-    lines.push(PR_CHECK_MARKER)
-    comment = lines.join('\n')
+    comment = formatGovernanceReport({
+      heading: passed ? 'PR 前置检查：通过（附风险提醒）' : 'PR 前置规范检查：未通过',
+      checkName: 'PR 前置规范检查（pr-check）',
+      result: passed ? '通过（含风险提醒）' : (blocked ? '未通过（已暂缓自动评审）' : '未通过（需补充）'),
+      summary: passed
+        ? '基础规范检查已通过，但检测到并发冲突或需重点复核的风险提醒。'
+        : `检测到 ${failures.length} 项未满足 PR 提交规范要求。`,
+      details,
+      nextStep: passed
+        ? '当前 PR 将继续进入分诊与代码评审流程，请作者与维护者关注上述风险提醒。'
+        : (blocked
+          ? '为节省评审与 CI 算力，已暂缓多专家自动评审；请修正上述问题并更新 PR 后自动重检。'
+          : '请按上述待修正项补充 PR 描述或改动信息后自动重检。'),
+      marker: PR_CHECK_MARKER,
+    })
   }
 
   return { passed, blocked, failures, warnings, conflicts: activeConflicts, ...(comment ? { comment } : {}) }

@@ -1,10 +1,10 @@
 /** Deterministic anti-spam, prompt-injection, and profile-aware rate-limit scanner for public repositories. */
 import type { DeveloperProfileRecord } from '../../analysis/corpus.ts'
+import { formatGovernanceReport } from '../../analysis/report.ts'
 import { rateMultiplier } from './profile.ts'
 import type { GuardSettings } from './settings.ts'
 
 export const GUARD_MARKER = '<!-- dsh-superagent-guard -->'
-const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 export type GuardOutcome = 'allow' | 'rate_limited' | 'spam' | 'prompt_injection'
 
@@ -60,7 +60,14 @@ export function evaluateGuard(input: {
           blocked: true,
           quarantine: true,
           reason,
-          comment: `${DISCLOSURE}\n\n### 安全防护提示\n\n${reason}\n\n若为误判（例如正在讨论安全测试用例），请由仓库维护者添加 \`guard-override\` 标签放行或直接 @ 智能体继续处理。\n\n${GUARD_MARKER}`,
+          comment: formatGovernanceReport({
+            heading: '准入安全风控：已拦截',
+            checkName: '准入安全风控（intake-guard）',
+            result: '已拦截（疑似提示词注入 / 越权指令）',
+            summary: reason,
+            nextStep: '若为误判（例如正在讨论安全测试用例），请由仓库维护者添加 `guard-override` 标签放行或直接 @ 智能体继续处理。',
+            marker: GUARD_MARKER,
+          }),
         }
       }
     }
@@ -82,7 +89,14 @@ export function evaluateGuard(input: {
         blocked: true,
         quarantine: true,
         reason,
-        comment: `${DISCLOSURE}\n\n### 自动风控拦截\n\n当前提交未通过社区防刷与质量网关：${reason}\n\n已暂缓进入自动化处理流程；如为有效问题，请补充完整技术上下文后由维护者人工放行。\n\n${GUARD_MARKER}`,
+        comment: formatGovernanceReport({
+          heading: '准入安全风控：已拦截',
+          checkName: '准入安全风控（intake-guard）',
+          result: '已拦截（垃圾内容 / 质量不达标）',
+          summary: `当前提交未通过社区防刷与质量网关：${reason}`,
+          nextStep: '已暂缓进入自动化处理流程；如为有效问题，请补充完整技术上下文后由维护者添加 `guard-override` 放行。',
+          marker: GUARD_MARKER,
+        }),
       }
     }
   }
@@ -99,7 +113,14 @@ export function evaluateGuard(input: {
         blocked: true,
         quarantine: false,
         reason,
-        comment: `${DISCLOSURE}\n\n### 提交频控提示\n\n检测到当前账号短时间内提交较为频繁。为保障社区评审与 CI 资源平稳运行，本单已暂缓进入自动化处理队列，请稍后再试或等待维护者处理。\n\n${GUARD_MARKER}`,
+        comment: formatGovernanceReport({
+          heading: '准入安全风控：提交频控暂缓',
+          checkName: '准入安全风控（intake-guard）',
+          result: '已暂缓（提交频率超限）',
+          summary: '检测到当前账号短时间内提交较为频繁，为保障社区评审与 CI 资源平稳运行，本单已暂缓进入自动化处理队列。',
+          nextStep: '请稍后编辑更新本单以触发自动重检，或等待仓库维护者添加 `guard-override` 标签放行。',
+          marker: GUARD_MARKER,
+        }),
       }
     }
   }
