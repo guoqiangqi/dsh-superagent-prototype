@@ -139,7 +139,6 @@ flowchart TD
 系统采用 **「社区多仓库控制平面（`CommunityManager`）+ 嵌入式单仓库核心引擎（`Runtime`）+ 公共分析底座（`src/analysis/`）+ 独立 Cordis 插件生态（`src/plugins/`）」** 四层解耦架构。
 
 ```mermaid
-%%{init: {'theme': 'neutral', 'flowchart': {'curve': 'stepAfter'}}}%%
 flowchart TB
   subgraph ControlPlane["社区多仓库控制平面 (单进程 · 单端口统一托管)"]
     UI["Web 管理面板 (src/client/*.tsx)<br/>多仓切换器 · 社区总览/周报 · 12 个独立配置块"]
