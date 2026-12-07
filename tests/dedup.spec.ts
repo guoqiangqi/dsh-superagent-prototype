@@ -235,6 +235,30 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
     expect(status[0]?.metrics.reopened).toBe(1)
     expect(status[0]?.metrics.closed).toBe(1)
   })
+
+  it('never closes an older open issue in favor of a newer open issue (prevents reverse-order duplicate close)', async () => {
+    const h = harness('github', JSON.stringify({
+      verdict: 'duplicate', confidence: 'high', target: 20, related: [], reason: '与 #20 描述相同',
+    }), { autoCloseDuplicateIssue: true })
+    // Ensure #20 is indexed in corpus as an open issue newer than #11
+    await h.dispatch.run(20, false, 'github')
+    // Now run dedup on the OLDER issue #11 when the judge suggests #20 as target
+    const res = await h.dispatch.run(11, false, 'github')
+    expect(res).toEqual({ verdict: 'related', blocked: false })
+    expect(h.closedIssues).not.toContain(11)
+  })
+
+  it('never closes an issue as duplicate of a target already labeled duplicate on live Forge (prevents mutual-close chains)', async () => {
+    const h = harness('github', JSON.stringify({
+      verdict: 'duplicate', confidence: 'high', target: 11, related: [], reason: '与 #11 重复',
+    }), { autoCloseDuplicateIssue: true })
+    // Simulate race: #11 was just closed and labeled `duplicate` on the live Forge
+    h.items.get('issue:11')!.state = 'closed'
+    h.items.get('issue:11')!.labels = [{ name: 'duplicate' }]
+    const res = await h.dispatch.run(20, false, 'github')
+    expect(res).toEqual({ verdict: 'accept', blocked: false })
+    expect(h.closedIssues).toEqual([])
+  })
 })
 
 describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync', () => {

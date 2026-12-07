@@ -240,8 +240,11 @@ export class DedupDispatch {
     if (decision.closeCurrent) {
       if (pull) await forge.closePull(number, this.signal)
       else await forge.closeIssue(number, 'not_planned', this.signal)
-      // Update local corpus state immediately so subsequent items see this one is already closed.
-      this.sync.upsertItem(forge, { ...current, state: 'closed' })
+      // Update local corpus state & duplicate label immediately so subsequent items see this one is already closed as duplicate.
+      const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
+        ? [...current.labels, config.duplicateLabel]
+        : current.labels
+      this.sync.upsertItem(forge, { ...current, state: 'closed', labels: nextLabels })
     }
 
     this.corpus.recordMetric(forge.source, forge.repository, {
@@ -317,6 +320,25 @@ export class DedupDispatch {
       labels: (live.labels ?? []).map(l => l.name),
     }
     this.sync.upsertItem(forge, refreshedTarget)
+
+    // Never close/mark current as duplicate of an item that is itself already labeled duplicate (live race guard).
+    const dupLabel = settings.duplicateLabel.toLowerCase()
+    if (refreshedTarget.labels.some(label => label.toLowerCase() === dupLabel)) {
+      return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
+    }
+    // Never close an older open item in favor of a newer open item.
+    if (liveState === 'open' && refreshedTarget.number > current.number) {
+      return {
+        verdict: 'related',
+        confidence: decision.confidence,
+        blocked: false,
+        closeCurrent: false,
+        addDuplicateLabel: false,
+        related: [refreshedTarget],
+        comment: relatedComment({ pull: current.pull, items: [{ item: refreshedTarget }], reason: decision.reason }),
+        reason: decision.reason,
+      }
+    }
 
     if (decision.verdict === 'consolidate' && liveState !== 'open') {
       if (!current.pull && settings.autoCloseDuplicateIssue) {

@@ -132,6 +132,23 @@ export function decideDedup(input: {
     }
   }
 
+  // Canonical safety guardrail 1: never close/mark current as duplicate of an item that is itself already marked duplicate (prevents mutual-close chains).
+  if ((judgment.verdict === 'duplicate' || judgment.verdict === 'consolidate') && target) {
+    const dupLabel = settings.duplicateLabel.toLowerCase()
+    if (target.labels.some(label => label.toLowerCase() === dupLabel)) {
+      return accept(judgment.reason)
+    }
+    // Canonical safety guardrail 2: never close an older open item in favor of a newer open item (#older < #newer).
+    if (target.state === 'open' && target.number > current.number) {
+      const reason = judgment.reason || `与 #${target.number} 高度相关，当前条目创建更早，保留为主跟踪单。`
+      return {
+        verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
+        comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),
+        reason,
+      }
+    }
+  }
+
   if (judgment.verdict === 'duplicate' && target) {
     const reason = judgment.reason || `与 #${target.number} 描述的问题或改动重复。`
     const closeCurrent = current.pull ? settings.autoCloseDuplicatePull : settings.autoCloseDuplicateIssue
