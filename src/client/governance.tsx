@@ -10,7 +10,7 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
-type GovSubtab = 'report' | 'projects' | 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
+type GovSubtab = 'report' | 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
 
 const RECOMMENDED_GUARD: Settings['guard'] = {
   enabled: true,
@@ -172,7 +172,7 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onS
   </section>
 }
 
-function CommunityProjectsSection() {
+export function CommunityProjectsSection() {
   const { t, call } = usePanel()
   const [overview, setOverview] = useState<CommunityOverview | null>(null)
   const [active, setActive] = useState(() => getActiveProject())
@@ -237,7 +237,7 @@ function CommunityProjectsSection() {
   }
 
   return <section className="dt-block">
-    <h3 className="dt-block-title">{t('govProjectsTitle')}</h3>
+    <div className="dt-gov-banner">{t('govProjectsIntro')}</div>
     {overview && <>
       <div className="dt-kpi-grid dt-kpi-grid-4">
         <div className="dt-kpi-card">
@@ -261,7 +261,7 @@ function CommunityProjectsSection() {
         <strong>{t('govCommunityOverview')}</strong>
         {overview.weeklyHighlights.map((line, i) => <div key={i} className="dt-muted">{line}</div>)}
       </div>
-      {overview.projects.map(p => <div key={p.id} className="dt-card">
+      {overview.projects.map(p => <div key={p.id} className="dt-card dt-project-card" data-active={active === p.id ? 'true' : undefined}>
         <div className="dt-status-head">
           <div className="dt-mono">
             <strong>{p.name}</strong> ({p.id}) {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
@@ -273,12 +273,16 @@ function CommunityProjectsSection() {
             {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void remove(p.id) }}>{t('govProjectRemove')}</Button>}
           </div>
         </div>
-        <div className="dt-muted dt-mono">
-          github={p.githubRepo ?? '-'} · gitcode={p.gitcodeRepo ?? '-'} · indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}
+        <div className="dt-project-repos">
+          {p.githubRepo && <span className="dt-tag dt-mono" data-tone="outline">GitHub: {p.githubRepo}</span>}
+          {p.gitcodeRepo && <span className="dt-tag dt-mono" data-tone="outline">GitCode: {p.gitcodeRepo}</span>}
+          {!p.githubRepo && !p.gitcodeRepo && <span className="dt-tag" data-tone="quiet">{t('govProjectUnbound')}</span>}
+          <span className="dt-muted dt-mono">indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}</span>
         </div>
       </div>)}
     </>}
-    <form className="dt-form" onSubmit={e => { void create(e) }}>
+    <form className="dt-card dt-form" onSubmit={e => { void create(e) }}>
+      <strong>{t('govProjectAddCard')}</strong>
       <Fields disabled={busy}>
         <Field label={t('govProjectId')}><Input className="dt-mono" placeholder="sdk-python" value={id} onChange={e => setId(e.target.value)} /></Field>
         <Field label={t('govProjectName')}><Input placeholder="Python SDK" value={name} onChange={e => setName(e.target.value)} /></Field>
@@ -726,7 +730,6 @@ export function GovernanceSettingsPage() {
   const [subtab, setSubtab] = useState<GovSubtab>('report')
   const tabs: readonly { id: GovSubtab; label: string }[] = [
     { id: 'report', label: t('govSubtabReport') },
-    { id: 'projects', label: t('govSubtabProjects') },
     { id: 'intake', label: t('govSubtabIntake') },
     { id: 'triage', label: t('govSubtabTriage') },
     { id: 'pr_ci', label: t('govSubtabPrCi') },
@@ -746,7 +749,6 @@ export function GovernanceSettingsPage() {
       >{item.label}</button>)}
     </div>
     {subtab === 'report' && <InsightsDashboard />}
-    {subtab === 'projects' && <CommunityProjectsSection />}
     {subtab === 'intake' && <GuardBlock />}
     {subtab === 'triage' && <>
       <div className="dt-gov-banner">{t('govTriageOrderBanner')}</div>

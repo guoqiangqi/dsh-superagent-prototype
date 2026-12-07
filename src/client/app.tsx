@@ -99,21 +99,40 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
 }
 
 function ProjectSwitcher() {
-  const { call } = usePanel()
-  const [projects, setProjects] = useState<{ id: string; name: string; running: boolean }[]>([])
+  const { t, call, navigate } = usePanel()
+  const [projects, setProjects] = useState<{ id: string; name: string; running: boolean; githubRepo?: string | null; gitcodeRepo?: string | null }[]>([])
   const active = getActiveProject()
   useEffect(() => {
     let alive = true
     call('GET community/projects').then(res => { if (alive) setProjects(res.items) }, () => {})
     return () => { alive = false }
   }, [call])
-  if (projects.length <= 1 && active === 'default') return null
-  return <select aria-label="Active project" className="dt-input dt-mono" value={active} onChange={e => {
-    setActiveProject(e.target.value)
-    window.location.reload()
-  }}>
-    {projects.filter(p => p.running || p.id === active).map(p => <option key={p.id} value={p.id}>{p.name} ({p.id})</option>)}
-  </select>
+  const selectable = projects.filter(p => p.running || p.id === active)
+  const options = selectable.length > 0 ? selectable : [{ id: active, name: active === 'default' ? 'Default' : active, running: true }]
+  const count = Math.max(1, projects.length)
+  return <div className="dt-project-bar">
+    <select
+      aria-label={t('projectSwitcherLabel')}
+      className="dt-project-select dt-mono"
+      value={active}
+      onChange={e => {
+        if (e.target.value === active) return
+        setActiveProject(e.target.value)
+        window.location.reload()
+      }}
+    >
+      {options.map(p => <option key={p.id} value={p.id}>
+        {p.name} ({p.id}){p.githubRepo ? ` · ${p.githubRepo}` : p.gitcodeRepo ? ` · ${p.gitcodeRepo}` : ''}
+      </option>)}
+    </select>
+    <button
+      type="button"
+      className="dt-pill dt-project-manage"
+      onClick={() => navigate(settingsRoute('projects'))}
+    >
+      {count > 1 ? t('projectManageCount', { count }) : t('projectManage')}
+    </button>
+  </div>
 }
 
 function Header({ masterId }: { masterId: string | undefined }) {
