@@ -90,14 +90,33 @@ export function OverviewPage() {
         {stat(t('flowAcceptedLabel'), data.flow.accepted, { page: 'eval', query: { window: '24h' } })}
         {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'source' })}
       </div>
+      {data.flow.received > 0 && <div className="dt-funnel" aria-hidden="true">
+        {[
+          { label: t('flowReceivedLabel'), val: data.flow.received, cls: 'dt-bar-fill-hot' },
+          { label: t('flowFilteredLabel'), val: data.flow.filtered, cls: 'dt-bar-fill-blocked' },
+          { label: t('flowJudgedLabel'), val: data.flow.judged, cls: 'dt-bar-fill-total' },
+          { label: t('flowAcceptedLabel'), val: data.flow.accepted, cls: 'dt-bar-fill-saved' },
+        ].map(item => <div key={item.label} className="dt-funnel-row">
+          <span className="dt-funnel-label">{item.label}</span>
+          <div className="dt-bar-track dt-bar-track-sub">
+            <div className={`dt-bar-fill ${item.cls}`} style={{ width: `${item.val > 0 ? Math.max(4, Math.round((item.val / data.flow.received) * 100)) : 0}%` }} />
+          </div>
+          <span className="dt-funnel-val dt-mono">{item.val}</span>
+        </div>)}
+      </div>}
     </Section>
     <Section title={t('term.executor')} action={more({ page: 'execution' })}>
       {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
-      {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
-        {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
-        {stat(t('queuedLabel'), data.executor.queued)}
-        {stat(t('idleLabel'), data.executor.idle)}
-      </div>}
+      {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <>
+        <div className="dt-stats">
+          {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
+          {stat(t('queuedLabel'), data.executor.queued)}
+          {stat(t('idleLabel'), data.executor.idle)}
+        </div>
+        {data.executor.maxWorkers > 0 && <div className="dt-load-bar" aria-hidden="true">
+          <div className="dt-load-fill" style={{ width: `${Math.min(100, Math.round((data.executor.running / data.executor.maxWorkers) * 100))}%` }} />
+        </div>}
+      </>}
     </Section>
   </>
 }

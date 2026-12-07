@@ -5,7 +5,8 @@
 /* Disable sticky positioning inside DSH Plugin Manager, where the host container owns scrolling and bottom padding. */
 .dt-embedded .dt-savebar { position: static; }
 .dt-page > .dt-column { max-width: 960px; margin: 0 auto; padding-bottom: 48px; display: flex; flex-direction: column; gap: 24px; }
-.dt-head { position: relative; z-index: 3; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+.dt-head { position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+.dt-head-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .dt-search { position: relative; width: 240px; max-width: 100%; }
 .dt-search-results { position: absolute; top: calc(100% + 6px); right: 0; width: min(560px, 90cqw); max-height: 60vh; overflow: auto; padding: 8px 16px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); box-shadow: var(--dsw-elevation-prominent); z-index: 5; display: flex; flex-direction: column; gap: 8px; }
 .dt-mark { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 25%, transparent); color: inherit; border-radius: 2px; }
@@ -80,6 +81,7 @@
 .dt-select { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: 8px; padding: 0 28px 0 8px; text-overflow: ellipsis; font: inherit; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1, transparent); }
 .dt-textarea:focus-visible, .dt-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .dt-mono { font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 12px; overflow-wrap: anywhere; }
+.dt-muted { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .dt-detail { margin-top: 2px; color: var(--dsw-alias-label-secondary); }
 .dt-savebar .dt-error { white-space: pre-line; }
 .dt-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 36px; font-size: 13px; }
@@ -358,7 +360,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
   .dt-list > .dt-ticket { grid-template-columns: 1fr; row-gap: 4px; }
   .dt-ticket-stage { border-right: 0; }
 }
-.dt-nav-group { margin: 10px 10px 2px; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-nav-group { margin: 14px 10px 4px; font-size: 11px; line-height: 16px; font-weight: 600; letter-spacing: 0.02em; color: var(--dsw-alias-label-caption); }
 .dt-nav-group:first-child { margin-top: 0; }
 .dt-prompt-nav .dt-nav-item { flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
 .dt-nav-item > span { display: inline-flex; align-items: center; gap: 6px; }
@@ -461,4 +463,18 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-swatch-muted { background: var(--dsw-alias-border-l3); }
 @container (max-width: 640px) {
   .dt-donut-grid { grid-template-columns: 1fr; }
+}
+/* Compact mini-KPI grid & funnel/load progress bars (Overview & Dedup) */
+.dt-mini-kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.dt-mini-kpi { padding: 6px 8px; border-radius: 8px; background: var(--dsw-alias-bg-module-platform); display: flex; flex-direction: column; gap: 2px; }
+.dt-mini-kpi span { font-size: 11px; color: var(--dsw-alias-label-caption); }
+.dt-mini-kpi strong { font-size: 14px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dt-funnel { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.dt-funnel-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) 36px; align-items: center; gap: 8px; font-size: 12px; }
+.dt-funnel-label { color: var(--dsw-alias-label-caption); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dt-funnel-val { text-align: right; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.dt-load-bar { height: 6px; width: 100%; max-width: 320px; border-radius: 3px; background: var(--dsw-alias-bg-module-platform); overflow: hidden; margin-top: 2px; }
+.dt-load-fill { height: 100%; border-radius: 3px; background: var(--dsw-alias-brand-primary); transition: width 200ms ease; }
+@container (max-width: 640px) {
+  .dt-mini-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

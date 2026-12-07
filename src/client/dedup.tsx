@@ -10,6 +10,16 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 type DedupSettings = Settings['dedup']
 type CorpusEntry = ApiResponse<'GET dedup/corpus'>['items'][number]
 
+const RECOMMENDED_DEDUP: DedupSettings = {
+  enabled: true,
+  autoCloseDuplicateIssue: true,
+  autoConsolidateIssue: true,
+  autoCloseDuplicatePull: false,
+  model: null,
+  lookbackLimit: 200,
+  duplicateLabel: 'duplicate',
+}
+
 export function DedupSettingsPage() {
   const { t, call } = usePanel()
   const block = useSettings().settings.blocks.dedup
@@ -38,7 +48,10 @@ export function DedupSettingsPage() {
   return <>
     <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
       <Fields disabled={draft.busy}>
-        <h2 className="dt-block-title">{t('dedupTitle')}<InfoTip text={t('dedupIntro')} /></h2>
+        <div className="dt-block-head">
+          <h2 className="dt-block-title">{t('dedupTitle')}<InfoTip text={t('dedupIntro')} /></h2>
+          <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_DEDUP })}>{t('govRestoreDefaults')}</Button>
+        </div>
         <div className="dt-switch-row">
           <div className="dt-field-head">{t('dedupEnabled')}</div>
           <Switch checked={value.enabled} onChange={enabled => edit({ enabled })} label={t('dedupEnabled')} />
@@ -78,16 +91,38 @@ export function DedupSettingsPage() {
       </div>
       {corpus.length === 0
         ? <p className="dt-muted">{t('dedupCorpusEmpty')}</p>
-        : corpus.map(entry => <div key={`${entry.source}:${entry.repo}`} className="dt-card">
-          <div className="dt-mono"><strong>{entry.source}</strong> / {entry.repo}</div>
-          <div className="dt-muted">
-            {entry.itemCount} items · {entry.backfillDone ? t('dedupCorpusDone') : `${t('dedupCorpusBackfilling')} (p.${entry.backfillPage})`}
-            {entry.lastSyncAt ? ` · ${entry.lastSyncAt}` : ''}
+        : corpus.map(entry => {
+          const m = entry.metrics
+          const total = Math.max(1, m.evaluated)
+          const dupPct = Math.round((m.duplicate / total) * 100)
+          const relPct = Math.round((m.related / total) * 100)
+          const accPct = Math.max(0, 100 - dupPct - relPct)
+          return <div key={`${entry.source}:${entry.repo}`} className="dt-card">
+            <div className="dt-status-head">
+              <div className="dt-mono"><strong>{entry.source}</strong> / {entry.repo}</div>
+              <div className="dt-actions">
+                <span className="dt-tag" data-tone={entry.backfillDone ? 'success' : 'warning'}>
+                  {entry.backfillDone ? t('dedupCorpusDone') : `${t('dedupCorpusBackfilling')} (p.${entry.backfillPage})`}
+                </span>
+                <span className="dt-tag dt-mono" data-tone="neutral">{entry.itemCount} items</span>
+              </div>
+            </div>
+            <div className="dt-mini-kpi-grid">
+              <div className="dt-mini-kpi"><span>{t('dedupMetricEvaluated')}</span><strong>{m.evaluated}</strong></div>
+              <div className="dt-mini-kpi"><span>{t('dedupMetricDuplicate')}</span><strong>{m.duplicate}</strong></div>
+              <div className="dt-mini-kpi"><span>{t('dedupMetricConsolidated')}</span><strong>{m.consolidated}</strong></div>
+              <div className="dt-mini-kpi"><span>{t('dedupMetricRelated')}</span><strong>{m.related}</strong></div>
+              <div className="dt-mini-kpi"><span>{t('dedupMetricClosed')}</span><strong>{m.closed}</strong></div>
+              <div className="dt-mini-kpi"><span>{t('dedupMetricReopened')}</span><strong>{m.reopened}</strong></div>
+            </div>
+            {m.evaluated > 0 && <div className="dt-tier-bar" role="img" aria-label={`${entry.repo}: duplicate ${m.duplicate}, related ${m.related}`}>
+              {dupPct > 0 && <div className="dt-tier-seg dt-tier-newcomer" style={{ width: `${dupPct}%` }} title={`${t('dedupMetricDuplicate')}: ${m.duplicate}`} />}
+              {relPct > 0 && <div className="dt-tier-seg dt-tier-maintainer" style={{ width: `${relPct}%` }} title={`${t('dedupMetricRelated')}: ${m.related}`} />}
+              {accPct > 0 && <div className="dt-tier-seg dt-tier-trusted" style={{ width: `${accPct}%` }} title={`${t('govChartPassed')}: ${Math.max(0, m.evaluated - m.duplicate - m.related)}`} />}
+            </div>}
+            {entry.lastSyncAt && <div className="dt-muted dt-mono">{entry.lastSyncAt}</div>}
           </div>
-          <div className="dt-muted">
-            evaluated: {entry.metrics.evaluated} · duplicate: {entry.metrics.duplicate} · consolidated: {entry.metrics.consolidated} · related: {entry.metrics.related} · closed: {entry.metrics.closed} · reopened: {entry.metrics.reopened}
-          </div>
-        </div>)}
+        })}
     </section>
   </>
 }
