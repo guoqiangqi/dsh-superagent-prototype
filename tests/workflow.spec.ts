@@ -76,7 +76,13 @@ it('lets the author explain or close, and only an assignee design, change code, 
   expect(allowed('merge', 'pull', 'author', 'author', ['author'], [])).toBe(false)
   expect(allowed('merge', 'pull', 'author', 'author', ['author'], ['author'])).toBe(true)
   expect(allowed('reject', 'pull', 'owner', 'author', ['owner'], ['owner'])).toBe(true)
-  expect(allowed('explain', 'pull', 'author', 'author', ['author'], [])).toBe(false)
+  expect(allowed('explain', 'pull', 'author', 'author', ['author'], [])).toBe(true)
+  expect(allowed('design', 'pull', 'author', 'author', [], [])).toBe(true)
+  expect(allowed('explain', 'pull', 'owner', 'author', [], ['owner'])).toBe(true)
+  expect(allowed('design', 'pull', 'owner', 'author', [], ['owner'])).toBe(true)
+  expect(allowed('code', 'pull', 'author', 'author', ['author'], [])).toBe(false)
+  expect(allowed('code', 'pull', 'owner', 'author', [], ['owner'])).toBe(true)
+  expect(allowed('explain', 'pull', 'stranger', 'author', ['owner'], ['owner'])).toBe(false)
 })
 
 it('packs the human discussion into an explanation and a code ticket', () => {

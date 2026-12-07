@@ -27,8 +27,10 @@ export function evaluatePrCheck(input: {
   changedPaths: readonly string[]
   conflicts: readonly ConflictingPullMatch[]
   settings: PrCheckSettings
+  authorTrustTier?: string
+  authorScore?: number
 }): PrCheckResult {
-  const { title, body, changedPaths, conflicts, settings } = input
+  const { title, body, changedPaths, conflicts, settings, authorTrustTier, authorScore } = input
   const failures: string[] = []
   const warnings: string[] = []
 
@@ -72,8 +74,13 @@ export function evaluatePrCheck(input: {
     }
   }
 
+  // 7. Developer-profile risk alignment (restricted authors receive stricter enforcement & explicit maintainer notice)
+  if (authorTrustTier === 'restricted') {
+    warnings.push(`提交者当前开发者画像处于受限等级（\`restricted\`${authorScore !== undefined ? `，信用分 ${authorScore}` : ''}），建议维护者重点复核变更安全性。`)
+  }
+
   const passed = failures.length === 0
-  const blocked = !passed && settings.blockReviewOnFail
+  const blocked = !passed && (settings.blockReviewOnFail || authorTrustTier === 'restricted')
 
   let comment: string | undefined
   if (!passed || warnings.length > 0) {

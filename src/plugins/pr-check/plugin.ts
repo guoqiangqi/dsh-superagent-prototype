@@ -27,6 +27,8 @@ export class PrCheckService extends Service {
     changedPaths: readonly string[]
     conflicts: readonly ConflictingPullMatch[]
     settings: PrCheckSettings
+    authorTrustTier?: string
+    authorScore?: number
   }): PrCheckResult {
     return evaluatePrCheck(input)
   }

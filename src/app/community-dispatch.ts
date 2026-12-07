@@ -132,7 +132,7 @@ export class CommunityDispatch {
       })
 
       if (decision.blocked) {
-        if (decision.quarantine && !pull) {
+        if (decision.quarantine) {
           await forge.setLabels(number, config.quarantineLabel, '', this.signal).catch(() => {})
         }
         if (decision.comment) {
@@ -164,9 +164,9 @@ export class CommunityDispatch {
     try {
       const isMaintainer = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
         || config.trustedLogins.some(t => t.toLowerCase() === input.login.toLowerCase())
-      // Block non-maintainer @mentions on items still quarantined by intake-guard so malicious issue bodies cannot be smuggled into LLM context.
-      if (!isMaintainer && !input.pull) {
-        const parent = await forge.load(input.number, false, this.signal).catch(() => undefined)
+      // Block non-maintainer @mentions on Issues or PRs still quarantined by intake-guard so malicious bodies cannot be smuggled into LLM context.
+      if (!isMaintainer) {
+        const parent = await forge.load(input.number, input.pull, this.signal).catch(() => undefined)
         const parentLabels = (parent?.labels ?? []).map(l => l.name.toLowerCase())
         if (parentLabels.includes(config.quarantineLabel.toLowerCase()) && !parentLabels.includes('guard-override')) {
           return {
@@ -402,11 +402,12 @@ export class CommunityDispatch {
       const conflicts = config.conflictWarning
         ? this.corpus.findConflictingPulls(forge.source, forge.repository, number, paths, 5)
         : []
+      const profile = this.corpus.getDeveloperProfile(forge.source, forge.repository, item.user.login)
 
       const plugin = this.ctx.get('superagentPrCheck') as PrCheckService | undefined
       const result = plugin
-        ? plugin.check({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config })
-        : evaluatePrCheck({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config })
+        ? plugin.check({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config, ...(profile ? { authorTrustTier: profile.trustTier, authorScore: profile.score } : {}) })
+        : evaluatePrCheck({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config, ...(profile ? { authorTrustTier: profile.trustTier, authorScore: profile.score } : {}) })
 
       await forge.setLabels(
         number,

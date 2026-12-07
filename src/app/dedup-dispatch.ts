@@ -225,7 +225,7 @@ export class DedupDispatch {
       decision = await this.verifyLiveTarget(forge, current, decision, effectiveConfig)
     }
 
-    if (decision.addDuplicateLabel && !pull) {
+    if (decision.addDuplicateLabel) {
       await forge.setLabels(number, config.duplicateLabel, '', this.signal).catch(err =>
         this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
     }

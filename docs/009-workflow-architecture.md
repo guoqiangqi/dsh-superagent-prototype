@@ -41,7 +41,8 @@ flowchart TD
   G --> H["PR 交流、迭代与 CI 收敛阶段"]
   H -->|"CI 失败事件 (仅新触发器)"| CID["⑧ CI 自动诊断与自愈 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒 Worker"]
   CID --> H
-  H -->|"责任人/管理员 @superagent 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 降级为 Patch 建议)"]
+  H -->|"创建者/负责人/维护者 @superagent 解释/方案"| H0["只读 explain / design 工单"]
+  H -->|"负责人/维护者/管理员 @superagent 修改/优化"| H1["复用/引导原 code 工单<br/>(无写权限外部 Fork PR 降级为 Patch 建议)"]
   H1 --> G
   H -->|"创建者/责任人/管理员 @superagent 拒绝"| END2["仅关闭 PR<br/>关联 Issue 保持 Open"]
   H -->|"责任人/管理员 @superagent 合入"| I{"CI 门禁校验<br/>(requireCiForMerge)"}
@@ -92,7 +93,7 @@ flowchart TD
   - 对 Bug 单提取文件路径与报错指纹，反查 `corpus.sqlite` 中近期修改同文件的已合入 PR，发表「缺陷初诊上下文」评论辅助排障。
 
 ### 2.4 PR 前置门禁、并发冲突预警与 CI 自动诊断自愈
-- **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**。**Draft PR 与 Agent 自身提交的 PR 自动豁免**；未通过且 `blockReviewOnFail=true` 时短路跳过所有路径触发的多专家 AI Review（含 `WorkflowDispatch` 触发的 `gatedReviewPull`）。
+- **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**，并与开发者画像联动（`restricted` 受限账号提交的 PR 附加风控提醒并在检查未通过时强制阻断评审；PR 命中 `intake-guard` 隔离时与 Issue 对齐打 `needs-human-review` 标签并拦截非维护者跟评 `@superagent`）。**Draft PR 静默暂缓，Agent 自身提交的 PR 自动豁免**；未通过且阻断时短路跳过所有路径触发的多专家 AI Review（含 `WorkflowDispatch` 触发的 `gatedReviewPull`）。
 - **`ci-doctor`**：仅响应新入库（`res === 'stored'`）的 PR CI 失败事件，并将诊断指纹与 `headSha` 重跑额度持久化于 `plugin_cache`（重启不丢计数），区分：
   - `flaky_infra`（网络超时、502/503、镜像拉取失败、Runner 掉线）：在 `maxReruns` 上限内自动调用 `forge.rerunFailedChecks` 触发重跑；
   - `code_failure`（TS/编译/单测/Lint 报错）：提取错误特征与涉及文件，结合可选 LLM 给出修复建议；若为 Agent 提交的 PR 且开启 `autoWakeWorker`，自动投递自愈通知唤醒执行器修复。
@@ -115,7 +116,8 @@ flowchart TD
 | **Issue：`code`（启动代码开发）** | 允许（豁免检查） | 允许 | 仅在分配后 | 拒绝 | 拒绝 |
 | **Issue：`assign`（转派/指定负责人）** | 允许（豁免检查） | 允许 | 允许 | 允许 | 拒绝 |
 | **Issue：`close`（关闭 Issue）** | 允许（豁免检查） | 允许 | 允许 | 允许（豁免检查） | 拒绝 |
-| **PR：`explain / design / code`** | 允许 | 允许 | 仅在分配后 | 拒绝 | 拒绝 |
+| **PR：`explain / design`（解释 / 方案）** | 允许 | 允许 | 允许 | 允许 | 拒绝 |
+| **PR：`code`（代码修改 / 优化）** | 允许 | 允许 | 允许 | 拒绝 | 拒绝 |
 | **PR：`assign`（转派）** | 允许 | 允许 | 允许 | 拒绝 | 拒绝 |
 | **PR：`reject`（关闭 PR，不关 Issue）** | 允许 | 允许 | 允许 | 允许（撤回自己的 PR） | 拒绝 |
 | **PR：`merge`（合入 PR 并关关联 Issue）** | 允许（受 CI 门禁） | 允许（受 CI 门禁） | 仅在分配后 | 拒绝 | 拒绝 |
