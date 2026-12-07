@@ -799,7 +799,12 @@ function AutoResponderBlock() {
     <Fields disabled={draft.busy}>
       <div className="dt-block-head">
         <h3 className="dt-block-title">{t('govAutoResponderTitle')}<InfoTip text={t('govAutoResponderLinkHint')} /></h3>
-        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_AUTO_RESPONDER })}>{t('govRestoreDefaults')}</Button>
+        <Button type="button" onClick={() => edit({
+          enabled: RECOMMENDED_AUTO_RESPONDER.enabled,
+          model: RECOMMENDED_AUTO_RESPONDER.model,
+          maxRefs: RECOMMENDED_AUTO_RESPONDER.maxRefs,
+          scanDocs: RECOMMENDED_AUTO_RESPONDER.scanDocs,
+        })}>{t('govRestoreDefaults')}</Button>
       </div>
       <div className="dt-muted">{t('govAutoResponderLinkHint')}</div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
@@ -833,6 +838,7 @@ function TriageLabelBlock() {
         <Switch checked={v.autoPriority} onChange={autoPriority => edit({ autoPriority })} label={t('govTriagePriority')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govTriageGoodFirst')}</div>
         <Switch checked={v.autoGoodFirstIssue} onChange={autoGoodFirstIssue => edit({ autoGoodFirstIssue })} label={t('govTriageGoodFirst')} /></div>
+      <ModelField id="dt-triage-label" value={v.model} onChange={model => edit({ model })} />
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
@@ -938,22 +944,31 @@ function StaleBlock() {
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govStaleTitle')} /></div>
       <Field label={t('govStaleIssueDays')}>
-        <Input type="number" min={1} max={365} value={v.issueWarnDays} onChange={e => edit({ issueWarnDays: Number(e.target.value) })} />
+        <Input type="number" min={1} max={364} value={v.issueWarnDays} onChange={e => {
+          const issueWarnDays = Number(e.target.value)
+          edit({ issueWarnDays, issueCloseDays: Math.max(v.issueCloseDays, issueWarnDays + 1) })
+        }} />
       </Field>
       <Field label={t('govStaleIssueCloseDays')}>
-        <Input type="number" min={2} max={365} value={v.issueCloseDays} onChange={e => edit({ issueCloseDays: Number(e.target.value) })} />
+        <Input type="number" min={Math.max(2, v.issueWarnDays + 1)} max={365} value={v.issueCloseDays} onChange={e => edit({ issueCloseDays: Number(e.target.value) })} />
       </Field>
       <Field label={t('govStalePrDays')}>
-        <Input type="number" min={1} max={365} value={v.prWarnDays} onChange={e => edit({ prWarnDays: Number(e.target.value) })} />
+        <Input type="number" min={1} max={364} value={v.prWarnDays} onChange={e => {
+          const prWarnDays = Number(e.target.value)
+          edit({ prWarnDays, prCloseDays: Math.max(v.prCloseDays, prWarnDays + 1) })
+        }} />
       </Field>
       <Field label={t('govStalePrCloseDays')}>
-        <Input type="number" min={2} max={365} value={v.prCloseDays} onChange={e => edit({ prCloseDays: Number(e.target.value) })} />
+        <Input type="number" min={Math.max(2, v.prWarnDays + 1)} max={365} value={v.prCloseDays} onChange={e => edit({ prCloseDays: Number(e.target.value) })} />
       </Field>
       <Field label={t('govStaleCheckFailedWarnDays')}>
-        <Input type="number" min={1} max={90} value={v.checkFailedWarnDays} onChange={e => edit({ checkFailedWarnDays: Number(e.target.value) })} />
+        <Input type="number" min={1} max={89} value={v.checkFailedWarnDays} onChange={e => {
+          const checkFailedWarnDays = Number(e.target.value)
+          edit({ checkFailedWarnDays, checkFailedCloseDays: Math.max(v.checkFailedCloseDays, checkFailedWarnDays + 1) })
+        }} />
       </Field>
       <Field label={t('govStaleCheckFailedCloseDays')}>
-        <Input type="number" min={2} max={180} value={v.checkFailedCloseDays} onChange={e => edit({ checkFailedCloseDays: Number(e.target.value) })} />
+        <Input type="number" min={Math.max(2, v.checkFailedWarnDays + 1)} max={180} value={v.checkFailedCloseDays} onChange={e => edit({ checkFailedCloseDays: Number(e.target.value) })} />
       </Field>
       <Field label={t('govStaleLabel')}>
         <Input className="dt-mono" value={v.staleLabel} onChange={e => edit({ staleLabel: e.target.value })} />

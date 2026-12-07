@@ -1,4 +1,5 @@
 /** Assigns module owners and turns one @mention into one ticket, a close, a merge, or a refusal across GitHub and GitCode. */
+import { formatGovernanceReport } from '../analysis/report.ts'
 import type { Engine, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
@@ -142,20 +143,45 @@ export class WorkflowDispatch {
     }
     const login = saved?.login || assigned[0] || ''
     const mentions = assigned.map(person => `@${person}`).join(' ')
+    const placeLabel = pull ? 'PR' : 'issue'
     if (!saved) {
-      const text = assigned.length
-        ? `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`
+      const summary = assigned.length
+        ? `已指定 ${mentions} 负责这条 ${placeLabel}。`
         : chosen.length
-          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。如需继续，请由仓库维护者或管理员账号 @ 智能体介入。`
-          : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条${pull ? ' PR' : ' issue'}还不能分配。`
-      await this.reply(number, text, MARKER, '', source, pull)
+          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。`
+          : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条 ${placeLabel} 还不能分配。`
+      const result = assigned.length
+        ? `已指派负责人（${mentions}）`
+        : chosen.length
+          ? `指派未生效（候选：${chosen.map(person => `@${person}`).join(' ')}）`
+          : '未匹配到模块或兜底负责人'
+      const nextStep = assigned.length
+        ? `如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。`
+        : chosen.length
+          ? '如需继续，请检查仓库协作者权限，或由仓库维护者/管理员账号 @ 智能体介入。'
+          : '建议在仓库 `MAINTAINERS` 中补充对应模块负责人，或在管理面板配置兜底负责人。'
+      await this.publishTriage(forge, number, pull, formatGovernanceReport({
+        heading: '维护者分诊与指派',
+        checkName: '分诊与负责人指派（workflow-triage）',
+        result,
+        summary,
+        nextStep,
+        marker: MARKER,
+      }))
       this.progress(number, assigned.length ? 'assigned' : chosen.length ? 'assign_failed' : 'unassigned', {
         place: pull ? 'pull' : 'issue',
         ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}),
         ...(!assigned.length && lastAssignError ? { reason: lastAssignError.slice(0, 200) } : {}),
       }, source)
     } else if (assigned.length && !saved.login) {
-      await this.reply(number, `已指定 ${mentions} 负责这条${pull ? ' PR' : ' issue'}。`, MARKER, '', source, pull)
+      await this.publishTriage(forge, number, pull, formatGovernanceReport({
+        heading: '维护者分诊与指派',
+        checkName: '分诊与负责人指派（workflow-triage）',
+        result: `已指派负责人（${mentions}）`,
+        summary: `已指定 ${mentions} 负责这条 ${placeLabel}。`,
+        nextStep: '如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。',
+        marker: MARKER,
+      }))
       this.progress(number, 'assigned', { login: assigned.join(','), place: pull ? 'pull' : 'issue' }, source)
     }
     const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, pull), `gitcode:${number}`] : [`github:${number}`]
@@ -319,6 +345,15 @@ export class WorkflowDispatch {
     const text = await forge.maintainers(this.settings().policy.workflow.maintainersFile)
     const modules: ModuleOwner[] = parseModules(text)
     return [...parseOwnership(withoutModulesSection(text)).people, ...modules.flatMap(mod => mod.people)]
+  }
+  private async publishTriage(forge: Forge, number: number, pull: boolean, body: string): Promise<void> {
+    const comments = await forge.comments(number, pull).catch(() => [])
+    const latest = comments.filter(c => c.text.includes(MARKER)).sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
+    if (latest) {
+      try { await forge.updateComment(latest.rawId ?? latest.id, body, pull); return }
+      catch { /* fall back to posting a fresh comment if editing the old comment is unsupported */ }
+    }
+    await forge.comment(number, body, pull)
   }
   private async reply(number: number, text: string, marker = '<!-- dsh-superagent-delegation -->', request = '', source = 'github', pull = false): Promise<void> {
     const body = `${withQuotedRequest(`${DISCLOSURE}\n\n${text}`, request)}\n\n${marker}`

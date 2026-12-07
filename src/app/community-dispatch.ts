@@ -12,6 +12,7 @@ import { ForgeRegistry, type Forge, type ForgeComment, type ForgeItem, type Forg
 import { GithubForge } from '../hosting/github-forge.ts'
 import type { Commands } from '../infra/commands.ts'
 import { allowedSender, type Settings } from '../policy.ts'
+import { governanceRelay } from './notices.ts'
 import {
   AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
   type AutoResponder,
@@ -63,6 +64,7 @@ export class CommunityDispatch {
     forges?: ForgeRegistry,
     private readonly paused?: () => boolean,
     private readonly ensureCorpusFresh?: (source: ForgeSource) => Promise<void>,
+    private readonly wakeWorker?: (source: ForgeSource, number: number, headSha: string, payload: Record<string, unknown>) => boolean,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
   }
@@ -164,6 +166,10 @@ export class CommunityDispatch {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
           await this.publishOnce(forge, number, pull, comments, GUARD_MARKER, decision.comment)
         }
+        this.notifyMain({
+          source: forge.source, plugin: 'intake-guard', place: kind, number,
+          outcome: decision.outcome, blocked: true, detail: decision.reason,
+        })
       } else if (cached?.result.blocked) {
         await this.updateExisting(
           forge, number, pull, GUARD_MARKER,
@@ -249,6 +255,10 @@ export class CommunityDispatch {
           const comments = await forge.comments(input.number, input.pull, this.signal).catch(() => [] as ForgeComment[])
           await this.publishOnce(forge, input.number, input.pull, comments, GUARD_MARKER, decision.comment)
         }
+        this.notifyMain({
+          source: forge.source, plugin: 'intake-guard', place: input.pull ? 'pull' : 'issue', number: input.number,
+          outcome: `mention:${decision.outcome}`, blocked: true, detail: decision.reason,
+        })
       }
       return decision
     } catch (error) {
@@ -399,6 +409,10 @@ export class CommunityDispatch {
     if (publishStandalone) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft))
+      this.notifyMain({
+        source: forge.source, plugin: 'issue-verify', place: 'issue', number: current.number,
+        outcome: draft.verdict, blocked: false, detail: draft.summary,
+      })
     }
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'issue-verify', kind: 'issue',
@@ -460,6 +474,11 @@ export class CommunityDispatch {
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
       number: current.number, outcome: draft ? 'answered' : 'verified_reply', blocked: false, savedWork: true,
+      detail: draft?.summary ?? verification?.summary ?? '',
+    })
+    this.notifyMain({
+      source: forge.source, plugin: 'auto-responder', place: 'issue', number: current.number,
+      outcome: draft ? 'answered' : 'verified_reply', blocked: false,
       detail: draft?.summary ?? verification?.summary ?? '',
     })
   }
@@ -583,6 +602,14 @@ export class CommunityDispatch {
         blocked: result.blocked, savedWork: result.blocked || result.conflicts.length > 0,
         detail: result.failures[0] ?? result.warnings[0] ?? '',
       })
+      if (!result.passed || result.conflicts.length > 0) {
+        this.notifyMain({
+          source: forge.source, plugin: 'pr-check', place: 'pull', number,
+          outcome: result.passed ? 'passed_with_conflict' : 'failed',
+          blocked: result.blocked,
+          detail: result.failures[0] ?? result.warnings[0] ?? '',
+        })
+      }
       return result
     } catch (error) {
       this.log(`pr-check ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -652,8 +679,9 @@ export class CommunityDispatch {
       const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
 
-      if (diagnosis.shouldWakeWorker && this.tell) {
-        this.tell(`ci-doctor:${source}:${number}:${headSha}`, JSON.stringify({
+      let wokeWorker = false
+      if (diagnosis.shouldWakeWorker) {
+        const healPayload = {
           kind: 'ci_doctor_self_heal',
           source,
           number,
@@ -661,11 +689,23 @@ export class CommunityDispatch {
           summary: diagnosis.summary,
           errorSignals: diagnosis.errorSignals,
           ...(diagnosis.gateHit ? { gateHit: diagnosis.gateHit } : {}),
-        }))
+          note: 'CI failed on your pull request with a code or test error. Inspect the failure signals, push a fix commit, and do not post duplicate diagnosis comments.',
+        }
+        if (this.wakeWorker) {
+          wokeWorker = this.wakeWorker(source, number, headSha, healPayload)
+        } else if (this.tell) {
+          this.tell(`ci-doctor:${source}:${number}:${headSha}`, JSON.stringify(healPayload))
+          wokeWorker = true
+        }
       }
       const detail = diagnosis.gateHit
         ? `[${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}] ${diagnosis.gateHit.description}`
         : diagnosis.summary
+      this.notifyMain({
+        source: forge.source, plugin: 'ci-doctor', place: 'pull', number,
+        outcome: diagnosis.kind, blocked: false, detail,
+        extra: { reran: nextReruns > priorReruns, wokeWorker, headSha },
+      })
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'ci-doctor', kind: 'pull',
         number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker || diagnosis.kind === 'eng_infra_fault',
@@ -749,6 +789,10 @@ export class CommunityDispatch {
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
             number: item.number, outcome: 'warned', blocked: false, savedWork: true, detail: effectiveDecision.reason,
           })
+          this.notifyMain({
+            source: forge.source, plugin: 'stale-lifecycle', place: kind, number: item.number,
+            outcome: 'warned', blocked: false, detail: effectiveDecision.reason,
+          })
           warned += 1
         } else if (effectiveDecision.action === 'close') {
           if (effectiveDecision.comment) {
@@ -762,6 +806,10 @@ export class CommunityDispatch {
           this.corpus.recordEvent({
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
             number: item.number, outcome: 'closed', blocked: true, savedWork: true, detail: effectiveDecision.reason,
+          })
+          this.notifyMain({
+            source: forge.source, plugin: 'stale-lifecycle', place: kind, number: item.number,
+            outcome: 'closed', blocked: true, detail: effectiveDecision.reason,
           })
           closed += 1
         }
@@ -791,6 +839,12 @@ export class CommunityDispatch {
       clearInterval(this.staleTimer)
       this.staleTimer = undefined
     }
+  }
+
+  private notifyMain(input: Parameters<typeof governanceRelay>[0]): void {
+    if (!this.tell) return
+    const relay = governanceRelay(input)
+    this.tell(relay.id, relay.text)
   }
 
   private async publishOnce(

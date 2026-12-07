@@ -124,14 +124,26 @@ export function formatAutoResponseComment(
   }
 
   if (draft && draft.answerable && draft.summary) {
-    lines.push('', '### 自助排查与参考方案', '', draft.summary)
+    lines.push('', '### 自助排查与参考方案')
+    if (!verification) {
+      lines.push(
+        '',
+        '| 检查项 | 检查结果 |',
+        '| --- | --- |',
+        `| **自动首响（auto-responder）** | **已匹配知识库 / 历史参考方案（置信度：${draft.confidence}）** |`,
+        '',
+        `- **结论说明**：${draft.summary}`,
+      )
+    } else {
+      lines.push('', draft.summary)
+    }
     if (draft.steps.length) {
       lines.push('', ...draft.steps.map((s, i) => `${i + 1}. ${s}`))
     }
     const refLines: string[] = []
     for (const num of draft.refNumbers) {
       const item = byNum.get(num)
-      if (item) refLines.push(`- ${item.pull ? 'PR' : 'Issue'} #${item.number}（${item.title}，状态：${item.state}）`)
+      if (item) refLines.push(`- ${item.pull ? 'PR' : 'Issue'} #${item.number}（状态：${item.state}）`)
     }
     for (const p of docPaths) refLines.push(`- 文档：\`${p}\``)
     if (refLines.length) {
@@ -141,7 +153,7 @@ export function formatAutoResponseComment(
 
   lines.push(
     '',
-    '如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。',
+    '**下一步建议**：如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。',
     '',
     AUTO_RESPONDER_MARKER,
   )

@@ -251,7 +251,8 @@ export class IssueConfirmation {
   }
   private async peopleOf(source: string): Promise<string[]> {
     const forge = this.forges.get(source)
-    return parseOwnership(forge ? await forge.maintainers() : '').people
+    const maintainersFile = this.store.settings().policy.workflow.maintainersFile
+    return parseOwnership(forge ? await forge.maintainers(maintainersFile) : '').people
   }
   private async spokenOf(number: number, source: string): Promise<{ actor: string; text: string; at: string }[]> {
     const forge = this.forges.get(source)

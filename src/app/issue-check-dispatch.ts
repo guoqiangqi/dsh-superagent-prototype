@@ -151,8 +151,7 @@ export class IssueCheckDispatch {
   private async publish(forge: Forge, number: number, comments: readonly ForgeComment[], text: string): Promise<void> {
     const ours = comments.filter(comment => comment.text.includes(CHECK_MARKER))
     const latest = ours.sort((left, right) => (left.at ?? '').localeCompare(right.at ?? '')).at(-1)
-    const newer = !!latest && comments.some(comment => comment.id !== latest.id && (comment.at ?? '') > (latest.at ?? ''))
-    if (latest && !newer) await forge.updateComment(latest.rawId ?? latest.id, text, false, this.signal)
+    if (latest) await forge.updateComment(latest.rawId ?? latest.id, text, false, this.signal)
     else await forge.comment(number, text, false, this.signal)
   }
   private resultFamily(source: ForgeSource) { return source === 'gitcode' ? KV.gitcode.check : KV.issueCheck.result }

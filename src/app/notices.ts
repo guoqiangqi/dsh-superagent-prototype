@@ -198,6 +198,48 @@ export function dedupRelay(input: {
     }),
   }
 }
+/**
+ * Progress of one actionable community governance stage (`intake-guard` block, `pr-check` failure/conflict,
+ * `issue-verify` / `auto-responder` reply, `ci-doctor` diagnosis, or `stale-lifecycle` warn/close) for the main Session.
+ * Silent passes are never relayed so main-Session context stays high-signal.
+ */
+export function governanceRelay(input: {
+  source?: string
+  plugin: string
+  place: 'issue' | 'pull'
+  number: number
+  outcome: string
+  blocked?: boolean
+  detail?: string
+  extra?: Record<string, unknown>
+}): Relay {
+  const source = input.source ?? 'github'
+  const shown = input.detail ? briefText(input.detail) : undefined
+  const id = key(
+    'governance-report',
+    ...(source === 'gitcode' ? [source] : []),
+    input.plugin,
+    input.place,
+    String(input.number),
+    input.outcome,
+    shown?.text ?? '',
+  )
+  return {
+    id,
+    text: JSON.stringify({
+      kind: 'governance_report',
+      ...(source === 'gitcode' ? { source } : {}),
+      plugin: input.plugin,
+      place: input.place,
+      number: input.number,
+      outcome: input.outcome,
+      ...(input.blocked !== undefined ? { blocked: input.blocked } : {}),
+      ...(shown ? { detail: shown.text, ...(shown.chars ? { chars: shown.chars } : {}) } : {}),
+      ...(input.extra ?? {}),
+      note: 'Progress from community governance plugins. Already handled on the repository; do not post another comment or start work because of it.',
+    }),
+  }
+}
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string, posted = false): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)

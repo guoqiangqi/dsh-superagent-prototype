@@ -40,6 +40,7 @@ import { pullEndNotices } from '../plugins/github-watch/github-pull.ts'
 import { readRepositoryPath } from '../plugins/github-watch/github-read.ts'
 import { clientOf } from '../plugins/gitcode-watch/gitcode-channel.ts'
 import { gitcodePullEndNotices } from '../plugins/gitcode-watch/gitcode-pr.ts'
+import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -52,6 +53,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { CorpusStore } from '../analysis/corpus.ts'
+import { resolveAnalysisModel } from '../analysis/judge.ts'
 import { CommunityDispatch } from './community-dispatch.ts'
 import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
@@ -159,10 +161,12 @@ export class Runtime extends Service implements SourceHost {
         onSettingsSaved: (_block, saved) => {
           if (this.needsCorpusSync(saved)) this.dedup?.startBackgroundSync()
         } })
+      const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
+      const evalOrDefaultModel = () => resolveAnalysisModel(ctx, store.settings().eval.model, () => store.settings(), log)
       const tell = (id: string, text: string) => { sessions.relay(id, text) }
-      const judge = (action: Parameters<typeof judgeIntent>[2], text: string) => {
-        const model = store.settings().eval.model
-        return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : Promise.resolve(false)
+      const judge = async (action: Parameters<typeof judgeIntent>[2], text: string) => {
+        const model = await evalOrDefaultModel()
+        return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : false
       }
       const forges = new ForgeRegistry({
         github: () => setup.configured() && setup.deployment.github ? new GithubForge(() => commands) : undefined,
@@ -233,12 +237,26 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
-      const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges)
       const dedup = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) })
+      const wakeWorker = (source: 'github' | 'gitcode', number: number, headSha: string, payload: Record<string, unknown>): boolean => {
+        const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, true), `gitcode:${number}`] : [`github:${number}`]
+        const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
+        const openTickets = store.tickets.open().filter(t =>
+          subIds.has(t.id) || Boolean(t.follows?.some(f => !f.closed && threadKeys.includes(f.thread))),
+        )
+        if (!openTickets.length) return false
+        const text = JSON.stringify(payload)
+        for (const ticket of openTickets) {
+          const reqId = `ci-doctor:${source}:${number}:${headSha}:${ticket.id}`
+          void sessions.prompt(workerSessionId(ticket.id), reqId, text, 'steer').catch(err =>
+            log(`ci-doctor worker wake ${ticket.id} failed: ${err instanceof Error ? err.message : String(err)}`))
+        }
+        return true
+      }
       const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
-        () => this.paused(), source => dedup.ensureFresh(source))
+        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
@@ -281,12 +299,12 @@ export class Runtime extends Service implements SourceHost {
       }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine,
         () => setup.configured() ? (setup.deployment.github?.login ?? setup.deployment.gitcode?.login ?? '') : '', log,
-        gatedReviewPull, tell, (text, place) => {
-          const model = store.settings().eval.model
-          return model ? readMention(ctx.llm, model, place, text, this.lifetime) : Promise.resolve(classify(text, place))
-        }, undefined, forges, (modules, title, body) => {
-          const model = store.settings().eval.model
-          return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : Promise.resolve([])
+        gatedReviewPull, tell, async (text, place) => {
+          const model = await evalOrDefaultModel()
+          return model ? readMention(ctx.llm, model, place, text, this.lifetime) : classify(text, place)
+        }, undefined, forges, async (modules, title, body) => {
+          const model = await evalOrDefaultModel()
+          return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : []
         }, (source, number, author) => {
           community.recordMergedPull(source, number, author)
         })
@@ -324,7 +342,9 @@ export class Runtime extends Service implements SourceHost {
           const item = await loadCachedItem(number, false, host)
           if (!await runIssueGate(number, host, item)) return
           await community.autoRespondIssue(number, host, item)
-          await community.labelIssue(number, host, item)
+          this.itemCache.delete(`${host}:issue:${number}`)
+          await community.labelIssue(number, host)
+          this.itemCache.delete(`${host}:issue:${number}`)
           await workflow.triageIssue(number, host)
         },
         triagePull: async (number, source) => {
