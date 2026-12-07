@@ -42,20 +42,23 @@ flowchart LR
     PRC -->|"未通过且阻断"| STOP_PRC["打 pr-check-failed<br/>短路跳过多专家评审"]
     PRC -->|"通过 (Bot PR 自动豁免)"| TP["自动 PR 分诊 (triagePull)<br/>按改动路径指派模块维护人"]
     TP --> REV["⑦ 多专家自动 Code Review<br/>Correctness / Security / Maintainability"]
-    REV --> ITER["⑧ PR 迭代与 CI 收敛<br/>(@superagent 同步受 guardComment 隔离校验)"]
+    REV --> ITER["⑧ PR 迭代与 CI 收敛"]
     ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
     CID --> ITER
-    ITER -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
-    ITER -->|"负责人/维护者/管理员: 修改/优化"| H1["复用/引导 code 工单迭代修改<br/>(外部无权限 Fork 降级为 Patch 建议)"]
+    ITER --> MNT_P["⑨ PR @superagent 交互协作<br/>先过 guardComment (防注入/隔离单拦截/滑窗频控)<br/>再按 PR 角色权限矩阵校验"]
+    MNT_P -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
+    MNT_P -->|"负责人/维护者/管理员: 修改/优化"| H1["复用/引导 code 工单迭代修改<br/>(外部无权限 Fork 降级为 Patch 建议)"]
     H1 --> REV
-    ITER -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
-    ITER -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
+    MNT_P -->|"负责人/维护者/管理员: 转派 @xxx"| TP
+    MNT_P -->|"负责人/维护者/管理员: 关闭关联 Issue"| END_I_PR["关闭关联 Issue"]
+    MNT_P -->|"创建者/负责人/维护者/管理员: 拒绝"| END_PR["仅关闭 PR (保留关联 Issue)"]
+    MNT_P -->|"负责人/管理员: 合入"| CI_G{"CI 门禁校验<br/>(requireCiForMerge)"}
     CI_G -->|"通过 / 未开启"| MERGE["合并 PR + 自动关闭关联 Issue<br/>幂等累加作者 prsMerged 信用分"]
   end
 
   subgraph BgGov["三、后台长尾治理与量化运营"]
     direction TB
-    BG["⑨ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
+    BG["⑩ 后台周期治理与观测"] -.-> STALE["僵尸单巡检 (stale-lifecycle)<br/>两阶段提醒 → 宽限期自动关闭<br/>期间有人工动态自动 unstale 摘标"]
     BG -.-> RPT["社区运行周报 & 多仓 ROI 看板<br/>(community/insights & community/overview)"]
   end
 
