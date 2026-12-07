@@ -158,8 +158,9 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   expect(all('.dt-gov-subtabs [role="tab"]').map(el => el.textContent)).toEqual([
     zh.govSubtabReport, zh.govSubtabIntake, zh.govSubtabTriage, zh.govSubtabPrCi, zh.govSubtabLifecycle,
   ])
-  // Default sub-tab is Insights & Report with 6 KPI cards.
+  // Default sub-tab is Insights & Report with 6 KPI cards and 3 SVG donut summary charts.
   expect(all('.dt-kpi-card')).toHaveLength(6)
+  expect(all('.dt-donut-card')).toHaveLength(3)
   // Switch to Intake Guard sub-tab, apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
   await click(find(zh.govSubtabIntake, '[role="tab"]'))
   await click(zh.govRestoreDefaults)

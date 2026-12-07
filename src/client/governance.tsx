@@ -172,6 +172,50 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onS
   </section>
 }
 
+function DonutChart({ title, primary, secondary, primaryLabel, secondaryLabel, primaryTone = 'brand', centerLabel }: {
+  title: string
+  primary: number
+  secondary: number
+  primaryLabel: string
+  secondaryLabel: string
+  primaryTone?: 'brand' | 'warn' | 'success'
+  centerLabel: string
+}) {
+  const total = primary + secondary
+  const r = 34
+  const c = 2 * Math.PI * r
+  const primaryLen = total > 0 ? (primary / total) * c : 0
+  return <div className="dt-donut-card">
+    <div className="dt-donut-title">{title}</div>
+    <div className="dt-donut-body">
+      <svg className="dt-donut-svg" viewBox="0 0 88 88" role="img" aria-label={`${title}: ${centerLabel}`}>
+        <circle className="dt-donut-bg" cx="44" cy="44" r={r} />
+        {total > 0 && <circle
+          className={`dt-donut-fg dt-donut-${primaryTone}`}
+          cx="44"
+          cy="44"
+          r={r}
+          strokeDasharray={`${primaryLen} ${c}`}
+          transform="rotate(-90 44 44)"
+        />}
+        <text x="44" y="47" textAnchor="middle" className="dt-donut-center">{centerLabel}</text>
+      </svg>
+      <div className="dt-donut-legend">
+        <div className="dt-donut-row">
+          <i className={`dt-swatch dt-swatch-${primaryTone}`} />
+          <span className="dt-muted">{primaryLabel}</span>
+          <strong className="dt-mono">{primary}</strong>
+        </div>
+        <div className="dt-donut-row">
+          <i className="dt-swatch dt-swatch-muted" />
+          <span className="dt-muted">{secondaryLabel}</span>
+          <strong className="dt-mono">{secondary}</strong>
+        </div>
+      </div>
+    </div>
+  </div>
+}
+
 export function CommunityProjectsSection() {
   const { t, call } = usePanel()
   const [overview, setOverview] = useState<CommunityOverview | null>(null)
@@ -258,8 +302,21 @@ export function CommunityProjectsSection() {
         </div>
       </div>
       <div className="dt-card">
-        <strong>{t('govCommunityOverview')}</strong>
-        {overview.weeklyHighlights.map((line, i) => <div key={i} className="dt-muted">{line}</div>)}
+        <strong>{t('govProjectsCompareTitle')}</strong>
+        <div className="dt-bar-list">
+          {(() => {
+            const maxIndexed = Math.max(1, ...overview.projects.map(p => p.indexedItems))
+            return overview.projects.map(p => <div key={p.id} className="dt-bar-row">
+              <div className="dt-bar-head">
+                <span className="dt-mono">{p.name} ({p.id})</span>
+                <span className="dt-muted dt-mono">{t('govKpiIndexed')}={p.indexedItems} · Open={p.openIssues}I/{p.openPulls}P</span>
+              </div>
+              <div className="dt-bar-track">
+                <div className="dt-bar-fill dt-bar-fill-hot" style={{ width: `${Math.max(4, Math.round((p.indexedItems / maxIndexed) * 100))}%` }} />
+              </div>
+            </div>)
+          })()}
+        </div>
       </div>
       {overview.projects.map(p => <div key={p.id} className="dt-card dt-project-card" data-active={active === p.id ? 'true' : undefined}>
         <div className="dt-status-head">
@@ -388,11 +445,34 @@ function InsightsDashboard() {
         </div>
       </div>
 
-      <div className="dt-card">
-        <strong>{t('govWeeklySummary')} ({report.windowDays}d)</strong>
-        {report.weeklyHighlights.length > 0
-          ? report.weeklyHighlights.map((line, idx) => <div key={idx} className="dt-muted">{line}</div>)
-          : <div className="dt-muted">{t('govNoData')}</div>}
+      <div className="dt-donut-grid">
+        <DonutChart
+          title={`${t('govDonutFilterTitle')} (${report.windowDays}d)`}
+          primary={report.summary.blockedEvents}
+          secondary={Math.max(0, report.summary.totalEvents - report.summary.blockedEvents)}
+          primaryLabel={t('govChartBlocked')}
+          secondaryLabel={t('govChartPassed')}
+          primaryTone="warn"
+          centerLabel={`${blockRate}%`}
+        />
+        <DonutChart
+          title={`${t('govDonutRoiTitle')} (${report.windowDays}d)`}
+          primary={report.summary.savedDownstreamRuns}
+          secondary={Math.max(0, report.summary.totalEvents - report.summary.savedDownstreamRuns)}
+          primaryLabel={t('govChartSaved')}
+          secondaryLabel={t('govChartDownstream')}
+          primaryTone="success"
+          centerLabel={report.summary.totalEvents > 0 ? `${Math.round((report.summary.savedDownstreamRuns / report.summary.totalEvents) * 100)}%` : '0%'}
+        />
+        <DonutChart
+          title={t('govDonutOpenTitle')}
+          primary={report.summary.openIssues}
+          secondary={report.summary.openPulls}
+          primaryLabel="Issues"
+          secondaryLabel="PRs"
+          primaryTone="brand"
+          centerLabel={`${report.summary.openIssues + report.summary.openPulls}`}
+        />
       </div>
 
       <div className="dt-card">
