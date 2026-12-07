@@ -151,9 +151,17 @@ export function formatAutoResponseComment(
     }
   }
 
+  const nextStep = verification
+    ? verification.verdict === 'valid'
+      ? '该问题/需求已通过 AI 初步有效性核验，将自动进入维护者分诊与排期；如需进一步推进方案设计或代码开发，可由负责人、维护者或管理员 @ 智能体跟进。'
+      : verification.verdict === 'needs_more_info'
+        ? '建议按上述提示补充缺失的复现步骤、环境信息或错误日志，以便维护者与自动化流程进一步定位。'
+        : '如确认该问题已在主干修复或超出当前仓库范围，欢迎直接关闭本 Issue；如仍有差异，请补充上下文以便维护者复核。'
+    : '如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。'
+
   lines.push(
     '',
-    '**下一步建议**：如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。',
+    `**下一步建议**：${nextStep}`,
     '',
     AUTO_RESPONDER_MARKER,
   )

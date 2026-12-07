@@ -78,7 +78,8 @@ export class ReviewDispatch {
     const pull = await forge.loadOpenPull(number, this.signal)
     if (!pull) return
     const using = await this.inherit(plan)
-    const token = `${source}:${when}:${pull.number}:${pull.head}:${review.stamp(using)}:${maxRounds}`
+    const scope = when === 'requested' ? 'requested' : 'auto'
+    const token = `${source}:${scope}:${pull.number}:${pull.head}:${review.stamp(using)}:${maxRounds}`
     if (this.done.has(token) || this.inflight.has(token)) return
     this.inflight.add(token)
     try {

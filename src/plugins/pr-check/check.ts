@@ -25,12 +25,13 @@ export function evaluatePrCheck(input: {
   title: string
   body: string
   changedPaths: readonly string[]
+  patches?: readonly { path: string; patch?: string }[]
   conflicts: readonly ConflictingPullMatch[]
   settings: PrCheckSettings
   authorTrustTier?: string
   authorScore?: number
 }): PrCheckResult {
-  const { title, body, changedPaths, conflicts, settings, authorTrustTier } = input
+  const { title, body, changedPaths, patches, conflicts, settings, authorTrustTier } = input
   const failures: string[] = []
   const warnings: string[] = []
 
@@ -53,6 +54,22 @@ export function evaluatePrCheck(input: {
     }
     if (INLINE_SECRET_RE.test(body)) {
       failures.push('PR 描述中检测到疑似明文密钥/私钥，请立即清除并轮换凭据。')
+    }
+    if (patches?.length) {
+      const leakedFiles: string[] = []
+      for (const file of patches) {
+        if (!file.patch) continue
+        const addedLines = file.patch
+          .split(/\r?\n/)
+          .filter(line => line.startsWith('+') && !line.startsWith('+++'))
+          .join('\n')
+        if (addedLines && INLINE_SECRET_RE.test(addedLines)) {
+          leakedFiles.push(file.path)
+        }
+      }
+      if (leakedFiles.length) {
+        failures.push(`在代码变更文件 ${leakedFiles.slice(0, 5).map(p => `\`${p}\``).join('、')} 中检测到疑似硬编码密钥/私钥，请立即移除并轮换凭据。`)
+      }
     }
   }
 

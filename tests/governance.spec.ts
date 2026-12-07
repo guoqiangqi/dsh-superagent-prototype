@@ -20,6 +20,7 @@ import { evaluateGuard } from '../src/plugins/intake-guard/scan.ts'
 import { GuardSettingsSchema } from '../src/plugins/intake-guard/settings.ts'
 import { buildTriageLabelPlan } from '../src/plugins/issue-triage-label/classify.ts'
 import { TriageLabelSettingsSchema } from '../src/plugins/issue-triage-label/settings.ts'
+import { formatAutoResponseComment } from '../src/plugins/auto-responder/respond.ts'
 import { evaluatePrCheck } from '../src/plugins/pr-check/check.ts'
 import { PrCheckSettingsSchema } from '../src/plugins/pr-check/settings.ts'
 import { evaluateStale } from '../src/plugins/stale-lifecycle/sweep.ts'
@@ -809,5 +810,37 @@ describe('CommunityManager multi-repo control plane', () => {
     expect(posted[0]).toContain('error TS2322')
     expect(posted[0]).toContain('src/index.ts')
     corpus.close()
+  })
+
+  it('pr-check scans added diff lines for hardcoded secrets without leaking token values and auto-responder adapts nextStep for valid issues', () => {
+    const res = evaluatePrCheck({
+      number: 99,
+      title: 'chore: add config sample',
+      body: 'Adds a clean config sample with detailed context and verification steps.',
+      changedPaths: ['docs/sample.ts'],
+      patches: [{ path: 'docs/sample.ts', patch: '@@ -0,0 +1,2 @@\n+export const TOKEN = "ghp_1234567890abcdef1234567890abcdef1234"\n' }],
+      conflicts: [],
+      settings: PrCheckSettingsSchema.parse({ enabled: true, blockSecrets: true }),
+    })
+    expect(res.passed).toBe(false)
+    expect(res.blocked).toBe(true)
+    expect(res.failures[0]).toContain('docs/sample.ts')
+    expect(res.comment).not.toContain('ghp_1234567890abcdef1234567890abcdef1234')
+
+    const validReply = formatAutoResponseComment(
+      null,
+      [],
+      [],
+      {
+        verdict: 'valid',
+        confidence: 'high',
+        summary: 'Feature gap confirmed in src/infra/text.ts.',
+        rootCause: 'Missing helper',
+        suspectFiles: ['src/infra/text.ts'],
+        relatedPrs: [],
+      },
+    )
+    expect(validReply).toContain('将自动进入维护者分诊与排期')
+    expect(validReply).not.toContain('欢迎直接关闭本 Issue')
   })
 })

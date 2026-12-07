@@ -81,7 +81,7 @@ export class WorkflowDispatch {
     const names = await this.ownerNames(forge)
     const assignees = (item.assignees ?? []).map(person => person.login)
     if (!allowed(action, place, actor, item.user.login, assignees, names, admin)) {
-      await this.reply(number, this.refusal(action, assignees, place), undefined, said, source, pull)
+      await this.reply(number, this.refusal(action, assignees, place, sameName(actor, item.user.login)), undefined, said, source, pull)
       this.progress(number, 'refused', { reason: 'permission', action, actor, trigger: trigger.id, said }, source)
       return
     }
@@ -332,8 +332,9 @@ export class WorkflowDispatch {
   private numbers(text: string): number[] {
     return [...text.matchAll(/#(\d+)/g)].map(match => Number(match[1]))
   }
-  private refusal(action: MentionAction, assignees: readonly string[], place: 'issue' | 'pull' = 'issue'): string {
+  private refusal(action: MentionAction, assignees: readonly string[], place: 'issue' | 'pull' = 'issue', isAuthor = false): string {
     const who = assignees.map(person => `@${person}`).join(' ')
+    const selfMergeNote = isAuthor ? '；外部提交者不能处理自己的 PR 合入' : ''
     if (!who) {
       if (action === 'assign') return '当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以添加负责人。'
       if (action === 'explain' || action === 'close' || action === 'stop' || (place === 'pull' && action === 'design')) {
@@ -341,7 +342,7 @@ export class WorkflowDispatch {
       }
       if (action === 'code' || action === 'design') return `当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
       if (action === 'reject') return '当前没有已指派的负责人。只有 PR 作者、负责人、仓库维护者或管理员账号可以 @ 智能体关闭（拒绝）这条 PR。'
-      return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入 PR；外部提交者不能处理自己的 PR 合入。'
+      return `当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入 PR${selfMergeNote}。`
     }
     if (action === 'assign') return `只有 ${who}、仓库维护者或管理员可以添加负责人。`
     if (action === 'explain' || action === 'close' || action === 'stop' || (place === 'pull' && action === 'design')) {
@@ -350,7 +351,7 @@ export class WorkflowDispatch {
     if (action === 'code' && place === 'pull') return `只有 ${who}、仓库维护者或管理员可以建立代码开发工单。`
     if (action === 'code' || action === 'design') return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
     if (action === 'reject') return `只有 PR 作者、仓库维护者、${who} 或管理员可以 @ 智能体关闭（拒绝）这条 PR。`
-    return `只有 ${who} 或管理员可以 @ 智能体合入 PR；外部提交者不能处理自己的 PR 合入。`
+    return `只有 ${who} 或管理员可以 @ 智能体合入 PR${selfMergeNote}。`
   }
   private async addAssignee(forge: Forge, number: number, text: string, said: string, actor: string, trigger: string, pull: boolean): Promise<void> {
     const names = namedAssignees(text, this.account(forge))

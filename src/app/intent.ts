@@ -22,9 +22,9 @@ const ACTION: Record<ConfirmAction, string> = {
 const MENTION = [
   'You classify one comment that mentions the agent, on an issue or a pull request.',
   'Reply with exactly one word on the last line: explain, design, code, assign, close, merge, reject, stop, or none.',
-  'explain: an explanation, an analysis, or whether earlier work is finished. A question is not a request to start that work.',
-  'design: a design or a plan, and not the implementation.',
-  'code: start or continue the implementation. Wording such as 启动开发 counts, and so does any other wording that means the same.',
+  'explain: an explanation, an analysis, follow-up questions, or whether earlier work is finished. A question is not a request to start that work.',
+  'design: a design, a plan, or follow-up requirements/constraints/revisions for a design or plan (e.g. 方案设计, 方案补充, 补充要求, 修改方案), and not the implementation.',
+  'code: start, continue, or adjust the implementation. Wording such as 启动开发 or 代码开发 counts, and so does any other wording that means the same.',
   'assign: add or reassign a named account as an assignee (e.g. 转派, 改派, 分配给, 指定负责人, reassign). This is not triage and not starting development.',
   'close: close an issue. On a pull request, naming an issue closes that issue.',
   'merge: merge the pull request. reject: close the pull request without merging.',

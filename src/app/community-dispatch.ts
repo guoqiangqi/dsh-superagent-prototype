@@ -549,8 +549,12 @@ export class CommunityDispatch {
       if (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase()) {
         return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
       }
-      const rawPaths = await forge.changedPaths(number, this.signal).catch(() => [])
+      const pullFiles = config.blockSecrets && typeof forge.pullFiles === 'function'
+        ? await forge.pullFiles(number, this.signal).catch(() => undefined)
+        : undefined
+      const rawPaths = pullFiles?.length ? pullFiles.map(f => f.filename) : await forge.changedPaths(number, this.signal).catch(() => [])
       const paths = filterChangedPaths(rawPaths)
+      const patches = pullFiles?.filter(f => paths.includes(f.filename)).map(f => ({ path: f.filename, ...(f.patch ? { patch: f.patch } : {}) }))
       const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}\n${paths.join(',')}`
       const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return cached.result
@@ -564,9 +568,17 @@ export class CommunityDispatch {
       const profile = this.corpus.getDeveloperProfile(forge.source, forge.repository, item.user.login)
 
       const plugin = this.ctx.get('superagentPrCheck') as PrCheckService | undefined
-      const result = plugin
-        ? plugin.check({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config, ...(profile ? { authorTrustTier: profile.trustTier, authorScore: profile.score } : {}) })
-        : evaluatePrCheck({ number, title: item.title, body: item.body ?? '', changedPaths: paths, conflicts, settings: config, ...(profile ? { authorTrustTier: profile.trustTier, authorScore: profile.score } : {}) })
+      const checkInput = {
+        number,
+        title: item.title,
+        body: item.body ?? '',
+        changedPaths: paths,
+        ...(patches?.length ? { patches } : {}),
+        conflicts,
+        settings: config,
+        ...(profile ? { authorTrustTier: profile.trustTier, authorScore: profile.score } : {}),
+      }
+      const result = plugin ? plugin.check(checkInput) : evaluatePrCheck(checkInput)
 
       await forge.setLabels(
         number,
