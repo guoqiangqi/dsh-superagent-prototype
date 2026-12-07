@@ -10,7 +10,8 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
-type GovSubtab = 'report' | 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
+type GovSubtab = 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
+const GOV_SUBTABS: readonly GovSubtab[] = ['intake', 'triage', 'pr_ci', 'lifecycle']
 
 const RECOMMENDED_GUARD: Settings['guard'] = {
   enabled: true,
@@ -120,7 +121,7 @@ function CommaListInput({ value, onChange, placeholder, id, 'aria-describedby': 
   />
 }
 
-function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onSelectTab: (tab: GovSubtab) => void }) {
+function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab?: GovSubtab; onSelectTab?: (tab: GovSubtab) => void }) {
   const { t, navigate } = usePanel()
   const { blocks } = useSettings().settings
   const stages: readonly {
@@ -149,7 +150,7 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onS
     </div>
     <div className="dt-pipeline-strip">
       {stages.map((stage, idx) => {
-        const isSelected = stage.target.kind === 'subtab' && stage.target.tab === activeTab
+        const isSelected = activeTab !== undefined && stage.target.kind === 'subtab' && stage.target.tab === activeTab
         return <div key={stage.id} className="dt-pipeline-item">
           <button
             type="button"
@@ -158,8 +159,12 @@ function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onS
             data-active={isSelected ? 'true' : undefined}
             title={`${stage.label} · ${stage.enabled ? t('govStageOn') : t('govStageOff')}`}
             onClick={() => {
-              if (stage.target.kind === 'subtab') onSelectTab(stage.target.tab)
-              else navigate(settingsRoute(stage.target.group), true)
+              if (stage.target.kind === 'subtab') {
+                if (onSelectTab) onSelectTab(stage.target.tab)
+                else navigate(settingsRoute('governance', { tab: stage.target.tab }), true)
+              } else {
+                navigate(settingsRoute(stage.target.group), true)
+              }
             }}
           >
             <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
@@ -805,11 +810,23 @@ function StaleBlock() {
   </form>
 }
 
-export function GovernanceSettingsPage() {
+export function InsightsPage() {
+  return <>
+    <PipelineFlowBar />
+    <InsightsDashboard />
+  </>
+}
+
+export function GovernanceSettingsPage({ initialTab }: { initialTab?: string }) {
   const { t } = usePanel()
-  const [subtab, setSubtab] = useState<GovSubtab>('report')
+  const resolved = GOV_SUBTABS.find(item => item === initialTab) ?? 'intake'
+  const [subtab, setSubtab] = useState<GovSubtab>(resolved)
+  useEffect(() => {
+    if (initialTab && GOV_SUBTABS.includes(initialTab as GovSubtab)) {
+      setSubtab(initialTab as GovSubtab)
+    }
+  }, [initialTab])
   const tabs: readonly { id: GovSubtab; label: string }[] = [
-    { id: 'report', label: t('govSubtabReport') },
     { id: 'intake', label: t('govSubtabIntake') },
     { id: 'triage', label: t('govSubtabTriage') },
     { id: 'pr_ci', label: t('govSubtabPrCi') },
@@ -828,7 +845,6 @@ export function GovernanceSettingsPage() {
         onClick={() => setSubtab(item.id)}
       >{item.label}</button>)}
     </div>
-    {subtab === 'report' && <InsightsDashboard />}
     {subtab === 'intake' && <GuardBlock />}
     {subtab === 'triage' && <>
       <div className="dt-gov-banner">{t('govTriageOrderBanner')}</div>
