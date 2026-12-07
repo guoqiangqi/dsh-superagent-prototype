@@ -40,7 +40,7 @@ const RECOMMENDED_TRIAGE_LABEL: Settings['triageLabel'] = {
   model: null,
   autoPriority: true,
   autoGoodFirstIssue: true,
-  rootCauseHints: true,
+  rootCauseHints: false,
 }
 
 const RECOMMENDED_PR_CHECK: Settings['prCheck'] = {
@@ -798,9 +798,10 @@ function AutoResponderBlock() {
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
       <div className="dt-block-head">
-        <h3 className="dt-block-title">{t('govAutoResponderTitle')}</h3>
+        <h3 className="dt-block-title">{t('govAutoResponderTitle')}<InfoTip text={t('govAutoResponderLinkHint')} /></h3>
         <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_AUTO_RESPONDER })}>{t('govRestoreDefaults')}</Button>
       </div>
+      <div className="dt-muted">{t('govAutoResponderLinkHint')}</div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govAutoResponderTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govAutoResponderDocs')}</div>
@@ -832,8 +833,6 @@ function TriageLabelBlock() {
         <Switch checked={v.autoPriority} onChange={autoPriority => edit({ autoPriority })} label={t('govTriagePriority')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govTriageGoodFirst')}</div>
         <Switch checked={v.autoGoodFirstIssue} onChange={autoGoodFirstIssue => edit({ autoGoodFirstIssue })} label={t('govTriageGoodFirst')} /></div>
-      <div className="dt-switch-row"><div className="dt-field-head">{t('govTriageRootCause')}</div>
-        <Switch checked={v.rootCauseHints} onChange={rootCauseHints => edit({ rootCauseHints })} label={t('govTriageRootCause')} /></div>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
@@ -995,23 +994,25 @@ export function IssueVerifySettingsPage() {
         <div className="dt-field-head">{t('govVerifyValidity')}<InfoTip text={t('govVerifyValidityHint')} /></div>
         <Switch checked={v.verifyValidity} onChange={verifyValidity => edit({ verifyValidity })} label={t('govVerifyValidity')} />
       </div>
-      <div className="dt-switch-row">
-        <div className="dt-field-head">{t('govVerifySourceAttr')}<InfoTip text={t('govVerifySourceAttrHint')} /></div>
-        <Switch checked={v.sourceAttribution} onChange={sourceAttribution => edit({ sourceAttribution })} label={t('govVerifySourceAttr')} />
-      </div>
-      <div className="dt-switch-row">
-        <div className="dt-field-head">{t('govVerifySandbox')}<InfoTip text={t('govVerifySandboxHint')} /></div>
-        <Switch checked={v.sandboxVerify} onChange={sandboxVerify => edit({ sandboxVerify })} label={t('govVerifySandbox')} />
-      </div>
-      {v.sandboxVerify && <>
-        <Field label={t('govVerifySandboxTimeout')}>
-          <Input type="number" min={10} max={300} value={v.sandboxTimeoutSeconds} onChange={e => edit({ sandboxTimeoutSeconds: Number(e.target.value) })} />
-        </Field>
-        <Field label={t('govVerifySandboxCmd')} hint={t('govVerifySandboxCmdHint')}>
-          <Input className="dt-mono" placeholder="pnpm test -- --run" value={v.sandboxCommand} onChange={e => edit({ sandboxCommand: e.target.value })} />
-        </Field>
+      {v.verifyValidity && <>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('govVerifySourceAttr')}<InfoTip text={t('govVerifySourceAttrHint')} /></div>
+          <Switch checked={v.sourceAttribution} onChange={sourceAttribution => edit({ sourceAttribution })} label={t('govVerifySourceAttr')} />
+        </div>
+        <div className="dt-switch-row">
+          <div className="dt-field-head">{t('govVerifySandbox')}<InfoTip text={t('govVerifySandboxHint')} /></div>
+          <Switch checked={v.sandboxVerify} onChange={sandboxVerify => edit({ sandboxVerify })} label={t('govVerifySandbox')} />
+        </div>
+        {v.sandboxVerify && <>
+          <Field label={t('govVerifySandboxTimeout')}>
+            <Input type="number" min={10} max={300} value={v.sandboxTimeoutSeconds} onChange={e => edit({ sandboxTimeoutSeconds: Number(e.target.value) })} />
+          </Field>
+          <Field label={t('govVerifySandboxCmd')} hint={t('govVerifySandboxCmdHint')}>
+            <Input className="dt-mono" placeholder="pnpm test -- --run" value={v.sandboxCommand} onChange={e => edit({ sandboxCommand: e.target.value })} />
+          </Field>
+        </>}
+        <ModelField id="dt-issue-verify" value={v.model} onChange={model => edit({ model })} />
       </>}
-      <ModelField id="dt-issue-verify" value={v.model} onChange={model => edit({ model })} />
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
