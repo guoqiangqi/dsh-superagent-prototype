@@ -287,6 +287,8 @@ const CreateProjectBody = z.object({
 const UpdateProjectBody = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   enabled: z.boolean().optional(),
+  githubRepository: z.string().trim().max(200).optional(),
+  gitcodeRepository: z.string().trim().max(200).optional(),
 }).strict()
 
 /**

@@ -10,6 +10,7 @@ import { Field, Fields, ModelField, useBlockDraft, useSettings } from './setting
 
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
+type CorpusEntry = ApiResponse<'GET dedup/corpus'>['items'][number]
 type GovSubtab = 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
 const GOV_SUBTABS: readonly GovSubtab[] = ['intake', 'triage', 'pr_ci', 'lifecycle']
 
@@ -230,6 +231,10 @@ export function CommunityProjectsSection() {
   const [githubRepo, setGithubRepo] = useState('')
   const [gitcodeRepo, setGitcodeRepo] = useState('')
   const [cloneDefault, setCloneDefault] = useState(true)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editGithub, setEditGithub] = useState('')
+  const [editGitcode, setEditGitcode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -285,6 +290,33 @@ export function CommunityProjectsSection() {
     finally { setBusy(false) }
   }
 
+  const startEdit = (p: CommunityOverview['projects'][number]) => {
+    setEditingId(p.id)
+    setEditName(p.name)
+    setEditGithub(p.githubRepo ?? '')
+    setEditGitcode(p.gitcodeRepo ?? '')
+    setError('')
+  }
+
+  const saveEdit = async (e: React.FormEvent, projectId: string) => {
+    e.preventDefault()
+    if (!editName.trim()) return
+    setBusy(true); setError('')
+    try {
+      await call('PATCH community/projects/:id', {
+        id: projectId,
+        body: {
+          name: editName.trim(),
+          githubRepository: editGithub.trim(),
+          gitcodeRepository: editGitcode.trim(),
+        },
+      })
+      setEditingId(null)
+      await load()
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+    finally { setBusy(false) }
+  }
+
   return <section className="dt-block">
     <div className="dt-gov-banner">{t('govProjectsIntro')}</div>
     {overview && <>
@@ -330,6 +362,9 @@ export function CommunityProjectsSection() {
           </div>
           <div className="dt-actions">
             <span className="dt-tag" data-tone={p.health === 'ready' ? 'success' : p.running ? 'warning' : 'neutral'}>{p.health}</span>
+            <Button type="button" disabled={busy} onClick={() => editingId === p.id ? setEditingId(null) : startEdit(p)}>
+              {editingId === p.id ? t('cancel') : t('govProjectEdit')}
+            </Button>
             {active !== p.id && p.running && <Button type="button" onClick={() => switchTo(p.id)}>{t('govProjectSwitch')}</Button>}
             {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void toggle(p.id, !p.enabled) }}>{p.enabled ? t('govProjectDisable') : t('govProjectEnable')}</Button>}
             {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void remove(p.id) }}>{t('govProjectRemove')}</Button>}
@@ -341,6 +376,17 @@ export function CommunityProjectsSection() {
           {!p.githubRepo && !p.gitcodeRepo && <span className="dt-tag" data-tone="quiet">{t('govProjectUnbound')}</span>}
           <span className="dt-muted dt-mono">indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}</span>
         </div>
+        {editingId === p.id && <form className="dt-form" onSubmit={e => { void saveEdit(e, p.id) }}>
+          <Fields disabled={busy}>
+            <Field label={t('govProjectName')}><Input value={editName} onChange={e => setEditName(e.target.value)} /></Field>
+            <Field label={t('govProjectGithub')}><Input className="dt-mono" placeholder="org/repo (optional)" value={editGithub} onChange={e => setEditGithub(e.target.value)} /></Field>
+            <Field label={t('govProjectGitcode')}><Input className="dt-mono" placeholder="org/repo (optional)" value={editGitcode} onChange={e => setEditGitcode(e.target.value)} /></Field>
+            <div className="dt-actions">
+              <Button type="submit" variant="primary" disabled={busy || !editName.trim()}>{t('govProjectSave')}</Button>
+              <Button type="button" disabled={busy} onClick={() => setEditingId(null)}>{t('cancel')}</Button>
+            </div>
+          </Fields>
+        </form>}
       </div>)}
     </>}
     <form className="dt-card dt-form" onSubmit={e => { void create(e) }}>
@@ -357,6 +403,72 @@ export function CommunityProjectsSection() {
       </Fields>
     </form>
   </section>
+}
+
+function CorpusStatusSection() {
+  const { t, call } = usePanel()
+  const [corpus, setCorpus] = useState<CorpusEntry[]>([])
+  const [syncing, setSyncing] = useState(false)
+
+  const loadCorpus = useCallback(async () => {
+    try {
+      const res = await call('GET dedup/corpus')
+      setCorpus(res.items)
+    } catch { /* ignore transient status read errors */ }
+  }, [call])
+  useEffect(() => { void loadCorpus() }, [loadCorpus])
+
+  const trigger = async (route: 'POST dedup/corpus/sync' | 'POST dedup/corpus/reindex') => {
+    setSyncing(true)
+    try {
+      const res = await call(route)
+      setCorpus(res.items)
+    } finally { setSyncing(false) }
+  }
+
+  return <div className="dt-card">
+    <div className="dt-status-head">
+      <strong>{t('dedupCorpusTitle')}</strong>
+      <div className="dt-actions">
+        <Button type="button" disabled={syncing} onClick={() => { void trigger('POST dedup/corpus/sync') }}>{t('dedupCorpusSyncNow')}</Button>
+        <Button type="button" disabled={syncing} onClick={() => { void trigger('POST dedup/corpus/reindex') }}>{t('dedupCorpusReindex')}</Button>
+      </div>
+    </div>
+    {corpus.length === 0
+      ? <div className="dt-muted">{t('dedupCorpusEmpty')}</div>
+      : corpus.map(entry => {
+        const m = entry.metrics
+        const total = Math.max(1, m.evaluated)
+        const dupPct = Math.round((m.duplicate / total) * 100)
+        const relPct = Math.round((m.related / total) * 100)
+        const accPct = Math.max(0, 100 - dupPct - relPct)
+        return <div key={`${entry.source}:${entry.repo}`} className="dt-block">
+          <div className="dt-status-head">
+            <div className="dt-mono"><strong>{entry.source}</strong> / {entry.repo}</div>
+            <div className="dt-actions">
+              <span className="dt-tag" data-tone={entry.backfillDone ? 'success' : 'warning'}>
+                {entry.backfillDone ? t('dedupCorpusDone') : `${t('dedupCorpusBackfilling')} (p.${entry.backfillPage})`}
+              </span>
+              <span className="dt-tag dt-mono" data-tone="neutral">{entry.itemCount} items</span>
+            </div>
+          </div>
+          <div className="dt-mini-kpi-grid">
+            <div className="dt-mini-kpi"><span>{t('dedupMetricEvaluated')}</span><strong>{m.evaluated}</strong></div>
+            <div className="dt-mini-kpi"><span>{t('dedupMetricDuplicate')}</span><strong>{m.duplicate}</strong></div>
+            <div className="dt-mini-kpi"><span>{t('dedupMetricConsolidated')}</span><strong>{m.consolidated}</strong></div>
+            <div className="dt-mini-kpi"><span>{t('dedupMetricRelated')}</span><strong>{m.related}</strong></div>
+            <div className="dt-mini-kpi"><span>{t('dedupMetricClosed')}</span><strong>{m.closed}</strong></div>
+            <div className="dt-mini-kpi"><span>{t('dedupMetricReopened')}</span><strong>{m.reopened}</strong></div>
+          </div>
+          {m.evaluated > 0 && <div className="dt-tier-bar" role="img" aria-label={`${entry.repo}: duplicate ${m.duplicate}, related ${m.related}`}>
+            {dupPct > 0 && <div className="dt-tier-seg dt-tier-newcomer" style={{ width: `${dupPct}%` }} title={`${t('dedupMetricDuplicate')}: ${m.duplicate}`} />}
+            {relPct > 0 && <div className="dt-tier-seg dt-tier-maintainer" style={{ width: `${relPct}%` }} title={`${t('dedupMetricRelated')}: ${m.related}`} />}
+            {accPct > 0 && <div className="dt-tier-seg dt-tier-trusted" style={{ width: `${accPct}%` }} title={`${t('govChartPassed')}: ${Math.max(0, m.evaluated - m.duplicate - m.related)}`} />}
+          </div>}
+          {entry.lastSyncAt && <div className="dt-muted dt-mono">{entry.lastSyncAt}</div>}
+        </div>
+      })}
+  </div>
 }
 
 export function InsightsDashboard() {
@@ -587,6 +699,7 @@ export function InsightsDashboard() {
           </div>
         </>}
       </div>
+      <CorpusStatusSection />
     </>}
   </section>
 }

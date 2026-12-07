@@ -150,11 +150,12 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
 it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves complete guard/ci-doctor/stale fields with recommended defaults',
   async () => {
   await mount()
-  // Overview splits into Service Board (default) and Community Board (6 KPI cards + 3 SVG donut charts).
+  // Overview splits into Service Board (default) and Community Board (6 KPI cards + 3 SVG donut charts + local corpus stats).
   expect(find(zh.overviewServiceBoard, '.dt-subtab').getAttribute('aria-pressed')).toBe('true')
   await click(find(zh.overviewCommunityBoard, '.dt-subtab'))
   expect(all('.dt-kpi-card')).toHaveLength(6)
   expect(all('.dt-donut-card')).toHaveLength(3)
+  expect(text()).toContain(zh.dedupCorpusTitle)
   await click(tab(zh['tab.settings']))
   // Switch to Governance Rules page and verify the 9-stage pipeline strip & 4 rule sub-tabs.
   await click(find(zh['settingsGroup.governance'], '.dt-settings-link'))

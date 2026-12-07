@@ -70,6 +70,8 @@ export interface CreateProjectInput {
 export interface UpdateProjectInput {
   name?: string
   enabled?: boolean
+  githubRepository?: string
+  gitcodeRepository?: string
 }
 
 /**
@@ -357,7 +359,7 @@ export class CommunityManager {
     })
   }
 
-  /** Renames or toggles (`enabled`) a community project live without restarting other repositories. */
+  /** Renames, toggles (`enabled`), or updates GitHub/GitCode repository bindings for a community project live. */
   async updateProject(id: string, patch: UpdateProjectInput): Promise<CommunityProjectStatus> {
     return this.serialize(async () => {
       const idx = this.projects.findIndex(p => p.id === id)
@@ -374,11 +376,46 @@ export class CommunityManager {
       this.projects[idx] = next
       this.saveRegistry(this.projects)
 
+      const repoChanged = patch.githubRepository !== undefined || patch.gitcodeRepository !== undefined
+      if (repoChanged) {
+        const runningRt = this.runtimes.get(id)
+        const defaultSettings = this.runtimes.get(DEFAULT_PROJECT_ID)?.store.settings()
+        const applyRepoPatch = (store: Store) => {
+          const cur = store.settings()
+          const sources = { ...cur.sources }
+          if (patch.githubRepository !== undefined) {
+            const repo = patch.githubRepository.trim()
+            const baseCfg = sources.github?.config ?? defaultSettings?.sources.github?.config ?? {}
+            sources.github = { enabled: Boolean(repo), config: { ...baseCfg, repository: repo } }
+          }
+          if (patch.gitcodeRepository !== undefined) {
+            const repo = patch.gitcodeRepository.trim()
+            const baseCfg = sources.gitcode?.config ?? defaultSettings?.sources.gitcode?.config ?? {}
+            sources.gitcode = { enabled: Boolean(repo), config: { ...baseCfg, repository: repo } }
+          }
+          store.saveSettings({ ...cur, sources })
+        }
+        if (runningRt) {
+          applyRepoPatch(runningRt.store)
+        } else {
+          const store = new Store(join(next.stateDir, 'orchestrator.sqlite'))
+          try { applyRepoPatch(store) } finally { store.close() }
+        }
+      }
+
       if (patch.enabled === false && this.runtimes.has(id)) {
         await this.stopProjectRuntime(id)
       } else if (patch.enabled === true && !this.runtimes.has(id)) {
         const rt = this.spawnRuntime(next)
         await rt.ready
+      } else if (repoChanged && next.enabled) {
+        if (id === DEFAULT_PROJECT_ID) {
+          this.restartDefault()
+        } else if (this.runtimes.has(id)) {
+          await this.stopProjectRuntime(id)
+          const rt = this.spawnRuntime(next)
+          await rt.ready
+        }
       }
       return this.listProjects().find(p => p.id === id)!
     })
