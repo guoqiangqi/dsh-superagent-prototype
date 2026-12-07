@@ -85,6 +85,7 @@ export class CommunityManager {
   private projects: CommunityProject[] = []
   private readonly runtimes = new Map<string, Runtime>()
   private readonly sourceLoops = new Map<string, { controller: AbortController; tasks: Promise<void>[] }>()
+  private spawnSeq = 0
   private opChain: Promise<unknown> = Promise.resolve()
   readonly ready: Promise<void>
 
@@ -159,7 +160,7 @@ export class CommunityManager {
       ? this.options.runtimeFactory(runtimeCtx, machine, restart)
       : new Runtime(runtimeCtx, machine, restart, {
         mountHttp: false,
-        ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}`, beforeInit } : {}),
+        ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}:${++this.spawnSeq}`, beforeInit } : {}),
       })
     this.runtimes.set(project.id, runtime)
 
