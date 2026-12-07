@@ -128,7 +128,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '查重与归并', 'Issue 检查', '评审', '社区治理与周报', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '社区治理与周报', '查重与归并', 'Issue 检查', '评审', '提示词', '部署'])
+  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
@@ -144,4 +145,42 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   await remount()
   await click(tab(zh['tab.settings']))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
+})
+
+it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves complete guard/ci-doctor/stale fields with recommended defaults',
+  async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['settingsGroup.governance'], '.dt-settings-link'))
+  // Live 9-stage pipeline strip and 6 sub-tabs are shown.
+  expect(all('.dt-pipeline-node')).toHaveLength(9)
+  expect(all('.dt-gov-subtabs [role="tab"]').map(el => el.textContent)).toEqual([
+    zh.govSubtabReport, zh.govSubtabProjects, zh.govSubtabIntake, zh.govSubtabTriage, zh.govSubtabPrCi, zh.govSubtabLifecycle,
+  ])
+  // Default sub-tab is Insights & Report with 6 KPI cards.
+  expect(all('.dt-kpi-card')).toHaveLength(6)
+  // Switch to Intake Guard sub-tab, apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
+  await click(find(zh.govSubtabIntake, '[role="tab"]'))
+  await click(zh.govRestoreDefaults)
+  await type(field<HTMLInputElement>(zh.govGuardQuarantineLabel), 'quarantine-review')
+  await type(field<HTMLInputElement>(zh.govGuardTrustedLogins), 'alice, bob')
+  await click(zh.save)
+  expect(server.settings.guard).toMatchObject({
+    enabled: true,
+    quarantineLabel: 'quarantine-review',
+    trustedLogins: ['alice', 'bob'],
+  })
+  // Switch to PR Gate & CI sub-tab and verify ci-doctor maxReruns + gate-rules-db note.
+  await click(find(zh.govSubtabPrCi, '[role="tab"]'))
+  expect(text()).toContain('gate-rules-db')
+  await type(field<HTMLInputElement>(zh.govCiDoctorMaxReruns), '3')
+  await click(zh.save)
+  expect(server.settings.ciDoctor.maxReruns).toBe(3)
+  // Switch to Stale Lifecycle sub-tab and save exemptLabels & scanIntervalMinutes.
+  await click(find(zh.govSubtabLifecycle, '[role="tab"]'))
+  await type(field<HTMLInputElement>(zh.govStaleExemptLabels), 'pinned, vip')
+  await type(field<HTMLInputElement>(zh.govStaleScanInterval), '120')
+  await click(zh.save)
+  expect(server.settings.stale.exemptLabels).toEqual(['pinned', 'vip'])
+  expect(server.settings.stale.scanIntervalMinutes).toBe(120)
 })

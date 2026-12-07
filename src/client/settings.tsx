@@ -1,11 +1,12 @@
 /** Settings tab shell routing between stage settings (Sources, Eval, Execution), Prompts, and Deployment. */
+import { Fragment } from 'react'
 import type { StateView } from './api.ts'
 import { DeploymentPage, type DeploymentForm } from './deployment.tsx'
 import { EvalSettings } from './eval.tsx'
 import { ExecutionSettings } from './execution.tsx'
 import { PromptsPage } from './prompts.tsx'
 import { usePanel } from './provider.tsx'
-import { SETTINGS_GROUPS, settingsRoute, type SettingsGroup } from './route.ts'
+import { settingsRoute, type SettingsGroup } from './route.ts'
 import { SettingsProvider } from './settings-kit.tsx'
 import { DedupSettingsPage } from './dedup.tsx'
 import { GovernanceSettingsPage } from './governance.tsx'
@@ -14,6 +15,12 @@ import { ReviewSettingsPage } from './review.tsx'
 import { SourceSettings } from './source.tsx'
 
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', 'dedup', 'check', 'review', 'governance']
+const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
+  { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
+  { label: 'settingsNavGovernance', items: ['governance', 'dedup', 'check', 'review'] },
+  { label: 'settingsNavSystem', items: ['prompts', 'deployment'] },
+]
+
 export function SettingsPage({ group, query, state, deploymentForm }: {
   group: SettingsGroup; query: { source?: string; version?: string }; state: StateView; deploymentForm: DeploymentForm
 }) {
@@ -33,10 +40,13 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
   })()
   return <div className="dt-settings">
     <nav className="dt-settings-nav" aria-label={t('tab.settings')}>
-      {SETTINGS_GROUPS.map(value => <button key={value} type="button" className="dt-settings-link" data-stage={STAGE_GROUPS.includes(value)
-        || undefined}
-        aria-current={value === group ? 'page' : undefined} onClick={() => navigate(settingsRoute(value),
-          true)}>{t(`settingsGroup.${value}`)}</button>)}
+      {NAV_SECTIONS.map(section => <Fragment key={section.label}>
+        <div className="dt-nav-group">{t(section.label)}</div>
+        {section.items.map(value => <button key={value} type="button" className="dt-settings-link" data-stage={STAGE_GROUPS.includes(value)
+          || undefined}
+          aria-current={value === group ? 'page' : undefined} onClick={() => navigate(settingsRoute(value),
+            true)}>{t(`settingsGroup.${value}`)}</button>)}
+      </Fragment>)}
     </nav>
     <div className="dt-settings-body">
       <h2 className="dt-settings-title">{t(`settingsGroup.${group}`)}</h2>

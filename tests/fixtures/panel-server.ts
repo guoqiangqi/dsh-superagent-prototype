@@ -16,6 +16,12 @@ import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { IssueCheckSettingsSchema } from '../../src/plugins/issue-check/settings.ts'
 import { ReviewSettingsSchema } from '../../src/plugins/review/settings.ts'
+import { GuardSettingsSchema } from '../../src/plugins/intake-guard/settings.ts'
+import { AutoResponderSettingsSchema } from '../../src/plugins/auto-responder/settings.ts'
+import { TriageLabelSettingsSchema } from '../../src/plugins/issue-triage-label/settings.ts'
+import { PrCheckSettingsSchema } from '../../src/plugins/pr-check/settings.ts'
+import { CiDoctorSettingsSchema } from '../../src/plugins/ci-doctor/settings.ts'
+import { StaleSettingsSchema } from '../../src/plugins/stale-lifecycle/settings.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
 import { feishuChannel } from '../../src/plugins/feishu-watch/feishu-trigger.ts'
 import { githubChannel } from '../../src/plugins/github-watch/github-trigger.ts'
@@ -357,7 +363,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'PUT settings/:block': { body: true, answer: ({ params: { block }, body }) => {
     const source = block.startsWith('source:') ? KINDS.find(kind => `source:${kind.kind}` === block) : undefined
-    if (!['policy', 'eval', 'executor', 'review', 'issueCheck'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
+    if (!['policy', 'eval', 'executor', 'review', 'issueCheck', 'guard', 'autoResponder', 'triageLabel', 'prCheck', 'ciDoctor', 'stale'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
       : refuse(400, 'Invalid settings: block')
     if (body.revision !== (server.revisions[block] ?? 0)) return refuse(409, 'Settings changed. Reload before saving.')
     let restarting = false
@@ -366,6 +372,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     else if (block === 'eval') server.settings = { ...server.settings, eval: EvalConfigSchema.parse(body.value) }
     else if (block === 'review') server.settings = { ...server.settings, review: ReviewSettingsSchema.parse(body.value) }
     else if (block === 'issueCheck') server.settings = { ...server.settings, issueCheck: IssueCheckSettingsSchema.parse(body.value) }
+    else if (block === 'guard') server.settings = { ...server.settings, guard: GuardSettingsSchema.parse(body.value) }
+    else if (block === 'autoResponder') server.settings = { ...server.settings, autoResponder: AutoResponderSettingsSchema.parse(body.value) }
+    else if (block === 'triageLabel') server.settings = { ...server.settings, triageLabel: TriageLabelSettingsSchema.parse(body.value) }
+    else if (block === 'prCheck') server.settings = { ...server.settings, prCheck: PrCheckSettingsSchema.parse(body.value) }
+    else if (block === 'ciDoctor') server.settings = { ...server.settings, ciDoctor: CiDoctorSettingsSchema.parse(body.value) }
+    else if (block === 'stale') server.settings = { ...server.settings, stale: StaleSettingsSchema.parse(body.value) }
     else if (source) {
       const { enabled, config: value } = SourceSave.parse(body.value)
       const config = source.schema.parse(value)

@@ -1,14 +1,176 @@
-/** Community governance plugins (guard/profile, auto-responder, triage-label, pr-check, ci-doctor, stale) + weekly insights & ROI dashboard. */
-import { useCallback, useEffect, useState } from 'react'
+/** Community governance dashboard: live 9-stage pipeline strip, visual insights/ROI charts, multi-repo projects, and complete plugin settings. */
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { getActiveProject, setActiveProject, type Settings } from './api.ts'
 import { Button, Input, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
+import { settingsRoute } from './route.ts'
 import { Field, Fields, ModelField, useBlockDraft, useSettings } from './settings-kit.tsx'
 
 type Insights = ApiResponse<'GET community/insights'>
 type CommunityOverview = ApiResponse<'GET community/overview'>
+type GovSubtab = 'report' | 'projects' | 'intake' | 'triage' | 'pr_ci' | 'lifecycle'
+
+const RECOMMENDED_GUARD: Settings['guard'] = {
+  enabled: true,
+  rateLimitPerHour: 10,
+  burstLimitPerTenMin: 4,
+  blockSpam: true,
+  blockPromptInjection: true,
+  trustedLogins: [],
+  quarantineLabel: 'needs-human-review',
+}
+
+const RECOMMENDED_AUTO_RESPONDER: Settings['autoResponder'] = {
+  enabled: true,
+  model: null,
+  maxRefs: 3,
+  scanDocs: true,
+}
+
+const RECOMMENDED_TRIAGE_LABEL: Settings['triageLabel'] = {
+  enabled: true,
+  model: null,
+  autoPriority: true,
+  autoGoodFirstIssue: true,
+  rootCauseHints: true,
+}
+
+const RECOMMENDED_PR_CHECK: Settings['prCheck'] = {
+  enabled: true,
+  requireIssueRef: false,
+  minDescriptionLength: 20,
+  maxChangedFiles: 50,
+  blockSecrets: true,
+  requireDco: false,
+  conflictWarning: true,
+  blockReviewOnFail: true,
+  passedLabel: 'pr-check-passed',
+  failedLabel: 'pr-check-failed',
+}
+
+const RECOMMENDED_CI_DOCTOR: Settings['ciDoctor'] = {
+  enabled: true,
+  model: null,
+  autoRerunFlaky: true,
+  maxReruns: 2,
+  autoWakeWorker: true,
+}
+
+const RECOMMENDED_STALE: Settings['stale'] = {
+  enabled: true,
+  issueWarnDays: 14,
+  issueCloseDays: 21,
+  prWarnDays: 14,
+  prCloseDays: 30,
+  checkFailedWarnDays: 5,
+  checkFailedCloseDays: 10,
+  staleLabel: 'stale',
+  exemptLabels: ['pinned', 'security', 'keep-open'],
+  scanIntervalMinutes: 60,
+  maxActionsPerRun: 20,
+}
+
+const TRUST_TIERS = ['maintainer', 'trusted', 'regular', 'newcomer', 'restricted'] as const
+const TIER_TONE: Record<string, string> = {
+  maintainer: 'info',
+  trusted: 'success',
+  regular: 'neutral',
+  newcomer: 'warning',
+  restricted: 'danger',
+}
+
+function parseList(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，\s]+/)) {
+    const item = part.trim()
+    if (item && !seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function CommaListInput({ value, onChange, placeholder, id, 'aria-describedby': describedBy }: {
+  value: string[]
+  onChange: (items: string[]) => void
+  placeholder?: string
+  id?: string
+  'aria-describedby'?: string
+}) {
+  const joined = value.join(', ')
+  const [raw, setRaw] = useState(joined)
+  useEffect(() => {
+    if (parseList(raw).join(',') !== value.join(',')) setRaw(joined)
+  }, [joined, value])
+  return <Input
+    id={id}
+    aria-describedby={describedBy}
+    className="dt-mono"
+    placeholder={placeholder}
+    value={raw}
+    onChange={e => {
+      const next = e.target.value
+      setRaw(next)
+      onChange(parseList(next))
+    }}
+  />
+}
+
+function PipelineFlowBar({ activeTab, onSelectTab }: { activeTab: GovSubtab; onSelectTab: (tab: GovSubtab) => void }) {
+  const { t, navigate } = usePanel()
+  const { blocks } = useSettings().settings
+  const stages: readonly {
+    id: string
+    label: string
+    enabled: boolean
+    target: { kind: 'subtab'; tab: GovSubtab } | { kind: 'route'; group: 'dedup' | 'check' | 'review' }
+  }[] = [
+    { id: 'guard', label: t('govStageGuard'), enabled: blocks.guard.value.enabled, target: { kind: 'subtab', tab: 'intake' } },
+    { id: 'dedup', label: t('govStageDedup'), enabled: blocks.dedup.value.enabled, target: { kind: 'route', group: 'dedup' } },
+    { id: 'check', label: t('govStageCheck'), enabled: blocks.issueCheck.value.enabled, target: { kind: 'route', group: 'check' } },
+    { id: 'autoResponder', label: t('govStageAutoResponder'), enabled: blocks.autoResponder.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
+    { id: 'triageLabel', label: t('govStageTriage'), enabled: blocks.triageLabel.value.enabled, target: { kind: 'subtab', tab: 'triage' } },
+    { id: 'prCheck', label: t('govStagePrCheck'), enabled: blocks.prCheck.value.enabled, target: { kind: 'subtab', tab: 'pr_ci' } },
+    { id: 'review', label: t('govStageReview'), enabled: blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled), target: { kind: 'route', group: 'review' } },
+    { id: 'ciDoctor', label: t('govStageCiDoctor'), enabled: blocks.ciDoctor.value.enabled, target: { kind: 'subtab', tab: 'pr_ci' } },
+    { id: 'stale', label: t('govStageStale'), enabled: blocks.stale.value.enabled, target: { kind: 'subtab', tab: 'lifecycle' } },
+  ]
+  const enabledCount = stages.filter(s => s.enabled).length
+  return <section className="dt-card dt-pipeline-card" aria-label={t('govPipelineTitle')}>
+    <div className="dt-status-head">
+      <strong className="dt-pipeline-heading">{t('govPipelineTitle')}</strong>
+      <span className="dt-tag" data-tone={enabledCount === stages.length ? 'success' : 'neutral'}>
+        {enabledCount}/{stages.length} {t('govStageOn')}
+      </span>
+    </div>
+    <div className="dt-pipeline-strip">
+      {stages.map((stage, idx) => {
+        const isSelected = stage.target.kind === 'subtab' && stage.target.tab === activeTab
+        return <div key={stage.id} className="dt-pipeline-item">
+          <button
+            type="button"
+            className="dt-pipeline-node"
+            data-enabled={stage.enabled ? 'true' : 'false'}
+            data-active={isSelected ? 'true' : undefined}
+            title={`${stage.label} · ${stage.enabled ? t('govStageOn') : t('govStageOff')}`}
+            onClick={() => {
+              if (stage.target.kind === 'subtab') onSelectTab(stage.target.tab)
+              else navigate(settingsRoute(stage.target.group), true)
+            }}
+          >
+            <span className="dt-state-dot" data-state={stage.enabled ? 'done' : 'idle'} aria-hidden="true" />
+            <span>{stage.label}</span>
+          </button>
+          {idx < stages.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
+        </div>
+      })}
+    </div>
+  </section>
+}
 
 function CommunityProjectsSection() {
   const { t, call } = usePanel()
@@ -77,6 +239,24 @@ function CommunityProjectsSection() {
   return <section className="dt-block">
     <h3 className="dt-block-title">{t('govProjectsTitle')}</h3>
     {overview && <>
+      <div className="dt-kpi-grid dt-kpi-grid-4">
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govProjectsTotal')}</div>
+          <div className="dt-kpi-value">{overview.totals.projects}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govProjectsRunning')}</div>
+          <div className="dt-kpi-value">{overview.totals.runningProjects}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govProjectsOpen')}</div>
+          <div className="dt-kpi-value">{overview.totals.openIssues}I / {overview.totals.openPulls}P</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govProjectsSaved')}</div>
+          <div className="dt-kpi-value">{overview.totals.savedDownstreamRuns}</div>
+        </div>
+      </div>
       <div className="dt-card">
         <strong>{t('govCommunityOverview')}</strong>
         {overview.weeklyHighlights.map((line, i) => <div key={i} className="dt-muted">{line}</div>)}
@@ -84,16 +264,17 @@ function CommunityProjectsSection() {
       {overview.projects.map(p => <div key={p.id} className="dt-card">
         <div className="dt-status-head">
           <div className="dt-mono">
-            <strong>{p.name}</strong> ({p.id}) {active === p.id ? '· [当前]' : ''}
+            <strong>{p.name}</strong> ({p.id}) {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
           </div>
           <div className="dt-actions">
+            <span className="dt-tag" data-tone={p.health === 'ready' ? 'success' : p.running ? 'warning' : 'neutral'}>{p.health}</span>
             {active !== p.id && p.running && <Button type="button" onClick={() => switchTo(p.id)}>{t('govProjectSwitch')}</Button>}
             {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void toggle(p.id, !p.enabled) }}>{p.enabled ? t('govProjectDisable') : t('govProjectEnable')}</Button>}
             {p.id !== 'default' && <Button type="button" disabled={busy} onClick={() => { void remove(p.id) }}>{t('govProjectRemove')}</Button>}
           </div>
         </div>
         <div className="dt-muted dt-mono">
-          status={p.health} · github={p.githubRepo ?? '-'} · gitcode={p.gitcodeRepo ?? '-'} · indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}
+          github={p.githubRepo ?? '-'} · gitcode={p.gitcodeRepo ?? '-'} · indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}
         </div>
       </div>)}
     </>}
@@ -105,7 +286,7 @@ function CommunityProjectsSection() {
         <Field label={t('govProjectGitcode')}><Input className="dt-mono" placeholder="org/repo (optional)" value={gitcodeRepo} onChange={e => setGitcodeRepo(e.target.value)} /></Field>
         <div className="dt-switch-row"><div className="dt-field-head">{t('govProjectClone')}</div>
           <Switch checked={cloneDefault} onChange={setCloneDefault} label={t('govProjectClone')} /></div>
-        {error && <p className="dt-muted">{error}</p>}
+        {error && <p className="dt-error-text">{error}</p>}
         <div className="dt-actions"><Button type="submit" disabled={busy || !id.trim() || !name.trim()}>{t('govProjectAdd')}</Button></div>
       </Fields>
     </form>
@@ -114,7 +295,7 @@ function CommunityProjectsSection() {
 
 function InsightsDashboard() {
   const { t, call } = usePanel()
-  const [days, setDays] = useState(7)
+  const [days, setDays] = useState<7 | 30>(7)
   const [report, setReport] = useState<Insights | null>(null)
   const [sweeping, setSweeping] = useState(false)
   const [sweepMsg, setSweepMsg] = useState('')
@@ -138,32 +319,185 @@ function InsightsDashboard() {
     } finally { setSweeping(false) }
   }
 
+  const maxPluginTotal = useMemo(() => {
+    if (!report || report.byPlugin.length === 0) return 1
+    return Math.max(1, ...report.byPlugin.map(p => p.total))
+  }, [report])
+
+  const maxHotPath = useMemo(() => {
+    if (!report || report.hotPaths.length === 0) return 1
+    return Math.max(1, ...report.hotPaths.map(h => h.count))
+  }, [report])
+
+  const tierCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const tier of TRUST_TIERS) counts[tier] = 0
+    for (const p of report?.profiles ?? []) {
+      counts[p.trustTier] = (counts[p.trustTier] ?? 0) + 1
+    }
+    return counts
+  }, [report])
+
+  const totalProfiles = report?.profiles.length ?? 0
+  const blockRate = report && report.summary.totalEvents > 0
+    ? ((report.summary.blockedEvents / report.summary.totalEvents) * 100).toFixed(1)
+    : '0.0'
+  const reopenRate = report ? (report.summary.dedupReopenRate * 100).toFixed(1) : '0.0'
+
   return <section className="dt-block">
     <div className="dt-status-head">
       <h3 className="dt-block-title">{t('govInsightsTitle')}</h3>
       <div className="dt-actions">
-        <Button type="button" onClick={() => setDays(days === 7 ? 30 : 7)}>{days === 7 ? '7d → 30d' : '30d → 7d'}</Button>
+        <div className="dt-tabs dt-window-switch" role="tablist" aria-label={t('govInsightsTitle')}>
+          <button type="button" role="tab" className="dt-segment" aria-selected={days === 7} onClick={() => setDays(7)}>{t('govWindow7d')}</button>
+          <button type="button" role="tab" className="dt-segment" aria-selected={days === 30} onClick={() => setDays(30)}>{t('govWindow30d')}</button>
+        </div>
         <Button type="button" disabled={sweeping} onClick={() => { void runSweep() }}>{t('govStaleSweepNow')}</Button>
       </div>
     </div>
-    {sweepMsg && <p className="dt-muted">{sweepMsg}</p>}
+    {sweepMsg && <p className="dt-muted dt-mono">{sweepMsg}</p>}
     {report && <>
+      <div className="dt-kpi-grid">
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiIndexed')}</div>
+          <div className="dt-kpi-value">{report.summary.indexedItems}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiOpen')}</div>
+          <div className="dt-kpi-value">{report.summary.openIssues}I / {report.summary.openPulls}P</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiEvents')}</div>
+          <div className="dt-kpi-value">{report.summary.totalEvents}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiBlockRate')}</div>
+          <div className="dt-kpi-value">{blockRate}%</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiSaved')}</div>
+          <div className="dt-kpi-value">{report.summary.savedDownstreamRuns}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">{t('govKpiReopenRate')}</div>
+          <div className="dt-kpi-value">{reopenRate}%</div>
+        </div>
+      </div>
+
       <div className="dt-card">
         <strong>{t('govWeeklySummary')} ({report.windowDays}d)</strong>
-        {report.weeklyHighlights.map((line, idx) => <div key={idx} className="dt-muted">{line}</div>)}
+        {report.weeklyHighlights.length > 0
+          ? report.weeklyHighlights.map((line, idx) => <div key={idx} className="dt-muted">{line}</div>)
+          : <div className="dt-muted">{t('govNoData')}</div>}
       </div>
-      {report.byPlugin.length > 0 && <div className="dt-card">
-        <strong>{t('govPluginRoi')}</strong>
-        {report.byPlugin.map(p => <div key={p.plugin} className="dt-muted dt-mono">
-          {p.plugin}: total={p.total} · blocked={p.blocked} · saved={p.savedWork}
-        </div>)}
+
+      <div className="dt-card">
+        <div className="dt-status-head">
+          <strong>{t('govPluginRoi')}</strong>
+          <div className="dt-chart-legend">
+            <span className="dt-legend-item"><i className="dt-swatch dt-swatch-total" />{t('govChartTotal')}</span>
+            <span className="dt-legend-item"><i className="dt-swatch dt-swatch-blocked" />{t('govChartBlocked')}</span>
+            <span className="dt-legend-item"><i className="dt-swatch dt-swatch-saved" />{t('govChartSaved')}</span>
+          </div>
+        </div>
+        {report.byPlugin.length === 0 ? <div className="dt-muted">{t('govNoData')}</div> : <div className="dt-bar-list">
+          {report.byPlugin.map(p => {
+            const totalPct = Math.max(4, Math.round((p.total / maxPluginTotal) * 100))
+            const blockedWithinTotalPct = p.total > 0 ? Math.min(100, Math.round((p.blocked / p.total) * 100)) : 0
+            const savedPct = p.savedWork > 0 ? Math.max(4, Math.min(100, Math.round((p.savedWork / maxPluginTotal) * 100))) : 0
+            const outcomeEntries = Object.entries(p.outcomes ?? {})
+            return <div key={p.plugin} className="dt-bar-row">
+              <div className="dt-bar-head">
+                <span className="dt-mono">{p.plugin}</span>
+                <span className="dt-muted dt-mono">{t('govChartTotal')}={p.total} · {t('govChartBlocked')}={p.blocked} · {t('govChartSaved')}={p.savedWork}</span>
+              </div>
+              <div className="dt-bar-track" aria-label={`${p.plugin}: total ${p.total}, blocked ${p.blocked}`}>
+                <div className="dt-bar-fill dt-bar-fill-total" style={{ width: `${totalPct}%` }}>
+                  {blockedWithinTotalPct > 0 && <div className="dt-bar-fill-blocked" style={{ width: `${blockedWithinTotalPct}%` }} />}
+                </div>
+              </div>
+              {savedPct > 0 && <div className="dt-bar-track dt-bar-track-sub" aria-label={`${p.plugin}: saved ${p.savedWork}`}>
+                <div className="dt-bar-fill dt-bar-fill-saved" style={{ width: `${savedPct}%` }} />
+              </div>}
+              {outcomeEntries.length > 0 && <div className="dt-outcome-pills">
+                {outcomeEntries.map(([outcome, count]) => <span key={outcome} className="dt-tag" data-tone="neutral">{outcome}: {count}</span>)}
+              </div>}
+            </div>
+          })}
+        </div>}
+      </div>
+
+      {report.hotPaths.length > 0 && <div className="dt-card">
+        <strong>{t('govHotPaths')}</strong>
+        <div className="dt-bar-list">
+          {report.hotPaths.slice(0, 8).map(h => <div key={h.path} className="dt-bar-row">
+            <div className="dt-bar-head">
+              <span className="dt-mono">{h.path}</span>
+              <span className="dt-muted dt-mono">{h.count}</span>
+            </div>
+            <div className="dt-bar-track">
+              <div className="dt-bar-fill dt-bar-fill-hot" style={{ width: `${Math.max(6, Math.round((h.count / maxHotPath) * 100))}%` }} />
+            </div>
+          </div>)}
+        </div>
       </div>}
-      {report.profiles.length > 0 && <div className="dt-card">
+
+      <div className="dt-card">
         <strong>{t('govDeveloperProfiles')}</strong>
-        {report.profiles.slice(0, 12).map(p => <div key={`${p.source}:${p.repo}:${p.login}`} className="dt-muted dt-mono">
-          @{p.login} [{p.trustTier}] score={p.score} · issues={p.issuesOpened} · prs={p.prsOpened}/{p.prsMerged} · dup={p.duplicates} · spam={p.spamHits} · inj={p.injectionHits}
-        </div>)}
-      </div>}
+        {totalProfiles === 0 ? <div className="dt-muted">{t('govNoData')}</div> : <>
+          <div className="dt-tier-section">
+            <div className="dt-muted">{t('govTierDistribution')} ({totalProfiles})</div>
+            <div className="dt-tier-bar" role="img" aria-label={t('govTierDistribution')}>
+              {TRUST_TIERS.map(tier => {
+                const count = tierCounts[tier] ?? 0
+                if (count === 0) return null
+                return <div
+                  key={tier}
+                  className={`dt-tier-seg dt-tier-${tier}`}
+                  style={{ width: `${(count / totalProfiles) * 100}%` }}
+                  title={`${tier}: ${count}`}
+                />
+              })}
+            </div>
+            <div className="dt-outcome-pills">
+              {TRUST_TIERS.map(tier => {
+                const count = tierCounts[tier] ?? 0
+                if (count === 0) return null
+                return <span key={tier} className="dt-tag" data-tone={TIER_TONE[tier] ?? 'neutral'}>{tier}: {count}</span>
+              })}
+            </div>
+          </div>
+          <div className="dt-table-wrap">
+            <table className="dt-table">
+              <thead>
+                <tr>
+                  <th>{t('govColDev')}</th>
+                  <th>{t('govColTier')}</th>
+                  <th>{t('govColScore')}</th>
+                  <th>{t('govColIssues')}</th>
+                  <th>{t('govColPrs')}</th>
+                  <th>{t('govColSignals')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.profiles.slice(0, 15).map(p => <tr key={`${p.source}:${p.repo}:${p.login}`}>
+                  <td className="dt-mono">@{p.login}</td>
+                  <td><span className="dt-tag" data-tone={TIER_TONE[p.trustTier] ?? 'neutral'}>{p.trustTier}</span></td>
+                  <td>
+                    <div className="dt-score-cell">
+                      <div className="dt-score-bar"><div className="dt-score-fill" style={{ width: `${Math.max(0, Math.min(100, p.score))}%` }} /></div>
+                      <span className="dt-mono">{p.score}</span>
+                    </div>
+                  </td>
+                  <td className="dt-mono">{p.issuesOpened}</td>
+                  <td className="dt-mono">{p.prsOpened}/{p.prsMerged}</td>
+                  <td className="dt-mono">dup={p.duplicates} · spam={p.spamHits} · inj={p.injectionHits}</td>
+                </tr>)}
+              </tbody>
+            </table>
+          </div>
+        </>}
+      </div>
     </>}
   </section>
 }
@@ -176,7 +510,10 @@ function GuardBlock() {
   const edit = (next: Partial<Settings['guard']>) => draft.edit({ ...v, ...next })
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govGuardTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govGuardTitle')}</h3>
+        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_GUARD })}>{t('govRestoreDefaults')}</Button>
+      </div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govGuardTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govGuardSpam')}</div>
@@ -188,6 +525,12 @@ function GuardBlock() {
       </Field>
       <Field label={t('govGuardBurst')}>
         <Input type="number" min={1} max={50} value={v.burstLimitPerTenMin} onChange={e => edit({ burstLimitPerTenMin: Number(e.target.value) })} />
+      </Field>
+      <Field label={t('govGuardQuarantineLabel')} hint={t('govGuardQuarantineHint')}>
+        <Input className="dt-mono" value={v.quarantineLabel} onChange={e => edit({ quarantineLabel: e.target.value })} />
+      </Field>
+      <Field label={t('govGuardTrustedLogins')} hint={t('govGuardTrustedHint')}>
+        <CommaListInput value={v.trustedLogins} onChange={trustedLogins => edit({ trustedLogins })} placeholder="alice, bob" />
       </Field>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
@@ -202,7 +545,10 @@ function AutoResponderBlock() {
   const edit = (next: Partial<Settings['autoResponder']>) => draft.edit({ ...v, ...next })
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govAutoResponderTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govAutoResponderTitle')}</h3>
+        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_AUTO_RESPONDER })}>{t('govRestoreDefaults')}</Button>
+      </div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govAutoResponderTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govAutoResponderDocs')}</div>
@@ -224,7 +570,10 @@ function TriageLabelBlock() {
   const edit = (next: Partial<Settings['triageLabel']>) => draft.edit({ ...v, ...next })
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govTriageLabelTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govTriageLabelTitle')}</h3>
+        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_TRIAGE_LABEL })}>{t('govRestoreDefaults')}</Button>
+      </div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govTriageLabelTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govTriagePriority')}</div>
@@ -246,19 +595,33 @@ function PrCheckBlock() {
   const edit = (next: Partial<Settings['prCheck']>) => draft.edit({ ...v, ...next })
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govPrCheckTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govPrCheckTitle')}</h3>
+        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_PR_CHECK })}>{t('govRestoreDefaults')}</Button>
+      </div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govPrCheckTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govPrCheckIssueRef')}</div>
         <Switch checked={v.requireIssueRef} onChange={requireIssueRef => edit({ requireIssueRef })} label={t('govPrCheckIssueRef')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govPrCheckSecrets')}</div>
         <Switch checked={v.blockSecrets} onChange={blockSecrets => edit({ blockSecrets })} label={t('govPrCheckSecrets')} /></div>
+      <div className="dt-switch-row"><div className="dt-field-head">{t('govPrCheckDco')}</div>
+        <Switch checked={v.requireDco} onChange={requireDco => edit({ requireDco })} label={t('govPrCheckDco')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govPrCheckConflict')}</div>
         <Switch checked={v.conflictWarning} onChange={conflictWarning => edit({ conflictWarning })} label={t('govPrCheckConflict')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govPrCheckBlockReview')}</div>
         <Switch checked={v.blockReviewOnFail} onChange={blockReviewOnFail => edit({ blockReviewOnFail })} label={t('govPrCheckBlockReview')} /></div>
+      <Field label={t('govPrCheckMinDesc')}>
+        <Input type="number" min={0} max={500} value={v.minDescriptionLength} onChange={e => edit({ minDescriptionLength: Number(e.target.value) })} />
+      </Field>
       <Field label={t('govPrCheckMaxFiles')}>
         <Input type="number" min={5} max={500} value={v.maxChangedFiles} onChange={e => edit({ maxChangedFiles: Number(e.target.value) })} />
+      </Field>
+      <Field label={t('govPrCheckPassedLabel')}>
+        <Input className="dt-mono" value={v.passedLabel} onChange={e => edit({ passedLabel: e.target.value })} />
+      </Field>
+      <Field label={t('govPrCheckFailedLabel')}>
+        <Input className="dt-mono" value={v.failedLabel} onChange={e => edit({ failedLabel: e.target.value })} />
       </Field>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
@@ -273,11 +636,18 @@ function CiDoctorBlock() {
   const edit = (next: Partial<Settings['ciDoctor']>) => draft.edit({ ...v, ...next })
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govCiDoctorTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govCiDoctorTitle')}</h3>
+        <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_CI_DOCTOR })}>{t('govRestoreDefaults')}</Button>
+      </div>
+      <div className="dt-gov-banner">{t('govCiDoctorGateDbNote')}</div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govCiDoctorTitle')} /></div>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govCiDoctorRerun')}</div>
         <Switch checked={v.autoRerunFlaky} onChange={autoRerunFlaky => edit({ autoRerunFlaky })} label={t('govCiDoctorRerun')} /></div>
+      <Field label={t('govCiDoctorMaxReruns')}>
+        <Input type="number" min={1} max={5} value={v.maxReruns} onChange={e => edit({ maxReruns: Number(e.target.value) })} />
+      </Field>
       <div className="dt-switch-row"><div className="dt-field-head">{t('govCiDoctorWake')}</div>
         <Switch checked={v.autoWakeWorker} onChange={autoWakeWorker => edit({ autoWakeWorker })} label={t('govCiDoctorWake')} /></div>
       <ModelField id="dt-ci-doctor" value={v.model} onChange={model => edit({ model })} />
@@ -287,14 +657,33 @@ function CiDoctorBlock() {
 }
 
 function StaleBlock() {
-  const { t } = usePanel()
+  const { t, call } = usePanel()
   const block = useSettings().settings.blocks.stale
   const draft = useBlockDraft('stale', block.value, block.revision)
+  const [sweeping, setSweeping] = useState(false)
+  const [sweepMsg, setSweepMsg] = useState('')
   const v = draft.value
   const edit = (next: Partial<Settings['stale']>) => draft.edit({ ...v, ...next })
+
+  const runSweep = async () => {
+    setSweeping(true)
+    setSweepMsg('')
+    try {
+      const res = await call('POST community/stale/sweep')
+      setSweepMsg(`scanned ${res.scanned} · warned ${res.warned} · closed ${res.closed}`)
+    } finally { setSweeping(false) }
+  }
+
   return <form className="dt-form dt-block" onSubmit={e => { void draft.submit(e) }}>
     <Fields disabled={draft.busy}>
-      <h3 className="dt-block-title">{t('govStaleTitle')}</h3>
+      <div className="dt-block-head">
+        <h3 className="dt-block-title">{t('govStaleTitle')}</h3>
+        <div className="dt-actions">
+          <Button type="button" disabled={sweeping} onClick={() => { void runSweep() }}>{t('govStaleSweepNow')}</Button>
+          <Button type="button" onClick={() => draft.edit({ ...RECOMMENDED_STALE })}>{t('govRestoreDefaults')}</Button>
+        </div>
+      </div>
+      {sweepMsg && <p className="dt-muted dt-mono">{sweepMsg}</p>}
       <div className="dt-switch-row"><div className="dt-field-head">{t('govEnabled')}</div>
         <Switch checked={v.enabled} onChange={enabled => edit({ enabled })} label={t('govStaleTitle')} /></div>
       <Field label={t('govStaleIssueDays')}>
@@ -309,20 +698,65 @@ function StaleBlock() {
       <Field label={t('govStalePrCloseDays')}>
         <Input type="number" min={2} max={365} value={v.prCloseDays} onChange={e => edit({ prCloseDays: Number(e.target.value) })} />
       </Field>
+      <Field label={t('govStaleCheckFailedWarnDays')}>
+        <Input type="number" min={1} max={90} value={v.checkFailedWarnDays} onChange={e => edit({ checkFailedWarnDays: Number(e.target.value) })} />
+      </Field>
+      <Field label={t('govStaleCheckFailedCloseDays')}>
+        <Input type="number" min={2} max={180} value={v.checkFailedCloseDays} onChange={e => edit({ checkFailedCloseDays: Number(e.target.value) })} />
+      </Field>
+      <Field label={t('govStaleLabel')}>
+        <Input className="dt-mono" value={v.staleLabel} onChange={e => edit({ staleLabel: e.target.value })} />
+      </Field>
+      <Field label={t('govStaleExemptLabels')} hint={t('govStaleExemptHint')}>
+        <CommaListInput value={v.exemptLabels} onChange={exemptLabels => edit({ exemptLabels })} placeholder="pinned, security, keep-open" />
+      </Field>
+      <Field label={t('govStaleScanInterval')}>
+        <Input type="number" min={10} max={1440} value={v.scanIntervalMinutes} onChange={e => edit({ scanIntervalMinutes: Number(e.target.value) })} />
+      </Field>
+      <Field label={t('govStaleMaxActions')}>
+        <Input type="number" min={1} max={100} value={v.maxActionsPerRun} onChange={e => edit({ maxActionsPerRun: Number(e.target.value) })} />
+      </Field>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
 }
 
 export function GovernanceSettingsPage() {
+  const { t } = usePanel()
+  const [subtab, setSubtab] = useState<GovSubtab>('report')
+  const tabs: readonly { id: GovSubtab; label: string }[] = [
+    { id: 'report', label: t('govSubtabReport') },
+    { id: 'projects', label: t('govSubtabProjects') },
+    { id: 'intake', label: t('govSubtabIntake') },
+    { id: 'triage', label: t('govSubtabTriage') },
+    { id: 'pr_ci', label: t('govSubtabPrCi') },
+    { id: 'lifecycle', label: t('govSubtabLifecycle') },
+  ]
+
   return <>
-    <CommunityProjectsSection />
-    <InsightsDashboard />
-    <GuardBlock />
-    <AutoResponderBlock />
-    <TriageLabelBlock />
-    <PrCheckBlock />
-    <CiDoctorBlock />
-    <StaleBlock />
+    <PipelineFlowBar activeTab={subtab} onSelectTab={setSubtab} />
+    <div className="dt-subtabs dt-gov-subtabs" role="tablist" aria-label={t('settingsGroup.governance')}>
+      {tabs.map(item => <button
+        key={item.id}
+        type="button"
+        role="tab"
+        className="dt-subtab"
+        aria-selected={subtab === item.id}
+        onClick={() => setSubtab(item.id)}
+      >{item.label}</button>)}
+    </div>
+    {subtab === 'report' && <InsightsDashboard />}
+    {subtab === 'projects' && <CommunityProjectsSection />}
+    {subtab === 'intake' && <GuardBlock />}
+    {subtab === 'triage' && <>
+      <div className="dt-gov-banner">{t('govTriageOrderBanner')}</div>
+      <AutoResponderBlock />
+      <TriageLabelBlock />
+    </>}
+    {subtab === 'pr_ci' && <>
+      <PrCheckBlock />
+      <CiDoctorBlock />
+    </>}
+    {subtab === 'lifecycle' && <StaleBlock />}
   </>
 }
