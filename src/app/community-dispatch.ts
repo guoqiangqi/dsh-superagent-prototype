@@ -42,6 +42,7 @@ export interface StaleSweepSummary {
   scanned: number
   warned: number
   closed: number
+  unstaled?: number
 }
 
 /**
@@ -633,7 +634,11 @@ export class CommunityDispatch {
     try {
       const pr = await forge.load(number, true, this.signal)
       const headSha = pr.head?.sha ?? 'unknown'
-      const fingerprint = `${headSha}\n${jobName ?? ''}\n${summary.trim()}`
+      // Enrich summary & jobName with real failing check annotations / Actions log excerpts when supported by the Forge.
+      const fetchedLogs = forge.failedCheckLogs ? await forge.failedCheckLogs(number, this.signal).catch(() => undefined) : undefined
+      const effectiveJobName = jobName || fetchedLogs?.jobName
+      const effectiveSummary = fetchedLogs?.detail ? `${summary.trim()}\n\n${fetchedLogs.detail}` : summary
+      const fingerprint = `${headSha}\n${effectiveJobName ?? ''}\n${effectiveSummary.trim()}`
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
       const priorReruns = cached && cached.result.headSha === headSha ? cached.result.reruns : 0
@@ -645,10 +650,10 @@ export class CommunityDispatch {
       try {
         const gateRules = this.ctx.get('gateRules') as GateRulesService | undefined
         if (gateRules && typeof gateRules.match === 'function') {
-          const matches = gateRules.match(summary, jobName ? { jobName } : undefined)
+          const matches = gateRules.match(effectiveSummary, effectiveJobName ? { jobName: effectiveJobName } : undefined)
           gateHit = matches.find(m => m.via !== 'job') ?? matches[0] ?? null
         } else if (gateRules && typeof gateRules.findFirst === 'function') {
-          gateHit = gateRules.findFirst(summary, jobName ? { jobName } : undefined)
+          gateHit = gateRules.findFirst(effectiveSummary, effectiveJobName ? { jobName: effectiveJobName } : undefined)
         }
       } catch (err) {
         this.log(`gate-rules-db lookup failed (falling back to built-in rules): ${err instanceof Error ? err.message : String(err)}`)
@@ -659,12 +664,12 @@ export class CommunityDispatch {
       if (plugin) {
         const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
         if (model) {
-          llmAdvice = await plugin.advise(model, summary, this.signal).catch(() => undefined)
+          llmAdvice = await plugin.advise(model, effectiveSummary, this.signal).catch(() => undefined)
         }
       }
       const diagInput = {
         number,
-        summary,
+        summary: effectiveSummary,
         priorReruns,
         isAgentPr: isAgentPr || pr.user.login.toLowerCase() === forge.login.toLowerCase(),
         settings: config,
@@ -725,13 +730,14 @@ export class CommunityDispatch {
    */
   async sweepStale(nowMs = Date.now()): Promise<StaleSweepSummary> {
     const config = this.settings().stale
-    if (!config.enabled) return { scanned: 0, warned: 0, closed: 0 }
+    if (!config.enabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
     const checkFailedLabel = this.settings().issueCheck.failedLabel
     const plugin = this.ctx.get('superagentStale') as StaleLifecycleService | undefined
 
     let scanned = 0
     let warned = 0
     let closed = 0
+    let unstaled = 0
 
     for (const source of this.forges.available()) {
       const forge = this.forges.get(source)
@@ -777,6 +783,11 @@ export class CommunityDispatch {
             source: forge.source, repo: forge.repository, plugin: 'stale-lifecycle', kind,
             number: item.number, outcome: 'unstaled', blocked: false, savedWork: false, detail: effectiveDecision.reason,
           })
+          this.notifyMain({
+            source: forge.source, plugin: 'stale-lifecycle', place: kind, number: item.number,
+            outcome: 'unstaled', blocked: false, detail: effectiveDecision.reason,
+          })
+          unstaled += 1
         } else if (effectiveDecision.action === 'warn') {
           await forge.setLabels(item.number, config.staleLabel, '', this.signal, item.pull).catch(() => {})
           if (effectiveDecision.comment) {
@@ -818,7 +829,7 @@ export class CommunityDispatch {
         }
       }
     }
-    return { scanned, warned, closed }
+    return { scanned, warned, closed, unstaled }
   }
 
   /** Starts the periodic stale-lifecycle sweep timer (auto-respects `stale.enabled` and `paused`). */

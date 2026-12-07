@@ -128,6 +128,8 @@ export interface Forge {
   checkStatus?(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus>
   /** Optional hook to re-run failed CI jobs/workflows on a PR head commit (used by ci-doctor for flaky infra errors). */
   rerunFailedChecks?(number: number, signal?: AbortSignal): Promise<boolean>
+  /** Optional hook to fetch failing check annotations / Actions job log excerpt for a PR head commit (redacted). */
+  failedCheckLogs?(number: number, signal?: AbortSignal): Promise<{ jobName?: string; detail: string } | undefined>
   readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined>
   listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]>
   /** Optional recent open & closed issues and pull requests for cross-item analysis plugins (dedup, clustering, etc.). */

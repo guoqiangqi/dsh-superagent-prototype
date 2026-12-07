@@ -749,4 +749,88 @@ describe('workflow dispatch', () => {
     await workflow.mention(mention('admin-code', 51, 'boss', '@SunMao666 启动开发', false))
     expect(started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'code' })
   })
+
+  it('supports @mention stop to cancel an active ticket, blocks CI-failing merge, and replies cleanly on merge error', async () => {
+    const store = new Store(join(mkdtempSync(join(tmpdir(), 'wf-stop-')), 'db'))
+    stores.push(store)
+    const current = () => SettingsSchema.parse({
+      policy: {
+        sources: { github: { allowed: [{ id: 'boss' }] } },
+        workflow: { requireCiForMerge: true },
+      },
+      issueCheck: { enabled: false },
+    })
+    const replies: string[] = []
+    let ciState: 'failure' | 'pending' | 'success' = 'failure'
+    let mergeMode: 'ok' | 'reject403' = 'reject403'
+    const closedIssues: number[] = []
+    const forge: Forge = {
+      source: 'github', hostLabel: 'GitHub', repository: 'acme/app', login: 'SunMao666',
+      load: async (number, pull) => ({
+        number, title: pull ? 'PR fix' : 'Issue task', body: pull ? 'Fixes #60' : 'desc',
+        state: 'open', user: { login: 'author' }, labels: [], assignees: [], ...(pull ? { head: { sha: 'abc' }, pullRequest: true } : {}),
+      }),
+      comments: async () => [],
+      changedPaths: async () => ['src/a.ts'],
+      maintainers: async () => 'root-owner\n',
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      comment: async (_n, body) => { replies.push(body) },
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async n => { closedIssues.push(n) },
+      closePull: async () => {},
+      checkStatus: async () => ({ state: ciState, detail: ciState === 'success' ? undefined : 'unit-test' }),
+      merge: async () => mergeMode === 'ok'
+        ? { merged: true, sha: 'm1' }
+        : { merged: false, message: 'refusing to allow PAT to update workflow without workflow scope (HTTP 403)' },
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '/tmp',
+    }
+    const stoppedIds: string[] = []
+    let engine: Engine
+    const executor = {
+      start: (ticket: Ticket) => { engine.assignmentStarted(ticket.id, ticket.assignments.at(-1)!.id) },
+      deliver: () => {},
+      stop: (ticket: Ticket) => { stoppedIds.push(ticket.id) },
+    }
+    engine = new Engine({ repo: store, scope: { scope: () => ({ listened: true, observed: false }) },
+      policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'delegated' }), revalidate: () => true, admitsInferred: () => false }),
+      assessor: { request: () => {} }, executor, outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, current(), '/tmp/dsh-work') }) })
+    const workflow = new WorkflowDispatch(() => ({}) as Commands, store, current, engine, () => 'SunMao666', () => {}, undefined, undefined, undefined, undefined, new ForgeRegistry({ github: () => forge }))
+
+    // 1. Open a design ticket on Issue #60, then test bystander refusal vs author stop
+    await workflow.mention(mention('open-60', 60, 'boss', '@SunMao666 出个方案', false))
+    expect(store.tickets.open()).toHaveLength(1)
+    await workflow.mention(mention('bystander-stop', 60, 'stranger', '@SunMao666 停止任务', false))
+    expect(store.tickets.open()).toHaveLength(1)
+    expect(replies.at(-1)).toContain('只有')
+    await workflow.mention(mention('author-stop', 60, 'author', '@SunMao666 停止当前任务', false))
+    expect(store.tickets.open()).toHaveLength(0)
+    expect(stoppedIds).toHaveLength(1)
+    expect(replies.at(-1)).toContain('已按 @author 的要求停止当前运行中的工单')
+    // Repeating stop with no open ticket gives a friendly no-op reply
+    await workflow.mention(mention('noop-stop', 60, 'author', '@SunMao666 停止', false))
+    expect(replies.at(-1)).toContain('当前没有正在运行中的智能体工单')
+
+    // 2. CI-gated merge: blocked on failure -> blocked on pending -> replies cleanly on 403 -> merges & closes #60 on success!
+    await workflow.mention(mention('merge-fail', 61, 'boss', '@SunMao666 合入', true))
+    expect(replies.at(-1)).toContain('CI 检查未通过（unit-test）')
+    ciState = 'pending'
+    await workflow.mention(mention('merge-pend', 61, 'boss', '@SunMao666 合入', true))
+    expect(replies.at(-1)).toContain('CI 检查仍在运行中（unit-test）')
+    ciState = 'success'
+    await workflow.mention(mention('merge-403', 61, 'boss', '@SunMao666 合入', true))
+    expect(replies.at(-1)).toContain('workflow scope (HTTP 403)')
+    expect(closedIssues).toEqual([])
+    mergeMode = 'ok'
+    await workflow.mention(mention('merge-ok', 61, 'boss', '@SunMao666 合入', true))
+    expect(replies.at(-1)).toContain('已按 @boss 的要求合入这条 PR。关联的 issue 一并关闭。')
+    expect(closedIssues).toEqual([60])
+  })
 })

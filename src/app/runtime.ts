@@ -317,7 +317,13 @@ export class Runtime extends Service implements SourceHost {
           if (res === 'stored' && !this.paused() && trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
             const jobName = typeof trigger.meta.jobName === 'string' ? trigger.meta.jobName : undefined
-            track(community.diagnoseCi(trigger.meta.number, trigger.text, host, false, jobName))
+            const prNum = trigger.meta.number
+            const threadKeys = host === 'gitcode' ? [gitcodeThreadKey(prNum, true), `gitcode:${prNum}`] : [`github:${prNum}`]
+            const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
+            const hasOpenWorker = store.tickets.open().some(t =>
+              subIds.has(t.id) || Boolean(t.follows?.some(f => !f.closed && threadKeys.includes(f.thread))),
+            )
+            track(community.diagnoseCi(prNum, trigger.text, host, hasOpenWorker, jobName))
           }
           return res
         },

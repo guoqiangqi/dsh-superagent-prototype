@@ -770,4 +770,44 @@ describe('CommunityManager multi-repo control plane', () => {
     expect(relays[1]!.body).toMatchObject({ kind: 'governance_report', plugin: 'ci-doctor', place: 'pull', number: 803, outcome: 'code_failure', wokeWorker: true })
     corpus.close()
   })
+
+  it('enriches ci-doctor with forge.failedCheckLogs and real gate-rules-db matching', async () => {
+    const corpus = new CorpusStore(':memory:')
+    const posted: string[] = []
+    const woken: Record<string, unknown>[] = []
+    const fakeForge = {
+      source: 'github' as const, hostLabel: 'GitHub', repository: 'acme/app', login: 'bot',
+      load: async () => ({ number: 901, title: 'feat: smoke test', body: 'test', state: 'open', user: { login: 'bot' }, labels: [], assignees: [], head: { sha: 'sha901' } }),
+      comments: async () => [],
+      comment: async (_n: number, b: string) => { posted.push(b) },
+      updateComment: async () => {},
+      setLabels: async () => {},
+      changedPaths: async () => ['tests/smoke.test.mjs'],
+      failedCheckLogs: async () => ({
+        jobName: 'unit-test',
+        detail: 'Failed steps (unit-test): Run smoke tests\nAssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\nsrc/index.ts(18,3): error TS2322: Type number is not assignable to type string',
+      }),
+    }
+    const forges = new ForgeRegistry({ github: () => fakeForge as never })
+    const dispatch = new CommunityDispatch(
+      { get: () => undefined } as never,
+      () => ({}) as never,
+      corpus,
+      () => SettingsSchema.parse({ ciDoctor: { enabled: true, autoWakeWorker: true } }),
+      new AbortController().signal,
+      () => {},
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      (_s, _n, _sha, payload) => { woken.push(payload); return true },
+    )
+    // Even when trigger.text only contains the terse CI summary, failedCheckLogs enriches it with real error signals!
+    await dispatch.diagnoseCi(901, 'CI failed 1/1 on PR #901 at sha901: unit-test', 'github', true)
+    expect(woken).toHaveLength(1)
+    expect(posted[0]).toContain('疑似代码/测试错误')
+    expect(posted[0]).toContain('error TS2322')
+    expect(posted[0]).toContain('src/index.ts')
+    corpus.close()
+  })
 })

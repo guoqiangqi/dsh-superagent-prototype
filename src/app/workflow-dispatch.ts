@@ -26,7 +26,7 @@ const MARKER = '<!-- dsh-superagent-triage -->'
 export class WorkflowDispatch {
   private readonly forges: ForgeRegistry
   constructor(commands: () => Commands, private readonly store: Pick<Store, 'get' | 'set' | 'threads' | 'tickets'>,
-    private readonly settings: () => Settings, private readonly engine: Pick<Engine, 'openTask' | 'steer'>,
+    private readonly settings: () => Settings, private readonly engine: Pick<Engine, 'openTask' | 'steer'> & Partial<Pick<Engine, 'stopTicket'>>,
     private readonly agent: () => string, private readonly log: (message: string) => void,
     private readonly reviewPull?: (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => void,
     private readonly tell?: (id: string, text: string) => void,
@@ -65,8 +65,8 @@ export class WorkflowDispatch {
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
     const admin = Boolean(allowedSender(this.settings(), { source, id: actor }))
-    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
-    const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign'
+    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`、`停止任务`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
+    const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign' || action === 'stop'
     if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
       await this.reply(number, '规范检查还没通过，通过之后再 @ 智能体。', undefined, said, source, false)
       this.progress(number, 'refused', { reason: 'check', actor, trigger: trigger.id, said }, source)
@@ -94,6 +94,7 @@ export class WorkflowDispatch {
     }
     if (action === 'merge') { await this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login); return }
     if (action === 'assign') { await this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull); return }
+    if (action === 'stop') { await this.stopTickets(forge, number, pull, said, actor, trigger.id); return }
     await this.delegate(forge, trigger, action, item)
   }
   private async assign(number: number, pull: boolean, source = 'github'): Promise<string[]> {
@@ -206,12 +207,38 @@ export class WorkflowDispatch {
       this.progress(item.number, 'opened', { task: action, ticket: ticketId, actor, trigger: trigger.id, said: this.said(trigger.text) }, forge.source)
     }
   }
-  private same(number: number, action: 'explain' | 'design' | 'code', pull: boolean, source = 'github'): string | undefined {
+  private openTicketsOn(number: number, pull: boolean, source = 'github'): Ticket[] {
     const keys = source === 'gitcode' ? [gitcodeThreadKey(number, pull), `gitcode:${number}`] : [`github:${number}`]
     const ids = new Set(keys.flatMap(key => this.store.threads.get(key)?.subscriptions ?? []))
-    return this.store.tickets.open().find(ticket =>
-      (ids.has(ticket.id) || !!ticket.follows?.some(follow => !follow.closed && keys.includes(follow.thread)))
-      && this.kind(ticket) === action)?.id
+    return this.store.tickets.open().filter(ticket =>
+      ids.has(ticket.id) || Boolean(ticket.follows?.some(follow => !follow.closed && keys.includes(follow.thread))),
+    )
+  }
+  private same(number: number, action: 'explain' | 'design' | 'code', pull: boolean, source = 'github'): string | undefined {
+    return this.openTicketsOn(number, pull, source).find(ticket => this.kind(ticket) === action)?.id
+  }
+  private async stopTickets(forge: Forge, number: number, pull: boolean, said: string, actor: string, trigger: string): Promise<void> {
+    const open = this.openTicketsOn(number, pull, forge.source)
+    if (!open.length) {
+      await this.reply(number, '当前没有正在运行中的智能体工单，无需停止。', undefined, said, forge.source, pull)
+      this.progress(number, 'refused', { reason: 'no_open_ticket', actor, trigger, said }, forge.source)
+      return
+    }
+    const stopped: string[] = []
+    for (const ticket of open) {
+      try {
+        this.engine.stopTicket?.(ticket.id, `Stopped by @${actor} via @mention`)
+        stopped.push(`\`${ticket.id.slice(0, 8)}\``)
+      } catch (error) {
+        this.log(`stop ticket ${ticket.id} on #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (!stopped.length) {
+      await this.reply(number, '未能停止当前运行中的工单，请在管理面板查看工单状态。', undefined, said, forge.source, pull)
+      return
+    }
+    await this.reply(number, `已按 @${actor} 的要求停止当前运行中的工单（${stopped.join('、')}）。如需重新启动，可再次 @ 智能体说明任务。`, undefined, said, forge.source, pull)
+    this.progress(number, 'stopped', { tickets: open.map(t => t.id).join(','), actor, trigger, said }, forge.source)
   }
   private kind(ticket: Ticket): string | undefined {
     return ticket.mandate.basis.via === 'delegation' ? ticket.mandate.basis.task : undefined
@@ -255,9 +282,18 @@ export class WorkflowDispatch {
         return
       }
     }
-    const parsed = await forge.merge(number)
+    let parsed
+    try {
+      parsed = await forge.merge(number)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.log(`merge #${number} on ${forge.source} failed: ${detail}`)
+      await this.reply(number, `${forge.hostLabel} 拒绝合入这条 PR：${detail.slice(0, 300)}`, undefined, said, forge.source, true)
+      this.progress(number, 'merge_failed', { actor, trigger, said, reason: detail.slice(0, 200) }, forge.source)
+      return
+    }
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
-    if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
+    if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said, ...(parsed.message ? { reason: parsed.message.slice(0, 200) } : {}) }, forge.source); return }
     if (author) this.onPullMerged?.(forge.source, number, author)
     const closed: number[] = []
     for (const issue of this.linked(body)) {
@@ -300,7 +336,7 @@ export class WorkflowDispatch {
     const who = assignees.map(person => `@${person}`).join(' ')
     if (!who) {
       if (action === 'assign') return '当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以添加负责人。'
-      if (action === 'explain' || action === 'close' || (place === 'pull' && action === 'design')) {
+      if (action === 'explain' || action === 'close' || action === 'stop' || (place === 'pull' && action === 'design')) {
         return '当前没有已指派的负责人。只有创建者、负责人、仓库维护者或管理员账号可以 @ 智能体做这件事。'
       }
       if (action === 'code' || action === 'design') return `当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
@@ -308,7 +344,7 @@ export class WorkflowDispatch {
       return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入 PR；外部提交者不能处理自己的 PR 合入。'
     }
     if (action === 'assign') return `只有 ${who}、仓库维护者或管理员可以添加负责人。`
-    if (action === 'explain' || action === 'close' || (place === 'pull' && action === 'design')) {
+    if (action === 'explain' || action === 'close' || action === 'stop' || (place === 'pull' && action === 'design')) {
       return `只有创建者、仓库维护者或 ${who} 可以 @ 智能体做这件事。`
     }
     if (action === 'code' && place === 'pull') return `只有 ${who}、仓库维护者或管理员可以建立代码开发工单。`

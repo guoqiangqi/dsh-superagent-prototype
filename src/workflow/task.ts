@@ -10,8 +10,8 @@ export interface ModuleOwner {
   paths: string[]
   labels: string[]
 }
-/** What a mention asks for. `close` closes an issue. `reject` closes a pull request. `assign` adds a named assignee. */
-export type MentionAction = DelegationTask | 'close' | 'merge' | 'reject' | 'assign'
+/** What a mention asks for. `close` closes an issue. `reject` closes a pull request. `assign` adds a named assignee. `stop` cancels an active agent ticket on this thread. */
+export type MentionAction = DelegationTask | 'close' | 'merge' | 'reject' | 'assign' | 'stop'
 export interface DiscussionComment { id: number; actor: string; text: string; replyTo?: number }
 export interface TaskContext {
   place: 'issue' | 'pull'
@@ -175,7 +175,7 @@ function covers(prefix: string, file: string): boolean {
 export function parseMentionAction(answer: string): MentionAction | undefined {
   const last = answer.split(/[\r\n]/).map(line => line.trim().replace(/[。.!！]+$/u, '')).filter(Boolean).at(-1) ?? ''
   const word = last.toLowerCase()
-  if (word === 'explain' || word === 'design' || word === 'code' || word === 'close' || word === 'merge' || word === 'reject' || word === 'assign') return word
+  if (word === 'explain' || word === 'design' || word === 'code' || word === 'close' || word === 'merge' || word === 'reject' || word === 'assign' || word === 'stop') return word
   return undefined
 }
 
@@ -183,6 +183,7 @@ export function parseMentionAction(answer: string): MentionAction | undefined {
 export function classify(text: string, place: 'issue' | 'pull'): MentionAction | undefined {
   const spoken = text.replace(/@[A-Za-z0-9-]+/g, '').trim()
   if (!spoken || !/[A-Za-z0-9\u4e00-\u9fff]/.test(spoken)) return undefined
+  if (/停止|取消(?:工单|任务|开发|分析|设计|执行)?|中止|中断|\b(?:stop|cancel|abort)\b/i.test(spoken)) return 'stop'
   if (place === 'pull' && /拒绝/.test(spoken)) return 'reject'
   // A pull-request comment that names an issue closes that issue. A bare 关闭, or one that names the pull request, closes the pull request.
   if (place === 'pull' && /关闭/.test(spoken)) {
@@ -215,13 +216,13 @@ export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: s
   const assignee = assignees.some(named)
   const responsible = assignee && (!isAuthor || isMaintainer)
   if (place === 'issue') {
-    if (action === 'close' || action === 'assign') return isAuthor || assignee || isMaintainer
+    if (action === 'close' || action === 'assign' || action === 'stop') return isAuthor || assignee || isMaintainer
     if (action === 'explain') return isAuthor || assignee
     if (action === 'design' || action === 'code') return assignee
     return false
   }
   if (place === 'pull') {
-    if (action === 'explain' || action === 'design' || action === 'reject') return isAuthor || responsible || isMaintainer
+    if (action === 'explain' || action === 'design' || action === 'reject' || action === 'stop') return isAuthor || responsible || isMaintainer
     if (action === 'code' || action === 'close' || action === 'assign') return responsible || isMaintainer
     return responsible
   }

@@ -196,9 +196,16 @@ export class GitcodeForge implements Forge {
         return { merged: false, message: `Head commit moved to ${current.head.sha}; retry on the new commit.` }
       }
     }
-    const raw = await this.client.json<ForgeMerge | string>('PUT', `pulls/${number}/merge`, { merge_method: 'merge', ...expectedHeadSha ? { sha: expectedHeadSha } : {} }, signal)
-    if (typeof raw === 'string') return { unreadable: true }
-    return raw ?? { unreadable: true }
+    try {
+      const raw = await this.client.json<ForgeMerge | string>('PUT', `pulls/${number}/merge`, { merge_method: 'merge', ...expectedHeadSha ? { sha: expectedHeadSha } : {} }, signal)
+      if (typeof raw === 'string') return { unreadable: true }
+      return raw ?? { unreadable: true }
+    } catch (error) {
+      if (error instanceof GitcodeError && error.status !== undefined && error.status >= 400 && error.status < 500) {
+        return { merged: false, message: error.message }
+      }
+      throw error
+    }
   }
   async checkStatus(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus> {
     const raw = await this.client.get<RawItem>(`pulls/${number}`, signal)

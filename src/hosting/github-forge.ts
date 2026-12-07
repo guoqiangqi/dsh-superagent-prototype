@@ -6,6 +6,7 @@ import { CliError, type Commands } from '../infra/commands.ts'
 import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
+import { redactSandboxOutput } from '../plugins/auto-responder/verify.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 
 const Person = z.object({ login: z.string() })
@@ -113,14 +114,18 @@ export class GithubForge implements Forge {
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
     const commands = this.call(signal)
-    try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`) }
-    catch (error) {
-      if (!(error instanceof CliError) || (error.code !== 404 && error.code !== 422)) throw error
-      await commands.api('labels', '--method', 'POST', '-f', `name=${add}`, '-f', 'color=ededed', '-f', 'description=Issue content check')
-      await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`)
+    if (add) {
+      try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`) }
+      catch (error) {
+        if (!(error instanceof CliError) || (error.code !== 404 && error.code !== 422)) throw error
+        await commands.api('labels', '--method', 'POST', '-f', `name=${add}`, '-f', 'color=ededed', '-f', 'description=Issue content check')
+        await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`)
+      }
     }
-    try { await commands.api(`issues/${number}/labels/${encodeURIComponent(remove)}`, '--method', 'DELETE') }
-    catch (error) { if (!(error instanceof CliError) || error.code !== 404) throw error }
+    if (remove) {
+      try { await commands.api(`issues/${number}/labels/${encodeURIComponent(remove)}`, '--method', 'DELETE') }
+      catch (error) { if (!(error instanceof CliError) || error.code !== 404) throw error }
+    }
   }
   async closeIssue(number: number, reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
     try { await this.call(signal).patch(`issues/${number}`, { state: 'closed', state_reason: reason }) }
@@ -130,7 +135,15 @@ export class GithubForge implements Forge {
     await this.call(signal).patch(`pulls/${number}`, { state: 'closed' })
   }
   async merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge> {
-    const raw = await this.call(signal).put(`pulls/${number}/merge`, expectedHeadSha ? { sha: expectedHeadSha } : {})
+    let raw: string
+    try {
+      raw = await this.call(signal).put(`pulls/${number}/merge`, expectedHeadSha ? { sha: expectedHeadSha } : {})
+    } catch (error) {
+      if (error instanceof CliError && error.code !== undefined && error.code >= 400 && error.code < 500) {
+        return { merged: false, message: error.message }
+      }
+      throw error
+    }
     try { return JSON.parse(raw) as ForgeMerge }
     catch { return { unreadable: true } }
   }
@@ -174,6 +187,74 @@ export class GithubForge implements Forge {
       return failed.length > 0
     } catch {
       return false
+    }
+  }
+  async failedCheckLogs(number: number, signal?: AbortSignal): Promise<{ jobName?: string; detail: string } | undefined> {
+    try {
+      const cmds = this.call(signal)
+      const pr = await this.load(number, true, signal)
+      const sha = pr.head?.sha
+      if (!sha) return undefined
+      const CheckRunSchema = z.object({
+        check_runs: z.array(z.object({
+          name: z.string(),
+          status: z.string(),
+          conclusion: z.string().nullable().optional(),
+          output: z.object({
+            title: z.string().nullable().optional(),
+            summary: z.string().nullable().optional(),
+            text: z.string().nullable().optional(),
+          }).nullish(),
+        })).default([]),
+      })
+      const runsRes = await cmds.api(CheckRunSchema, `commits/${sha}/check-runs?per_page=100`).catch(() => ({ check_runs: [] }))
+      const failing = runsRes.check_runs.filter(r => r.status === 'completed' && ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'error'].includes((r.conclusion ?? '').toLowerCase()))
+      let jobName = failing[0]?.name
+      const parts: string[] = []
+      for (const run of failing.slice(0, 3)) {
+        const meta = [run.output?.title, run.output?.summary, run.output?.text].filter((s): s is string => Boolean(s?.trim())).join('\n')
+        if (meta) parts.push(`[${run.name}] ${meta.slice(0, 800)}`)
+      }
+      // Best-effort fetch of failed GitHub Actions job steps & log tail for richer rule matching.
+      const WorkflowRuns = z.object({ workflow_runs: z.array(z.object({ id: z.number(), conclusion: z.string().nullable().optional() })).default([]) })
+      const wf = await cmds.api(WorkflowRuns, `actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=5`).catch(() => ({ workflow_runs: [] }))
+      const failedRun = wf.workflow_runs.find(r => ['failure', 'timed_out', 'startup_failure'].includes((r.conclusion ?? '').toLowerCase()))
+      if (failedRun) {
+        const Jobs = z.object({
+          jobs: z.array(z.object({
+            id: z.number(),
+            name: z.string(),
+            conclusion: z.string().nullable().optional(),
+            steps: z.array(z.object({ name: z.string(), conclusion: z.string().nullable().optional() })).optional(),
+          })).default([]),
+        })
+        const jobsRes = await cmds.api(Jobs, `actions/runs/${failedRun.id}/jobs?per_page=20`).catch(() => ({ jobs: [] }))
+        const failedJob = jobsRes.jobs.find(j => ['failure', 'timed_out'].includes((j.conclusion ?? '').toLowerCase()))
+        if (failedJob) {
+          if (!jobName) jobName = failedJob.name
+          const badSteps = (failedJob.steps ?? []).filter(s => s.conclusion === 'failure' || s.conclusion === 'timed_out').map(s => s.name)
+          if (badSteps.length) parts.push(`Failed steps (${failedJob.name}): ${badSteps.join(', ')}`)
+          const rawLog = await cmds.api(`actions/jobs/${failedJob.id}/logs`).catch(() => '')
+          if (rawLog) {
+            // Strip ANSI escape codes and ISO timestamps, keep error lines + tail.
+            const cleaned = rawLog
+              .replace(/\x1b\[[0-9;]*m/g, '')
+              .split(/\r?\n/)
+              .map(line => line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s*/, ''))
+              .filter(line => line.trim() && !line.startsWith('##[group]') && !line.startsWith('##[endgroup]'))
+            const errorLines = cleaned.filter(line => /(?:##\[error\]|error\s+TS\d+|FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|ETIMEDOUT|ECONNRESET|No space left|Process completed with exit code)/i.test(line))
+            const snippet = (errorLines.length ? errorLines.slice(-25) : cleaned.slice(-30)).join('\n')
+            if (snippet.trim()) parts.push(snippet)
+          }
+        }
+      }
+      if (!parts.length && !jobName) return undefined
+      return {
+        ...(jobName ? { jobName } : {}),
+        detail: redactSandboxOutput(parts.join('\n\n')).slice(0, 2200),
+      }
+    } catch {
+      return undefined
     }
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
