@@ -65,7 +65,7 @@ export class WorkflowDispatch {
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
     const admin = Boolean(allowedSender(this.settings(), { source, id: actor }))
-    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。可以说解释、方案，或由负责人要求代码开发、转派、关闭、合入或拒绝。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
+    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
     const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign'
     if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
       await this.reply(number, '规范检查还没通过，通过之后再 @ 智能体。', undefined, said, source, false)
@@ -304,7 +304,8 @@ export class WorkflowDispatch {
         return '当前没有已指派的负责人。只有创建者、负责人、仓库维护者或管理员账号可以 @ 智能体做这件事。'
       }
       if (action === 'code' || action === 'design') return `当前没有已指派的负责人。只有负责人、仓库维护者或管理员账号可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
-      return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入或拒绝；外部提交者不能处理自己的 PR。'
+      if (action === 'reject') return '当前没有已指派的负责人。只有 PR 作者、负责人、仓库维护者或管理员账号可以 @ 智能体关闭（拒绝）这条 PR。'
+      return '当前没有已指派的负责人。只有负责人或管理员账号可以 @ 智能体合入 PR；外部提交者不能处理自己的 PR 合入。'
     }
     if (action === 'assign') return `只有 ${who}、仓库维护者或管理员可以添加负责人。`
     if (action === 'explain' || action === 'close' || (place === 'pull' && action === 'design')) {
@@ -312,12 +313,13 @@ export class WorkflowDispatch {
     }
     if (action === 'code' && place === 'pull') return `只有 ${who}、仓库维护者或管理员可以建立代码开发工单。`
     if (action === 'code' || action === 'design') return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
-    return `只有 ${who} 或管理员可以 @ 智能体合入或拒绝。外部提交者不能处理自己的 PR。`
+    if (action === 'reject') return `只有 PR 作者、仓库维护者、${who} 或管理员可以 @ 智能体关闭（拒绝）这条 PR。`
+    return `只有 ${who} 或管理员可以 @ 智能体合入 PR；外部提交者不能处理自己的 PR 合入。`
   }
   private async addAssignee(forge: Forge, number: number, text: string, said: string, actor: string, trigger: string, pull: boolean): Promise<void> {
     const names = namedAssignees(text, this.account(forge))
     if (!names.length) {
-      await this.reply(number, `没有写明要加上的 ${forge.hostLabel} 账号。`, undefined, said, forge.source, pull)
+      await this.reply(number, `没有写明要加上的 ${forge.hostLabel} 账号，请使用例如「\`转派给 @用户名\`」的格式指定目标负责人。`, undefined, said, forge.source, pull)
       this.progress(number, 'refused', { reason: 'unclear', actor, trigger, said }, forge.source)
       return
     }
