@@ -23,7 +23,7 @@ const BUG_RE = /(?:bug|crash|panic|error|exception|fail|broken|regression|缺陷
 const DOCS_RE = /(?:doc|docs|readme|setup\.md|typo|translation|文档|说明|拼写|翻译)/i
 const FEATURE_RE = /(?:feat|feature|enhancement|proposal|rfc|support\s+for|需求|建议|新增|支持)/i
 const QUESTION_RE = /(?:question|help|how\s+to|请问|如何|怎么|咨询)/i
-const P0_RE = /(?:\b(?:security|vulnerability|data\s+loss|rce|crash\s+on\s+startup|production\s+down)\b|阻断|安全漏洞|数据丢失|线上故障)/i
+const P0_RE = /(?:\b(?:security\s+(?:vulnerability|bug|flaw|bypass|leak|hole|advisory|incident)|vulnerability|cve-\d{4}-\d+|data\s+loss|rce|crash\s+on\s+startup|production\s+down)\b|阻断|安全漏洞|数据丢失|线上故障)/i
 const P1_RE = /(?:regression|broken|cannot|blocked|error|fail|无法|失败|异常|缺陷)/i
 
 /** Classifies an Issue into structured kind/priority/area/good-first-issue labels and builds optional bug root-cause hints. */

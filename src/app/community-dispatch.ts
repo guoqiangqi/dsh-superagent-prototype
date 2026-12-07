@@ -394,13 +394,16 @@ export class CommunityDispatch {
       model,
       '你是开源社区资深维护者，严格基于给定的知识库文档、源码片段、历史 PR 和沙箱输出进行 Issue 有效性验证与归因，只输出 JSON，绝不编造文件或 PR。',
       prompt,
-      1200,
+      2400,
       this.signal,
     )
     const allowedPrs = [...recentMerged.map(p => p.number), ...resolved.filter(c => c.item.pull).map(c => c.item.number)]
     const draft = parseIssueVerification(raw, allowedPrs, sandbox)
-    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, ...(draft ? { draft } : {}) })
-    if (!draft) return null
+    if (!draft) {
+      this.log(`issue-verify ${forge.source} #${current.number}: unparseable model response (${raw.length} chars); skipping cache so next run can retry`)
+      return null
+    }
+    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, draft })
 
     // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
     if (draft.confidence === 'high') {
@@ -448,7 +451,7 @@ export class CommunityDispatch {
             model,
             '你是开源社区技术支持助手。严格基于给出的参考资料与验证结论输出 JSON，绝不编造命令、参数或链接。',
             prompt,
-            1200,
+            2000,
             this.signal,
           )
         const parsed = parseAutoResponse(raw, resolved)
