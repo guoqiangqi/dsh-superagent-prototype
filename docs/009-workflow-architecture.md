@@ -43,7 +43,7 @@ flowchart LR
     PRC -->|"通过 (Bot PR 自动豁免)"| TP["自动 PR 分诊 (triagePull)<br/>按改动路径指派模块维护人"]
     TP --> REV["⑦ 多专家自动 Code Review<br/>Correctness / Security / Maintainability"]
     REV --> ITER["⑧ PR 迭代与 CI 收敛"]
-    ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor)<br/>Flaky 自动 Re-run / 代码报错唤醒自愈"]
+    ITER -->|"新 CI 失败事件"| CID["CI 自动诊断 (ci-doctor · gate-rules-db 440规则)<br/>三分类: 抖动自动 Re-run / 代码报错唤醒自愈<br/>工程或硬环境故障不重跑并提示 CI 维护者"]
     CID --> ITER
     ITER --> MNT_P["⑨ PR @superagent 交互协作<br/>先过 guardComment (防注入/隔离单拦截/滑窗频控)<br/>再按 PR 角色权限矩阵校验"]
     MNT_P -->|"创建者/负责人/维护者/管理员: 解释/方案"| H0["只读 explain / design 工单"]
