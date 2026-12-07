@@ -24,7 +24,7 @@ flowchart LR
     D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
     D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
     CHK -->|"未通过: 打 issue-check-failed"| IN_I
-    CHK -->|"通过: 切 issue-check-passed"| RESP["④ 社区自动响应与结构化分诊<br/>auto-responder (知识库首响)<br/>→ issue-triage-label (打标 + 根因初诊)<br/>→ triageIssue (指派 MAINTAINERS)"]
+    CHK -->|"通过: 切 issue-check-passed"| RESP["④ 验证与分析 / 首响与打标 / 分诊分流<br/>issue-verify (有效性验证 · 只读源码归因 · 可选沙箱复现)<br/>→ auto-responder (结合验证与知识库合并输出统一首响)<br/>→ issue-triage-label (结构化打标) + triageIssue (MAINTAINERS 分诊)"]
     RESP --> MNT["⑤ @superagent 交互协作<br/>先过 guardComment (防注入/隔离拦截/频控)<br/>再按角色权限矩阵校验"]
     MNT -->|"创建者/负责人: 解释"| T_EXP["只读 explain 工单"]
     MNT -->|"负责人/管理员: 方案"| T_DES["只读 design 工单"]
@@ -99,12 +99,18 @@ flowchart LR
   - **执行前目标单实时校验（`verifyLiveTarget`）**：关闭或归并前向平台实时 `forge.load(target)` 确认目标单最新状态；若目标单已关闭，自动将 `consolidate` 降级为 `duplicate` 或 `related`，避免向已关闭单追加评论。
   - **人工干预豁免与误杀统计**：带 `dedup-override` 标签直接豁免；被自动关闭后若由人工重新打开，记录 `reopened` 误杀指标且不再二次自动关闭。
 
-### 2.3 知识库自动首响、结构化打标与 Bug 根因初诊
-- **前置整改门槛**：`auto-responder` 与 `issue-triage-label` 均在 **`issue-check` 通过后**（或 `issueCheck.enabled=false` 时）才执行；未通过规范检查（`issue-check-failed`）的 Issue 须先由作者整改补全，不提前进入社区响应与分诊流程。
-- **`auto-responder`**：对咨询、报错、配置类 Issue，复用 `corpus.sqlite` 检索历史已解决单（`closed`/`merged`）并结合带 5 分钟缓存的仓库文档（`README.md` / `SETUP.md` / `FAQ.md`）生成带明确引用编号与文档路径的自助排查首响；证据不足时严禁编造，自动跳过。
-- **`issue-triage-label`**：
+### 2.3 Issue 有效性验证与分析、知识库统一首响与结构化打标
+- **前置整改门槛**：`issue-verify`、`auto-responder` 与 `issue-triage-label` 均在 **`issue-check` 通过后**（或 `issueCheck.enabled=false` 时）才执行；未通过规范检查（`issue-check-failed`）的 Issue 须先由作者整改补全，不提前进入社区响应与分诊流程。
+- **验证与分析（`issue-verify`，默认全部关闭、独立可配）**：
+  - `verifyValidity`（默认 `false`）：基于仓库文档知识库（`README.md` / `SETUP.md` / `FAQ.md`）、历史已解决单、近期关联已合入 PR，对新 Issue 做实质有效性判定（`valid` → `confirmed`、`already_fixed` → `already-fixed`、`expected_behavior` → `question`、`out_of_scope` → `invalid`、`needs_more_info` → `needs-confirmation`）；
+  - `sourceAttribution`（默认 `false`）：只读拉取 Issue 提及的疑似源码文件（最多 4 个），输出文件/函数级初步归因（不执行代码）；
+  - `sandboxVerify`（默认 `false`）：在超时保护（`sandboxTimeoutSeconds`，默认 60s）下执行可配置的沙箱复现命令（`sandboxCommand`），输出「已复现 / 当前主干未复现」结论与脱敏日志摘要。
+- **统一首响出口（`auto-responder`）**：
+  - 当 **验证开启 + 首响开启** 时，`auto-responder` 接收验证结论与知识库资料，**合并输出一条完整首响评论**（上半段为有效性核验与归因，下半段为自助排查方案与参考来源），避免评论刷屏；
+  - 当 **验证关闭 + 首响开启**（默认）时，无缝回退为轻量知识库/历史已解决单自动首响；当 **仅验证开启** 时，独立输出验证与归因评论。
+- **结构化打标（`issue-triage-label`）**：
   - 自动补充结构化标签：`kind/bug` | `kind/feature` | `kind/docs` | `kind/question`、`priority/P0`~`P2`（严格词边界防误判）、`area/<module>`（先剥离 URL 防域名误提取，对齐 `MAINTAINERS` 与代码路径）、`good-first-issue`；
-  - 对 Bug 单提取文件路径与报错指纹，反查 `corpus.sqlite` 中近期修改同文件的已合入 PR，发表「缺陷初诊上下文」评论辅助排障。
+  - 若开启 `rootCauseHints` 且未启用深度验证分析，则为 Bug 单附带静态「缺陷初诊上下文」评论；若深度验证分析已输出源码归因，则**自动抑制**重复的静态初诊评论。
 
 ### 2.4 PR 前置门禁、并发冲突预警与 CI 自动诊断自愈
 - **`pr-check`**：零 LLM 成本的确定性门禁，检查描述完整度、关联 Issue（可选）、敏感文件（`.env` / 私钥 / 凭据）与明文密钥阻断、DCO 签署（可选）、大 PR 拆分提示；同时利用 `corpus.sqlite` 的 Open PR `changedPaths` 倒排索引检测文件重叠，输出**并发 PR 冲突预警**，并与开发者画像联动（`restricted` 受限账号提交的 PR 附加风控提醒并在检查未通过时强制阻断评审；PR 命中 `intake-guard` 隔离时与 Issue 对齐打 `needs-human-review` 标签并拦截非维护者跟评 `@superagent`）。**Draft PR 静默暂缓，Agent 自身提交的 PR 自动豁免**；未通过且阻断时短路跳过所有路径触发的多专家 AI Review（含 `WorkflowDispatch` 触发的 `gatedReviewPull`）。
@@ -196,8 +202,8 @@ flowchart TB
 
 ### 4.1 社区多仓库统一托管机制
 - **零迁移兼容**：`CommunityManager` 首次启动在 `<stateDir>/projects.json` 自动注册 `default` 项目并直接复用原 `<stateDir>`，已有单仓数据库、语料索引与配置无缝接管。
-- **完全隔离的单仓引擎**：每个新增项目 `<id>` 分配独立目录 `<stateDir>/projects/<id>`（独立 `orchestrator.sqlite`、`corpus.sqlite`、工单目录与目录锁）及独立 Cordis 服务名 `orchestrator:<id>`，互不干扰。
-- **模板克隆与热插拔**：通过 `POST /orchestrator/api/community/projects`（支持 `cloneFrom: "default"`）可在不重启服务的情况下热新增仓库项目并一键继承模型、规则与治理插件开关；通过 `PATCH/DELETE` 可动态启停、重命名或卸载非默认项目。
+- **完全隔离的单仓引擎**：每个新增项目 `<id>` 分配独立目录 `<stateDir>/projects/<id>`（独立 `orchestrator.sqlite`、`corpus.sqlite`、工单目录与目录锁）及递增唯一 Cordis 服务名 `orchestrator:<id>:<seq>`（支持热重启/启停/修改仓库绑定零冲突），互不干扰。
+- **模板克隆与热插拔**：通过 `POST /orchestrator/api/community/projects`（支持 `cloneFrom: "default"`）可在不重启服务的情况下热新增仓库项目并一键继承模型、规则与治理插件开关；通过 `PATCH /orchestrator/api/community/projects/:id` 支持在线重命名、启停以及**主仓/子仓 GitHub & GitCode 仓库绑定修改**；通过 `DELETE` 可动态卸载非默认项目。
 - **透明路由**：所有既有单仓管理 API 自动读取 `x-orchestrator-project` 请求头（或 `?project=` 参数，默认 `default`）并转发到目标 `Runtime`，前端面板切换项目后直接复用全部单仓视图。
 
 ### 4.2 生产级本地语料库、持久化幂等与增量同步机制（`corpus.sqlite`）
@@ -234,17 +240,23 @@ flowchart TB
 - **社区治理块（均含独立 `enabled` 开关，默认 `false`）**：
   - `dedup`（查重与归并开关、自动关闭/归并策略、本地语料索引上限 20–5000、`duplicateLabel`）；
   - `guard`（频控阈值、反垃圾、Prompt Injection 防护、额外信任账号、隔离标签）；
-  - `autoResponder`（首响模型、最多引用数、是否扫描仓库文档）；
+  - `autoResponder`（首响模型、最多引用数、是否扫描仓库文档；以及默认关闭的 Issue 有效性验证 `verifyValidity`、只读源码归因 `sourceAttribution`、沙箱复现验证 `sandboxVerify` / `sandboxTimeoutSeconds` / `sandboxCommand`）；
   - `triageLabel`（自动优先级、`good-first-issue`、Bug 根因初诊开关）；
   - `prCheck`（关联 Issue、最小描述长度、敏感文件阻断、DCO、大 PR 阈值、冲突预警、失败阻断评审开关）；
   - `ciDoctor`（诊断模型、Flaky 自动重跑开关与上限、自动唤醒 Worker 自愈开关）；
   - `stale`（Issue / PR / `issue-check-failed` 各自提醒与关闭天数、豁免标签、巡检间隔与单次操作上限）。
 
-### 5.2 统一管理与可观测看板
-- **社区治理与周报页（`settingsGroup.governance`）**：
-  - **社区多仓库项目管理**：全社区聚合总览、项目列表与状态、一键切换管理项目、热新增（支持克隆默认模板）与启停/移除；
-  - **社区运行周报与全链路 ROI 看板（7d / 30d）**：活跃单量、各插件执行/拦截/节省算力统计、查重人工重开率、高频热点文件路径、开发者画像与信任等级表，以及「立即巡检僵尸单」按钮；
-  - **查重与归并页（`settingsGroup.dedup`）**：展示各仓库 `corpus.sqlite` 已索引条数、回填进度、UTC 水位线与查重指标，支持「立即同步」与「重建索引」。
+### 5.2 统一管理与可观测看板（看监控与做配置分离）
+- **概览页（`tab.overview`，纯监控观测视图）**：
+  - **服务看板（默认）**：待处理工单、系统问题、过去 24 小时流量漏斗比例条、执行器并发负载进度条；
+  - **社区看板**：6 项核心 KPI 指标卡、3 张 SVG 环形分布图（治理事件拦截分布 / 下游算力节省占比 / 待处理 Issue-PR 占比）、各插件 ROI 双轨柱状图、高频热点路径、开发者信任等级分布条与画像表、**本地历史语料库与运行统计**（6 维迷你 KPI 卡 + 分布条 +「立即同步 / 重建索引」）、`7d / 30d` 窗口切换及「立即巡检僵尸单」按钮。
+- **设置页（`tab.settings`，3 大纯净配置维度）**：
+  - **基础接入与核心引擎**：
+    - `来源`：彻底解耦为 **「平台接入」**（仅配置 GitHub CLI / GitCode Token / 飞书机器人凭据与群）与 **「托管仓库」**（统一管理主仓与子仓的 GitHub/GitCode 绑定、语料对比柱状图、接入新仓库与热启停）；
+    - `评估`（纯研判模式、研判模型、来源名单/准入矩阵与主动接单规则）；`执行`（并发上限、默认托管平台、工作区准备命令）。
+  - **社区治理流水线**（全部 9 个治理阶段平级排列，并在顶部统一常驻交互式 **「治理流程」** 状态条，且各模块均提供一键 **「恢复推荐默认」**）：
+    - `① 准入风控` → `② 查重与归并` → `③ 规范检查`（合并 Issue 规范检查 + PR 规范门禁）→ `[ ④ 验证与分析 | ④ 首响与打标 | ④ 分诊分流 ]` → `⑤ 代码评审` → `⑥ CI 诊断与自愈` → `⑦ 僵尸巡检`。
+  - **系统与高级**：`提示词`、`部署`。
 
 ### 5.3 历史冗余配置清理说明
 - **已移除 UI**：`Policy > 维护者确认` 三开关（`maintainer.accept / implement / merge`）已由「角色权限矩阵 + `requireCiForMerge`」替代；GitHub / GitCode 来源策略中的旧「准入表」已收敛为仅响应 `@superagent`（飞书群聊保留独立准入表；三平台保留 `bots` 候选机器人名单）。
