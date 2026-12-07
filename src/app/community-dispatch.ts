@@ -100,12 +100,20 @@ export class CommunityDispatch {
       const item = preloaded ?? await forge.load(number, pull, this.signal)
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
       const labels = (item.labels ?? []).map(l => l.name.toLowerCase())
-      if (labels.includes('guard-override')) {
-        return { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
-      }
       const kind = pull ? 'pull' : 'issue'
       const fingerprint = `${item.title}\n${item.body ?? ''}`
       const cached = this.corpus.getPluginCache<GuardDecision>(forge.source, forge.repository, 'intake-guard', kind, number)
+      if (labels.includes('guard-override')) {
+        const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
+        if (cached?.result.blocked) {
+          this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
+          await this.updateExisting(
+            forge, number, pull, GUARD_MARKER,
+            `This is by an automated agent, not a human.\n\n### 风控状态更新：已放行\n\n维护者已添加 \`guard-override\` 标签放行，本单已重新进入自动化处理队列。\n\n${GUARD_MARKER}`,
+          )
+        }
+        return allow
+      }
       if (cached && cached.fingerprint === fingerprint) return cached.result
 
       const login = item.user.login
@@ -148,6 +156,11 @@ export class CommunityDispatch {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
           await this.publishOnce(forge, number, pull, comments, GUARD_MARKER, decision.comment)
         }
+      } else if (cached?.result.blocked) {
+        await this.updateExisting(
+          forge, number, pull, GUARD_MARKER,
+          `This is by an automated agent, not a human.\n\n### 风控状态更新：已放行\n\n本单已通过放行复检，重新进入自动化处理队列。\n\n${GUARD_MARKER}`,
+        )
       }
       return decision
     } catch (error) {
@@ -527,6 +540,11 @@ export class CommunityDispatch {
       if (result.comment) {
         const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
         await this.publishOnce(forge, number, true, comments, PR_CHECK_MARKER, result.comment)
+      } else if (result.passed && cached && !cached.result.passed) {
+        await this.updateExisting(
+          forge, number, true, PR_CHECK_MARKER,
+          `This is by an automated agent, not a human.\n\n### PR 前置规范检查：已通过\n\n前置规范复检已通过，已自动切换为 \`${config.passedLabel}\` 标签并继续进入分诊与代码评审流程。\n\n${PR_CHECK_MARKER}`,
+        )
       }
       if (!result.passed) {
         recordDeveloperSignal(this.corpus, {
@@ -764,5 +782,19 @@ export class CommunityDispatch {
     const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
     if (latest) await forge.updateComment(latest.rawId ?? latest.id, body, pull, this.signal)
     else await forge.comment(number, body, pull, this.signal)
+  }
+
+  /** Updates an existing marked comment in-place without creating a new comment if none exists. */
+  private async updateExisting(
+    forge: Forge,
+    number: number,
+    pull: boolean,
+    marker: string,
+    body: string,
+  ): Promise<void> {
+    const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+    const ours = comments.filter(c => c.text.includes(marker))
+    const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
+    if (latest) await forge.updateComment(latest.rawId ?? latest.id, body, pull, this.signal).catch(() => {})
   }
 }

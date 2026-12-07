@@ -246,6 +246,11 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
     const res = await h.dispatch.run(11, false, 'github')
     expect(res).toEqual({ verdict: 'related', blocked: false })
     expect(h.closedIssues).not.toContain(11)
+    const comment = h.posted.find(p => p.number === 11)?.body ?? ''
+    expect(comment).toContain('当前条目创建更早，已保留为主跟踪单')
+    expect(comment).toContain('**下一步建议**')
+    expect(comment).toContain('- Issue #20（状态：open）')
+    expect(comment).not.toContain('Issue #20（README')
   })
 
   it('never closes an issue as duplicate of a target already labeled duplicate on live Forge (prevents mutual-close chains)', async () => {

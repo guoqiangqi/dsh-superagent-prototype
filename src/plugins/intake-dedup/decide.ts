@@ -140,7 +140,10 @@ export function decideDedup(input: {
     }
     // Canonical safety guardrail 2: never close an older open item in favor of a newer open item (#older < #newer).
     if (target.state === 'open' && target.number > current.number) {
-      const reason = judgment.reason || `与 #${target.number} 高度相关，当前条目创建更早，保留为主跟踪单。`
+      const suffix = '当前条目创建更早，已保留为主跟踪单。'
+      const reason = judgment.reason
+        ? (judgment.reason.includes('主跟踪单') ? judgment.reason : `${judgment.reason}（${suffix}）`)
+        : `与 #${target.number} 高度相关，${suffix}`
       return {
         verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
         comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),

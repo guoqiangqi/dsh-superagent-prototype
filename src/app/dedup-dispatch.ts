@@ -328,6 +328,10 @@ export class DedupDispatch {
     }
     // Never close an older open item in favor of a newer open item.
     if (liveState === 'open' && refreshedTarget.number > current.number) {
+      const suffix = '当前条目创建更早，已保留为主跟踪单。'
+      const reason = decision.reason
+        ? (decision.reason.includes('主跟踪单') ? decision.reason : `${decision.reason}（${suffix}）`)
+        : `与 #${refreshedTarget.number} 高度相关，${suffix}`
       return {
         verdict: 'related',
         confidence: decision.confidence,
@@ -335,8 +339,8 @@ export class DedupDispatch {
         closeCurrent: false,
         addDuplicateLabel: false,
         related: [refreshedTarget],
-        comment: relatedComment({ pull: current.pull, items: [{ item: refreshedTarget }], reason: decision.reason }),
-        reason: decision.reason,
+        comment: relatedComment({ pull: current.pull, items: [{ item: refreshedTarget }], reason }),
+        reason,
       }
     }
 
@@ -371,8 +375,7 @@ export class DedupDispatch {
   private async publishComment(forge: Forge, number: number, pull: boolean, comments: readonly ForgeComment[], text: string): Promise<void> {
     const ours = comments.filter(comment => comment.text.includes(DEDUP_MARKER))
     const latest = ours.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
-    const newer = Boolean(latest) && comments.some(c => c.id !== latest!.id && (c.at ?? '') > (latest!.at ?? ''))
-    if (latest && !newer) await forge.updateComment(latest.rawId ?? latest.id, text, pull, this.signal)
+    if (latest) await forge.updateComment(latest.rawId ?? latest.id, text, pull, this.signal)
     else await forge.comment(number, text, pull, this.signal)
   }
 

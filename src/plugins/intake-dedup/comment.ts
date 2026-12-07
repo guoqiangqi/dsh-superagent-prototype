@@ -6,7 +6,7 @@ const DISCLOSURE = 'This is by an automated agent, not a human.'
 
 function refLabel(item: { number: number; pull: boolean; title?: string }): string {
   const kind = item.pull ? 'PR' : 'Issue'
-  return item.title ? `${kind} #${item.number}（${item.title.replace(/\s+/g, ' ').trim()}）` : `${kind} #${item.number}`
+  return `${kind} #${item.number}`
 }
 
 function wrap(body: string): string {
@@ -71,6 +71,9 @@ export function relatedComment(input: {
 }): string {
   const heading = input.pull ? '### 关联上下文提示（可能相关或存在改动重叠）' : '### 关联上下文提示'
   const list = input.items.map(({ item, note }) => `- ${refLabel(item)}（状态：${item.state}）${note ? `：${note}` : ''}`).join('\n')
+  const nextStep = input.pull
+    ? '**下一步建议**：当前 PR 未受阻断，将正常进入后续门禁与代码评审。请作者与维护者核对是否与上述关联条目存在改动重叠或方案冲突，如需合并或关闭请由维护者决策执行。'
+    : '**下一步建议**：当前 Issue 已保留开放并继续正常处理（未自动关闭）。若关联条目属于重复提交，系统将优先在较新单上自动归并/关闭，或由维护者人工合并；若关联 PR 已覆盖本诉求，欢迎前往对应 PR 协作。'
   const lead = input.reason ? `${input.reason}\n\n${list}` : list
-  return wrap(`${heading}\n\n${lead}`)
+  return wrap(`${heading}\n\n${lead}\n\n${nextStep}`)
 }
