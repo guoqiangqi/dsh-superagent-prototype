@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { cleanSummary } from '../../analysis/normalize.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
 import { parseJsonObject } from '../../analysis/judge.ts'
+import type { IssueVerificationDraft } from './verify.ts'
 
 export const AUTO_RESPONDER_MARKER = '<!-- dsh-superagent-auto-responder -->'
 const DISCLOSURE = 'This is by an automated agent, not a human.'
@@ -27,6 +28,7 @@ export function autoResponderPrompt(
   current: CorpusItem,
   resolved: readonly ScoredCandidate[],
   docSnippets: readonly { path: string; excerpt: string }[],
+  verification?: IssueVerificationDraft | null,
 ): string {
   const refs = resolved.map((c, idx) => [
     `[Ref ${idx + 1}] ${c.item.pull ? 'PR' : 'Issue'} #${c.item.number} (${c.item.state}, score=${c.score})`,
@@ -35,9 +37,17 @@ export function autoResponderPrompt(
   ].join('\n')).join('\n\n')
 
   const docs = docSnippets.map(d => `[Doc ${d.path}]\n${cleanSummary(d.excerpt, 600)}`).join('\n\n')
+  const verifyBlock = verification
+    ? [
+      `verdict: ${verification.verdict} (${verification.confidence})`,
+      `summary: ${verification.summary}`,
+      ...(verification.rootCause ? [`rootCause: ${verification.rootCause}`] : []),
+      ...(verification.suspectFiles.length ? [`suspectFiles: ${verification.suspectFiles.join(', ')}`] : []),
+    ].join('\n')
+    : ''
 
   return [
-    '你是开源社区的技术支持助手。请严格基于下面给出的历史已解决 Issue/PR 与仓库文档，判断能否直接给出准确、可执行的自助排查/解决方案。',
+    '你是开源社区的技术支持助手。请严格基于下面给出的历史已解决 Issue/PR、仓库文档以及（如有）前置验证归因结论，判断能否给出准确、可执行的自助排查/解决方案。',
     '严禁编造不存在的命令、参数或链接。如果参考资料不足以准确回答，必须返回 `"answerable": false`。',
     '只输出一个 JSON 对象，格式如下：',
     '{"answerable":true|false,"confidence":"high"|"medium"|"low","summary":"一句话结论","steps":["排查或解决步骤1","步骤2"],"ref_numbers":[12]}',
@@ -45,6 +55,7 @@ export function autoResponderPrompt(
     `[当前 Issue #${current.number}]`,
     `Title: ${current.title}`,
     `Body: ${cleanSummary(current.body, 1200)}`,
+    ...(verifyBlock ? ['', `[前置验证与归因结论]\n${verifyBlock}`] : []),
     '',
     refs ? `[历史已解决参考]\n${refs}` : '[历史已解决参考]\n无',
     '',
@@ -70,34 +81,66 @@ export function parseAutoResponse(raw: string, allowedRefs: readonly ScoredCandi
   return { answerable: parsed.answerable, confidence: parsed.confidence, summary, steps, refNumbers }
 }
 
+const VERDICT_LABEL_ZH: Record<IssueVerificationDraft['verdict'], string> = {
+  valid: '已确认有效（Confirmed）',
+  already_fixed: '疑似已在最新代码修复（Already Fixed）',
+  expected_behavior: '属于预期行为或配置问题（Expected Behavior）',
+  out_of_scope: '超出本仓库职责范围（Out of Scope）',
+  needs_more_info: '需补充信息确认（Needs Confirmation）',
+}
+
 export function formatAutoResponseComment(
-  draft: AutoResponseDraft,
+  draft: AutoResponseDraft | null,
   resolved: readonly ScoredCandidate[],
   docPaths: readonly string[],
+  verification?: IssueVerificationDraft | null,
 ): string {
   const byNum = new Map(resolved.map(c => [c.item.number, c.item]))
-  const lines = [
-    DISCLOSURE,
-    '',
-    '### 自助排查与参考方案',
-    '',
-    draft.summary,
-  ]
-  if (draft.steps.length) {
-    lines.push('', ...draft.steps.map((s, i) => `${i + 1}. ${s}`))
+  const lines = [DISCLOSURE]
+
+  if (verification) {
+    lines.push(
+      '',
+      '### Issue 有效性验证与归因分析',
+      '',
+      `- **有效性判定**：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）`,
+      `- **核验结论**：${verification.summary}`,
+    )
+    if (verification.rootCause) lines.push(`- **源码归因分析**：${verification.rootCause}`)
+    if (verification.suspectFiles.length) lines.push(`- **关联源码位置**：${verification.suspectFiles.map(f => `\`${f}\``).join('、')}`)
+    if (verification.relatedPrs.length) lines.push(`- **相关已合入 PR**：${verification.relatedPrs.map(n => `#${n}`).join('、')}`)
+    if (verification.reproduction && verification.reproduction.status !== 'skipped') {
+      const statusLabel = verification.reproduction.status === 'reproduced'
+        ? '已复现（命令返回非零退出码）'
+        : verification.reproduction.status === 'not_reproduced'
+          ? '当前主干未复现（命令执行通过）'
+          : '执行异常/超时'
+      lines.push(`- **沙箱复现验证**：${statusLabel}`)
+      if (verification.reproduction.output?.trim()) {
+        lines.push('', '<details><summary>验证输出摘要</summary>', '', '```', cleanSummary(verification.reproduction.output, 600), '```', '</details>')
+      }
+    }
   }
-  const refLines: string[] = []
-  for (const num of draft.refNumbers) {
-    const item = byNum.get(num)
-    if (item) refLines.push(`- ${item.pull ? 'PR' : 'Issue'} #${item.number}（${item.title}，状态：${item.state}）`)
+
+  if (draft && draft.answerable && draft.summary) {
+    lines.push('', '### 自助排查与参考方案', '', draft.summary)
+    if (draft.steps.length) {
+      lines.push('', ...draft.steps.map((s, i) => `${i + 1}. ${s}`))
+    }
+    const refLines: string[] = []
+    for (const num of draft.refNumbers) {
+      const item = byNum.get(num)
+      if (item) refLines.push(`- ${item.pull ? 'PR' : 'Issue'} #${item.number}（${item.title}，状态：${item.state}）`)
+    }
+    for (const p of docPaths) refLines.push(`- 文档：\`${p}\``)
+    if (refLines.length) {
+      lines.push('', '**参考来源：**', ...refLines)
+    }
   }
-  for (const p of docPaths) refLines.push(`- 文档：\`${p}\``)
-  if (refLines.length) {
-    lines.push('', '**参考来源：**', ...refLines)
-  }
+
   lines.push(
     '',
-    '如果以上方案已解决您的问题，欢迎直接关闭本 Issue；如仍有问题，请补充复现日志，维护者将继续跟进。',
+    '如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。',
     '',
     AUTO_RESPONDER_MARKER,
   )

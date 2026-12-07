@@ -46,12 +46,14 @@ const VERDICT_TITLE: Record<ValidityVerdict, string> = {
 
 export function issueVerificationPrompt(input: {
   current: CorpusItem
+  docSnippets?: readonly { path: string; excerpt: string }[]
   sourceSnippets: readonly { path: string; excerpt: string }[]
   recentMerged: readonly CorpusItem[]
   resolved: readonly ScoredCandidate[]
   sandbox?: SandboxVerificationOutcome
 }): string {
-  const { current, sourceSnippets, recentMerged, resolved, sandbox } = input
+  const { current, docSnippets = [], sourceSnippets, recentMerged, resolved, sandbox } = input
+  const docs = docSnippets.map(d => `[Doc ${d.path}]\n${cleanSummary(d.excerpt, 600)}`).join('\n\n')
   const sources = sourceSnippets.map(s => `[Source ${s.path}]\n${cleanSummary(s.excerpt, 1400)}`).join('\n\n')
   const merged = recentMerged.map(pr => `- PR #${pr.number}: ${pr.title}`).join('\n')
   const refs = resolved.map(c => `- ${c.item.pull ? 'PR' : 'Issue'} #${c.item.number} (${c.item.state}): ${c.item.title}`).join('\n')
@@ -60,11 +62,11 @@ export function issueVerificationPrompt(input: {
     : '未执行'
 
   return [
-    '你是开源社区的资深维护者与缺陷分诊专家。请严格基于下面给出的 Issue 内容、只读源码片段、近期已合入 PR 及可选沙箱复现结果，完成两件事：',
+    '你是开源社区的资深维护者与缺陷分诊专家。请严格基于下面给出的 Issue 内容、仓库文档知识库、只读源码片段、近期已合入 PR 及可选沙箱复现结果，完成两件事：',
     '1. 判断该 Issue 的实质有效性（verdict）：',
     '   - "valid": 问题或需求成立，值得维护者继续跟进；',
     '   - "already_fixed": 依据源码或近期已合入 PR，该问题大概率已在最新主干修复；',
-    '   - "expected_behavior": 依据源码逻辑或配置规范，属于预期行为或用户配置误用；',
+    '   - "expected_behavior": 依据源码逻辑或文档规范，属于预期行为或用户配置误用；',
     '   - "out_of_scope": 明显属于外部依赖、本地环境问题或其他仓库职责；',
     '   - "needs_more_info": 现有证据不足以判定有效性。',
     '2. 若提供了源码片段，给出简明、准确的只读源码归因（root_cause 与 suspect_files）；严禁编造未在上下文中出现的文件路径或 PR 编号。',
@@ -74,6 +76,8 @@ export function issueVerificationPrompt(input: {
     `[当前 Issue #${current.number}]`,
     `Title: ${current.title}`,
     `Body: ${cleanSummary(current.body, 1400)}`,
+    '',
+    docs ? `[仓库文档知识库]\n${docs}` : '[仓库文档知识库]\n无',
     '',
     sources ? `[只读源码片段]\n${sources}` : '[只读源码片段]\n无',
     '',

@@ -17,7 +17,7 @@ import {
 } from '../plugins/auto-responder/plugin.ts'
 import {
   ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification, verdictLabel,
-  type SandboxVerificationOutcome,
+  type IssueVerificationDraft, type SandboxVerificationOutcome,
 } from '../plugins/auto-responder/verify.ts'
 import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
 import {
@@ -246,11 +246,11 @@ export class CommunityDispatch {
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
-      if (s.autoResponder.verifyValidity) {
-        await this.runIssueVerification(forge, corpusItem)
-      }
+      const verification = s.autoResponder.verifyValidity
+        ? await this.runIssueVerification(forge, corpusItem, !s.autoResponder.enabled)
+        : null
       if (s.autoResponder.enabled) {
-        await this.runAutoResponder(forge, corpusItem)
+        await this.runAutoResponder(forge, corpusItem, verification)
       }
     } catch (error) {
       this.log(`autoRespondIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -285,15 +285,31 @@ export class CommunityDispatch {
     await this.labelIssue(number, source, preloaded)
   }
 
-  private async runIssueVerification(forge: Forge, current: CorpusItem): Promise<void> {
+  private async loadDocSnippets(forge: Forge): Promise<{ path: string; excerpt: string }[]> {
+    const config = this.settings().autoResponder
+    if (!config.scanDocs) return []
+    const docKey = `${forge.source}:${forge.repository}`
+    const hit = this.docCache.get(docKey)
+    if (hit && Date.now() - hit.at < 300_000) return hit.snippets
+    const docSnippets: { path: string; excerpt: string }[] = []
+    for (const docPath of ['README.md', 'SETUP.md', 'FAQ.md']) {
+      const text = await forge.readFile(docPath, undefined, this.signal).catch(() => undefined)
+      if (text) docSnippets.push({ path: docPath, excerpt: text.slice(0, 1500) })
+    }
+    this.docCache.set(docKey, { snippets: docSnippets, at: Date.now() })
+    return docSnippets
+  }
+
+  private async runIssueVerification(forge: Forge, current: CorpusItem, publishStandalone: boolean): Promise<IssueVerificationDraft | null> {
     const config = this.settings().autoResponder
     const fingerprint = `${current.title}\n${current.body}\nattr=${config.sourceAttribution}\nsandbox=${config.sandboxVerify}:${config.sandboxCommand}`
-    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
-    if (cached && cached.fingerprint === fingerprint) return
+    const cached = this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return cached.result.draft ?? null
 
     await this.ensureCorpusFresh?.(forge.source).catch(() => {})
     const sig = extractSignals(current.title, current.body)
     const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
+    const docSnippets = await this.loadDocSnippets(forge)
     const recentMerged = sig.paths.length
       ? this.corpus.recentMergedByPaths(forge.source, forge.repository, sig.paths, 4)
       : []
@@ -332,26 +348,28 @@ export class CommunityDispatch {
     const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
     if (!model) {
       this.log(`issue-verify ${forge.source} #${current.number}: no analysis model available`)
-      return
+      return null
     }
-    const prompt = issueVerificationPrompt({ current, sourceSnippets, recentMerged, resolved, sandbox })
+    const prompt = issueVerificationPrompt({ current, docSnippets, sourceSnippets, recentMerged, resolved, sandbox })
     const raw = await completeAnalysis(
       this.ctx,
       model,
-      '你是开源社区资深维护者，严格基于给定的源码片段、历史 PR 和沙箱输出进行 Issue 有效性验证与归因，只输出 JSON，绝不编造文件或 PR。',
+      '你是开源社区资深维护者，严格基于给定的知识库文档、源码片段、历史 PR 和沙箱输出进行 Issue 有效性验证与归因，只输出 JSON，绝不编造文件或 PR。',
       prompt,
       1200,
       this.signal,
     )
     const allowedPrs = [...recentMerged.map(p => p.number), ...resolved.filter(c => c.item.pull).map(c => c.item.number)]
     const draft = parseIssueVerification(raw, allowedPrs, sandbox)
-    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true })
-    if (!draft) return
+    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, ...(draft ? { draft } : {}) })
+    if (!draft) return null
 
-    const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
-    await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft))
     if (draft.confidence !== 'low') {
       await forge.setLabels(current.number, verdictLabel(draft.verdict), '', this.signal).catch(() => {})
+    }
+    if (publishStandalone) {
+      const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
+      await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft))
     }
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'issue-verify', kind: 'issue',
@@ -360,53 +378,47 @@ export class CommunityDispatch {
       savedWork: draft.verdict !== 'needs_more_info',
       detail: draft.summary,
     })
+    return draft
   }
 
-  private async runAutoResponder(forge: Forge, current: CorpusItem): Promise<void> {
-    const fingerprint = `${current.title}\n${current.body}`
+  private async runAutoResponder(forge: Forge, current: CorpusItem, verification?: IssueVerificationDraft | null): Promise<void> {
+    const fingerprint = `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
     const config = this.settings().autoResponder
-    if (!isAutoRespondCandidate(current)) return
+    if (!verification && !isAutoRespondCandidate(current)) return
 
     await this.ensureCorpusFresh?.(forge.source).catch(() => {})
     const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
-    let docSnippets: { path: string; excerpt: string }[] = []
-    if (config.scanDocs) {
-      const docKey = `${forge.source}:${forge.repository}`
-      const hit = this.docCache.get(docKey)
-      if (hit && Date.now() - hit.at < 300_000) {
-        docSnippets = hit.snippets
-      } else {
-        for (const docPath of ['README.md', 'SETUP.md', 'FAQ.md']) {
-          const text = await forge.readFile(docPath, undefined, this.signal).catch(() => undefined)
-          if (text) docSnippets.push({ path: docPath, excerpt: text.slice(0, 1500) })
+    const docSnippets = await this.loadDocSnippets(forge)
+
+    let draft: ReturnType<typeof parseAutoResponse> = null
+    if (resolved.length || docSnippets.length) {
+      const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
+      if (model) {
+        const plugin = this.ctx.get('superagentAutoResponder') as AutoResponder | undefined
+        const prompt = autoResponderPrompt(current, resolved, docSnippets, verification)
+        const raw = plugin
+          ? await plugin.synthesize(model, prompt, this.signal)
+          : await completeAnalysis(
+            this.ctx,
+            model,
+            '你是开源社区技术支持助手。严格基于给出的参考资料与验证结论输出 JSON，绝不编造命令、参数或链接。',
+            prompt,
+            1200,
+            this.signal,
+          )
+        const parsed = parseAutoResponse(raw, resolved)
+        if (parsed && parsed.answerable && parsed.confidence !== 'low' && parsed.summary) {
+          draft = parsed
         }
-        this.docCache.set(docKey, { snippets: docSnippets, at: Date.now() })
+      } else {
+        this.log(`auto-responder ${forge.source} #${current.number}: no analysis model available`)
       }
     }
-    if (!resolved.length && !docSnippets.length) return
 
-    const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
-    if (!model) {
-      this.log(`auto-responder ${forge.source} #${current.number}: no analysis model available`)
-      return
-    }
-    const plugin = this.ctx.get('superagentAutoResponder') as AutoResponder | undefined
-    const prompt = autoResponderPrompt(current, resolved, docSnippets)
-    const raw = plugin
-      ? await plugin.synthesize(model, prompt, this.signal)
-      : await completeAnalysis(
-        this.ctx,
-        model,
-        '你是开源社区技术支持助手。严格基于给出的参考资料输出 JSON，绝不编造命令、参数或链接。',
-        prompt,
-        1200,
-        this.signal,
-      )
-    const draft = parseAutoResponse(raw, resolved)
     this.corpus.setPluginCache(forge.source, forge.repository, 'auto-responder', 'issue', current.number, fingerprint, { done: true })
-    if (!draft || !draft.answerable || draft.confidence === 'low' || !draft.summary) {
+    if (!draft && !verification) {
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
         number: current.number, outcome: 'skipped', blocked: false, savedWork: false,
@@ -414,11 +426,12 @@ export class CommunityDispatch {
       return
     }
     const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
-    const body = formatAutoResponseComment(draft, resolved, docSnippets.map(d => d.path))
+    const body = formatAutoResponseComment(draft, resolved, docSnippets.map(d => d.path), verification)
     await this.publishOnce(forge, current.number, false, comments, AUTO_RESPONDER_MARKER, body)
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',
-      number: current.number, outcome: 'answered', blocked: false, savedWork: true, detail: draft.summary,
+      number: current.number, outcome: draft ? 'answered' : 'verified_reply', blocked: false, savedWork: true,
+      detail: draft?.summary ?? verification?.summary ?? '',
     })
   }
 
@@ -449,7 +462,10 @@ export class CommunityDispatch {
     for (const label of plan.labelsToAdd) {
       await forge.setLabels(current.number, label, '', this.signal).catch(() => {})
     }
-    if (plan.rootCauseComment) {
+    // Suppress redundant static root-cause hint comment if deep Issue verification already published root-cause analysis.
+    const verified = this.settings().autoResponder.verifyValidity
+      && Boolean(this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)?.result?.draft)
+    if (plan.rootCauseComment && !verified) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, current.number, false, comments, TRIAGE_CONTEXT_MARKER, plan.rootCauseComment)
     }

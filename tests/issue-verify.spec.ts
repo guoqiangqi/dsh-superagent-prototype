@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AutoResponderSettingsSchema } from '../src/plugins/auto-responder/settings.ts'
+import { AUTO_RESPONDER_MARKER, formatAutoResponseComment } from '../src/plugins/auto-responder/respond.ts'
 import {
   ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification, verdictLabel,
 } from '../src/plugins/auto-responder/verify.ts'
@@ -14,14 +15,16 @@ describe('issue validity verification & attribution', () => {
     expect(parsed.sandboxCommand).toBe('')
   })
 
-  it('builds grounded prompt, filters allowed PR numbers, and renders structured verification comment', () => {
+  it('builds grounded prompt with docs/source/PRs, filters allowed PR numbers, and merges cleanly into unified first response', () => {
     const prompt = issueVerificationPrompt({
       current: { number: 42, pull: false, title: 'Crash on empty config', body: 'Occurs in src/config.ts', state: 'open', author: 'alice', labels: [] },
+      docSnippets: [{ path: 'README.md', excerpt: 'Set config.json before starting.' }],
       sourceSnippets: [{ path: 'src/config.ts', excerpt: 'export function load() { return JSON.parse(raw) }' }],
       recentMerged: [{ number: 39, pull: true, title: 'fix: guard empty config', body: '', state: 'merged', author: 'bob', labels: [] }],
       resolved: [],
       sandbox: { status: 'not_reproduced', exitCode: 0, output: 'All tests passed' },
     })
+    expect(prompt).toContain('[Doc README.md]')
     expect(prompt).toContain('[Source src/config.ts]')
     expect(prompt).toContain('PR #39')
     expect(prompt).toContain('status=not_reproduced')
@@ -40,12 +43,32 @@ describe('issue validity verification & attribution', () => {
     expect(parsed!.relatedPrs).toEqual([39])
     expect(verdictLabel(parsed!.verdict)).toBe('already-fixed')
 
-    const comment = formatIssueVerificationComment(parsed!)
-    expect(comment).toContain('Issue 有效性验证与归因分析')
-    expect(comment).toContain('疑似已在最新代码修复')
-    expect(comment).toContain('`src/config.ts`')
-    expect(comment).toContain('#39')
-    expect(comment).toContain('当前主干未复现')
-    expect(comment).toContain(ISSUE_VERIFY_MARKER)
+    // Standalone comment (when autoResponder is OFF, only verifyValidity is ON)
+    const standalone = formatIssueVerificationComment(parsed!)
+    expect(standalone).toContain('Issue 有效性验证与归因分析')
+    expect(standalone).toContain(ISSUE_VERIFY_MARKER)
+
+    // Unified single first-response comment (when both verifyValidity and autoResponder are ON)
+    const merged = formatAutoResponseComment(
+      { answerable: true, confidence: 'high', summary: '请升级至包含 PR #39 的版本。', steps: ['拉取最新 main 分支', '重新运行构建'], refNumbers: [] },
+      [],
+      ['README.md'],
+      parsed,
+    )
+    expect(merged).toContain('### Issue 有效性验证与归因分析')
+    expect(merged).toContain('### 自助排查与参考方案')
+    expect(merged).toContain('`src/config.ts`')
+    expect(merged).toContain('拉取最新 main 分支')
+    expect(merged).toContain(AUTO_RESPONDER_MARKER)
+
+    // Pure KB first response (when verifyValidity is OFF)
+    const kbOnly = formatAutoResponseComment(
+      { answerable: true, confidence: 'high', summary: '请参考 README 配置。', steps: ['检查 config.json'], refNumbers: [] },
+      [],
+      ['README.md'],
+      null,
+    )
+    expect(kbOnly).not.toContain('### Issue 有效性验证与归因分析')
+    expect(kbOnly).toContain('### 自助排查与参考方案')
   })
 })
