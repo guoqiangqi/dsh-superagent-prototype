@@ -231,14 +231,14 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
   expect(text()).toContain('社区管理者（本机）')
   expect(text()).toContain('snap_test')
-  // Switch to Business Policies sub-pill inside Repo Policy Detail and verify workflow-stage grouping & exact return links
-  await click(find(zh.policyCenterTabBusiness, 'button'))
+  // Switch to Business Policies tab and verify workflow-stage grouping & exact return links
+  await click(find(zh.policyCenterTabBusiness, '[role="tab"]'))
   expect(text()).toContain('阶段 1 · 准入预处理')
   expect(text()).toContain(`${zh['settingsGroup.dedup']} →`)
   expect(text()).toContain(`${zh['settingsGroup.check']} →`)
   expect(text()).toContain('阶段 5 · 长周期治理')
   // Round-trip jump back to the original feature page (from Service -> guard)
-  await click(find(zh.policyCenterTabService, 'button'))
+  await click(find(zh.policyCenterTabService, '[role="tab"]'))
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
   // Execution settings page also links into Policy Center -> sandbox tool guard section
@@ -264,20 +264,16 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain('snap_test')
 })
 
-it('policy center provides Multi-Repo Overview, zero-reload repo drill-down, and Community Floor & Fallback editor', async () => {
+it('policy center keeps 5-tab Service/Business layout with inline L-Org fallback defaults and expandable multi-repo table', async () => {
   await mount()
   await click(tab(zh['tab.policy-center']))
-  // Default landing tab: Multi-Repo Overview
-  expect(text()).toContain(zh.policyCenterMultiRepoTitle)
   expect(text()).toContain(zh.policyRefRepoYamlLoaded)
-  expect(text()).toContain('全社区共享')
-  // Zero-reload drill-down into Repo Policy Detail
-  await click(find(`${zh.policyCenterOpenRepoPolicy} →`, 'button'))
   expect(text()).toContain(zh.policyCenterGitOpsBanner)
-  // Community Floor & Fallback Defaults tab broadcasts L-Org (locked_floors + defaults) to all repos
-  await click(find(zh.policyCenterTabCommunity, '[role="tab"]'))
-  expect(text()).toContain(zh.policyCenterFloorsTitle)
-  expect(text()).toContain(zh.policyCenterFallbackTitle)
+  expect(text()).toContain('全社区共享')
+  // Toggle Multi-Repo Policy Overview table in-place (zero reload)
+  await click(find(`${zh.policyCenterMultiRepoTitle} (1) ▼`, 'button'))
+  expect(text()).toContain('当前查看')
+  // Inline L-Org floor & fallback defaults save broadcasts to all repos
   await click(find(zh.policyCenterSaveCommunity, 'button'))
   expect(text()).toContain('社区底线与兜底规则已保存并广播至 1 个仓库：default')
 })
