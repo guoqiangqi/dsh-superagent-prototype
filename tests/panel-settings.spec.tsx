@@ -275,16 +275,19 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain('snap_test')
 })
 
-it('policy center keeps compact Overview repo list, 5-tab layout, repo selector in Decisions, and inline L-Org fallback save', async () => {
+it('policy center lands directly on Policy Decisions with 5-gate pipeline, keeps compact Overview repo list, and inline L-Org fallback save', async () => {
   await mount()
   await click(tab(zh['tab.policy-center']))
-  // Top Overview renders stats + fixed-height scrollable repo list directly
+  // Top Overview renders stats (decision-first) + fixed-height scrollable repo list directly
   expect(text()).toContain(zh.policyCenterSnapshot)
   expect(document.querySelector('.dt-policy-repo-scroll')).toBeTruthy()
   expect(text()).toContain('已选中')
   expect(text()).toContain(zh.policyRefRepoYamlLoaded)
-  // SOP & Decision Simulator includes a repository selector for per-repo simulation
-  await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
+  // Default active tab is Policy Decisions (`策略决策`), immediately showing 5-gate pipeline, quick decision check, repo selector & live log
+  expect(find(zh.policyCenterTabDecisions, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
+  expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
+  expect(text()).toContain(zh.policyCenterDecisionQuickSim)
+  expect(text()).toContain(zh.policyCenterDecisionLogTitle)
   expect(document.querySelector(`select[aria-label="${zh.policyCenterInspectRepoLabel}"]`)).toBeTruthy()
   // Inline L-Org floor & fallback defaults save in Service tab broadcasts to all repos
   await click(find(zh.policyCenterTabService, '[role="tab"]'))

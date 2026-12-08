@@ -731,30 +731,31 @@ export class PolicyEngineBridge {
     return this.service.resolveActorRole(input, this.currentRepoKey())
   }
 
-  authorizeAction(input: ActionAuthInput): ActionAuthDecision {
+  authorizeAction(input: ActionAuthInput, opts?: { readonly source?: 'rbac' | 'simulation' }): ActionAuthDecision {
     const repoKey = this.currentRepoKey()
     const decision = this.service.authorizeAction(input, repoKey)
-    if (!decision.allowed) {
-      const nowIso = new Date().toISOString()
-      const id = `rbac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-      const compiled = this.service.effectiveWithProvenance(repoKey).compiled
-      this.stateStore.appendDecision({
-        id: `dec_${id}`,
-        repoKey,
-        source: 'rbac',
-        trigger: `action:${input.action}`,
-        actorLogin: input.actor.login || 'unknown',
-        verdict: 'deny',
-        allowed: false,
-        reasonCode: decision.reasonCode ?? 'RBAC_DENIED',
-        summary: `角色 ${decision.role} 无权执行 ${input.action}`,
-        effectiveRole: decision.role,
-        blockingGate: 'G_RBAC',
-        gateChain: [{ gate: 'G_RBAC', passed: false, reasonCode: decision.reasonCode ?? 'RBAC_DENIED', summary: `角色 ${decision.role} 无权执行 ${input.action}` }],
-        snapshotId: compiled.snapshot.snapshotId,
-        recordedAt: nowIso,
-      })
-    }
+    const nowIso = new Date().toISOString()
+    const id = `rbac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+    const summary = decision.allowed
+      ? `角色 ${decision.role} 允许执行 ${input.action}`
+      : `角色 ${decision.role} 无权执行 ${input.action}`
+    this.stateStore.appendDecision({
+      id: `dec_${id}`,
+      repoKey,
+      source: opts?.source ?? 'rbac',
+      trigger: `action:${input.action}`,
+      actorLogin: input.actor.login || 'unknown',
+      verdict: decision.allowed ? 'allow_auto' : 'deny',
+      allowed: decision.allowed,
+      reasonCode: decision.reasonCode ?? (decision.allowed ? 'RBAC_ALLOWED' : 'RBAC_DENIED'),
+      summary,
+      effectiveRole: decision.role,
+      ...(decision.allowed ? {} : { blockingGate: 'G_RBAC' }),
+      gateChain: [{ gate: 'G_RBAC', passed: decision.allowed, reasonCode: decision.reasonCode ?? (decision.allowed ? 'RBAC_ALLOWED' : 'RBAC_DENIED'), summary }],
+      snapshotId: compiled.snapshot.snapshotId,
+      recordedAt: nowIso,
+    })
     return decision
   }
 

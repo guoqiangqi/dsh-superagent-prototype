@@ -350,7 +350,7 @@ function routes(runtime: HttpHost): Routes {
         ...(req.authorLogin ? { authorLogin: req.authorLogin } : {}),
         ...(req.changedPaths ? { changedPaths: req.changedPaths } : {}),
         ...(req.isQuarantined !== undefined ? { isQuarantined: req.isQuarantined } : {}),
-      })
+      }, { source: 'simulation' })
     },
     'POST policy/decide': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')

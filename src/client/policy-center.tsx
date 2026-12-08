@@ -471,7 +471,7 @@ function parseInitialFocus(tabParam: string | undefined): {
   businessGroup?: BusinessGroupId
   section?: PolicyRuleSectionId
 } {
-  if (!tabParam) return { tab: 'service' }
+  if (!tabParam) return { tab: 'decisions' }
   if (tabParam === 'service' || tabParam === 'business' || tabParam === 'decisions' || tabParam === 'yaml' || tabParam === 'runtime') {
     return { tab: tabParam }
   }
@@ -484,7 +484,7 @@ function parseInitialFocus(tabParam: string | undefined): {
   if (tabParam === 'triage' || tabParam === 'workflow') return { tab: 'business', businessGroup: 'stage3', section: tabParam }
   if (tabParam === 'review' || tabParam === 'ci') return { tab: 'business', businessGroup: 'stage4', section: tabParam }
   if (tabParam === 'stale') return { tab: 'business', businessGroup: 'stage5', section: 'stale' }
-  return { tab: 'service' }
+  return { tab: 'decisions' }
 }
 
 /**
@@ -1456,34 +1456,31 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         </button>
       </div>
 
-      {/* 4 Crisp Community-Wide KPI Cards */}
+      {/* 4 Crisp Community-Wide KPI Cards (Decision-first) */}
       <div className="dt-kpi-grid dt-kpi-grid-4">
         <div className="dt-kpi-card">
+          <div className="dt-kpi-label">策略决策</div>
+          <div className="dt-kpi-value">{communityDecisionTotal} 次</div>
+          <div className="dt-hint">放行 {decisionStats.byVerdict.allow_auto} · 降级 {decisionStats.byVerdict.hold_draft + decisionStats.byVerdict.record_shadow} · 拦截 {communityBlockedTotal}</div>
+        </div>
+        <div className="dt-kpi-card">
           <div className="dt-kpi-label">纳管仓库</div>
-          <strong>{totalRepos} 个</strong>
+          <div className="dt-kpi-value">{totalRepos} 个</div>
           <div className="dt-hint">运行中 {runningRepos} 个</div>
         </div>
         <div className="dt-kpi-card">
           <div className="dt-kpi-label">YAML 接入</div>
-          <strong>{onboardedYamlCount} / {totalRepos}</strong>
+          <div className="dt-kpi-value">{onboardedYamlCount} / {totalRepos}</div>
           <div className="dt-hint">{fallbackRepoCount > 0 ? `${fallbackRepoCount} 个走社区兜底` : '已全部接入'}</div>
         </div>
         <div className="dt-kpi-card">
-          <div className="dt-kpi-label">社区底线</div>
-          <strong>{t('policyCenterRevision')} #{effective.revision}</strong>
-          <div className="dt-hint">
-            限流{orgFloor?.maxBurstLimitPer10m !== undefined ? `≤${orgFloor.maxBurstLimitPer10m}` : '不限'}
-            {' · '}外发{orgFloor?.maxEgressMode ? `≤${orgFloor.maxEgressMode}` : '不限'}
-          </div>
-        </div>
-        <div className="dt-kpi-card">
-          <div className="dt-kpi-label">决策与安全</div>
+          <div className="dt-kpi-label">安全与底线</div>
           <div>
             <span className="dt-tag" data-tone={totalCircuits > 0 || totalDrafts > 0 ? 'warning' : 'success'}>
               {totalCircuits === 0 && totalDrafts === 0 ? '运行正常' : `熔断 ${totalCircuits} · 待审 ${totalDrafts}`}
             </span>
           </div>
-          <div className="dt-hint">决策 {communityDecisionTotal} 次 · 拦截 {communityBlockedTotal} 次</div>
+          <div className="dt-hint">{t('policyCenterRevision')} #{effective.revision} · 限流{orgFloor?.maxBurstLimitPer10m !== undefined ? `≤${orgFloor.maxBurstLimitPer10m}` : '不限'}</div>
         </div>
       </div>
 
@@ -1494,6 +1491,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <tr>
               <th>仓库 / 项目</th>
               <th>{t('policyCenterRepoYamlColHeader')}</th>
+              <th>决策 / 拦截</th>
               <th>策略摘要</th>
               <th>状态</th>
               <th></th>
@@ -1503,6 +1501,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             {overviewProjects.map(p => {
               const pol = p.policy
               const isSelected = p.id === inspectedProject
+              const repoDecisions = pol?.decisionCount ?? (isSelected ? decisionStats.total : 0)
+              const repoBlocked = pol?.blockedDecisionCount ?? (isSelected ? (decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine + decisionStats.byVerdict.hold_draft) : 0)
               return <tr key={p.id}>
                 <td>
                   <strong>{p.name}</strong> <span className="dt-hint"><code>{p.githubRepo ?? p.gitcodeRepo ?? p.id}</code></span>
@@ -1513,6 +1513,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                         {pol.repoPolicyFound ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
                       </span>
                     : <span className="dt-hint">未运行</span>}
+                </td>
+                <td>
+                  {pol
+                    ? <span><strong>{repoDecisions}</strong> 次 <span className="dt-hint">/ {repoBlocked} 拦</span></span>
+                    : <span className="dt-hint">—</span>}
                 </td>
                 <td>
                   {pol
@@ -1545,12 +1550,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       </div>
     </section>}
 
-    {/* LAYER 1: Original 5 Tabs — Service | Business | SOP & Decisions | YAML | Runtime */}
+    {/* LAYER 1: 5 Tabs — Policy Decisions (Default) | Service | Business | YAML | Runtime */}
     <div className="dt-segmented" role="tablist" style={{ gridTemplateColumns: 'repeat(5, 1fr)', maxWidth: '100%' }}>
       {([
+        ['decisions', 'policyCenterTabDecisions'],
         ['service', 'policyCenterTabService'],
         ['business', 'policyCenterTabBusiness'],
-        ['decisions', 'policyCenterTabDecisions'],
         ['yaml', 'policyCenterTabYaml'],
         ['runtime', 'policyCenterTabRuntime'],
       ] as const).map(([id, labelKey]) => (
@@ -1861,33 +1866,56 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         </div>
       </section>
 
-      {/* Sub-view 1: Live Decision Telemetry & 5-Gate Engine Status */}
+      {/* Sub-view 1: Live Decision Telemetry, 5-Gate Visual Pipeline & Quick Decision Check */}
       {decisionSubTab === 'status' && <>
         <section className="dt-form dt-block">
+          <div className="dt-pipeline-card">
+            <div className="dt-head">
+              <span className="dt-pipeline-heading">{t('policyCenterDecisionGatesTitle')}</span>
+              <span className="dt-hint">事件与 AI 动作依次经过 5 道门禁判定，点击门禁可直达对应规则</span>
+            </div>
+            <div className="dt-pipeline-strip">
+              {[
+                { key: 'G1_INGRESS', label: GATE_LABELS.G1_INGRESS, enabled: Boolean(effective.service.ingress?.guard?.enabled), count: decisionStats.byBlockingGate.G1_INGRESS ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('guard') } },
+                { key: 'G_RBAC', label: GATE_LABELS.G_RBAC, enabled: true, count: decisionStats.byBlockingGate.G_RBAC ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('rbac') } },
+                { key: 'G2_PROCEDURE', label: GATE_LABELS.G2_PROCEDURE, enabled: (effective.procedures ?? []).some(p => p.enabled), count: effective.activeCircuits.length, onClick: () => setDecisionSubTab('sop') },
+                { key: 'G0_TOOL_GUARD', label: GATE_LABELS.G0_TOOL_GUARD, enabled: true, count: decisionStats.byBlockingGate.G0_TOOL_GUARD ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('sandbox') } },
+                { key: 'G3_EGRESS', label: GATE_LABELS.G3_EGRESS, enabled: effective.gate3Enforced, count: decisionStats.byBlockingGate.G3_EGRESS ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('egress') } },
+              ].map((gate, idx, arr) => (
+                <span key={gate.key} className="dt-pipeline-item">
+                  <button type="button" className="dt-pipeline-node" data-enabled={gate.enabled ? 'true' : undefined} onClick={gate.onClick}>
+                    <span>{gate.label}</span>
+                    {gate.count > 0 && <span className="dt-tag" data-tone="warning">{gate.count}</span>}
+                  </button>
+                  {idx < arr.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
+                </span>
+              ))}
+            </div>
+          </div>
+
           <div className="dt-kpi-grid dt-kpi-grid-4">
             <div className="dt-kpi-card">
               <div className="dt-kpi-label">累计决策</div>
-              <strong>{decisionStats.total} 次</strong>
+              <div className="dt-kpi-value">{decisionStats.total} 次</div>
               <div className="dt-hint">运行时 {decisionStats.runtimeTotal} · 模拟 {decisionStats.simulationTotal}</div>
             </div>
             <div className="dt-kpi-card">
               <div className="dt-kpi-label">自动放行</div>
-              <strong>{decisionStats.byVerdict.allow_auto} 次</strong>
+              <div className="dt-kpi-value">{decisionStats.byVerdict.allow_auto} 次</div>
               <div className="dt-hint">通过全部 5 道门禁</div>
             </div>
             <div className="dt-kpi-card">
               <div className="dt-kpi-label">草稿 / 影子降级</div>
-              <strong>{decisionStats.byVerdict.hold_draft + decisionStats.byVerdict.record_shadow} 次</strong>
+              <div className="dt-kpi-value">{decisionStats.byVerdict.hold_draft + decisionStats.byVerdict.record_shadow} 次</div>
               <div className="dt-hint">待审草稿 {effective.pendingDraftCount} 条</div>
             </div>
             <div className="dt-kpi-card">
               <div className="dt-kpi-label">拦截与隔离</div>
-              <strong>{decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine} 次</strong>
+              <div className="dt-kpi-value">{decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine} 次</div>
               <div className="dt-hint">隔离 {decisionStats.byVerdict.quarantine} · 拒绝 {decisionStats.byVerdict.deny}</div>
             </div>
           </div>
 
-          <h4 className="dt-section-title">{t('policyCenterDecisionGatesTitle')}</h4>
           <table className="dt-policy-matrix">
             <thead>
               <tr>
@@ -1932,6 +1960,45 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </table>
         </section>
 
+        {/* Inline 1-Line Quick Decision Check */}
+        <section className="dt-form dt-block">
+          <div className="dt-head">
+            <h3 className="dt-block-title">{t('policyCenterDecisionQuickSim')}</h3>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setDecisionSubTab('sim')}>
+              高级模拟与权限速查 →
+            </button>
+          </div>
+          <div className="dt-actions">
+            <select value={decTrigger} onChange={e => setDecTrigger(e.target.value as ProcedureTrigger)}>
+              {TRIGGER_LABELS.map(tr => <option key={tr.id} value={tr.id}>{tr.label}</option>)}
+            </select>
+            <input type="text" placeholder="触发人账号" value={decActor} onChange={e => setDecActor(e.target.value)} style={{ width: '130px' }} />
+            <input type="text" placeholder="模拟命令 (可选，如 git push -f)" value={decToolCmd} onChange={e => setDecToolCmd(e.target.value)} style={{ width: '210px' }} />
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={runDecisionSim}>
+              {t('policyCenterRunDecision')}
+            </button>
+          </div>
+          {decResult && <div className="dt-section">
+            <div className="dt-head-title">
+              <span className="dt-tag" data-tone={VERDICT_META[decResult.verdict]?.tone ?? (decResult.allowed ? 'success' : 'danger')}>
+                {VERDICT_META[decResult.verdict]?.label ?? decResult.verdict}
+              </span>
+              <span>{decResult.summary}</span>
+              <span className="dt-hint"><code>{decResult.reasonCode}</code></span>
+            </div>
+            <div className="dt-pipeline-strip">
+              {decResult.gateChain.map((g, idx) => (
+                <span key={idx} className="dt-pipeline-item">
+                  <span className="dt-tag" data-tone={g.passed ? 'success' : 'danger'}>
+                    {GATE_LABELS[g.gate] ?? g.gate} · {g.passed ? '通过' : '拦截'}
+                  </span>
+                  {idx < decResult.gateChain.length - 1 && <span className="dt-pipeline-arrow" aria-hidden="true">→</span>}
+                </span>
+              ))}
+            </div>
+          </div>}
+        </section>
+
         <section className="dt-form dt-block">
           <div className="dt-head">
             <h3 className="dt-block-title">{t('policyCenterDecisionLogTitle')}（{filteredDecisions.length}）</h3>
@@ -1939,8 +2006,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
               <button type="button" className={`dt-pill${decisionFilter === 'all' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('all')}>全部</button>
               <button type="button" className={`dt-pill${decisionFilter === 'runtime' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('runtime')}>仅运行时</button>
               <button type="button" className={`dt-pill${decisionFilter === 'blocked' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('blocked')}>仅拦截</button>
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setDecisionSubTab('sim')}>
-                发起模拟演练 →
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void reload(inspectedProject)}>
+                刷新
               </button>
             </div>
           </div>
