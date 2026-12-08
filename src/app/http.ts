@@ -216,7 +216,14 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
-    'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
+    'POST tickets/:id/retry': ({ params, operator }) => {
+      const id = ticket(params.id)
+      if (runtime.policyEngine?.isTicketTakenOver(id)) {
+        runtime.policyEngine.resumeTakeover(id, operator ?? 'panel-operator', 'Resumed via management panel retry')
+      }
+      runtime.engine.retryTicket(id)
+      return { retried: true }
+    },
     'POST tickets/:id/stop': ({ params }) => {
       const id = ticket(params.id)
       runtime.engine.stopTicket(id)

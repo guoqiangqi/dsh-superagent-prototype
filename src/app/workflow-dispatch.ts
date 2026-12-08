@@ -130,7 +130,11 @@ export class WorkflowDispatch {
     }
     const runScoped = async (fn: () => Promise<void>) => {
       if (this.policyEngine) {
-        await this.policyEngine.withExplicitMandate(actor, { targetNumber: number, isPull: pull }, fn)
+        await this.policyEngine.withExplicitMandate(actor, {
+          targetNumber: number,
+          isPull: pull,
+          authorSelfService: isAuthor && authorSelfServiceActions.has(policyAction),
+        }, fn)
       } else {
         await fn()
       }

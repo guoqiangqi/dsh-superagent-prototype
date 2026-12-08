@@ -9,6 +9,7 @@ import { SqlitePolicyStateStore } from '../src/app/policy-state-store.ts'
 import { registerCommunityHttp, registerHttp, type HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
+import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
 import { DedupDispatch } from '../src/app/dedup-dispatch.ts'
 import { CorpusStore } from '../src/analysis/corpus.ts'
@@ -1489,6 +1490,237 @@ locked_floors:
     await wf.mention(dupTrigger)
     await wf.mention(dupTrigger)
     expect(gcForgeA.postedComments.length).toBe(before + 1)
+
+    bridge.dispose()
+    store.close()
+  })
+
+  it('fixes policy-engine × collaboration seams: explicit commands under gate3Enforced, developer self-service, full draft op delivery, takeover retry auto-resume, observe-mode circuit enforcement, and IssueConfirmation RBAC sync', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      policy: {
+        sources: { github: { allowed: [{ id: 'admin-alice' }], admission: {} } },
+        workflow: { roster: 'maintainers', requireCiForMerge: true },
+      },
+      eval: { mode: 'observe', timeoutSeconds: 120, model: null },
+      guard: { enabled: true },
+    }))
+
+    const updatedComments: Array<{ id: number | string; body: string; pull?: boolean }> = []
+    const closedIssues: Array<{ number: number; reason?: string }> = []
+    const closedPulls: number[] = []
+    const assignedUsers: Array<{ number: number; login: string; pull: boolean }> = []
+    const publishedReviews: Array<{ number: number; headSha: string; summary: string }> = []
+
+    const rawForge = makeFakeForge({
+      async updateComment(id, body, pull) { updatedComments.push({ id, body, pull }) },
+      async closeIssue(number, reason) { closedIssues.push({ number, reason }) },
+      async closePull(number) { closedPulls.push(number) },
+      async addAssignee(number, login, pull) { assignedUsers.push({ number, login, pull }) },
+      async publishReview(number, headSha, post) { publishedReviews.push({ number, headSha, summary: post.summary }); return 1 },
+      async load(number, pull) {
+        return {
+          number,
+          title: `Issue #${number}`,
+          body: 'Test issue body',
+          state: 'open',
+          user: { login: 'ext-dev' },
+          labels: [],
+          assignees: [],
+          ...(pull ? { head: { sha: 'head_1' } } : {}),
+        }
+      },
+    })
+    let bridgeRef: PolicyEngineBridge | undefined
+    const forges = new ForgeRegistry({ github: () => bridgeRef ? bridgeRef.wrapForge(rawForge) : rawForge })
+    const bridge = bridgeRef = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+
+    // Configure proactive scenarios to shadow/draft while testing explicit human commands under gate3Enforced=true
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: { admins: ['admin-alice'], maintainers: ['core-maint'] },
+        egress: {
+          scenarios: {
+            issue_root_cause_dedup: 'shadow',
+            reviewer_recommendation: 'shadow',
+            issue_missing_info: 'draft',
+            pr_incremental_review: 'draft',
+          },
+        },
+      },
+    }, 'admin-alice')
+
+    const wf = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => 'tkt-1', steer: () => {}, stopTicket: vi.fn() },
+      () => 'superagent-bot',
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+
+    // 1. Explicit admin `@agent 关闭` and `@agent 转派给 @core-maint` MUST execute even when proactive scenarios are in shadow!
+    await wf.mention({
+      id: 'trig-explicit-close',
+      source: 'github',
+      threads: [{ source: 'github', id: 'issue:50' }],
+      actor: { source: 'github', id: 'admin-alice' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@superagent-bot 关闭',
+      meta: { number: 50, isPr: false },
+    })
+    expect(closedIssues).toEqual([{ number: 50, reason: 'not_planned' }])
+
+    await wf.mention({
+      id: 'trig-explicit-assign',
+      source: 'github',
+      threads: [{ source: 'github', id: 'issue:51' }],
+      actor: { source: 'github', id: 'admin-alice' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@superagent-bot 转派给 @core-maint',
+      meta: { number: 51, isPr: false },
+    })
+    expect(assignedUsers).toEqual([{ number: 51, login: 'core-maint', pull: false }])
+
+    // 2. Authorized external developer (`ext-dev`, issue author) self-service `@agent 关闭` MUST NOT be rejected by ACTOR_PERMISSION_REVOKED!
+    await wf.mention({
+      id: 'trig-author-self-close',
+      source: 'github',
+      threads: [{ source: 'github', id: 'issue:52' }],
+      actor: { source: 'github', id: 'ext-dev' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@superagent-bot 关闭',
+      meta: { number: 52, isPr: false },
+    })
+    expect(closedIssues).toContainEqual({ number: 52, reason: 'not_planned' })
+    expect(rawForge.postedComments.some(c => c.number === 52 && c.body.includes('已关闭'))).toBe(true)
+
+    // 3. Draft queue approval executes updateComment & publishReview cleanly (instead of silently no-oping)
+    const gated = forges.require('github')
+    await gated.updateComment(999, 'Updated check\n<!-- dsh-superagent-issue-check -->', false)
+    await gated.publishReview(60, 'head_60', { summary: 'Looks good', body: 'Review summary', comments: [] }, [])
+    const pendingDrafts = bridge.listDrafts('pending')
+    expect(pendingDrafts.length).toBe(2)
+    for (const draft of pendingDrafts) {
+      const r = await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'admin-alice' })
+      expect(r.ok).toBe(true)
+    }
+    expect(updatedComments).toHaveLength(1)
+    expect(updatedComments[0]?.id).toBe(999)
+    expect(publishedReviews).toEqual([{ number: 60, headSha: 'head_60', summary: 'Looks good' }])
+
+    // 4. Observe mode (`gate3Enforced: false`) STILL enforces emergency circuit trips to `draft` and `shadow`!
+    bridge.setGate3Enforced(false)
+    bridge.tripCircuit({
+      targetKey: 'scenario:issue_missing_info',
+      targetMode: 'draft',
+      trippedBy: 'human_emergency',
+      reason: 'Emergency hold to draft',
+    })
+    const beforeCommentCount = rawForge.postedComments.length
+    const observeGated = forges.require('github')
+    await observeGated.comment(70, 'Held by circuit\n<!-- dsh-superagent-issue-check -->', false)
+    expect(rawForge.postedComments.length).toBe(beforeCommentCount)
+    expect(bridge.listDrafts('pending').some(d => d.payload.targetNumber === 70)).toBe(true)
+    // Un-tripped scenario passes through in observe mode
+    await observeGated.comment(71, 'Auto-responder unaffected\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments.some(c => c.number === 71)).toBe(true)
+
+    // Shadow circuit in observe mode blocks decide() immediately with allowed=false
+    bridge.tripCircuit({
+      targetKey: 'scenario:issue_auto_response',
+      targetMode: 'shadow',
+      trippedBy: 'human_emergency',
+      reason: 'Emergency shadow',
+    })
+    const shadowDec = bridge.decide({ trigger: 'issue.opened', actorLogin: 'ext-dev', scenarioId: 'issue_auto_response' })
+    expect(shadowDec.verdict).toBe('record_shadow')
+    expect(shadowDec.allowed).toBe(false)
+
+    // 5. Takeover stop -> HTTP POST tickets/:id/retry auto-resumes takeover so worker is not permanently deadlocked!
+    bridge.startTakeover('tkt-deadlock', 'panel-operator', 'Stopped via panel')
+    expect(bridge.isTicketTakenOver('tkt-deadlock')).toBe(true)
+    expect(bridge.evaluateToolGuard({ name: 'bash', arguments: { command: 'ls' } }, { ticketId: 'tkt-deadlock', sessionRole: 'worker' })).toContain('L_SYS_TAKEOVER_ACTIVE')
+
+    let httpHandler: (req: unknown, res: unknown) => Promise<void> = async () => {}
+    const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: typeof httpHandler }) => { httpHandler = route.handler; return () => {} } } }
+    const retriedIds: string[] = []
+    const stubStore = Object.assign(Object.create(store), {
+      tickets: { get: (id: string) => (id === 'tkt-deadlock' ? { id } : undefined) },
+    })
+    registerHttp(ctx as never, {
+      ready: Promise.resolve(),
+      store: stubStore,
+      policyEngine: bridge,
+      engine: { retryTicket: (id: string) => { retriedIds.push(id) } },
+    } as unknown as HttpHost)
+    let retryStatus = 0
+    await httpHandler(
+      {
+        method: 'POST',
+        url: '/orchestrator/api/tickets/tkt-deadlock/retry',
+        headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', 'x-dsh-operator': 'admin-alice' },
+        async *[Symbol.asyncIterator]() {},
+      },
+      { writeHead: (code: number) => { retryStatus = code }, end: () => {} },
+    )
+    expect(retryStatus).toBe(200)
+    expect(retriedIds).toEqual(['tkt-deadlock'])
+    expect(bridge.isTicketTakenOver('tkt-deadlock')).toBe(false)
+    expect(bridge.evaluateToolGuard({ name: 'bash', arguments: { command: 'ls' } }, { ticketId: 'tkt-deadlock', sessionRole: 'worker' })).toBeUndefined()
+
+    // 6. IssueConfirmation recognizes Policy Engine RBAC admins/maintainers even when absent from repo MAINTAINERS file
+    store.saveSettings(SettingsSchema.parse({
+      ...store.settings(),
+      policy: {
+        ...store.settings().policy,
+        maintainer: { accept: false, implement: false, merge: true },
+      },
+    }))
+    const confirm = new IssueConfirmation(
+      store,
+      () => ({} as Commands),
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      forges,
+      () => [...bridge.serviceRules().rbac.admins, ...bridge.serviceRules().rbac.maintainers],
+    )
+    const mergeByPolicyAdmin = await bridge.withExplicitMandate(
+      'admin-alice',
+      { targetNumber: 88, isPull: true },
+      () => confirm.mergePull(88, 'admin-alice', 'github'),
+    )
+    expect('merged' in mergeByPolicyAdmin && mergeByPolicyAdmin.merged).toBe(true)
+    const mergeByDev = await bridge.withExplicitMandate(
+      'ext-dev',
+      { targetNumber: 89, isPull: true },
+      () => confirm.mergePull(89, 'ext-dev', 'github'),
+    )
+    expect('refused' in mergeByDev).toBe(true)
 
     bridge.dispose()
     store.close()

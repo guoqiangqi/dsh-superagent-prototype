@@ -224,7 +224,7 @@ export class PolicyEngineBridge {
   private readonly getForges?: () => ForgeRegistry | undefined
   private readonly health?: HealthEntry
   private readonly log: (message: string) => void
-  private readonly scopeStorage = new AsyncLocalStorage<EgressExecutionScope>()
+  private readonly scopeStorage = new AsyncLocalStorage<{ readonly scope: EgressExecutionScope; readonly authorSelfService?: boolean }>()
   private readonly evalHistory = new Map<ScenarioId, boolean[]>()
   private readonly bridgeDisposers: (() => void)[] = []
   private revision: number
@@ -396,7 +396,7 @@ export class PolicyEngineBridge {
     const repoKey = this.currentRepoKey()
     const effectivePolicy = this.service.effectiveWithProvenance(repoKey).compiled
     const takenOver = opts?.ticketId ? this.isTicketTakenOver(opts.ticketId) : false
-    const activeScope = this.scopeStorage.getStore()
+    const activeScope = this.scopeStorage.getStore()?.scope
     const decision = evaluateMonotonicToolGuard({
       toolName: execution.name,
       arguments: execution.arguments,
@@ -586,10 +586,15 @@ export class PolicyEngineBridge {
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
     const rawResult = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
     const isRuntime = (opts?.source ?? 'runtime') === 'runtime'
+    const enforced = this.gate3Enforced || this.sourceMode === 'repo-strict'
     const isObservePass = isRuntime
-      && !this.gate3Enforced
+      && !enforced
       && (rawResult.verdict === 'record_shadow' || rawResult.verdict === 'hold_draft')
       && !rawResult.reasonCode.startsWith('CIRCUIT_')
+    const isObserveCircuitShadowBlock = isRuntime
+      && !enforced
+      && rawResult.verdict === 'record_shadow'
+      && rawResult.reasonCode.startsWith('CIRCUIT_')
     const contextParts = [
       ...(request.scenarioId ? [request.scenarioId] : []),
       ...(opts?.targetLabel ? [opts.targetLabel] : []),
@@ -606,9 +611,15 @@ export class PolicyEngineBridge {
             ? { ...step, passed: true, reasonCode: 'EGRESS_OBSERVE_ALLOWED', summary: `${contextPrefix}观察模式放行（场景配置：${rawResult.effectiveEgressMode ?? 'shadow'}）` }
             : step),
         }
-      : (contextPrefix && !rawResult.summary.startsWith(contextPrefix)
-          ? { ...rawResult, summary: `${contextPrefix}${rawResult.summary}` }
-          : rawResult)
+      : isObserveCircuitShadowBlock
+        ? {
+            ...rawResult,
+            allowed: false,
+            summary: `${contextPrefix}${rawResult.summary}`,
+          }
+        : (contextPrefix && !rawResult.summary.startsWith(contextPrefix)
+            ? { ...rawResult, summary: `${contextPrefix}${rawResult.summary}` }
+            : rawResult)
     const failedGate = result.gateChain.find(g => !g.passed)?.gate
     const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.stateStore.appendDecision({
@@ -918,7 +929,7 @@ export class PolicyEngineBridge {
   /** Runs an explicit human-command workflow action inside a Gate ③ explicit mandate scope. */
   withExplicitMandate<T>(
     actorLogin: string,
-    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[] },
+    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean },
     fn: () => Promise<T>,
   ): Promise<T> {
     const compiled = this.getCompiled()
@@ -940,16 +951,18 @@ export class PolicyEngineBridge {
       ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
       ...(opts.changedPaths ? { changedPaths: opts.changedPaths } : {}),
     }
-    return this.scopeStorage.run(scope, fn)
+    return this.scopeStorage.run({ scope, ...(opts.authorSelfService ? { authorSelfService: true } : {}) }, fn)
   }
 
   /**
-   * Wraps a raw `Forge` with `PolicyGatedForge` (Gate ③) when `gate3Enforced` is active or `sourceMode === 'repo-strict'`.
+   * Wraps a raw `Forge` with `PolicyGatedForge` (Gate ③) when `gate3Enforced` is active, `sourceMode === 'repo-strict'`,
+   * or an emergency circuit breaker is tripped (so tripped circuits in observe mode still enforce draft/shadow/off).
    * Persists held drafts, shadow records, and intercepts into `SqlitePolicyStateStore` cleanly.
    */
   wrapForge(forge: Forge): Forge {
     this.rawForgeBySource.set(forge.source, forge)
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict') {
+    const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits) {
       return forge
     }
     const cached = this.gatedForgeCache.get(forge)
@@ -958,20 +971,45 @@ export class PolicyEngineBridge {
     const repoKey = forge.repository || this.currentRepoKey()
     const bridge = this
     const gated = new PolicyGatedForge(forge, {
-      getCompiledPolicy: () => this.getCompiled(),
+      getCompiledPolicy: () => {
+        const compiled = this.getCompiled()
+        if (this.gate3Enforced || this.sourceMode === 'repo-strict') return compiled
+        // In observe mode with active circuit breakers, enforce ONLY tripped scenarios at Gate ③;
+        // un-tripped scenarios pass through as 'auto' so unrelated plugins continue normal operation.
+        const circuits = this.service.getCircuitBreaker().snapshot()
+        const scenarios = { ...compiled.service.egress.scenarios }
+        for (const key of Object.keys(scenarios) as ScenarioId[]) {
+          if (!circuits.has(`scenario:${key}`)) {
+            scenarios[key] = 'auto'
+          }
+        }
+        return {
+          ...compiled,
+          service: { ...compiled.service, egress: { ...compiled.service.egress, scenarios } },
+          egress: { ...compiled.egress, scenarios },
+        }
+      },
       circuitBreaker: this.service.getCircuitBreaker(),
       verifyLiveActorPermission: (actorLogin, highRiskWrite) => {
-        if (!highRiskWrite && (actorLogin === 'dsh-proactive-agent' || actorLogin === forge.login)) {
-          return {
-            stillAuthorized: true,
-            checkedAt: new Date().toISOString(),
-            freshnessTtlMs: 0,
-          }
+        const now = new Date().toISOString()
+        if (!highRiskWrite && (actorLogin === 'agent:proactive' || actorLogin === 'dsh-proactive-agent' || (Boolean(forge.login) && actorLogin === forge.login))) {
+          return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
+        }
+        const blocked = this.serviceRules().ingress.guard.blockedAuthors
+        if (blocked.some(b => b.toLowerCase() === actorLogin.toLowerCase())) {
+          return { stillAuthorized: false, checkedAt: now, freshnessTtlMs: 0 }
+        }
+        if (!highRiskWrite) {
+          return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
+        }
+        const activeCtx = bridge.scopeStorage.getStore()
+        if (activeCtx?.authorSelfService) {
+          return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
         }
         const res = this.resolveActorRole({ login: actorLogin, isHuman: true })
         return {
           stillAuthorized: res.role === 'admin' || res.role === 'maintainer',
-          checkedAt: new Date().toISOString(),
+          checkedAt: now,
           freshnessTtlMs: 0,
         }
       },
@@ -1076,7 +1114,7 @@ export class PolicyEngineBridge {
         const val = Reflect.get(target, prop, receiver)
         if (typeof val !== 'function') return val
         return (...args: unknown[]) => {
-          const activeScope = bridge.scopeStorage.getStore()
+          const activeScope = bridge.scopeStorage.getStore()?.scope
           if (activeScope) {
             return target.withScope(activeScope, () => Promise.resolve((val as (...a: unknown[]) => unknown).apply(target, args)))
           }
@@ -1608,23 +1646,62 @@ export class PolicyEngineBridge {
       // Execute human-approved draft on the underlying raw forge (after RBAC `governance.draft_approve` check)
       // so the proactive scenario marker inside the body does not re-hold the already-approved draft.
       const forge = this.rawForgeBySource.get(source) ?? this.getForges?.()?.get(source) ?? this.primaryForge()
+      const op = typeof existing.payload.op === 'string' ? existing.payload.op : undefined
       const rawTarget = existing.payload.targetNumber ?? existing.payload.number
       const targetNumber = typeof rawTarget === 'number'
         ? rawTarget
         : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
       const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
-      if (!forge || targetNumber === undefined) {
-        return { ok: false, error: `Cannot deliver approved draft: missing ${!forge ? 'forge' : 'targetNumber'}` }
+      if (!forge) {
+        return { ok: false, error: 'Cannot deliver approved draft: missing forge' }
+      }
+      if (op !== 'updateComment' && targetNumber === undefined) {
+        return { ok: false, error: 'Cannot deliver approved draft: missing targetNumber' }
       }
       try {
-        if (existing.kind === 'post_comment' && typeof existing.payload.body === 'string') {
-          await forge.comment(targetNumber, existing.payload.body, isPull)
-        } else if (existing.kind === 'set_labels') {
+        if (op === 'updateComment') {
+          const commentId = existing.payload.commentId
+          if ((typeof commentId !== 'number' && typeof commentId !== 'string') || typeof existing.payload.body !== 'string') {
+            return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
+          }
+          await forge.updateComment(commentId, existing.payload.body, isPull)
+        } else if (op === 'publishReview') {
+          const headSha = existing.payload.headSha
+          const post = existing.payload.post as Parameters<Forge['publishReview']>[2] | undefined
+          if (typeof headSha !== 'string' || !post || typeof post !== 'object') {
+            return { ok: false, error: 'Cannot deliver approved publishReview draft: missing headSha or post' }
+          }
+          const files = await forge.pullFiles(targetNumber!)
+          await forge.publishReview(targetNumber!, headSha, post, files)
+        } else if (op === 'comment' || (!op && existing.kind === 'post_comment')) {
+          if (typeof existing.payload.body !== 'string') {
+            return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
+          }
+          await forge.comment(targetNumber!, existing.payload.body, isPull)
+        } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
           const add = typeof existing.payload.add === 'string' ? existing.payload.add : ''
           const remove = typeof existing.payload.remove === 'string' ? existing.payload.remove : ''
-          await forge.setLabels(targetNumber, add, remove, undefined, isPull)
-        } else if (existing.kind === 'assign_reviewer' && typeof existing.payload.login === 'string') {
-          await forge.addAssignee(targetNumber, existing.payload.login, isPull)
+          await forge.setLabels(targetNumber!, add, remove, undefined, isPull)
+        } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
+          if (typeof existing.payload.login !== 'string' || !existing.payload.login.trim()) {
+            return { ok: false, error: 'Cannot deliver approved addAssignee draft: missing login' }
+          }
+          await forge.addAssignee(targetNumber!, existing.payload.login, isPull)
+        } else if (op === 'closeIssue') {
+          const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
+            ? existing.payload.reason
+            : undefined
+          await forge.closeIssue(targetNumber!, reason)
+        } else if (op === 'closePull') {
+          await forge.closePull(targetNumber!)
+        } else if (op === 'merge') {
+          const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
+          const mergeRes = await forge.merge(targetNumber!, expectedHeadSha)
+          if (mergeRes.unreadable || mergeRes.merged === false) {
+            return { ok: false, error: `Draft merge delivery failed: ${mergeRes.message || 'host did not merge pull request'}` }
+          }
+        } else {
+          return { ok: false, error: `Unsupported draft operation: ${op ?? existing.kind}` }
         }
       } catch (err) {
         return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }

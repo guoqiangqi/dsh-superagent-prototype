@@ -27,7 +27,8 @@ export class IssueConfirmation {
     private readonly tell?: (id: string, text: string) => void,
     private readonly judge?: (action: ConfirmAction, text: string) => Promise<boolean>,
     gitcode?: () => Forge | undefined,
-    forges?: ForgeRegistry) {
+    forges?: ForgeRegistry,
+    private readonly extraMaintainers?: () => readonly string[]) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -266,6 +267,12 @@ export class IssueConfirmation {
         const key = person.toLowerCase()
         if (!seen.has(key)) { seen.add(key); out.push(person) }
       }
+    }
+    for (const login of this.extraMaintainers?.() ?? []) {
+      const trimmed = login.trim()
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (!seen.has(key)) { seen.add(key); out.push(trimmed) }
     }
     return out
   }

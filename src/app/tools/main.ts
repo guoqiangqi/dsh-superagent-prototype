@@ -43,6 +43,8 @@ export interface MainToolsHost {
   mergePull?(number: number, actor: string, source?: string): Promise<{ merged: true; sha?: string } | { refused: string }>
   /** True when the actor is an admin via Policy Engine RBAC (multi-host consistent across GitHub & GitCode). */
   isPolicyAdmin?(actor: { source: string; id: string }): boolean
+  /** Clears an active human takeover when a ticket is explicitly retried. */
+  resumeTakeover?(ticketId: string, operatorLogin: string, reason?: string): void
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -215,7 +217,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
       schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
+      execute: async args => {
+        host.resumeTakeover?.(args.ticket_id, 'orchestrator', 'Resumed via orchestrator_ticket_retry')
+        return routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id })
+      },
     }),
     tool({
       name: 'orchestrator_ticket_request_status',

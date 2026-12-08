@@ -209,7 +209,8 @@ export class Runtime extends Service implements SourceHost {
           return client ? policyEngine.wrapForge(new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }, rosterCache)) : undefined
         },
       })
-      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges)
+      const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges,
+        () => [...policyEngine.serviceRules().rbac.admins, ...policyEngine.serviceRules().rbac.maintainers])
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         confirmIssue: ticket => confirmation.hold(ticket),
@@ -252,6 +253,10 @@ export class Runtime extends Service implements SourceHost {
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          // Clear active human takeover when a human follow-up explicitly resumes an ended ticket.
+          if (event.type === 'ticket.resumed' && policyEngine.isTicketTakenOver(event.data.ticketId)) {
+            policyEngine.resumeTakeover(event.data.ticketId, 'human-followup', 'Resumed by human follow-up')
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -431,9 +436,18 @@ export class Runtime extends Service implements SourceHost {
         refuseAccept: triggerId => confirmation.refuseAccept(triggerId),
         developmentAsk: (text, triggerId) => confirmation.developmentAsk(text, triggerId),
         reviewRequest: (number, source) => { reviews.request(number, source) },
-        mergePull: (number, actor, source) => confirmation.mergePull(number, actor, source),
+        mergePull: (number, actor, source) => policyEngine.withExplicitMandate(
+          actor,
+          { targetNumber: number, isPull: true },
+          () => confirmation.mergePull(number, actor, source),
+        ),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         isPolicyAdmin: actor => policyEngine.resolveActorRole({ login: actor.id, isHuman: true }).role === 'admin',
+        resumeTakeover: (ticketId, operatorLogin, reason) => {
+          if (policyEngine.isTicketTakenOver(ticketId)) {
+            policyEngine.resumeTakeover(ticketId, operatorLogin, reason)
+          }
+        },
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       options.beforeInit?.(this)
       this.ready = this.initialize()
