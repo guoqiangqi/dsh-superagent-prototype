@@ -38,7 +38,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
     switch (group) {
       case 'source': return <SettingsProvider><PolicyInheritanceBar group="source" /><SourceSettings {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
       case 'eval': return <SettingsProvider><PolicyInheritanceBar group="eval" /><EvalSettings version={query.version} /></SettingsProvider>
-      case 'execution': return <SettingsProvider><ExecutionSettings /></SettingsProvider>
+      case 'execution': return <SettingsProvider><PolicyInheritanceBar group="execution" /><ExecutionSettings /></SettingsProvider>
       case 'guard': return renderGovernance('guard', <GuardSettingsPage />)
       case 'dedup': return renderGovernance('dedup', <DedupSettingsPage />)
       case 'check': return renderGovernance('check', <IssueCheckSettingsPage />)

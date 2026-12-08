@@ -107,8 +107,23 @@ export class CommunityDispatch {
    * Uses persistent `plugin_cache` keyed by content fingerprint so repeated poll cycles or dual check/triage entrypoints
    * never double-count developer profiles or events for unchanged items.
    */
+  /** Resolves effective Intake Guard settings with Policy Engine L-Sys > L-Org > L-Repo clamping applied. */
+  private effectiveGuardConfig() {
+    const base = this.settings().guard
+    const engineGuard = this.policyEngine?.serviceRules().ingress.guard
+    if (!engineGuard) return base
+    return {
+      ...base,
+      enabled: engineGuard.enabled,
+      trustRoster: engineGuard.trustRoster,
+      burstLimitPerTenMin: engineGuard.burstLimitPer10m,
+      quarantineLabel: engineGuard.quarantineLabel,
+      trustedLogins: [...new Set([...base.trustedLogins, ...engineGuard.trustedAuthors])],
+    }
+  }
+
   async guardItem(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<GuardDecision> {
-    const config = this.settings().guard
+    const config = this.effectiveGuardConfig()
     if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     const forge = this.forges.get(source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
@@ -490,6 +505,13 @@ export class CommunityDispatch {
   }
 
   private async runAutoResponder(forge: Forge, current: CorpusItem, verification?: IssueVerificationDraft | null): Promise<void> {
+    if (this.policyEngine) {
+      const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' })
+      if (!dec.allowed) {
+        this.log(`auto-responder ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     const fingerprint = `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
@@ -549,6 +571,13 @@ export class CommunityDispatch {
   }
 
   private async runTriageLabel(forge: Forge, current: CorpusItem): Promise<void> {
+    if (this.policyEngine) {
+      const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'reviewer_recommendation' })
+      if (!dec.allowed) {
+        this.log(`issue-triage-label ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     const fingerprint = `${current.title}\n${current.body}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
@@ -607,7 +636,8 @@ export class CommunityDispatch {
    */
   async checkPull(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<PrCheckResult> {
     const config = this.settings().prCheck
-    if (!config.enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    const enabled = this.policyEngine ? this.policyEngine.businessRules().prCheck.enabled : config.enabled
+    if (!enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     const forge = this.forges.get(source)
     if (!forge) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     try {
@@ -713,7 +743,15 @@ export class CommunityDispatch {
    */
   async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false, jobName?: string): Promise<void> {
     const config = this.settings().ciDoctor
-    if (!config.enabled) return
+    const enabled = this.policyEngine ? this.policyEngine.businessRules().ciDoctor.enabled : config.enabled
+    if (!enabled) return
+    if (this.policyEngine) {
+      const dec = this.policyEngine.decide({ trigger: 'ci.failed', actorLogin: 'ci-runner', scenarioId: 'pr_ci_diagnosis' })
+      if (!dec.allowed) {
+        this.log(`ci-doctor ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     const forge = this.forges.get(source)
     if (!forge) return
     try {
@@ -815,7 +853,15 @@ export class CommunityDispatch {
    */
   async sweepStale(nowMs = Date.now()): Promise<StaleSweepSummary> {
     const config = this.settings().stale
-    if (!config.enabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
+    const enabled = this.policyEngine ? this.policyEngine.businessRules().stale.enabled : config.enabled
+    if (!enabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
+    if (this.policyEngine) {
+      const dec = this.policyEngine.decide({ trigger: 'schedule.stale', actorLogin: 'stale-bot', scenarioId: 'stale_lifecycle' })
+      if (!dec.allowed) {
+        this.log(`stale-lifecycle sweep skipped by policy decision (${dec.reasonCode})`)
+        return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
+      }
+    }
     const checkFailedLabel = this.settings().issueCheck.failedLabel
     const plugin = this.ctx.get('superagentStale') as StaleLifecycleService | undefined
 

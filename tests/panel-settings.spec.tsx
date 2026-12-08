@@ -211,9 +211,12 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
 it('shows PolicyInheritanceBar on existing pages, deep-links into the matching Policy Center section, and runs RBAC/YAML tools', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  // Open existing Intake Guard page and verify it shows PolicyInheritanceBar with deep-link jump
+  // Open existing Intake Guard page and verify PolicyInheritanceBar shows live effective summary, SOP jump, and deep-link jump
   await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
   expect(text()).toContain('准入风控底线')
+  expect(text()).toContain(zh.policyRefEffectiveSummary)
+  expect(text()).toContain('burst_limit_per_10m=10')
+  expect(text()).toContain(`${zh.policyRefOpenSop} →`)
   await click(find(`${zh.policyRefJump} →`, 'button'))
   // Deep-linked directly into top-level Policy Center tab (right after Settings), Service tab highlighting `guard`
   expect(tab(zh['tab.policy-center']).getAttribute('aria-selected')).toBe('true')
@@ -228,14 +231,21 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
   expect(text()).toContain(`${zh.policyCenterOperatorRole}: owner`)
   expect(text()).toContain('snap_test')
-  // Switch to Business Policies tab and verify workflow-stage grouping
+  // Switch to Business Policies tab and verify workflow-stage grouping & exact return links
   await click(find(zh.policyCenterTabBusiness, '[role="tab"]'))
   expect(text()).toContain('阶段 1 · 准入预处理')
+  expect(text()).toContain(`${zh['settingsGroup.dedup']} →`)
+  expect(text()).toContain(`${zh['settingsGroup.check']} →`)
   expect(text()).toContain('阶段 5 · 长周期治理')
   // Round-trip jump back to the original feature page (from Service -> guard)
   await click(find(zh.policyCenterTabService, '[role="tab"]'))
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
+  // Execution settings page also links into Policy Center -> sandbox tool guard section
+  await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
+  expect(text()).toContain('单调工具守卫与沙箱隔离')
+  await click(find(`${zh.policyRefJump} →`, 'button'))
+  expect(document.querySelector('[data-policy-section="sandbox"]')).toBeTruthy()
   // Re-enter Policy Center from top-level tab and test Procedures & Decision Simulator + RBAC Simulator + YAML Workbench
   await click(tab(zh['tab.policy-center']))
   await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))

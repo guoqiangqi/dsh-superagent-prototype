@@ -19,6 +19,7 @@ import {
   parseCommunityPolicyYaml,
   parsePolicyYaml,
   PolicyGatedForge,
+  type PolicyV2Input,
   type ActionAuthDecision,
   type ActionAuthInput,
   type ActorRoleInput,
@@ -64,6 +65,7 @@ import {
   type TakeoverSessionRecord,
   type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
+import { stringify as stringifyYaml } from 'yaml'
 import type { Forge, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
@@ -149,6 +151,29 @@ export interface PolicyEngineBridgeOptions {
 const EVAL_CIRCUIT_WINDOW = 10
 const EVAL_CIRCUIT_FAILURE_RATIO = 0.4
 
+function deepMergeOverlay(
+  base: Record<string, unknown>,
+  patch: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base }
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue
+    if (
+      val !== null
+      && typeof val === 'object'
+      && !Array.isArray(val)
+      && typeof out[key] === 'object'
+      && out[key] !== null
+      && !Array.isArray(out[key])
+    ) {
+      out[key] = deepMergeOverlay(out[key] as Record<string, unknown>, val as Record<string, unknown>)
+    } else {
+      out[key] = val
+    }
+  }
+  return out
+}
+
 /** Bridges `@community-workflows/policy-engine` (P1–P5, Gate ③, RBAC, circuits, takeovers) into `dsh-superagent` Runtime. */
 export class PolicyEngineBridge {
   readonly stateStore: SqlitePolicyStateStore
@@ -166,6 +191,7 @@ export class PolicyEngineBridge {
   private sourceMode: PolicySourceMode
   private gate3Enforced: boolean
   private communityYaml: string
+  private panelOverlayRaw: PolicyV2Input
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
 
@@ -194,14 +220,28 @@ export class PolicyEngineBridge {
 
     const initialSettings = options.store.settings()
     const repoKey = this.currentRepoKey()
-    const initialV2 = fromSaSettingsV2(this.toLegacySettingsLike(initialSettings))
+    const settingsV2 = fromSaSettingsV2(this.toLegacySettingsLike(initialSettings))
+    const persistedOverlayYaml = options.store.get(KV.policyEngine.panelOverlayYaml) ?? ''
+    let mergedOverlay: PolicyV2Input = settingsV2
+    if (persistedOverlayYaml.trim()) {
+      try {
+        const parsedPersisted = normalizePolicyInput(parsePolicyYaml(persistedOverlayYaml)).v2
+        mergedOverlay = deepMergeOverlay(
+          settingsV2 as unknown as Record<string, unknown>,
+          parsedPersisted as unknown as Record<string, unknown>,
+        ) as unknown as PolicyV2Input
+      } catch (err) {
+        this.log(`policy-engine: ignoring invalid persisted panel overlay YAML: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    this.panelOverlayRaw = mergedOverlay
 
     this.service = createCordisPolicyEngineService({
       defaultRepoKey: repoKey,
       defaultBranch: 'main',
       sourceMode: this.sourceMode,
       orgBaseline,
-      ...(this.sourceMode === 'repo-strict' ? { initialRepoPolicy: initialV2 } : { initialPanelOverlay: initialV2 }),
+      ...(this.sourceMode === 'repo-strict' ? { initialRepoPolicy: mergedOverlay } : { initialPanelOverlay: mergedOverlay }),
       stateStore: this.stateStore,
       baselineFetcher: {
         reader: {
@@ -614,18 +654,50 @@ export class PolicyEngineBridge {
     return this.service.onPolicyChanged(listener)
   }
 
-  /** Synchronizes latest `Store.settings()` into `PolicyEngineCore` whenever panel/tool settings are saved. */
+  private persistPanelOverlay(patch: Readonly<Record<string, unknown>>): void {
+    const merged = deepMergeOverlay(
+      this.panelOverlayRaw as unknown as Record<string, unknown>,
+      patch,
+    )
+    merged.version = 2
+    this.panelOverlayRaw = merged as unknown as PolicyV2Input
+    this.store.set(KV.policyEngine.panelOverlayYaml, stringifyYaml(merged))
+  }
+
+  /** Synchronizes latest `Store.settings()` into `PolicyEngineCore` whenever panel/tool settings are saved, preserving Policy-Engine-native overlay fields (e.g. 9-scenario egress, rbac.maintainers). */
   syncFromSettings(settings: Settings): void {
     if (this.sourceMode === 'repo-strict') return
     const v2 = fromSaSettingsV2(this.toLegacySettingsLike(settings))
+    // Preserve Policy-Engine-native fields not modeled in legacy Settings (egress scenarios/attention, rbac.maintainers, review.max_files, dedup.similarity_threshold).
+    const existing = this.panelOverlayRaw
     const patch: Record<string, unknown> = {}
-    if (v2.service) patch.service = v2.service
-    if (v2.business) patch.business = v2.business
-    this.service.applyPanelPatch({
+    if (v2.service) {
+      patch.service = {
+        ...v2.service,
+        ...(existing.service?.rbac?.maintainers ? { rbac: { ...v2.service.rbac, maintainers: existing.service.rbac.maintainers } } : {}),
+        ...(existing.service?.egress ? { egress: existing.service.egress } : {}),
+      }
+    }
+    if (v2.business) {
+      patch.business = {
+        ...v2.business,
+        ...(existing.business?.review?.max_files !== undefined
+          ? { review: { ...v2.business.review, max_files: existing.business.review.max_files } }
+          : {}),
+        ...(existing.business?.dedup?.similarity_threshold !== undefined
+          ? { dedup: { ...v2.business.dedup, similarity_threshold: existing.business.dedup.similarity_threshold } }
+          : {}),
+      }
+    }
+    const res = this.service.applyPanelPatch({
       repoKey: this.currentRepoKey(),
       patch,
       operatorLogin: 'settings-sync',
     })
+    if (res.ok) {
+      this.persistPanelOverlay(patch)
+      this.bumpRevision()
+    }
   }
 
   // ==========================================================================
@@ -826,9 +898,10 @@ export class PolicyEngineBridge {
     const org = this.service.core.getOrgBaseline()
     const rawSettings = this.store.settings()
     const fieldComparisons = computePolicyFieldComparisons(eff.compiled, org, {
-      guardEnabled: rawSettings.guard.enabled,
-      guardBurst: rawSettings.guard.burstLimitPerTenMin,
-      requireCiForMerge: rawSettings.policy.workflow.requireCiForMerge,
+      guardEnabled: this.panelOverlayRaw.service?.ingress?.guard?.enabled ?? rawSettings.guard.enabled,
+      guardBurst: this.panelOverlayRaw.service?.ingress?.guard?.burst_limit_per_10m ?? rawSettings.guard.burstLimitPerTenMin,
+      requireCiForMerge: this.panelOverlayRaw.business?.workflow?.require_ci_for_merge ?? rawSettings.policy.workflow.requireCiForMerge,
+      maxEgressScenarios: this.panelOverlayRaw.service?.egress?.scenarios as Readonly<Record<string, string>> | undefined,
     })
     return {
       repoKey,
@@ -932,6 +1005,8 @@ export class PolicyEngineBridge {
     }
     const prevSettings = this.store.settings()
     const prevEffectiveYaml = this.effectiveView().effectiveYaml
+    const prevOverlayRaw = this.panelOverlayRaw
+    const prevOverlayYaml = this.store.get(KV.policyEngine.panelOverlayYaml) ?? ''
     const res = this.service.applyPanelPatch({
       repoKey: this.currentRepoKey(),
       patch,
@@ -940,11 +1015,14 @@ export class PolicyEngineBridge {
     if (res.ok && res.compiled) {
       try {
         this.projectCompiledBackToStore(res.compiled)
+        this.persistPanelOverlay(patch)
         const nextRev = this.bumpRevision()
         return { ...res, revision: nextRev, currentRevision: nextRev }
       } catch (err) {
-        // Atomic rollback: restore both PolicyEngineCore overlay and Store.settings() on persistence failure.
+        // Atomic rollback: restore PolicyEngineCore overlay, persisted overlay YAML, and Store.settings() on persistence failure.
         try {
+          this.panelOverlayRaw = prevOverlayRaw
+          if (prevOverlayYaml) this.store.set(KV.policyEngine.panelOverlayYaml, prevOverlayYaml)
           const rollbackParsed = normalizePolicyInput(parsePolicyYaml(prevEffectiveYaml)).v2
           this.service.applyPanelPatch({
             repoKey: this.currentRepoKey(),
@@ -992,6 +1070,9 @@ export class PolicyEngineBridge {
         workflow: {
           ...current.policy.workflow,
           roster: fromPanel('business.workflow.roster') ? compiled.business.workflow.roster : current.policy.workflow.roster,
+          maintainersFile: fromPanel('service.rbac.maintainers_file') && compiled.service.rbac.maintainersFile
+            ? compiled.service.rbac.maintainersFile
+            : current.policy.workflow.maintainersFile,
           prByPath: fromPanel('business.workflow.pr_by_path') ? compiled.business.workflow.prByPath : current.policy.workflow.prByPath,
           fallbackToRoot: fromPanel('business.workflow.fallback_to_root') ? compiled.business.workflow.fallbackToRoot : current.policy.workflow.fallbackToRoot,
           requireCiForMerge: fromPanel('business.workflow.require_ci_for_merge') ? compiled.business.workflow.requireCiForMerge : current.policy.workflow.requireCiForMerge,

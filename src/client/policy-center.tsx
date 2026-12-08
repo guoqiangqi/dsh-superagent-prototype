@@ -30,7 +30,7 @@ type PolicyAction =
   | 'governance.takeover' | 'governance.resume' | 'governance.circuit_reset' | 'governance.draft_approve'
 
 export type PolicyRuleSectionId =
-  | 'rbac' | 'guard' | 'egress' | 'dedup' | 'check' | 'verify' | 'triage' | 'workflow' | 'review' | 'ci' | 'stale'
+  | 'rbac' | 'guard' | 'egress' | 'sandbox' | 'dedup' | 'check' | 'verify' | 'triage' | 'workflow' | 'review' | 'ci' | 'stale'
 
 interface RuleSectionMeta {
   readonly id: PolicyRuleSectionId
@@ -43,6 +43,7 @@ export const POLICY_RULE_SECTIONS: readonly RuleSectionMeta[] = [
   { id: 'rbac', kind: 'service', settingsGroup: 'source', prefixes: ['service.rbac.'] },
   { id: 'guard', kind: 'service', settingsGroup: 'guard', prefixes: ['service.ingress.guard.'] },
   { id: 'egress', kind: 'service', settingsGroup: 'eval', prefixes: ['service.ingress.eval_', 'service.ingress.source_admission.', 'service.egress.'] },
+  { id: 'sandbox', kind: 'service', settingsGroup: 'execution', prefixes: ['service.egress.'] },
   { id: 'dedup', kind: 'business', settingsGroup: 'dedup', prefixes: ['business.dedup.'] },
   { id: 'check', kind: 'business', settingsGroup: 'check', prefixes: ['business.issue.check.', 'business.pr_check.'] },
   { id: 'verify', kind: 'business', settingsGroup: 'verify', prefixes: ['business.issue.auto_responder.'] },
@@ -56,6 +57,7 @@ export const POLICY_RULE_SECTIONS: readonly RuleSectionMeta[] = [
 export const SETTINGS_TO_POLICY_SECTION: Partial<Record<SettingsGroup, PolicyRuleSectionId>> = {
   source: 'rbac',
   eval: 'egress',
+  execution: 'sandbox',
   guard: 'guard',
   dedup: 'dedup',
   check: 'check',
@@ -184,9 +186,11 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
   const entries = effective ? filterSectionProvenance(effective.provenance, meta.prefixes) : []
   const origins = [...new Set(entries.map(([, o]) => o))]
   const moduleComparisons = effective?.fieldComparisons?.filter(c => c.module === meta.id) ?? []
-  const clampedCount = moduleComparisons.filter(c => c.clamped).length
+  const clampedItems = moduleComparisons.filter(c => c.clamped)
+  const clampedCount = clampedItems.length
   const hasClamped = clampedCount > 0 || origins.includes('l-sys') || origins.includes('l-org')
   const isStrict = effective?.sourceMode === 'repo-strict'
+  const fmt = (v: unknown) => Array.isArray(v) ? (v.length ? v.join(',') : '空') : String(v)
 
   return <div className="dt-banner dt-policy-ref" role="region" aria-label={t('policyRefPrefix')}>
     <div className="dt-policy-ref-main">
@@ -205,16 +209,31 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
           return <span key={origin} className="dt-tag" data-tone={badge.tone}>{badge.label}</span>
         })}
       </div>
+      {moduleComparisons.length > 0 && <div className="dt-hint">
+        {t('policyRefEffectiveSummary')}：
+        {moduleComparisons.slice(0, 3).map(c =>
+          `${c.field.split('.').slice(-1)[0]}=${fmt(c.effective)}${c.clamped ? ` (${t('policyCenterFieldClamped')}, ${t('policyCenterFieldOverride')}=${fmt(c.override)})` : ''}`,
+        ).join(' · ')}
+      </div>}
       {isStrict && <div className="dt-hint">{t('policyRefReadOnlyHint')}</div>}
       {!isStrict && hasClamped && <div className="dt-hint">{t('policyRefClampedHint')}</div>}
     </div>
-    <button
-      type="button"
-      className="dt-btn dt-btn-sm dt-btn-outline"
-      onClick={() => navigate(policyCenterRoute(meta.id))}
-    >
-      {t('policyRefJump')} →
-    </button>
+    <div className="dt-actions">
+      <button
+        type="button"
+        className="dt-btn dt-btn-sm dt-btn-ghost"
+        onClick={() => navigate(policyCenterRoute('decisions'))}
+      >
+        {t('policyRefOpenSop')} →
+      </button>
+      <button
+        type="button"
+        className="dt-btn dt-btn-sm dt-btn-outline"
+        onClick={() => navigate(policyCenterRoute(meta.id))}
+      >
+        {t('policyRefJump')} →
+      </button>
+    </div>
   </div>
 }
 
@@ -286,6 +305,7 @@ function parseInitialFocus(tabParam: string | undefined): {
   if (tabParam === 'rbac') return { tab: 'service', serviceGroup: 'rbac', section: 'rbac' }
   if (tabParam === 'guard') return { tab: 'service', serviceGroup: 'guard', section: 'guard' }
   if (tabParam === 'egress') return { tab: 'service', serviceGroup: 'egress', section: 'egress' }
+  if (tabParam === 'sandbox') return { tab: 'service', serviceGroup: 'sandbox', section: 'sandbox' }
   if (tabParam === 'dedup' || tabParam === 'check') return { tab: 'business', businessGroup: 'stage1', section: tabParam }
   if (tabParam === 'verify') return { tab: 'business', businessGroup: 'stage2', section: 'verify' }
   if (tabParam === 'triage' || tabParam === 'workflow') return { tab: 'business', businessGroup: 'stage3', section: tabParam }
@@ -659,6 +679,15 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const canResolveDraft = !effective?.access || caps.has('policy.draft.resolve')
   const repoDisabled = busy || isStrict || !canEditRepo
   const orgDisabled = busy || !canEditOrg
+  const orgDirty = Boolean(effective && (
+    orgName.trim() !== (effective.orgBaseline?.communityName ?? 'default-community')
+    || splitCsv(orgAllowedRepos).join(',') !== (effective.orgBaseline?.allowedRosterRepos ?? []).join(',')
+    || splitCsv(orgLockedAdmins).join(',') !== (effective.orgBaseline?.lockedFloors?.lockedAdmins ?? []).join(',')
+    || orgMaxEgress !== (effective.orgBaseline?.lockedFloors?.maxEgressMode ?? '')
+    || orgMaxBurst !== (effective.orgBaseline?.lockedFloors?.maxBurstLimitPer10m !== undefined ? String(effective.orgBaseline.lockedFloors.maxBurstLimitPer10m) : '')
+    || orgRequireCi !== (effective.orgBaseline?.lockedFloors?.requireCiForMerge ?? true)
+    || orgEnforceGuard !== (effective.orgBaseline?.lockedFloors?.enforceGuardEnabled ?? true)
+  ))
 
   const compOf = (field: string) => effective?.fieldComparisons?.find(c => c.field === field)
   const originOf = (field: string) => compOf(field)?.origin ?? effective?.provenance?.[field] ?? 'panel'
@@ -1022,9 +1051,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <button type="button" className={`dt-pill${serviceGroup === 'egress' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('egress')}>3. 外发门禁与自动化</button>
           <button type="button" className={`dt-pill${serviceGroup === 'sandbox' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('sandbox')}>4. 执行安全与沙箱</button>
         </div>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={orgDisabled} onClick={() => void saveCommunityYaml()}>
-          {t('policyCenterSaveCommunity')}
-        </button>
+        <div className="dt-actions">
+          {orgDirty && <span className="dt-tag" data-tone="warning">{t('policyCenterOrgUnsaved')}</span>}
+          <button type="button" className={`dt-btn dt-btn-sm ${orgDirty ? 'dt-btn-primary' : 'dt-btn-outline'}`} disabled={orgDisabled} onClick={() => void saveCommunityYaml()}>
+            {t('policyCenterSaveCommunity')}
+          </button>
+        </div>
       </div>
       {isStrict && <div className="dt-banner">{t('policyRefReadOnlyHint')}</div>}
 
@@ -1092,6 +1124,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       {(!serviceGroup || serviceGroup === 'sandbox') && <div className="dt-section" data-policy-section="sandbox">
         <div className="dt-head">
           <h4 className="dt-section-title">4. 执行安全、单调守卫与沙箱（Tool Guard & Sandbox）</h4>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('execution'), true)}>
+            {t('policyRefBackToSetting')} →
+          </button>
         </div>
         <PolicyComparisonTable rows={sandboxRows} />
       </div>}
@@ -1110,9 +1145,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <button type="button" className={`dt-pill${businessGroup === 'stage4' ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup('stage4')}>阶段 4 · 评审与合入</button>
           <button type="button" className={`dt-pill${businessGroup === 'stage5' ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup('stage5')}>阶段 5 · 长周期治理</button>
         </div>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={orgDisabled} onClick={() => void saveCommunityYaml()}>
-          {t('policyCenterSaveCommunity')}
-        </button>
+        <div className="dt-actions">
+          {orgDirty && <span className="dt-tag" data-tone="warning">{t('policyCenterOrgUnsaved')}</span>}
+          <button type="button" className={`dt-btn dt-btn-sm ${orgDirty ? 'dt-btn-primary' : 'dt-btn-outline'}`} disabled={orgDisabled} onClick={() => void saveCommunityYaml()}>
+            {t('policyCenterSaveCommunity')}
+          </button>
+        </div>
       </div>
       {isStrict && <div className="dt-banner">{t('policyRefReadOnlyHint')}</div>}
 
@@ -1129,7 +1167,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                 },
               })}>{t('policyCenterSaveModule')}</button>
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('dedup'), true)}>
-              {t('policyRefBackToSetting')} →
+              {t('settingsGroup.dedup')} →
+            </button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('check'), true)}>
+              {t('settingsGroup.check')} →
             </button>
           </div>
         </div>
@@ -1165,8 +1206,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                   workflow: { roster: wfRoster, pr_by_path: wfPrByPath, fallback_to_root: wfFallbackRoot },
                 },
               })}>{t('policyCenterSaveModule')}</button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('triage'), true)}>
+              {t('settingsGroup.triage')} →
+            </button>
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('workflow'), true)}>
-              {t('policyRefBackToSetting')} →
+              {t('settingsGroup.workflow')} →
             </button>
           </div>
         </div>
@@ -1186,7 +1230,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                 },
               })}>{t('policyCenterSaveModule')}</button>
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('review'), true)}>
-              {t('policyRefBackToSetting')} →
+              {t('settingsGroup.review')} →
+            </button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('ci'), true)}>
+              {t('settingsGroup.ci')} →
             </button>
           </div>
         </div>

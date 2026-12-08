@@ -641,4 +641,85 @@ locked_floors:
     expect(registeredToolGuard).toBeUndefined()
     store.close()
   })
+
+  it('persists Policy-Engine-native overlay across restart & syncFromSettings, and enforces L-Org clamping in CommunityDispatch', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const dbPath = join(dir, 'orchestrator.sqlite')
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    const store1 = new Store(dbPath)
+    store1.saveSettings(SettingsSchema.parse({
+      guard: { enabled: true, burstLimitPerTenMin: 10 },
+      stale: { enabled: true, issueWarnDays: 30, issueCloseDays: 7 },
+    }))
+
+    const bridge1 = new PolicyEngineBridge({ store: store1, getRepository: () => 'cann/ops-nn' })
+    const patchRes = bridge1.applyPatchAndSyncSettings({
+      service: {
+        rbac: { maintainers: ['core-maint-1'] },
+        egress: { scenarios: { issue_auto_response: 'draft', stale_lifecycle: 'off' } },
+      },
+      business: { review: { max_files: 28 } },
+    }, 'admin-alice')
+    expect(patchRes.ok).toBe(true)
+
+    // Saving an unrelated Settings page must NOT wipe Policy-Engine-native overlay fields
+    const updatedSettings = store1.saveSettings({
+      ...store1.settings(),
+      guard: { ...store1.settings().guard, burstLimitPerTenMin: 12 },
+    })
+    bridge1.syncFromSettings(updatedSettings)
+    expect(bridge1.serviceRules().egress.scenarios.issue_auto_response).toBe('draft')
+    expect(bridge1.serviceRules().rbac.maintainers).toContain('core-maint-1')
+    expect(bridge1.businessRules().review.maxFiles).toBe(28)
+
+    // L-Org clamps egress & burst limit and fieldComparisons marks egress scenario as clamped
+    const orgRes = bridge1.updateCommunityPolicyYaml(`
+version: 2
+kind: CommunityPolicy
+community_name: ops-community
+locked_floors:
+  max_burst_limit_per_10m: 2
+  max_egress_mode: shadow
+`)
+    expect(orgRes.ok).toBe(true)
+    const egressComp = orgRes.effective?.fieldComparisons.find(c => c.field === 'service.egress.scenarios.issue_auto_response')
+    expect(egressComp).toMatchObject({ effective: 'shadow', override: 'draft', clamped: true })
+
+    bridge1.dispose()
+    store1.close()
+
+    // Reopen SQLite (simulating daemon restart) and verify full durability
+    const store2 = new Store(dbPath)
+    const bridge2 = new PolicyEngineBridge({ store: store2, getRepository: () => 'cann/ops-nn' })
+    expect(bridge2.serviceRules().rbac.maintainers).toContain('core-maint-1')
+    expect(bridge2.businessRules().review.maxFiles).toBe(28)
+    expect(bridge2.serviceRules().ingress.guard.burstLimitPer10m).toBe(2)
+    expect(bridge2.serviceRules().egress.scenarios.stale_lifecycle).toBe('off')
+
+    // CommunityDispatch.sweepStale respects PolicyEngine decision (`stale_lifecycle: off` -> skips sweep even though Store.settings().stale.enabled is true)
+    const fakeForge = makeFakeForge()
+    const forges = new ForgeRegistry({ github: () => fakeForge })
+    const community = new CommunityDispatch(
+      { get: () => undefined } as unknown as ConstructorParameters<typeof CommunityDispatch>[0],
+      () => ({} as Commands),
+      corpus,
+      () => store2.settings(),
+      new AbortController().signal,
+      () => {},
+      undefined,
+      forges,
+      () => false,
+      undefined,
+      undefined,
+      undefined,
+      bridge2,
+    )
+    const sweep = await community.sweepStale()
+    expect(sweep).toEqual({ scanned: 0, warned: 0, closed: 0, unstaled: 0 })
+
+    bridge2.dispose()
+    corpus.close()
+    store2.close()
+  })
 })
