@@ -217,10 +217,18 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await click(find(`${zh.policyRefJump} →`, 'button'))
   // Deep-linked directly into top-level Policy Center tab (right after Settings) highlighting the `guard` module section
   expect(tab(zh['tab.policy-center']).getAttribute('aria-selected')).toBe('true')
-  expect(document.querySelector('[data-policy-section="guard"]')).toBeTruthy()
+  const guardSection = document.querySelector('[data-policy-section="guard"]')
+  expect(guardSection).toBeTruthy()
+  expect(guardSection?.textContent).toContain(zh.policyCenterSaveModule)
   expect(text()).toContain(zh.policyCenterTierSys)
   expect(text()).toContain(zh.policyCenterTierOrg)
+  expect(text()).toContain(zh.policyCenterModeForm)
+  expect(text()).toContain('community_name')
   expect(text()).toContain('snap_test')
+  // Toggle L-Org between Structured Form and YAML Source
+  await click(find(zh.policyCenterModeYaml, 'button'))
+  expect(text()).toContain(zh.policyCenterSaveCommunity)
+  await click(find(zh.policyCenterModeForm, 'button'))
   // Round-trip jump back to the original feature page
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
@@ -235,4 +243,6 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await click(find(zh.policyCenterTabYaml, '[role="tab"]'))
   await click(zh.policyCenterValidateYaml)
   expect(text()).toContain('VALID')
+  await click(zh.policyCenterApplyYaml)
+  expect(text()).toContain('snap_test')
 })

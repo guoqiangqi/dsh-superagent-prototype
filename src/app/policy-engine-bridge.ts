@@ -7,8 +7,11 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   createCordisPolicyEngineService,
   DEFAULT_L_ORG_BASELINE,
+  exportCommunityPolicyYaml,
   fromSaSettingsV2,
+  normalizePolicyInput,
   parseCommunityPolicyYaml,
+  parsePolicyYaml,
   PolicyGatedForge,
   type ActionAuthDecision,
   type ActionAuthInput,
@@ -75,6 +78,18 @@ export interface PolicyEffectiveView {
   readonly business: CompiledBusinessRules
   readonly effectiveYaml: string
   readonly communityYaml: string
+  readonly orgBaseline: {
+    readonly communityName: string
+    readonly allowedRosterRepos: readonly string[]
+    readonly lockedFloors: {
+      readonly floorPlugins: readonly string[]
+      readonly maxEgressMode?: EgressMode
+      readonly maxBurstLimitPer10m?: number
+      readonly requireCiForMerge?: boolean
+      readonly enforceGuardEnabled?: boolean
+      readonly lockedAdmins: readonly string[]
+    }
+  }
   readonly warnings: CompiledPolicy['warnings']
   readonly activeCircuits: readonly CircuitRecord[]
   readonly pendingDraftCount: number
@@ -506,6 +521,7 @@ export class PolicyEngineBridge {
     const repoKey = this.currentRepoKey()
     const eff = this.service.effectiveWithProvenance(repoKey)
     const pendingDrafts = this.stateStore.listDrafts({ repoKey, status: 'pending' })
+    const org = this.service.core.getOrgBaseline()
     return {
       repoKey,
       sourceMode: this.sourceMode,
@@ -522,7 +538,19 @@ export class PolicyEngineBridge {
       },
       business: eff.compiled.business,
       effectiveYaml: eff.effectiveYaml,
-      communityYaml: this.communityYaml,
+      communityYaml: this.communityYaml.trim() ? this.communityYaml : exportCommunityPolicyYaml(org),
+      orgBaseline: {
+        communityName: org.communityName ?? 'default-community',
+        allowedRosterRepos: [...org.allowedRosterRepos],
+        lockedFloors: {
+          floorPlugins: [...(org.lockedFloors?.floorPlugins ?? org.floorPlugins)],
+          ...(org.lockedFloors?.maxEgressMode !== undefined ? { maxEgressMode: org.lockedFloors.maxEgressMode } : {}),
+          ...(org.lockedFloors?.maxBurstLimitPer10m !== undefined ? { maxBurstLimitPer10m: org.lockedFloors.maxBurstLimitPer10m } : {}),
+          ...(org.lockedFloors?.requireCiForMerge !== undefined ? { requireCiForMerge: org.lockedFloors.requireCiForMerge } : {}),
+          ...(org.lockedFloors?.enforceGuardEnabled !== undefined ? { enforceGuardEnabled: org.lockedFloors.enforceGuardEnabled } : {}),
+          lockedAdmins: [...(org.lockedFloors?.lockedAdmins ?? [])],
+        },
+      },
       warnings: eff.compiled.warnings,
       activeCircuits: eff.activeCircuits,
       pendingDraftCount: pendingDrafts.length,
@@ -531,6 +559,30 @@ export class PolicyEngineBridge {
 
   validateCandidateYaml(yamlText: string): PolicyValidationResult {
     return this.service.validateCandidateYaml(yamlText, this.currentRepoKey())
+  }
+
+  applyRepoYaml(yamlText: string, operatorLogin: string): PanelPatchResult {
+    if (this.sourceMode === 'repo-strict') {
+      return {
+        ok: false,
+        errorCode: 'READ_ONLY_IN_REPO_STRICT',
+        errors: ['Panel YAML apply is read-only in repo-strict mode; submit a PR to .community-workflow/policy.yaml instead.'],
+      }
+    }
+    try {
+      const parsed = parsePolicyYaml(yamlText)
+      const normalized = normalizePolicyInput(parsed).v2
+      const patch: Record<string, unknown> = {}
+      if (normalized.service) patch.service = normalized.service
+      if (normalized.business) patch.business = normalized.business
+      return this.applyPatchAndSyncSettings(patch, operatorLogin)
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_FAILED',
+        errors: [err instanceof Error ? err.message : String(err)],
+      }
+    }
   }
 
   applyPatchAndSyncSettings(patch: Readonly<Record<string, unknown>>, operatorLogin: string): PanelPatchResult {

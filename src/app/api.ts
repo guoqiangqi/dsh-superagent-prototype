@@ -56,6 +56,7 @@ export interface Api {
   'GET policy/effective': { response: PolicyEffectiveView }
   'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean }; response: PolicyEffectiveView }
   'POST policy/validate': { body: { yaml: string }; response: PolicyValidationResult }
+  'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string }; response: PanelPatchResult }
   'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string }; response: PanelPatchResult }
   'PUT policy/community': { body: { yaml: string }; response: { ok: boolean; error?: string; effective?: PolicyEffectiveView } }
   'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }

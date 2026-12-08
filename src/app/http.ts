@@ -246,6 +246,14 @@ function routes(runtime: HttpHost): Routes {
       const req = z.object({ yaml: z.string().max(256 * 1024) }).parse(await body())
       return runtime.policyEngine.validateCandidateYaml(req.yaml)
     },
+    'POST policy/apply-yaml': async ({ body }) => {
+      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+      const req = z.object({
+        yaml: z.string().max(256 * 1024),
+        operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
+      }).parse(await body())
+      return runtime.policyEngine.applyRepoYaml(req.yaml, req.operatorLogin)
+    },
     'POST policy/apply-patch': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
       const req = z.object({

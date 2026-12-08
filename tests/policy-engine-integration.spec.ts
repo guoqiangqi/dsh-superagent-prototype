@@ -185,11 +185,14 @@ locked_floors:
     expect(orgRes.effective?.service.rbac.admins).toContain('org-super')
     expect(orgRes.effective?.service.egress.scenarios.issue_auto_response).toBe('draft')
 
-    // Repo-strict rejects panel patches
+    // Repo-strict rejects panel patches and YAML direct apply
     bridge.setSourceMode('repo-strict')
     const strictRes = bridge.applyPatchAndSyncSettings({ business: { dedup: { enabled: false } } }, 'admin-alice')
     expect(strictRes.ok).toBe(false)
     expect(strictRes.errorCode).toBe('READ_ONLY_IN_REPO_STRICT')
+    const strictYamlRes = bridge.applyRepoYaml('version: 2\nbusiness:\n  dedup:\n    enabled: false\n', 'admin-alice')
+    expect(strictYamlRes.ok).toBe(false)
+    expect(strictYamlRes.errorCode).toBe('READ_ONLY_IN_REPO_STRICT')
 
     // Eval-L1 automatic one-way circuit breaker trips when >= 40% of recent >= 5 runs fail
     bridge.recordEvalOutcome('issue_auto_response', true)
@@ -390,11 +393,25 @@ locked_floors:
     expect(eff.body.repoKey).toBe('cann/ops-nn')
     expect(eff.body.sourceMode).toBe('sa-panel')
     expect((eff.body.snapshot as { domainsV2?: unknown }).domainsV2).toBeDefined()
+    expect((eff.body.orgBaseline as { communityName?: string }).communityName).toBe('default-community')
+    expect(String(eff.body.effectiveYaml)).toContain('kind: RepoPolicy')
+    expect(String(eff.body.effectiveYaml)).toContain('# 1. Service Rules')
+    expect(String(eff.body.effectiveYaml)).toContain('# 2. Business Rules')
+    expect(String(eff.body.communityYaml)).toContain('kind: CommunityPolicy')
 
-    // 2. POST policy/validate
+    // 2. POST policy/validate & POST policy/apply-yaml
     const validRes = await callHttp('POST', 'policy/validate', { yaml: 'version: 2\nbusiness:\n  review:\n    max_files: 25\n' })
     expect(validRes.status).toBe(200)
     expect(validRes.body.valid).toBe(true)
+
+    const applyYamlRes = await callHttp('POST', 'policy/apply-yaml', {
+      yaml: 'version: 2\nkind: RepoPolicy\nbusiness:\n  review:\n    max_files: 30\n  stale:\n    enabled: true\n    days_before_stale: 40\n',
+      operatorLogin: 'admin-alice',
+    })
+    expect(applyYamlRes.status).toBe(200)
+    expect(applyYamlRes.body.ok).toBe(true)
+    expect(store.settings().stale.enabled).toBe(true)
+    expect(store.settings().stale.issueWarnDays).toBe(40)
 
     const invalidRes = await callHttp('POST', 'policy/validate', { yaml: 'version: 2\nservice:\n  bogus_field: 1\n' })
     expect(invalidRes.status).toBe(200)
