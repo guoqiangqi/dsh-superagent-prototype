@@ -104,17 +104,19 @@ export class GitcodeForge implements Forge {
   private readonly owner: string
   private readonly repo: string
   private readonly token: string
-  private readonly externalCache = new ExternalFileCache()
+  private readonly externalCache: ExternalFileCache
   constructor(
     private readonly client: GitcodeClient,
     readonly login: string,
     target?: { repository?: string; token?: string },
+    externalCache?: ExternalFileCache,
   ) {
     this.repository = target?.repository ?? ''
     const [owner = '', repo = ''] = this.repository.split('/')
     this.owner = owner
     this.repo = repo
     this.token = target?.token ?? ''
+    this.externalCache = externalCache ?? new ExternalFileCache()
   }
   async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
     const raw = await this.client.get<RawItem>(pull ? `pulls/${number}` : `issues/${number}`, signal)
@@ -221,7 +223,7 @@ export class GitcodeForge implements Forge {
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
-      const cacheKey = `${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
+      const cacheKey = `gitcode:ext:${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
       return this.externalCache.getOrFetch(cacheKey, () => gitcodeFile(this.client, path, undefined, signal))
     }
     return gitcodeFile(this.client, path, ref, signal)

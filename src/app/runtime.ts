@@ -36,6 +36,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
+import { ExternalFileCache } from '../hosting/roster.ts'
 import { pullEndNotices } from '../plugins/github-watch/github-pull.ts'
 import { readRepositoryPath } from '../plugins/github-watch/github-read.ts'
 import { clientOf } from '../plugins/gitcode-watch/gitcode-channel.ts'
@@ -155,10 +156,14 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      const rosterCache = new ExternalFileCache(180_000)
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() },
-        onSettingsSaved: (_block, saved) => {
+        onSettingsSaved: (block, saved) => {
+          if (block.startsWith('source:') || block === 'policy' || block === 'review' || block === 'guard') {
+            rosterCache.clear()
+          }
           if (this.needsCorpusSync(saved)) this.dedup?.startBackgroundSync()
         } })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
@@ -169,14 +174,14 @@ export class Runtime extends Service implements SourceHost {
         return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : false
       }
       const forges = new ForgeRegistry({
-        github: () => setup.configured() && setup.deployment.github ? new GithubForge(() => commands) : undefined,
+        github: () => setup.configured() && setup.deployment.github ? new GithubForge(() => commands, rosterCache) : undefined,
         gitcode: () => {
           const saved = store.settings().sources.gitcode?.config
           const client = clientOf(saved)
           const repository = typeof saved?.repository === 'string' ? saved.repository : (setup.configured() ? setup.deployment.gitcode?.repository ?? '' : '')
           const login = typeof saved?.login === 'string' && saved.login.trim() ? saved.login.trim() : (setup.configured() ? setup.deployment.gitcode?.login ?? '' : '')
           const token = typeof saved?.token === 'string' && saved.token.trim() ? saved.token.trim() : (setup.configured() ? setup.deployment.gitcode?.token : undefined)
-          return client ? new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }) : undefined
+          return client ? new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }, rosterCache) : undefined
         },
       })
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges)
@@ -256,7 +261,7 @@ export class Runtime extends Service implements SourceHost {
         return true
       }
       const community = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
-        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker)
+        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`

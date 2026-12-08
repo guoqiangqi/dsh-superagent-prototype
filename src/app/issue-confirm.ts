@@ -2,12 +2,14 @@
 import type { Ticket, Trigger } from '../core/index.ts'
 import { ForgeRegistry, type Forge, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
+import { resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import type { Commands } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import { checkBlocksAccept } from '../plugins/issue-check/decide.ts'
 import { acceptConfirmed, confirmationIntent, delegatedMerge, developmentAsk, implementConfirmed, isMaintainer, mergeConfirmed, type ConfirmAction } from '../plugins/review/confirm.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
+import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { gitcodePullNumber } from '../plugins/gitcode-watch/gitcode-pr.ts'
 import { implementHoldRelay } from './notices.ts'
 import type { Store } from './store.ts'
@@ -251,8 +253,21 @@ export class IssueConfirmation {
   }
   private async peopleOf(source: string): Promise<string[]> {
     const forge = this.forges.get(source)
-    const maintainersFile = this.store.settings().policy.workflow.maintainersFile
-    return parseOwnership(forge ? await forge.maintainers(maintainersFile) : '').people
+    if (!forge) return []
+    const settings = this.store.settings()
+    const files = resolveSourceRosterFiles(settings, source)
+    const paths = selectRosterPaths(settings.policy.workflow.roster, files)
+    const texts = await Promise.all(paths.map(path => forge.maintainers(path).catch(() => '')))
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const text of texts) {
+      if (!text) continue
+      for (const person of [...parseOwnership(withoutModulesSection(text)).people, ...parseModules(text).flatMap(mod => mod.people)]) {
+        const key = person.toLowerCase()
+        if (!seen.has(key)) { seen.add(key); out.push(person) }
+      }
+    }
+    return out
   }
   private async spokenOf(number: number, source: string): Promise<{ actor: string; text: string; at: string }[]> {
     const forge = this.forges.get(source)

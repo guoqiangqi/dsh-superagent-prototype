@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CorpusStore } from '../src/analysis/corpus.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
+import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { ReviewDispatch } from '../src/app/review-dispatch.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
@@ -444,5 +445,79 @@ describe('workflow triage, review dispatch, and intake-guard following unified s
     dispatch.pull(7, 'pr_bound', 'github')
     await new Promise(resolve => setTimeout(resolve, 40))
     expect(comments.some(c => c.body.includes('@review-lead'))).toBe(true)
+  })
+
+  it('shares ExternalFileCache across ForgeRegistry instances and invalidates cleanly on settings change', async () => {
+    const sharedCache = new ExternalFileCache(180_000)
+    let reads = 0
+    let version = 'v1'
+    const commands = {
+      deployment: { repository: 'acme/app', github: { login: 'bot', cli: 'gh', noreply: '' } },
+      readRepoFile: async () => { reads += 1; return `maintainers:\n- lead-${version}\n` },
+    } as unknown as Commands
+    const forges = new ForgeRegistry({ github: () => new GithubForge(() => commands, sharedCache) })
+
+    // Two distinct ForgeRegistry.get() calls reuse the shared external cache (only 1 API call).
+    expect(await forges.require('github').readFile('acme/community:MAINTAINERS@main')).toContain('lead-v1')
+    expect(await forges.require('github').readFile('acme/community:MAINTAINERS@main')).toContain('lead-v1')
+    expect(reads).toBe(1)
+
+    // Simulating onSettingsSaved clearing the shared cache forces an immediate fresh read.
+    version = 'v2'
+    sharedCache.clear()
+    expect(await forges.require('github').readFile('acme/community:MAINTAINERS@main')).toContain('lead-v2')
+    expect(reads).toBe(2)
+  })
+
+  it('IssueConfirmation and triage-label follow Source external roster via workflow.roster', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'roster-sync-'))
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    try {
+      const extOwners = 'acme/community:sigs/ops/OWNERS@main'
+      const labelsAdded: string[] = []
+      const { forge } = makeForge(
+        { [extOwners]: 'owners:\n- confirm-lead\n\n## Modules\n- runtime-ops | @ops-owner | paths: src/ops/\n' },
+        {
+          11: { number: 11, title: 'Bug in runtime-ops module', body: 'src/ops/a.ts crashes', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] },
+        },
+      )
+      forge.setLabels = async (_n, add) => { if (add) labelsAdded.push(add) }
+      const settings = SettingsSchema.parse({
+        sources: { github: { enabled: true, config: githubKind.schema.parse({ ownersFile: extOwners }) } },
+        policy: { workflow: { roster: 'owners' } },
+        triageLabel: { enabled: true },
+        autoResponder: { enabled: false },
+      })
+
+      // 1. IssueConfirmation.peopleOf reads from Source external OWNERS (via workflow.roster='owners')
+      const confirm = new IssueConfirmation(
+        { get: () => undefined, set: () => {}, delete: () => {}, triggers: { get: () => undefined }, settings: () => settings, tickets: { open: () => [] } } as never,
+        () => ({}) as Commands,
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        new ForgeRegistry({ github: () => forge }),
+      )
+      const people = await (confirm as unknown as { peopleOf(source: string): Promise<string[]> }).peopleOf('github')
+      expect(people).toEqual(['confirm-lead', 'ops-owner'])
+
+      // 2. CommunityDispatch.labelIssue -> runTriageLabel extracts module names from Source external OWNERS
+      const dispatch = new CommunityDispatch(
+        new Context(),
+        () => ({}) as Commands,
+        corpus,
+        () => settings,
+        new AbortController().signal,
+        () => {},
+        undefined,
+        new ForgeRegistry({ github: () => forge }),
+      )
+      await dispatch.labelIssue(11, 'github')
+      expect(labelsAdded).toContain('area/runtime-ops')
+    } finally {
+      corpus.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

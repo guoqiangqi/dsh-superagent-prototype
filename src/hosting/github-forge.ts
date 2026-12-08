@@ -52,8 +52,10 @@ const EntrySchema = z.object({ name: z.string(), path: z.string(), type: z.strin
 export class GithubForge implements Forge {
   readonly source = 'github' as const
   readonly hostLabel = 'GitHub' as const
-  private readonly externalCache = new ExternalFileCache()
-  constructor(private readonly commands: () => Commands) {}
+  private readonly externalCache: ExternalFileCache
+  constructor(private readonly commands: () => Commands, externalCache?: ExternalFileCache) {
+    this.externalCache = externalCache ?? new ExternalFileCache()
+  }
   get repository(): string { return this.commands().deployment?.githubRepository ?? this.commands().deployment?.repository ?? '' }
   get login(): string { return this.commands().deployment?.github?.login ?? '' }
   private call(signal?: AbortSignal): Commands {
@@ -262,7 +264,7 @@ export class GithubForge implements Forge {
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
-      const cacheKey = `${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
+      const cacheKey = `github:ext:${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
       return this.externalCache.getOrFetch(cacheKey, async () => {
         try { return await this.call(signal).readRepoFile(parsed.repository, parsed.path, parsed.ref) }
         catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }

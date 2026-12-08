@@ -56,7 +56,7 @@ export interface StaleSweepSummary {
 export class CommunityDispatch {
   private readonly forges: ForgeRegistry
   private readonly docCache = new Map<string, { snippets: { path: string; excerpt: string }[]; at: number }>()
-  private readonly rosterCache = new ExternalFileCache(180_000)
+  private readonly rosterCache: ExternalFileCache
   private staleTimer?: ReturnType<typeof setInterval>
 
   constructor(
@@ -71,8 +71,10 @@ export class CommunityDispatch {
     private readonly paused?: () => boolean,
     private readonly ensureCorpusFresh?: (source: ForgeSource) => Promise<void>,
     private readonly wakeWorker?: (source: ForgeSource, number: number, headSha: string, payload: Record<string, unknown>) => boolean,
+    rosterCache?: ExternalFileCache,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+    this.rosterCache = rosterCache ?? new ExternalFileCache(180_000)
   }
 
   /** Idempotently credits a merged PR to its author's developer profile so contributors can graduate to `trusted`. */
@@ -502,9 +504,20 @@ export class CommunityDispatch {
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
 
-    const config = this.settings().triageLabel
-    const maintainersText = await forge.maintainers(this.settings().policy.workflow.maintainersFile, this.signal).catch(() => '')
-    const moduleNames = [...maintainersText.matchAll(/^##?\s+([A-Za-z0-9._/-]+)/gm)].map(m => m[1]!).slice(0, 30)
+    const settings = this.settings()
+    const config = settings.triageLabel
+    const rosterFiles = resolveSourceRosterFiles(settings, forge.source)
+    const rosterPaths = selectRosterPaths(settings.policy.workflow.roster, rosterFiles)
+    const moduleSet = new Set<string>()
+    for (const path of rosterPaths) {
+      const text = await this.readRosterText(forge, path)
+      if (!text) continue
+      for (const mod of parseModules(text)) moduleSet.add(mod.name)
+      for (const m of text.matchAll(/^##?\s+([A-Za-z0-9._/-]+)/gm)) {
+        if (m[1] && m[1].toLowerCase() !== 'modules') moduleSet.add(m[1])
+      }
+    }
+    const moduleNames = [...moduleSet].slice(0, 30)
 
     const plugin = this.ctx.get('superagentTriageLabel') as IssueTriageLabel | undefined
     const preliminary = plugin
@@ -877,6 +890,16 @@ export class CommunityDispatch {
     }
   }
 
+  /** Clears cached roster lookups (invoked when Source roster paths or governance policy settings change). */
+  clearRosterCache(): void {
+    this.rosterCache.clear()
+  }
+
+  private async readRosterText(forge: Forge, path: string): Promise<string> {
+    const cacheKey = `roster:${forge.source}:${forge.repository}:${path}`
+    return (await this.rosterCache.getOrFetch(cacheKey, () => forge.maintainers(path, this.signal)).catch(() => '')) ?? ''
+  }
+
   /** Checks whether `login` is listed in the Source's configured roster file(s) selected by `guard.trustRoster`. Fails closed (false) on fetch errors. */
   private async isRosterMaintainer(forge: Forge, login: string): Promise<boolean> {
     const settings = this.settings()
@@ -885,8 +908,7 @@ export class CommunityDispatch {
     const files = resolveSourceRosterFiles(settings, forge.source)
     const paths = selectRosterPaths(choice, files)
     for (const path of paths) {
-      const cacheKey = `${forge.source}:${forge.repository}:${path}`
-      const text = await this.rosterCache.getOrFetch(cacheKey, () => forge.maintainers(path, this.signal)).catch(() => '')
+      const text = await this.readRosterText(forge, path)
       if (!text) continue
       const people = [
         ...parseOwnership(withoutModulesSection(text)).people,
