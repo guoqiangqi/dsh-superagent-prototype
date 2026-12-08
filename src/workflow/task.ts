@@ -126,7 +126,7 @@ export function resolveOwners(input: {
     const semanticOwners = uniquePeople(bySemantic.map(mod => mod.people))
     if (semanticOwners.length) return semanticOwners
   }
-  if (input.fallbackToRoot && input.rootMaintainers?.length) {
+  if ((input.fallbackToRoot || !input.modules.length) && input.rootMaintainers?.length) {
     const rootOwners = uniquePeople([input.rootMaintainers])
     if (rootOwners.length) return rootOwners
   }

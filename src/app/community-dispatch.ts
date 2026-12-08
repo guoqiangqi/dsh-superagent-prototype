@@ -87,11 +87,13 @@ export class CommunityDispatch {
     const cached = this.corpus.getPluginCache<{ merged: boolean }>(source, repo, 'profile-merged', 'pull', number)
     if (cached) return
     const config = this.settings().guard
+    const existing = this.corpus.getDeveloperProfile(source, repo, login)
+    const preserveRosterMaintainer = config.trustRoster !== 'none' && existing?.trustTier === 'maintainer'
     recordDeveloperSignal(this.corpus, {
       source,
       repo,
       login,
-      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })),
+      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })) || preserveRosterMaintainer,
       trustedLogins: config.trustedLogins,
     }, { prsMerged: 1 })
     this.corpus.setPluginCache(source, repo, 'profile-merged', 'pull', number, 'merged', { merged: true })
@@ -132,7 +134,32 @@ export class CommunityDispatch {
         }
         return allow
       }
-      if (cached && cached.fingerprint === fingerprint) return cached.result
+      if (cached && cached.fingerprint === fingerprint) {
+        if (!cached.result.blocked) return cached.result
+        // Re-check whether the author is now recognized as a maintainer/trusted login (e.g. after Source roster or trustRoster config changed).
+        if (!await this.isTrustedMaintainer(forge, item.user.login)) return cached.result
+        const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'maintainer-roster' }
+        touchDeveloperProfile(this.corpus, {
+          source: forge.source,
+          repo: forge.repository,
+          login: item.user.login,
+          isMaintainerOrAllowed: true,
+          trustedLogins: config.trustedLogins,
+        }, pull, Date.now(), false)
+        this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
+        await this.updateExisting(
+          forge, number, pull, GUARD_MARKER,
+          formatGovernanceReport({
+            heading: '准入安全风控：已放行',
+            checkName: '准入安全风控（intake-guard）',
+            result: '已放行（维护者身份复检通过）',
+            summary: '当前提交者已命中最新维护者/可信名单，本单已自动放行进入后续治理流程。',
+            nextStep: '系统将自动继续执行后续查重、规范检查与治理流程。',
+            marker: GUARD_MARKER,
+          }),
+        )
+        return allow
+      }
 
       const login = item.user.login
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
@@ -628,9 +655,10 @@ export class CommunityDispatch {
         )
       }
       if (!result.passed) {
+        const privileged = await this.isTrustedMaintainer(forge, item.user.login)
         recordDeveloperSignal(this.corpus, {
           source: forge.source, repo: forge.repository, login: item.user.login,
-          isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: item.user.login })),
+          isMaintainerOrAllowed: privileged,
           trustedLogins: this.settings().guard.trustedLogins,
         }, { checkFailures: 1 })
       }
@@ -888,6 +916,13 @@ export class CommunityDispatch {
       clearInterval(this.staleTimer)
       this.staleTimer = undefined
     }
+  }
+
+  /** True when `login` is an admin (`allowedSender`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
+  async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
+    if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
+    if (this.settings().guard.trustedLogins.some(t => sameName(t, login))) return true
+    return this.isRosterMaintainer(forge, login)
   }
 
   /** Clears cached roster lookups (invoked when Source roster paths or governance policy settings change). */

@@ -45,10 +45,31 @@ export function parseOwnership(text: string): OwnershipFile {
   const people: string[] = []
   const agents: string[] = []
   let agentsKey = false
-  let section: 'people' | 'agents' | 'skip' = 'skip'
+  let section: 'people' | 'agents' | 'modules' | 'skip' = 'skip'
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
-    if (!line || line.startsWith('#')) continue
+    if (!line) continue
+    if (/^#{1,6}\s+modules\b/i.test(line)) {
+      section = 'modules'
+      continue
+    }
+    if (section === 'modules' && /^#{1,6}\s+/.test(line)) {
+      section = 'skip'
+      continue
+    }
+    if (line.startsWith('#')) continue
+    if (section === 'modules') {
+      if (!line.startsWith('-') && !line.startsWith('*')) continue
+      const [, ...rest] = line.replace(/^[-*]\s*/, '').split('|').map(part => part.trim())
+      for (const part of rest) {
+        if (/^(?:paths|labels)\s*:/i.test(part)) continue
+        for (const token of part.split(/[,，\s]+/)) {
+          const login = loginOf(token.trim())
+          if (login) people.push(login)
+        }
+      }
+      continue
+    }
     const sigId = SIG_ID_LINE.exec(line)
     if (sigId?.[1]) {
       people.push(sigId[1])
@@ -69,8 +90,13 @@ export function parseOwnership(text: string): OwnershipFile {
       continue
     }
     if (section === 'skip') {
+      const mentions = [...line.matchAll(/(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/g)].map(m => m[1]!)
+      if (mentions.length) {
+        people.push(...mentions)
+        continue
+      }
       const login = loginOf(line)
-      if (login && (line.includes('@') || line.startsWith('-') || line.startsWith('*') || LOGIN.test(line))) people.push(login)
+      if (login && (line.startsWith('-') || line.startsWith('*') || LOGIN.test(line))) people.push(login)
       continue
     }
     collect(section, line, people, agents)

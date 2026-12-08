@@ -520,4 +520,81 @@ describe('workflow triage, review dispatch, and intake-guard following unified s
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('parseOwnership accurately parses ## Modules without dropping co-maintainers or treating module names as logins', () => {
+    const doc = [
+      '# Maintainers',
+      '- @root-lead, @root-backup',
+      '',
+      '## Modules',
+      '- auth | @alice, @bob | paths: src/auth/ | labels: area/auth',
+      '- ui | carol, dave | paths: src/ui/',
+    ].join('\n')
+    expect(parseOwnership(doc).people).toEqual(['root-lead', 'root-backup', 'alice', 'bob', 'carol', 'dave'])
+  })
+
+  it('WorkflowDispatch assigns flat external OWNERS/SIG maintainers even when fallbackToRoot is false', async () => {
+    const extOwners = 'cann/community:sigs/ops/sig-info.yaml@master'
+    const { forge, assigned } = makeForge(
+      { [extOwners]: 'maintainers:\n- gitcode_id: sig-lead\ncommitters:\n- gitcode_id: sig-committer\n' },
+      {
+        55: {
+          number: 55, title: 'Fix kernel', body: 'Details', state: 'open',
+          user: { login: 'contrib' }, labels: [], assignees: [],
+        },
+      },
+    )
+    const kv = new Map<string, unknown>()
+    const store = { get: (k: string) => kv.get(k), set: (k: string, v: unknown) => { kv.set(k, v) }, threads: { get: () => undefined }, tickets: { open: () => [] } }
+    const settings = SettingsSchema.parse({
+      sources: { github: { enabled: true, config: githubKind.schema.parse({ ownersFile: extOwners }) } },
+      policy: { workflow: { roster: 'owners', fallbackToRoot: false } },
+    })
+    const workflow = new WorkflowDispatch(() => ({}) as Commands, store as never, () => settings,
+      { openTask: () => 't1', steer: () => true }, () => 'bot', () => {}, undefined, undefined, undefined, undefined, new ForgeRegistry({ github: () => forge }))
+    await workflow.triageIssue(55, 'github')
+    expect(assigned).toEqual([{ number: 55, login: 'sig-lead' }, { number: 55, login: 'sig-committer' }])
+  })
+
+  it('preserves roster maintainer profile across pr-check/merge signals and unblocks stale guard cache when added to roster', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'roster-profile-'))
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    try {
+      let rosterText = ''
+      const { forge } = makeForge(
+        {},
+        {
+          20: { number: 20, title: 'hi', body: 'ok', state: 'open', user: { login: 'future-lead' }, labels: [], assignees: [] },
+          21: { number: 21, title: 'PR', body: '', state: 'open', user: { login: 'future-lead' }, labels: [], assignees: [], pullRequest: true, head: { sha: 's1' } },
+        },
+      )
+      forge.maintainers = async () => rosterText
+      const settings = SettingsSchema.parse({
+        guard: { enabled: true, trustRoster: 'maintainers', blockSpam: true },
+        prCheck: { enabled: true, requireIssueRef: true },
+      })
+      const dispatch = new CommunityDispatch(
+        new Context(), () => ({}) as Commands, corpus, () => settings,
+        new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge }),
+      )
+
+      // 1. Before being added to roster, short issue is blocked and cached
+      expect((await dispatch.guardItem(20, false, 'github')).blocked).toBe(true)
+
+      // 2. Added to roster + cache cleared -> guardItem immediately unblocks even with unchanged fingerprint
+      rosterText = 'maintainers:\n- future-lead\n'
+      dispatch.clearRosterCache()
+      expect((await dispatch.guardItem(20, false, 'github')).blocked).toBe(false)
+      expect(corpus.getDeveloperProfile('github', 'acme/app', 'future-lead')?.trustTier).toBe('maintainer')
+
+      // 3. Failing pr-check and merging a PR never demotes the roster maintainer below maintainer/100
+      await dispatch.checkPull(21, 'github')
+      expect(corpus.getDeveloperProfile('github', 'acme/app', 'future-lead')).toMatchObject({ trustTier: 'maintainer', score: 100 })
+      dispatch.recordMergedPull('github', 21, 'future-lead', 'acme/app')
+      expect(corpus.getDeveloperProfile('github', 'acme/app', 'future-lead')).toMatchObject({ trustTier: 'maintainer', score: 100 })
+    } finally {
+      corpus.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

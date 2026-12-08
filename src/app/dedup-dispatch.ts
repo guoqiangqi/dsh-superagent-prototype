@@ -51,6 +51,7 @@ export class DedupDispatch {
     forges?: ForgeRegistry,
     corpus?: CorpusStore,
     onMergedPull?: (forge: Forge, item: CorpusItem) => void,
+    private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
@@ -266,11 +267,13 @@ export class DedupDispatch {
       detail: decision.reason,
     })
     if (decision.verdict === 'duplicate') {
+      const privileged = Boolean(allowedSender(this.settings(), { source: forge.source, id: item.user.login }))
+        || Boolean(await this.isRosterMaintainer?.(forge, item.user.login).catch(() => false))
       recordDeveloperSignal(this.corpus, {
         source: forge.source,
         repo: forge.repository,
         login: item.user.login,
-        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: item.user.login })),
+        isMaintainerOrAllowed: privileged,
         trustedLogins: this.settings().guard.trustedLogins,
       }, { duplicates: 1 })
     }
