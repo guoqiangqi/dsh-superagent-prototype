@@ -234,25 +234,25 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(guardSection?.textContent).toContain(zh.policyCenterColEffective)
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
   expect(text()).toContain('社区管理者（本机）')
-  // Switch to Business Policies tab and verify workflow-stage grouping & exact return links
-  await click(find(zh.policyCenterTabBusiness, '[role="tab"]'))
+  // Switch to Business Policies sub-view inside Rule Config and verify workflow-stage grouping & exact return links
+  await click(find(zh.policyCenterTabBusiness, 'button'))
   expect(text()).toContain('阶段 1 · 准入预处理')
   expect(text()).toContain(`${zh['settingsGroup.dedup']} →`)
   expect(text()).toContain(`${zh['settingsGroup.check']} →`)
   expect(text()).toContain('阶段 5 · 长周期治理')
-  // Round-trip jump back to the original feature page (from Service -> guard)
-  await click(find(zh.policyCenterTabService, '[role="tab"]'))
+  // Round-trip jump back to the original feature page (from Rule Config -> Service -> guard)
+  await click(find(zh.policyCenterTabService, 'button'))
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
-  // Execution settings page also links into Policy Center -> sandbox tool guard section
+  // Execution settings page also links into Policy Center -> Rule Config -> sandbox tool guard section
   await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
   expect(text()).toContain('单调工具守卫与沙箱隔离')
   await click(find(`${zh.policyRefJump} →`, 'button'))
   expect(document.querySelector('[data-policy-section="sandbox"]')).toBeTruthy()
-  // Re-enter Policy Center from top-level tab and test Decisions sub-panel (Telemetry / SOP / Simulator & RBAC) + YAML Workbench
+  // Re-enter Policy Center from top-level tab and test Decision Board (Telemetry / SOP / Simulator & RBAC) + Rule Config YAML Workbench
   await click(tab(zh['tab.policy-center']))
-  await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
-  // Default sub-view is Live Decision Telemetry (KPIs + 5-Gate Engine Status + Live Decision Log)
+  await click(find(zh.policyCenterSectionDecisions, '[role="tab"]'))
+  // Default sub-view is Live Decision Telemetry (5-Gate Pipeline + KPIs + Quick Sim + Live Decision Log)
   expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
   expect(text()).toContain(zh.policyCenterDecisionLogTitle)
   expect(text()).toContain('dev-bob')
@@ -268,14 +268,16 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await type(loginInput, 'alice')
   await click(zh.policyCenterSimulate)
   expect(text()).toContain('AUTHORIZED_MAINTAINER')
-  await click(find(zh.policyCenterTabYaml, '[role="tab"]'))
+  // Switch to Rule Config -> YAML Workbench
+  await click(find(zh.policyCenterSectionRules, '[role="tab"]'))
+  await click(find(zh.policyCenterTabYaml, 'button'))
   await click(zh.policyCenterValidateYaml)
   expect(text()).toContain('VALID')
   await click(zh.policyCenterLoadRawRepoYaml)
   expect(text()).toContain('snap_test')
 })
 
-it('policy center lands directly on Policy Decisions with 5-gate pipeline, keeps compact Overview repo list, and inline L-Org fallback save', async () => {
+it('policy center splits cleanly into two top sections (Rule Config & Decision Board) with compact Overview repo list', async () => {
   await mount()
   await click(tab(zh['tab.policy-center']))
   // Top Overview renders stats (decision-first) + fixed-height scrollable repo list directly
@@ -283,14 +285,16 @@ it('policy center lands directly on Policy Decisions with 5-gate pipeline, keeps
   expect(document.querySelector('.dt-policy-repo-scroll')).toBeTruthy()
   expect(text()).toContain('已选中')
   expect(text()).toContain(zh.policyRefRepoYamlLoaded)
-  // Default active tab is Policy Decisions (`策略决策`), immediately showing 5-gate pipeline, quick decision check, repo selector & live log
-  expect(find(zh.policyCenterTabDecisions, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
+  // Exactly two top-level tabs: Rule Config & Decision Board
+  expect(find(zh.policyCenterSectionRules, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
+  expect(find(zh.policyCenterSectionDecisions, '[role="tab"]').getAttribute('aria-selected')).toBe('false')
+  // Inline L-Org floor & fallback defaults save in Rule Config -> Service broadcasts to all repos
+  await click(find(zh.policyCenterSaveCommunity, 'button'))
+  expect(text()).toContain('已保存并广播至 1 个仓库：default')
+  // Switch to Decision Board and verify 5-gate pipeline, quick check, repo selector & live log
+  await click(find(zh.policyCenterSectionDecisions, '[role="tab"]'))
   expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
   expect(text()).toContain(zh.policyCenterDecisionQuickSim)
   expect(text()).toContain(zh.policyCenterDecisionLogTitle)
   expect(document.querySelector(`select[aria-label="${zh.policyCenterInspectRepoLabel}"]`)).toBeTruthy()
-  // Inline L-Org floor & fallback defaults save in Service tab broadcasts to all repos
-  await click(find(zh.policyCenterTabService, '[role="tab"]'))
-  await click(find(zh.policyCenterSaveCommunity, 'button'))
-  expect(text()).toContain('已保存并广播至 1 个仓库：default')
 })

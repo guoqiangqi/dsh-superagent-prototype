@@ -410,7 +410,9 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
   </div>
 }
 
-type CenterTab = 'service' | 'business' | 'decisions' | 'yaml' | 'runtime'
+type PrimarySection = 'rules' | 'decisions'
+type RuleSubTab = 'service' | 'business' | 'yaml'
+type DecisionSubTab = 'status' | 'sop' | 'sim' | 'runtime'
 type ServiceGroupId = 'rbac' | 'guard' | 'egress' | 'sandbox'
 type BusinessGroupId = 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'stage5'
 
@@ -466,43 +468,47 @@ function PolicyComparisonTable({ rows }: { rows: readonly MatrixRow[] }) {
 }
 
 function parseInitialFocus(tabParam: string | undefined): {
-  tab: CenterTab
+  primary: PrimarySection
+  ruleSub: RuleSubTab
+  decisionSub: DecisionSubTab
   serviceGroup?: ServiceGroupId
   businessGroup?: BusinessGroupId
   section?: PolicyRuleSectionId
 } {
-  if (!tabParam) return { tab: 'decisions' }
-  if (tabParam === 'service' || tabParam === 'business' || tabParam === 'decisions' || tabParam === 'yaml' || tabParam === 'runtime') {
-    return { tab: tabParam }
-  }
-  if (tabParam === 'rbac') return { tab: 'service', serviceGroup: 'rbac', section: 'rbac' }
-  if (tabParam === 'guard') return { tab: 'service', serviceGroup: 'guard', section: 'guard' }
-  if (tabParam === 'egress') return { tab: 'service', serviceGroup: 'egress', section: 'egress' }
-  if (tabParam === 'sandbox') return { tab: 'service', serviceGroup: 'sandbox', section: 'sandbox' }
-  if (tabParam === 'dedup' || tabParam === 'check') return { tab: 'business', businessGroup: 'stage1', section: tabParam }
-  if (tabParam === 'verify') return { tab: 'business', businessGroup: 'stage2', section: 'verify' }
-  if (tabParam === 'triage' || tabParam === 'workflow') return { tab: 'business', businessGroup: 'stage3', section: tabParam }
-  if (tabParam === 'review' || tabParam === 'ci') return { tab: 'business', businessGroup: 'stage4', section: tabParam }
-  if (tabParam === 'stale') return { tab: 'business', businessGroup: 'stage5', section: 'stale' }
-  return { tab: 'decisions' }
+  if (!tabParam || tabParam === 'rules' || tabParam === 'service') return { primary: 'rules', ruleSub: 'service', decisionSub: 'status' }
+  if (tabParam === 'business') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status' }
+  if (tabParam === 'yaml') return { primary: 'rules', ruleSub: 'yaml', decisionSub: 'status' }
+  if (tabParam === 'decisions') return { primary: 'decisions', ruleSub: 'service', decisionSub: 'status' }
+  if (tabParam === 'runtime') return { primary: 'decisions', ruleSub: 'service', decisionSub: 'runtime' }
+  if (tabParam === 'rbac') return { primary: 'rules', ruleSub: 'service', decisionSub: 'status', serviceGroup: 'rbac', section: 'rbac' }
+  if (tabParam === 'guard') return { primary: 'rules', ruleSub: 'service', decisionSub: 'status', serviceGroup: 'guard', section: 'guard' }
+  if (tabParam === 'egress') return { primary: 'rules', ruleSub: 'service', decisionSub: 'status', serviceGroup: 'egress', section: 'egress' }
+  if (tabParam === 'sandbox') return { primary: 'rules', ruleSub: 'service', decisionSub: 'status', serviceGroup: 'sandbox', section: 'sandbox' }
+  if (tabParam === 'dedup' || tabParam === 'check') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status', businessGroup: 'stage1', section: tabParam }
+  if (tabParam === 'verify') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status', businessGroup: 'stage2', section: 'verify' }
+  if (tabParam === 'triage' || tabParam === 'workflow') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status', businessGroup: 'stage3', section: tabParam }
+  if (tabParam === 'review' || tabParam === 'ci') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status', businessGroup: 'stage4', section: tabParam }
+  if (tabParam === 'stale') return { primary: 'rules', ruleSub: 'business', decisionSub: 'status', businessGroup: 'stage5', section: 'stale' }
+  return { primary: 'rules', ruleSub: 'service', decisionSub: 'status' }
 }
 
 /**
  * Manager-facing Multi-Repo Policy Center Console:
- * - Preserves the 5-tab top structure: Service | Business | SOP & Decisions | YAML | Circuits & Approvals
- * - Top Overview Card includes zero-reload repo switcher + Multi-Repo Policy Matrix (all repos' YAML/fallback posture)
- * - L-Org column in Service & Business tables edits BOTH community hard floors (`locked_floors`) AND fallback defaults (`defaults`)
- *   for repositories that have no `.community-workflow/policy.yaml`
+ * - Top Overview Card: 4 community KPIs (Decision-first) + fixed-height scrollable repo list
+ * - Two clear top-level sections:
+ *   1. Rule Config (`规则配置`): Service Security | Business Workflows | Policy Files (YAML)
+ *   2. Decision Board (`决策看板`): Live Decision Telemetry | Governance Procedures (SOP) | Simulator & RBAC | Emergency Circuits & Approvals
  */
 export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initialTab?: string } = {}) {
   const { call, navigate, t } = usePanel()
   const targetTab = focus ?? initialTab
   const parsed = parseInitialFocus(targetTab)
 
-  const [activeTab, setActiveTab] = useState<CenterTab>(parsed.tab)
+  const [primarySection, setPrimarySection] = useState<PrimarySection>(parsed.primary)
+  const [ruleSubTab, setRuleSubTab] = useState<RuleSubTab>(parsed.ruleSub)
   const [serviceGroup, setServiceGroup] = useState<ServiceGroupId | undefined>(parsed.serviceGroup)
   const [businessGroup, setBusinessGroup] = useState<BusinessGroupId | undefined>(parsed.businessGroup)
-  const [decisionSubTab, setDecisionSubTab] = useState<'status' | 'sop' | 'sim'>('status')
+  const [decisionSubTab, setDecisionSubTab] = useState<DecisionSubTab>(parsed.decisionSub)
   const [decisionFilter, setDecisionFilter] = useState<'all' | 'runtime' | 'blocked'>('all')
   const [inspectedProject, setInspectedProject] = useState<string>(() => getActiveProject())
 
@@ -608,7 +614,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   useEffect(() => {
     const next = parseInitialFocus(targetTab)
-    setActiveTab(next.tab)
+    setPrimarySection(next.primary)
+    setRuleSubTab(next.ruleSub)
+    setDecisionSubTab(next.decisionSub)
     setServiceGroup(next.serviceGroup)
     setBusinessGroup(next.businessGroup)
   }, [targetTab])
@@ -1550,26 +1558,37 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       </div>
     </section>}
 
-    {/* LAYER 1: 5 Tabs — Policy Decisions (Default) | Service | Business | YAML | Runtime */}
-    <div className="dt-segmented" role="tablist" style={{ gridTemplateColumns: 'repeat(5, 1fr)', maxWidth: '100%' }}>
+    {/* LAYER 1: Two Clear Top-Level Sections — Rule Config | Decision Board */}
+    <div className="dt-segmented" role="tablist" style={{ gridTemplateColumns: 'repeat(2, 1fr)', maxWidth: '100%' }}>
       {([
-        ['decisions', 'policyCenterTabDecisions'],
-        ['service', 'policyCenterTabService'],
-        ['business', 'policyCenterTabBusiness'],
-        ['yaml', 'policyCenterTabYaml'],
-        ['runtime', 'policyCenterTabRuntime'],
+        ['rules', 'policyCenterSectionRules'],
+        ['decisions', 'policyCenterSectionDecisions'],
       ] as const).map(([id, labelKey]) => (
-        <button key={id} type="button" role="tab" className="dt-segment" aria-selected={activeTab === id}
-          onClick={() => setActiveTab(id)}>
+        <button key={id} type="button" role="tab" className="dt-segment" aria-selected={primarySection === id}
+          onClick={() => setPrimarySection(id)}>
           {t(labelKey)}
         </button>
       ))}
     </div>
 
+    {/* Sub-navigation bar inside Section 1: Rule Config */}
+    {effective && primarySection === 'rules' && <div className="dt-actions">
+      {([
+        ['service', 'policyCenterTabService'],
+        ['business', 'policyCenterTabBusiness'],
+        ['yaml', 'policyCenterTabYaml'],
+      ] as const).map(([id, labelKey]) => (
+        <button key={id} type="button" className={`dt-pill${ruleSubTab === id ? ' dt-pill-active' : ''}`}
+          onClick={() => setRuleSubTab(id)}>
+          {t(labelKey)}
+        </button>
+      ))}
+    </div>}
+
     {/* ===================================================================== */}
-    {/* TAB 1: SERVICE POLICIES -> 4 Control Objects                          */}
+    {/* SECTION 1 · RULE CONFIG: SERVICE POLICIES -> 4 Control Objects        */}
     {/* ===================================================================== */}
-    {effective && activeTab === 'service' && <section className="dt-form dt-block">
+    {effective && primarySection === 'rules' && ruleSubTab === 'service' && <section className="dt-form dt-block">
       {/* Compact 1-line Control Plane Bar */}
       <div className="dt-head">
         <div className="dt-actions">
@@ -1606,7 +1625,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <button type="button" className={`dt-pill${serviceGroup === 'egress' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('egress')}>3. 外发自动化</button>
           <button type="button" className={`dt-pill${serviceGroup === 'sandbox' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('sandbox')}>4. 执行沙箱</button>
         </div>
-        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setActiveTab('yaml')}>
+        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
           {t('policyCenterOpenYamlTemplate')} →
         </button>}
       </div>
@@ -1696,9 +1715,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     </section>}
 
     {/* ===================================================================== */}
-    {/* TAB 2: BUSINESS POLICIES -> 5 Governance Workflow Stages              */}
+    {/* SECTION 1 · RULE CONFIG: BUSINESS POLICIES -> 5 Workflow Stages       */}
     {/* ===================================================================== */}
-    {effective && activeTab === 'business' && <section className="dt-form dt-block">
+    {effective && primarySection === 'rules' && ruleSubTab === 'business' && <section className="dt-form dt-block">
       <div className="dt-head">
         <div className="dt-actions">
           <button type="button" className={`dt-pill${!businessGroup ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup(undefined)}>全部治理阶段</button>
@@ -1717,7 +1736,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       </div>
       <div className="dt-head">
         <p className="dt-hint" style={{ margin: 0 }}>{t('policyCenterGitOpsBanner')}</p>
-        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setActiveTab('yaml')}>
+        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
           {t('policyCenterOpenYamlTemplate')} →
         </button>}
       </div>
@@ -1828,10 +1847,57 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     </section>}
 
     {/* ===================================================================== */}
-    {/* TAB 3: POLICY DECISIONS (Telemetry / SOP / Simulator & RBAC)          */}
+    {/* SECTION 1 · RULE CONFIG: DUAL YAML WORKBENCH                          */}
     {/* ===================================================================== */}
-    {effective && activeTab === 'decisions' && <>
-      {/* Repo Selector & Decision Sub-Nav */}
+    {effective && primarySection === 'rules' && ruleSubTab === 'yaml' && <>
+      <section className="dt-form dt-block">
+        <h3 className="dt-block-title">{t('policyCenterCommunityYaml')}</h3>
+        <p className="dt-hint">包含社区硬底线（<code>locked_floors</code>）与无规则文件兜底默认规则（<code>defaults</code>），保存后自动广播至全部 {Math.max(1, totalRepos)} 个仓库。</p>
+        <textarea rows={14} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={communityYaml}
+          onChange={e => setCommunityYaml(e.target.value)} />
+        <div className="dt-actions">
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={orgDisabled}
+            onClick={() => void saveCommunityYaml(communityYaml)}>
+            {t('policyCenterSaveCommunity')}
+          </button>
+        </div>
+      </section>
+
+      <section className="dt-form dt-block">
+        <div className="dt-head">
+          <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {effective.repoKey}</h3>
+          <span className="dt-hint">快照 <code>{effective.snapshot.snapshotId}</code></span>
+        </div>
+        <p className="dt-hint">{t('policyCenterYamlHint')}</p>
+        <textarea rows={18} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={candidateYaml}
+          onChange={e => setCandidateYaml(e.target.value)} />
+        <div className="dt-actions">
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={validateYaml}>
+            {t('policyCenterValidateYaml')}
+          </button>
+          {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled} onClick={applyYaml}>
+            {t('policyCenterApplyYaml')}
+          </button>}
+          {effective.repoPolicy?.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.repoPolicy.rawYaml!)}>
+            {t('policyCenterLoadRawRepoYaml')}
+          </button>}
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.effectiveYaml)}>
+            {t('policyCenterExportYaml')}
+          </button>
+        </div>
+        {validation && <div className="dt-section">
+          <span className="dt-tag" data-tone={validation.valid ? 'success' : 'danger'}>{validation.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>
+          {validation.errors.length > 0 && <ul className="dt-list">{validation.errors.map((e, i) => <li key={i} className="dt-error">{e}</li>)}</ul>}
+          {validation.warnings.length > 0 && <ul className="dt-list">{validation.warnings.map((w, i) => <li key={i} className="dt-hint">[{w.code}] {w.message}</li>)}</ul>}
+        </div>}
+      </section>
+    </>}
+
+    {/* ===================================================================== */}
+    {/* SECTION 2 · DECISION BOARD (Telemetry / SOP / Simulator / Runtime)    */}
+    {/* ===================================================================== */}
+    {effective && primarySection === 'decisions' && <>
+      {/* Repo Selector & Decision Board Sub-Nav */}
       <section className="dt-form dt-block">
         <div className="dt-head">
           <div className="dt-actions">
@@ -1863,6 +1929,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <button type="button" className={`dt-pill${decisionSubTab === 'sim' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('sim')}>
             {t('policyCenterDecisionTabSim')}
           </button>
+          <button type="button" className={`dt-pill${decisionSubTab === 'runtime' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('runtime')}>
+            {t('policyCenterTabRuntime')}
+          </button>
         </div>
       </section>
 
@@ -1876,11 +1945,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             </div>
             <div className="dt-pipeline-strip">
               {[
-                { key: 'G1_INGRESS', label: GATE_LABELS.G1_INGRESS, enabled: Boolean(effective.service.ingress?.guard?.enabled), count: decisionStats.byBlockingGate.G1_INGRESS ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('guard') } },
-                { key: 'G_RBAC', label: GATE_LABELS.G_RBAC, enabled: true, count: decisionStats.byBlockingGate.G_RBAC ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('rbac') } },
+                { key: 'G1_INGRESS', label: GATE_LABELS.G1_INGRESS, enabled: Boolean(effective.service.ingress?.guard?.enabled), count: decisionStats.byBlockingGate.G1_INGRESS ?? 0, onClick: () => { setPrimarySection('rules'); setRuleSubTab('service'); setServiceGroup('guard') } },
+                { key: 'G_RBAC', label: GATE_LABELS.G_RBAC, enabled: true, count: decisionStats.byBlockingGate.G_RBAC ?? 0, onClick: () => { setPrimarySection('rules'); setRuleSubTab('service'); setServiceGroup('rbac') } },
                 { key: 'G2_PROCEDURE', label: GATE_LABELS.G2_PROCEDURE, enabled: (effective.procedures ?? []).some(p => p.enabled), count: effective.activeCircuits.length, onClick: () => setDecisionSubTab('sop') },
-                { key: 'G0_TOOL_GUARD', label: GATE_LABELS.G0_TOOL_GUARD, enabled: true, count: decisionStats.byBlockingGate.G0_TOOL_GUARD ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('sandbox') } },
-                { key: 'G3_EGRESS', label: GATE_LABELS.G3_EGRESS, enabled: effective.gate3Enforced, count: decisionStats.byBlockingGate.G3_EGRESS ?? 0, onClick: () => { setActiveTab('service'); setServiceGroup('egress') } },
+                { key: 'G0_TOOL_GUARD', label: GATE_LABELS.G0_TOOL_GUARD, enabled: true, count: decisionStats.byBlockingGate.G0_TOOL_GUARD ?? 0, onClick: () => { setPrimarySection('rules'); setRuleSubTab('service'); setServiceGroup('sandbox') } },
+                { key: 'G3_EGRESS', label: GATE_LABELS.G3_EGRESS, enabled: effective.gate3Enforced, count: decisionStats.byBlockingGate.G3_EGRESS ?? 0, onClick: () => { setPrimarySection('rules'); setRuleSubTab('service'); setServiceGroup('egress') } },
               ].map((gate, idx, arr) => (
                 <span key={gate.key} className="dt-pipeline-item">
                   <button type="button" className="dt-pipeline-node" data-enabled={gate.enabled ? 'true' : undefined} onClick={gate.onClick}>
@@ -2159,104 +2228,55 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </dl>}
         </section>
       </>}
-    </>}
 
-    {/* ===================================================================== */}
-    {/* TAB 4: DUAL YAML WORKBENCH (L-Org community-policy + L-Repo policy)   */}
-    {/* ===================================================================== */}
-    {effective && activeTab === 'yaml' && <>
-      <section className="dt-form dt-block">
-        <h3 className="dt-block-title">{t('policyCenterCommunityYaml')}</h3>
-        <p className="dt-hint">包含社区硬底线（<code>locked_floors</code>）与无规则文件兜底默认规则（<code>defaults</code>），保存后自动广播至全部 {Math.max(1, totalRepos)} 个仓库。</p>
-        <textarea rows={14} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={communityYaml}
-          onChange={e => setCommunityYaml(e.target.value)} />
+      {/* Sub-view 4: Emergency Circuits, Draft Approval Queue & Audit Ledger */}
+      {decisionSubTab === 'runtime' && <section className="dt-form dt-block">
+        <h3 className="dt-block-title">{t('policyCenterCircuitsAndDrafts')} — {effective.repoKey}</h3>
+        <p className="dt-hint">当某个 AI 自动化场景在当前仓库出现误判或异常时，可立即单向降级熔断（仅人工核查后可恢复），并集中审批待发草稿。</p>
         <div className="dt-actions">
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={orgDisabled}
-            onClick={() => void saveCommunityYaml(communityYaml)}>
-            {t('policyCenterSaveCommunity')}
+          <select value={tripTarget} onChange={e => setTripTarget(e.target.value)}>
+            {SCENARIO_META.map(sc => <option key={sc.id} value={`scenario:${sc.id}`}>{sc.title}</option>)}
+          </select>
+          <select value={tripMode} onChange={e => setTripMode(e.target.value as 'draft' | 'shadow' | 'off')}>
+            <option value="draft">降级为草稿（需审批后发送）</option>
+            <option value="shadow">降级为影子（仅记录不外发）</option>
+            <option value="off">完全暂停关闭</option>
+          </select>
+          <input type="text" placeholder="填写熔断原因（必填）" value={tripReason} onChange={e => setTripReason(e.target.value)} />
+          <input type="text" placeholder="操作人账号（用于恢复/审批）" value={operatorLogin} onChange={e => setOperatorLogin(e.target.value)} />
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canTripCircuit || !tripReason.trim()} onClick={tripCircuit}>
+            {t('policyCenterTripCircuit')}
           </button>
         </div>
-      </section>
-
-      <section className="dt-form dt-block">
-        <div className="dt-head">
-          <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {effective.repoKey}</h3>
-          <span className="dt-hint">快照 <code>{effective.snapshot.snapshotId}</code></span>
-        </div>
-        <p className="dt-hint">{t('policyCenterYamlHint')}</p>
-        <textarea rows={18} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={candidateYaml}
-          onChange={e => setCandidateYaml(e.target.value)} />
-        <div className="dt-actions">
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={validateYaml}>
-            {t('policyCenterValidateYaml')}
-          </button>
-          {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled} onClick={applyYaml}>
-            {t('policyCenterApplyYaml')}
-          </button>}
-          {effective.repoPolicy?.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.repoPolicy.rawYaml!)}>
-            {t('policyCenterLoadRawRepoYaml')}
-          </button>}
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.effectiveYaml)}>
-            {t('policyCenterExportYaml')}
-          </button>
-        </div>
-        {validation && <div className="dt-section">
-          <span className="dt-tag" data-tone={validation.valid ? 'success' : 'danger'}>{validation.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>
-          {validation.errors.length > 0 && <ul className="dt-list">{validation.errors.map((e, i) => <li key={i} className="dt-error">{e}</li>)}</ul>}
-          {validation.warnings.length > 0 && <ul className="dt-list">{validation.warnings.map((w, i) => <li key={i} className="dt-hint">[{w.code}] {w.message}</li>)}</ul>}
+        {effective.activeCircuits.length > 0 && <div className="dt-section">
+          <h4 className="dt-section-title">当前已触发熔断（{effective.activeCircuits.length} 项）</h4>
+          <ul className="dt-list">
+            {effective.activeCircuits.map(c => {
+              const scTitle = SCENARIO_META.find(s => `scenario:${s.id}` === c.targetKey)?.title ?? c.targetKey
+              return <li key={c.targetKey} className="dt-row">
+                <strong>{scTitle}</strong> → <span className="dt-tag" data-tone="danger">{EGRESS_LABELS[c.cappedMode]}</span>（原因：{c.reason}）
+                <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResetCircuit} onClick={() => void resetCircuit(c.targetKey)}>人工恢复</button>
+              </li>
+            })}
+          </ul>
         </div>}
-      </section>
+        {pendingDrafts.length > 0 && <div className="dt-section">
+          <h4 className="dt-section-title">待审批外发草稿（{pendingDrafts.length} 条）</h4>
+          <ul className="dt-list">
+            {pendingDrafts.map(d => <li key={d.draftId} className="dt-row">
+              <code>{d.draftId}</code> [{d.kind}] {SCENARIO_META.find(s => s.id === d.scenarioId)?.title ?? d.scenarioId ?? ''}
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>驳回</button>
+            </li>)}
+          </ul>
+        </div>}
+        {audit && <dl className="dt-kv">
+          <dt>策略快照记录</dt><dd>{audit.snapshots.length} 条</dd>
+          <dt>影子演练记录</dt><dd>{audit.shadows.length} 条</dd>
+          <dt>安全拦截记录</dt><dd>{audit.intercepts.length} 条</dd>
+          <dt>决策审计追踪</dt><dd>{audit.traces.length} 条</dd>
+        </dl>}
+      </section>}
     </>}
-
-    {/* ===================================================================== */}
-    {/* TAB 5: RUNTIME CIRCUITS, DRAFT QUEUE & AUDIT LEDGER                   */}
-    {/* ===================================================================== */}
-    {effective && activeTab === 'runtime' && <section className="dt-form dt-block">
-      <h3 className="dt-block-title">{t('policyCenterCircuitsAndDrafts')} — {effective.repoKey}</h3>
-      <p className="dt-hint">当某个 AI 自动化场景在当前仓库出现误判或异常时，可立即单向降级熔断（仅人工核查后可恢复），并集中审批待发草稿。</p>
-      <div className="dt-actions">
-        <select value={tripTarget} onChange={e => setTripTarget(e.target.value)}>
-          {SCENARIO_META.map(sc => <option key={sc.id} value={`scenario:${sc.id}`}>{sc.title}</option>)}
-        </select>
-        <select value={tripMode} onChange={e => setTripMode(e.target.value as 'draft' | 'shadow' | 'off')}>
-          <option value="draft">降级为草稿（需审批后发送）</option>
-          <option value="shadow">降级为影子（仅记录不外发）</option>
-          <option value="off">完全暂停关闭</option>
-        </select>
-        <input type="text" placeholder="填写熔断原因（必填）" value={tripReason} onChange={e => setTripReason(e.target.value)} />
-        <input type="text" placeholder="操作人账号（用于恢复/审批）" value={operatorLogin} onChange={e => setOperatorLogin(e.target.value)} />
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canTripCircuit || !tripReason.trim()} onClick={tripCircuit}>
-          {t('policyCenterTripCircuit')}
-        </button>
-      </div>
-      {effective.activeCircuits.length > 0 && <div className="dt-section">
-        <h4 className="dt-section-title">当前已触发熔断（{effective.activeCircuits.length} 项）</h4>
-        <ul className="dt-list">
-          {effective.activeCircuits.map(c => {
-            const scTitle = SCENARIO_META.find(s => `scenario:${s.id}` === c.targetKey)?.title ?? c.targetKey
-            return <li key={c.targetKey} className="dt-row">
-              <strong>{scTitle}</strong> → <span className="dt-tag" data-tone="danger">{EGRESS_LABELS[c.cappedMode]}</span>（原因：{c.reason}）
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResetCircuit} onClick={() => void resetCircuit(c.targetKey)}>人工恢复</button>
-            </li>
-          })}
-        </ul>
-      </div>}
-      {pendingDrafts.length > 0 && <div className="dt-section">
-        <h4 className="dt-section-title">待审批外发草稿（{pendingDrafts.length} 条）</h4>
-        <ul className="dt-list">
-          {pendingDrafts.map(d => <li key={d.draftId} className="dt-row">
-            <code>{d.draftId}</code> [{d.kind}] {SCENARIO_META.find(s => s.id === d.scenarioId)?.title ?? d.scenarioId ?? ''}
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>驳回</button>
-          </li>)}
-        </ul>
-      </div>}
-      {audit && <dl className="dt-kv">
-        <dt>策略快照记录</dt><dd>{audit.snapshots.length} 条</dd>
-        <dt>影子演练记录</dt><dd>{audit.shadows.length} 条</dd>
-        <dt>安全拦截记录</dt><dd>{audit.intercepts.length} 条</dd>
-        <dt>决策审计追踪</dt><dd>{audit.traces.length} 条</dd>
-      </dl>}
-    </section>}
   </div>
 }
