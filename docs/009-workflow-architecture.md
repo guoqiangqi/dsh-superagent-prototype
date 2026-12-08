@@ -67,6 +67,83 @@ flowchart LR
   PRFlow ~~~ BgGov
 ```
 
+### 1.1 全局流程与角色协同总览图
+
+下图从**外部开发者 / 贡献者**、**SuperAgent 自动化治理与执行层**、**仓库维护者 / 模块负责人**与**社区管理者 / 平台管理员**四个角色视角，展示各角色与 12 项关键治理/检查/执行能力的协同链路及主会话统一可观测同步机制：
+
+```mermaid
+flowchart TD
+  subgraph DEV["外部开发者 / 贡献者（Author & Bystander）"]
+    D1["提交 Issue / PR & 编辑补全模板"]
+    D2["受限 @ 智能体（explain / close / reject / stop）"]
+    D3["响应门禁修复 / 互动保活解除 stale"]
+  end
+
+  subgraph AGENT["SuperAgent 自动化治理与执行层（GitHub / GitCode / Feishu 统一引擎）"]
+    A1["1. intake-guard：信用动态限流 / 反垃圾 / 注入隔离"]
+    A2["2. intake-dedup：FTS5+LLM 语义查重（自动关单/关联提示）"]
+    A3["3. issue-check：模板结构校验 + blockAccept 门禁"]
+    A4["4. issue-verify & auto-responder：AI 核验 + 脱敏沙箱复现 + 首响"]
+    A5["5. issue-triage-label & workflow-triage：智能打标 + MAINTAINERS 路由"]
+    A6["6. WorkflowDispatch：8 类 @ 意图识别 + 角色鉴权"]
+    A7["7. DshExecutor Worker：隔离 worktree 编码/单测/提 PR + steer 追问"]
+    A8["8. pr-check：diff 密钥扫描 / 敏感文件 / 并发冲突预警 / 阻断评审"]
+    A9["9. ReviewDispatch：同提交去重 + 3-Agent 独立评审"]
+    A10["10. ci-doctor + gate-rules-db（440 规则）：抖动重跑 / 唤醒自愈 / 工程告警"]
+    A11["11. requireCiForMerge 合入 + 自动关 Fixes #N + 信用升级"]
+    A12["12. stale-lifecycle：两阶段预警 → 互动 unstale / 到期自动关闭"]
+  end
+
+  subgraph MAINT["仓库维护者 / 模块负责人（MAINTAINERS & Assignee）"]
+    M1["隔离区安全穿透排查 / 添加 override 豁免"]
+    M2["确认核验结论 / 转派负责人 / 委派 design 与 code / 随时 stop"]
+    M3["复核 3-Agent Review / 接管 CI 工程故障 / 批准 @ 合入"]
+  end
+
+  subgraph ADMIN["社区管理者 / 平台管理员（policy.allowed & 控制面板）"]
+    G1["Web 面板热更新策略与插件 + CommunityManager 多仓隔离"]
+    G2["全阶段管理员兜底干预（无 Assignee / 紧急处置）"]
+    G3["Main Session 统一事件同步 & communityInsights 洞察大盘"]
+  end
+
+  D1 --> A1
+  A1 -- "注入/频控拦截" --> M1
+  A1 -- "放行" --> A2
+  A2 -- "重复自动关闭" --> D3
+  A2 -- "放行/关联" --> A3
+  A3 -- "未通过：引导整改 & blockAccept" --> D1
+  A3 -- "通过（时间线保序发布）" --> A4
+  A4 --> A5
+  A5 --> M2
+
+  D2 --> A6
+  M2 --> A6
+  G2 --> A6
+  A6 -- "越权拒绝 / 空指令引导" --> D2
+  A6 -- "授权 design / code / explain" --> A7
+  A7 -- "自动提 PR（Fixes #N）" --> A8
+  D1 -- "外部提交 PR" --> A8
+
+  A8 -- "密钥/规范失败：阻断评审" --> D3
+  A8 -- "通过（含并发冲突提醒）" --> A9
+  A9 --> M3
+  A10 -- "代码报错：wakeWorker 自愈" --> A7
+  A10 -- "工程/配置故障" --> M3
+
+  M3 -- "@ 合入" --> A11
+  G2 -- "@ 合入" --> A11
+  A11 -- "关闭关联 Issue & 升级信用" --> D3
+  A12 -- "stale 预警" --> D3
+  D3 -- "回复自动 unstale" --> A12
+
+  G1 -. "热生效配置" .-> AGENT
+  A1 -. "governance_report" .-> G3
+  A6 -. "workflow_relay" .-> G3
+  A9 -. "review_summary" .-> G3
+  A10 -. "CI 诊断上报" .-> G3
+  A12 -. "巡检上报" .-> G3
+```
+
 ---
 
 ## 2. 治理插件能力与规则规范
