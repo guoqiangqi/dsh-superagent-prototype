@@ -112,8 +112,9 @@ it('adds, copies, renames, disables and deletes rules in Policy without touching
   await click(removeButtons.at(-1)!)
   await click(zh.save)
   expect(server.settings.policy.rules.map(rule => [rule.name, rule.enabled])).toEqual([['文案修改', false], ['文档', true]])
-  // Workflow triage settings live under Governance Pipeline -> Triage & routing and save against the policy block.
-  await click(find(zh['settingsGroup.workflow'], '.dt-settings-link'))
+  // Workflow triage detail settings are accessed via Governance Ops and save against the policy block.
+  await click(find(zh['settingsGroup.ops'], '.dt-settings-link'))
+  await click(find('分诊分流与工作流细项 →', 'button'))
   await click(zh.workflowFallbackToRoot)
   await click(zh.save)
   expect(server.settings.policy.workflow.fallbackToRoot).toBe(true)
@@ -217,7 +218,8 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
 it('turns on one review agent from the Review settings and leaves the other two off', async () => {
   await mount()
   await click(find(zh['tab.settings'], '[role="tab"]'))
-  await click(find(zh['settingsGroup.review'], '.dt-settings-link'))
+  await click(find(zh['settingsGroup.ops'], '.dt-settings-link'))
+  await click(find('多评审 Agent 提示词与模型 →', 'button'))
   expect(text()).toContain('Correctness')
   expect(text()).toContain('Security')
   const switches = all('[aria-label="自动评审"]')
@@ -232,7 +234,8 @@ it('turns on one review agent from the Review settings and leaves the other two 
 it('saves the issue check switch from its own settings group', async () => {
   await mount()
   await click(find(zh['tab.settings'], '[role="tab"]'))
-  await click(find(zh['settingsGroup.check'], '.dt-settings-link'))
+  await click(find(zh['settingsGroup.ops'], '.dt-settings-link'))
+  await click(find('Issue/PR 规范检查细项 →', 'button'))
   expect(text()).toContain(zh.checkPassedLabel)
   await click(find(zh.checkEnabled, '[role="switch"]'))
   await click(zh.save)

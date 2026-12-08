@@ -10,17 +10,15 @@ import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
 import { SettingsProvider } from './settings-kit.tsx'
 import { DedupSettingsPage } from './dedup.tsx'
-import { CiDoctorSettingsPage, GuardSettingsPage, IssueVerifySettingsPage, PipelineFlowBar, StaleSettingsPage, TriageSettingsPage, WorkflowTriageSettingsPage, type GovernanceStageGroup } from './governance.tsx'
+import { CiDoctorSettingsPage, GovernanceOpsPage, GuardSettingsPage, IssueVerifySettingsPage, PipelineFlowBar, StaleSettingsPage, TriageSettingsPage, WorkflowTriageSettingsPage, type GovernanceStageGroup } from './governance.tsx'
 import { IssueCheckSettingsPage } from './issue-check.tsx'
 import { ReviewSettingsPage } from './review.tsx'
 import { SourceSettings } from './source.tsx'
 
-const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale']
-const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', ...GOVERNANCE_STAGES]
-const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
+const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution']
+const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
   { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
-  { label: 'settingsNavGovernance', items: GOVERNANCE_STAGES },
-  { label: 'settingsNavSystem', items: ['prompts', 'deployment'] },
+  { label: 'settingsNavSystem', items: ['prompts', 'deployment', 'ops'] },
 ]
 
 export function SettingsPage({ group, query, state, deploymentForm }: {
@@ -39,6 +37,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'source': return <SettingsProvider><PolicyInheritanceBar group="source" /><SourceSettings {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
       case 'eval': return <SettingsProvider><PolicyInheritanceBar group="eval" /><EvalSettings version={query.version} /></SettingsProvider>
       case 'execution': return <SettingsProvider><PolicyInheritanceBar group="execution" /><ExecutionSettings /></SettingsProvider>
+      case 'ops': return <GovernanceOpsPage />
       case 'guard': return renderGovernance('guard', <GuardSettingsPage />)
       case 'dedup': return renderGovernance('dedup', <DedupSettingsPage />)
       case 'check': return renderGovernance('check', <IssueCheckSettingsPage />)

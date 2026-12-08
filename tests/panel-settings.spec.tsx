@@ -128,8 +128,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
-  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '提示词', '部署', '治理工具运维'])
+  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
@@ -157,8 +157,10 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   expect(all('.dt-donut-card')).toHaveLength(3)
   expect(text()).toContain(zh.dedupCorpusTitle)
   await click(tab(zh['tab.settings']))
-  // Open Intake Guard directly at top peer level and verify the unified 9-node Governance Pipeline bar (with parallel Verify & Analyze / Reply & Triage / Triage & Routing).
-  await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
+  // Open Governance Ops page -> jump into advanced Intake Guard detail page and verify the 9-node Governance Pipeline bar.
+  await click(find(zh['settingsGroup.ops'], '.dt-settings-link'))
+  expect(text()).toContain(zh.dedupCorpusTitle)
+  await click(find('准入风控标签与白名单 →', 'button'))
   expect(all('.dt-pipeline-node')).toHaveLength(9)
   expect(all('.dt-pipeline-parallel .dt-pipeline-node').map(el => el.textContent)).toEqual([zh.govStageVerify, zh.govStageTriage, zh.govStageWorkflow])
   // Apply recommended defaults, edit quarantineLabel & trustedLogins, and save.
@@ -211,8 +213,9 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
 it('shows PolicyInheritanceBar on existing pages, deep-links into the matching Policy Center section, and runs RBAC/YAML tools', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  // Open existing Intake Guard page and verify PolicyInheritanceBar shows synced status, live effective summary, Sync Now, Decision jump, and deep-link jump
-  await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
+  // Open Governance Ops -> Intake Guard detail page and verify PolicyInheritanceBar shows synced status, live effective summary, Sync Now, Decision jump, and deep-link jump
+  await click(find(zh['settingsGroup.ops'], '.dt-settings-link'))
+  await click(find('准入风控标签与白名单 →', 'button'))
   expect(text()).toContain(zh.policyRefPrefix)
   expect(text()).toContain('准入风控底线')
   expect(text()).toContain(zh.policyRefEffectiveSummary)
@@ -233,68 +236,69 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(guardSection?.textContent).toContain(zh.policyCenterColRepo)
   expect(guardSection?.textContent).toContain(zh.policyCenterColEffective)
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
-  expect(text()).toContain('社区管理者（本机）')
-  // Switch to Business Policies sub-view inside Rule Config and verify workflow-stage grouping & exact return links
+  expect(text()).not.toContain('社区管理者（本机）')
+  // Switch to Business Policies sub-view inside Rule Config and verify the 9-node Community Governance Pipeline with tier badges
   await click(find(zh.policyCenterTabBusiness, 'button'))
-  expect(text()).toContain('阶段 1 · 准入预处理')
-  expect(text()).toContain(`${zh['settingsGroup.dedup']} →`)
-  expect(text()).toContain(`${zh['settingsGroup.check']} →`)
-  expect(text()).toContain('阶段 5 · 长周期治理')
-  // Round-trip jump back to the original feature page (from Rule Config -> Service -> guard)
+  expect(all('.dt-pipeline-node')).toHaveLength(9)
+  expect(all('.dt-pipeline-parallel .dt-pipeline-node')).toHaveLength(3)
+  expect(text()).toContain(zh.govStageDedup)
+  expect(text()).toContain(zh.govStageStale)
+  expect(text()).toContain('兜底默认')
+  expect(text()).toContain('硬底线')
+  // Clicking a pipeline node filters the comparison matrix to that exact node (node also displays its source tier badge)
+  const reviewNode = all('.dt-pipeline-node').find(el => el.textContent?.includes(zh.govStageReview))!
+  expect(reviewNode).toBeTruthy()
+  expect(reviewNode.querySelector('.dt-tag')).toBeTruthy()
+  await click(reviewNode)
+  expect(document.querySelector('[data-policy-section="review"]')).toBeTruthy()
+  expect(document.querySelector('[data-policy-section="dedup"]')).toBeNull()
+  // Round-trip jump back to Settings from Rule Config -> Service -> execution
   await click(find(zh.policyCenterTabService, 'button'))
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
   // Execution settings page also links into Policy Center -> Rule Config -> sandbox tool guard section
   await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
   expect(text()).toContain('单调工具守卫与沙箱隔离')
   await click(find(`${zh.policyRefJump} →`, 'button'))
   expect(document.querySelector('[data-policy-section="sandbox"]')).toBeTruthy()
-  // Re-enter Policy Center from top-level tab and test Decision Board (Telemetry / SOP / Simulator & RBAC) + Rule Config YAML Workbench
+  // Re-enter Policy Center from top-level tab and test Decision Board (Stats & Details) + Rule Config (SOP & YAML Workbench)
   await click(tab(zh['tab.policy-center']))
-  await click(find(zh.policyCenterSectionDecisions, '[role="tab"]'))
-  // Default sub-view is Live Decision Telemetry (5-Gate Pipeline + KPIs + Quick Sim + Live Decision Log)
-  expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
-  expect(text()).toContain(zh.policyCenterDecisionLogTitle)
-  expect(text()).toContain('dev-bob')
-  // Switch to Procedures (SOP) sub-view
+  // SOP lives inside Rule Config
   await click(find(zh.policyCenterDecisionTabSop, 'button'))
   expect(text()).toContain('Issue 接入、核验与分级响应规程')
-  // Switch to Simulator & RBAC sub-view
-  await click(find(zh.policyCenterDecisionTabSim, 'button'))
-  await click(zh.policyCenterRunDecision)
-  expect(text()).toContain('EGRESS_AUTO_ALLOWED')
-  const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!
-  expect(loginInput).toBeTruthy()
-  await type(loginInput, 'alice')
-  await click(zh.policyCenterSimulate)
-  expect(text()).toContain('AUTHORIZED_MAINTAINER')
-  // Switch to Rule Config -> YAML Workbench
-  await click(find(zh.policyCenterSectionRules, '[role="tab"]'))
+  // YAML Workbench lives inside Rule Config
   await click(find(zh.policyCenterTabYaml, 'button'))
   await click(zh.policyCenterValidateYaml)
   expect(text()).toContain('VALID')
   await click(zh.policyCenterLoadRawRepoYaml)
   expect(text()).toContain('snap_test')
+  // Decision Board focuses strictly on decision stats & live decision details (no simulator clutter)
+  await click(find(zh.policyCenterSectionDecisions, '[role="tab"]'))
+  expect(text()).toContain(zh.policyCenterDecisionsOverview)
+  expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
+  expect(text()).toContain(zh.policyCenterDecisionLogTitle)
+  expect(text()).toContain('dev-bob')
+  expect(text()).not.toContain(zh.policyCenterDecisionQuickSim)
+  expect(text()).not.toContain(zh.policyCenterRunDecision)
 })
 
-it('policy center splits cleanly into two top sections (Rule Config & Decision Board) with compact Overview repo list', async () => {
+it('policy center splits cleanly into two top sections (Rule Config & Decision Board), each with its own dedicated overview', async () => {
   await mount()
   await click(tab(zh['tab.policy-center']))
-  // Top Overview renders stats (decision-first) + fixed-height scrollable repo list directly
-  expect(text()).toContain(zh.policyCenterSnapshot)
+  // Top-level two-section switcher is first: Rule Config & Decision Board
+  expect(find(zh.policyCenterSectionRules, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
+  expect(find(zh.policyCenterSectionDecisions, '[role="tab"]').getAttribute('aria-selected')).toBe('false')
+  // Rule Config shows Rules Overview + fixed-height scrollable repo list
+  expect(text()).toContain(zh.policyCenterRulesOverview)
   expect(document.querySelector('.dt-policy-repo-scroll')).toBeTruthy()
   expect(text()).toContain('已选中')
   expect(text()).toContain(zh.policyRefRepoYamlLoaded)
-  // Exactly two top-level tabs: Rule Config & Decision Board
-  expect(find(zh.policyCenterSectionRules, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
-  expect(find(zh.policyCenterSectionDecisions, '[role="tab"]').getAttribute('aria-selected')).toBe('false')
   // Inline L-Org floor & fallback defaults save in Rule Config -> Service broadcasts to all repos
   await click(find(zh.policyCenterSaveCommunity, 'button'))
   expect(text()).toContain('已保存并广播至 1 个仓库：default')
-  // Switch to Decision Board and verify 5-gate pipeline, quick check, repo selector & live log
+  // Switch to Decision Board and verify Decisions Overview + 5-gate pipeline, repo selector & live decision details
   await click(find(zh.policyCenterSectionDecisions, '[role="tab"]'))
+  expect(text()).toContain(zh.policyCenterDecisionsOverview)
   expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
-  expect(text()).toContain(zh.policyCenterDecisionQuickSim)
   expect(text()).toContain(zh.policyCenterDecisionLogTitle)
   expect(document.querySelector(`select[aria-label="${zh.policyCenterInspectRepoLabel}"]`)).toBeTruthy()
 })

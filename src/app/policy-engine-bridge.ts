@@ -1353,6 +1353,12 @@ export class PolicyEngineBridge {
       review: {
         ...current.review,
         ownership: shouldSync('business.review.roster') ? compiled.business.review.roster : current.review.ownership,
+        ...(shouldSync('service.rbac.maintainers_file') && compiled.service.rbac.maintainersFile
+          ? { maintainersFile: compiled.service.rbac.maintainersFile }
+          : {}),
+        ...(shouldSync('service.rbac.owners_files') && compiled.service.rbac.ownersFiles[0]
+          ? { ownersFile: compiled.service.rbac.ownersFiles[0] }
+          : {}),
       },
     }
     this.store.saveSettings(next, {

@@ -5,7 +5,7 @@ import { getActiveProject, setActiveProject, type Settings } from './api.ts'
 import { Button, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
-import { settingsRoute } from './route.ts'
+import { policyCenterRoute, settingsRoute } from './route.ts'
 import { Field, Fields, ModelField, useBlockDraft, useSettings } from './settings-kit.tsx'
 
 type Insights = ApiResponse<'GET community/insights'>
@@ -1103,4 +1103,67 @@ export function CiDoctorSettingsPage() {
 
 export function StaleSettingsPage() {
   return <StaleBlock />
+}
+
+/** Slimmed non-policy operational tools page inside Settings: corpus indexing, manual stale sweep, and advanced plugin model/prompt links. */
+export function GovernanceOpsPage() {
+  const { t, call, navigate } = usePanel()
+  const [sweeping, setSweeping] = useState(false)
+  const [sweepMsg, setSweepMsg] = useState('')
+
+  const runSweep = async () => {
+    setSweeping(true)
+    setSweepMsg('')
+    try {
+      const res = await call('POST community/stale/sweep')
+      setSweepMsg(`已巡检 ${res.scanned} 条 · 提醒 ${res.warned} 条 · 关闭 ${res.closed} 条`)
+    } finally { setSweeping(false) }
+  }
+
+  return <div className="dt-section">
+    <div className="dt-banner dt-policy-ref">
+      <div className="dt-policy-ref-main">
+        <strong>治理规则与 9 节点社区治理流水线已统一收敛至「策略中心」管理</strong>
+        <span className="dt-hint">本页仅保留语料库同步/重建索引、手动沉寂巡检以及多评审 Agent 提示词/模型等非策略运维工具。</span>
+      </div>
+      <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(policyCenterRoute('business'))}>
+        前往策略中心 →
+      </button>
+    </div>
+
+    <CorpusStatusSection />
+
+    <section className="dt-card">
+      <div className="dt-status-head">
+        <div>
+          <strong>沉寂单手动巡检</strong>
+          <div className="dt-hint">立即扫描开放的 Issue/PR，按策略中心配置的沉寂规则执行提醒或关闭。</div>
+        </div>
+        <Button type="button" disabled={sweeping} onClick={() => { void runSweep() }}>{t('govStaleSweepNow')}</Button>
+      </div>
+      {sweepMsg && <p className="dt-hint dt-mono">{sweepMsg}</p>}
+    </section>
+
+    <section className="dt-card">
+      <strong>插件模型与高级模板细项</strong>
+      <p className="dt-hint">如需微调各插件专属的大模型选择、评审 Agent 提示词或自定义标签文案，可从下方进入对应细项页：</p>
+      <div className="dt-actions">
+        {([
+          ['guard', '准入风控标签与白名单'],
+          ['review', '多评审 Agent 提示词与模型'],
+          ['dedup', '查重模型与标签'],
+          ['check', 'Issue/PR 规范检查细项'],
+          ['verify', '验证与沙箱命令'],
+          ['triage', '首响与打标模型'],
+          ['workflow', '分诊分流与工作流细项'],
+          ['ci', 'CI 诊断模型'],
+          ['stale', '沉寂标签与豁免'],
+        ] as const).map(([grp, label]) => (
+          <button key={grp} type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute(grp), true)}>
+            {label} →
+          </button>
+        ))}
+      </div>
+    </section>
+  </div>
 }
