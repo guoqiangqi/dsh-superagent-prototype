@@ -211,12 +211,16 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
 it('shows PolicyInheritanceBar on existing pages, deep-links into the matching Policy Center section, and runs RBAC/YAML tools', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  // Open existing Intake Guard page and verify PolicyInheritanceBar shows live effective summary, SOP jump, and deep-link jump
+  // Open existing Intake Guard page and verify PolicyInheritanceBar shows synced status, live effective summary, Sync Now, Decision jump, and deep-link jump
   await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
+  expect(text()).toContain(zh.policyRefPrefix)
   expect(text()).toContain('准入风控底线')
   expect(text()).toContain(zh.policyRefEffectiveSummary)
   expect(text()).toContain('burst_limit_per_10m=10')
+  expect(text()).toContain(zh.policyRefSyncNow)
   expect(text()).toContain(`${zh.policyRefOpenSop} →`)
+  await click(find(zh.policyRefSyncNow, 'button'))
+  expect(server.requests.some(r => r.method === 'POST' && r.path === 'policy/sync-settings')).toBe(true)
   await click(find(`${zh.policyRefJump} →`, 'button'))
   // Deep-linked directly into top-level Policy Center tab (right after Settings), Service tab highlighting `guard`
   expect(tab(zh['tab.policy-center']).getAttribute('aria-selected')).toBe('true')
@@ -245,10 +249,18 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain('单调工具守卫与沙箱隔离')
   await click(find(`${zh.policyRefJump} →`, 'button'))
   expect(document.querySelector('[data-policy-section="sandbox"]')).toBeTruthy()
-  // Re-enter Policy Center from top-level tab and test Procedures & Decision Simulator + RBAC Simulator + YAML Workbench
+  // Re-enter Policy Center from top-level tab and test Decisions sub-panel (Telemetry / SOP / Simulator & RBAC) + YAML Workbench
   await click(tab(zh['tab.policy-center']))
   await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
+  // Default sub-view is Live Decision Telemetry (KPIs + 5-Gate Engine Status + Live Decision Log)
+  expect(text()).toContain(zh.policyCenterDecisionGatesTitle)
+  expect(text()).toContain(zh.policyCenterDecisionLogTitle)
+  expect(text()).toContain('dev-bob')
+  // Switch to Procedures (SOP) sub-view
+  await click(find(zh.policyCenterDecisionTabSop, 'button'))
   expect(text()).toContain('Issue 接入、核验与分级响应规程')
+  // Switch to Simulator & RBAC sub-view
+  await click(find(zh.policyCenterDecisionTabSim, 'button'))
   await click(zh.policyCenterRunDecision)
   expect(text()).toContain('EGRESS_AUTO_ALLOWED')
   const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!

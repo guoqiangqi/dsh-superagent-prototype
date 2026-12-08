@@ -70,7 +70,11 @@ import type { Forge, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
-import { SqlitePolicyStateStore } from './policy-state-store.ts'
+import {
+  SqlitePolicyStateStore,
+  type PersistedDecisionRecord,
+  type PolicyDecisionStats,
+} from './policy-state-store.ts'
 import type { Store } from './store.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -164,6 +168,8 @@ export interface PolicyAuditView {
   readonly intercepts: readonly InterceptLedgerRecord[]
   readonly traces: readonly CausalTraceRecord[]
   readonly activeLeases: readonly WriteLeaseRecord[]
+  readonly decisions: readonly PersistedDecisionRecord[]
+  readonly decisionStats: PolicyDecisionStats
 }
 
 export interface PolicyEngineBridgeOptions {
@@ -427,6 +433,21 @@ export class PolicyEngineBridge {
         trace: traceMeta,
         recordedAt: nowIso,
       })
+      this.stateStore.appendDecision({
+        id: `dec_${id}`,
+        repoKey,
+        source: 'tool_guard',
+        trigger: `tool:${execution.name}`,
+        actorLogin: opts?.sessionRole ?? 'agent',
+        verdict: 'deny',
+        allowed: false,
+        reasonCode: decision.ruleId ?? 'L_SYS_TOOL_GUARD',
+        summary: decision.reason,
+        blockingGate: 'G0_TOOL_GUARD',
+        gateChain: [{ gate: 'G0_TOOL_GUARD', passed: false, reasonCode: decision.ruleId ?? 'L_SYS_TOOL_GUARD', summary: decision.reason }],
+        snapshotId: effectivePolicy.snapshot.snapshotId,
+        recordedAt: nowIso,
+      })
       return decision.reason
     }
     return undefined
@@ -554,12 +575,37 @@ export class PolicyEngineBridge {
 
   /**
    * Unified 5-gate Policy Decision Engine entrypoint (`G1 Ingress -> G_RBAC -> G2 Procedure -> G0 ToolGuard -> G3 Egress`).
-   * Used by both SuperAgent runtime dispatchers and the Policy Center Decision Simulator.
+   * Used by both SuperAgent runtime dispatchers and the Policy Center Decision Simulator; durably records every decision.
    */
-  decide(request: PolicyDecisionRequest): PolicyDecisionResult {
+  decide(
+    request: PolicyDecisionRequest,
+    opts?: { readonly source?: 'runtime' | 'simulation' },
+  ): PolicyDecisionResult {
     const repoKey = this.currentRepoKey()
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
-    return evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
+    const result = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
+    const failedGate = result.gateChain.find(g => !g.passed)?.gate
+    const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    this.stateStore.appendDecision({
+      id,
+      repoKey,
+      source: opts?.source ?? 'runtime',
+      trigger: request.trigger,
+      actorLogin: request.actorLogin,
+      ...(request.action ? { action: request.action } : {}),
+      ...(request.scenarioId ? { scenarioId: request.scenarioId } : {}),
+      verdict: result.verdict,
+      allowed: result.allowed,
+      reasonCode: result.reasonCode,
+      summary: result.summary,
+      ...(result.effectiveRole ? { effectiveRole: result.effectiveRole } : {}),
+      ...(result.effectiveEgressMode ? { effectiveEgressMode: result.effectiveEgressMode } : {}),
+      ...(failedGate ? { blockingGate: failedGate } : {}),
+      gateChain: result.gateChain,
+      snapshotId: result.snapshotId,
+      recordedAt: result.evaluatedAt,
+    })
+    return result
   }
 
   private currentRepoKey(): string {
@@ -686,7 +732,30 @@ export class PolicyEngineBridge {
   }
 
   authorizeAction(input: ActionAuthInput): ActionAuthDecision {
-    return this.service.authorizeAction(input, this.currentRepoKey())
+    const repoKey = this.currentRepoKey()
+    const decision = this.service.authorizeAction(input, repoKey)
+    if (!decision.allowed) {
+      const nowIso = new Date().toISOString()
+      const id = `rbac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+      this.stateStore.appendDecision({
+        id: `dec_${id}`,
+        repoKey,
+        source: 'rbac',
+        trigger: `action:${input.action}`,
+        actorLogin: input.actor.login || 'unknown',
+        verdict: 'deny',
+        allowed: false,
+        reasonCode: decision.reasonCode ?? 'RBAC_DENIED',
+        summary: `角色 ${decision.role} 无权执行 ${input.action}`,
+        effectiveRole: decision.role,
+        blockingGate: 'G_RBAC',
+        gateChain: [{ gate: 'G_RBAC', passed: false, reasonCode: decision.reasonCode ?? 'RBAC_DENIED', summary: `角色 ${decision.role} 无权执行 ${input.action}` }],
+        snapshotId: compiled.snapshot.snapshotId,
+        recordedAt: nowIso,
+      })
+    }
+    return decision
   }
 
   evaluateIngress(input: IngressEventInput): IngressDecision {
@@ -868,6 +937,41 @@ export class PolicyEngineBridge {
             recordedAt: nowIso,
           })
         }
+        const mappedVerdict = decision.verdict === 'send_auto'
+          ? 'allow_auto'
+          : decision.verdict === 'hold_draft'
+            ? 'hold_draft'
+            : decision.verdict === 'record_shadow'
+              ? 'record_shadow'
+              : 'deny'
+        const interceptReason = decision.verdict === 'intercept_recheck' ? decision.interceptReason : undefined
+        const reasonCode = interceptReason ?? decision.trace.reasonCode ?? mappedVerdict.toUpperCase()
+        this.stateStore.appendDecision({
+          id: `dec_${id}`,
+          repoKey,
+          source: 'egress',
+          trigger: `egress:${kind}`,
+          actorLogin: forge.login || 'agent',
+          verdict: mappedVerdict,
+          allowed: mappedVerdict === 'allow_auto',
+          reasonCode,
+          summary: mappedVerdict === 'allow_auto'
+            ? `外发动作 ${kind} 通过门禁放行`
+            : mappedVerdict === 'hold_draft'
+              ? `外发动作 ${kind} 进入人工草稿队列`
+              : mappedVerdict === 'record_shadow'
+                ? `外发动作 ${kind} 仅影子记录`
+                : `外发动作 ${kind} 被拦截 (${reasonCode})`,
+          ...(mappedVerdict === 'allow_auto' ? {} : { blockingGate: 'G3_EGRESS' }),
+          gateChain: [{
+            gate: 'G3_EGRESS',
+            passed: mappedVerdict === 'allow_auto',
+            reasonCode,
+            summary: `${kind} → ${mappedVerdict}`,
+          }],
+          snapshotId: decision.trace.snapshotId,
+          recordedAt: nowIso,
+        })
       },
     })
 
@@ -923,6 +1027,7 @@ export class PolicyEngineBridge {
     if (mode !== 'repo-strict') {
       this.syncFromSettings(this.store.settings())
     }
+    this.syncEffectiveToStore()
     this.bumpRevision()
     this.updateHealth(`Mode changed to ${mode} (rev #${this.revision})`)
     return this.effectiveView()
@@ -1128,7 +1233,7 @@ export class PolicyEngineBridge {
     })
     if (res.ok && res.compiled) {
       try {
-        this.projectCompiledBackToStore(res.compiled)
+        this.projectCompiledBackToStore(res.compiled, true)
         this.persistPanelOverlay(patch)
         const nextRev = this.bumpRevision()
         return { ...res, revision: nextRev, currentRevision: nextRev }
@@ -1166,16 +1271,22 @@ export class PolicyEngineBridge {
     return { ...res, currentRevision: this.revision }
   }
 
-  private projectCompiledBackToStore(compiled: CompiledPolicy): void {
+  /** Projects the active compiled Policy Engine rules (L-Sys / L-Org / L-Repo YAML / fallback) into Settings store so Settings pages stay synced. */
+  syncEffectiveToStore(compiled?: CompiledPolicy): void {
+    const active = compiled ?? this.service.effectiveWithProvenance(this.currentRepoKey()).compiled
+    this.projectCompiledBackToStore(active, true)
+  }
+
+  private projectCompiledBackToStore(compiled: CompiledPolicy, includeAllLayers = false): void {
     const current = this.store.settings()
-    const fromPanel = (field: string): boolean => compiled.provenance[field] === 'panel'
+    const shouldSync = (field: string): boolean => includeAllLayers || compiled.provenance[field] === 'panel'
     const next: Settings = {
       ...current,
-      paused: fromPanel('service.ingress.paused') ? compiled.service.ingress.paused : current.paused,
+      paused: shouldSync('service.ingress.paused') ? compiled.service.ingress.paused : current.paused,
       eval: {
         ...current.eval,
-        mode: fromPanel('service.ingress.eval_mode') ? compiled.service.ingress.evalMode : current.eval.mode,
-        timeoutSeconds: fromPanel('service.ingress.eval_timeout_ms')
+        mode: shouldSync('service.ingress.eval_mode') ? compiled.service.ingress.evalMode : current.eval.mode,
+        timeoutSeconds: shouldSync('service.ingress.eval_timeout_ms')
           ? Math.max(10, Math.round(compiled.service.ingress.evalTimeoutMs / 1000))
           : current.eval.timeoutSeconds,
       },
@@ -1183,64 +1294,64 @@ export class PolicyEngineBridge {
         ...current.policy,
         workflow: {
           ...current.policy.workflow,
-          roster: fromPanel('business.workflow.roster') ? compiled.business.workflow.roster : current.policy.workflow.roster,
-          maintainersFile: fromPanel('service.rbac.maintainers_file') && compiled.service.rbac.maintainersFile
+          roster: shouldSync('business.workflow.roster') ? compiled.business.workflow.roster : current.policy.workflow.roster,
+          maintainersFile: shouldSync('service.rbac.maintainers_file') && compiled.service.rbac.maintainersFile
             ? compiled.service.rbac.maintainersFile
             : current.policy.workflow.maintainersFile,
-          prByPath: fromPanel('business.workflow.pr_by_path') ? compiled.business.workflow.prByPath : current.policy.workflow.prByPath,
-          fallbackToRoot: fromPanel('business.workflow.fallback_to_root') ? compiled.business.workflow.fallbackToRoot : current.policy.workflow.fallbackToRoot,
-          requireCiForMerge: fromPanel('business.workflow.require_ci_for_merge') ? compiled.business.workflow.requireCiForMerge : current.policy.workflow.requireCiForMerge,
+          prByPath: shouldSync('business.workflow.pr_by_path') ? compiled.business.workflow.prByPath : current.policy.workflow.prByPath,
+          fallbackToRoot: shouldSync('business.workflow.fallback_to_root') ? compiled.business.workflow.fallbackToRoot : current.policy.workflow.fallbackToRoot,
+          requireCiForMerge: shouldSync('business.workflow.require_ci_for_merge') ? compiled.business.workflow.requireCiForMerge : current.policy.workflow.requireCiForMerge,
         },
       },
       guard: {
         ...current.guard,
-        enabled: fromPanel('service.ingress.guard.enabled') ? compiled.service.ingress.guard.enabled : current.guard.enabled,
-        trustRoster: fromPanel('service.ingress.guard.trust_roster') ? compiled.service.ingress.guard.trustRoster : current.guard.trustRoster,
-        burstLimitPerTenMin: fromPanel('service.ingress.guard.burst_limit_per_10m') ? compiled.service.ingress.guard.burstLimitPer10m : current.guard.burstLimitPerTenMin,
-        quarantineLabel: fromPanel('service.ingress.guard.quarantine_label') && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(compiled.service.ingress.guard.quarantineLabel)
+        enabled: shouldSync('service.ingress.guard.enabled') ? compiled.service.ingress.guard.enabled : current.guard.enabled,
+        trustRoster: shouldSync('service.ingress.guard.trust_roster') ? compiled.service.ingress.guard.trustRoster : current.guard.trustRoster,
+        burstLimitPerTenMin: shouldSync('service.ingress.guard.burst_limit_per_10m') ? compiled.service.ingress.guard.burstLimitPer10m : current.guard.burstLimitPerTenMin,
+        quarantineLabel: shouldSync('service.ingress.guard.quarantine_label') && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(compiled.service.ingress.guard.quarantineLabel)
           ? compiled.service.ingress.guard.quarantineLabel
           : current.guard.quarantineLabel,
-        trustedLogins: fromPanel('service.ingress.guard.trusted_authors') ? [...compiled.service.ingress.guard.trustedAuthors] : current.guard.trustedLogins,
+        trustedLogins: shouldSync('service.ingress.guard.trusted_authors') ? [...compiled.service.ingress.guard.trustedAuthors] : current.guard.trustedLogins,
       },
       dedup: {
         ...current.dedup,
-        enabled: fromPanel('business.dedup.enabled') ? compiled.business.dedup.enabled : current.dedup.enabled,
+        enabled: shouldSync('business.dedup.enabled') ? compiled.business.dedup.enabled : current.dedup.enabled,
       },
       autoResponder: {
         ...current.autoResponder,
-        enabled: fromPanel('business.issue.auto_responder.enabled') ? compiled.business.issue.autoResponder.enabled : current.autoResponder.enabled,
-        verifyValidity: fromPanel('business.issue.auto_responder.verify_validity') ? compiled.business.issue.autoResponder.verifyValidity : current.autoResponder.verifyValidity,
-        sourceAttribution: fromPanel('business.issue.auto_responder.source_attribution') ? compiled.business.issue.autoResponder.sourceAttribution : current.autoResponder.sourceAttribution,
+        enabled: shouldSync('business.issue.auto_responder.enabled') ? compiled.business.issue.autoResponder.enabled : current.autoResponder.enabled,
+        verifyValidity: shouldSync('business.issue.auto_responder.verify_validity') ? compiled.business.issue.autoResponder.verifyValidity : current.autoResponder.verifyValidity,
+        sourceAttribution: shouldSync('business.issue.auto_responder.source_attribution') ? compiled.business.issue.autoResponder.sourceAttribution : current.autoResponder.sourceAttribution,
       },
       issueCheck: {
         ...current.issueCheck,
-        enabled: fromPanel('business.issue.check.enabled') ? compiled.business.issue.check.enabled : current.issueCheck.enabled,
+        enabled: shouldSync('business.issue.check.enabled') ? compiled.business.issue.check.enabled : current.issueCheck.enabled,
       },
       triageLabel: {
         ...current.triageLabel,
-        enabled: fromPanel('business.issue.triage_label.enabled') ? compiled.business.issue.triageLabel.enabled : current.triageLabel.enabled,
+        enabled: shouldSync('business.issue.triage_label.enabled') ? compiled.business.issue.triageLabel.enabled : current.triageLabel.enabled,
       },
       prCheck: {
         ...current.prCheck,
-        enabled: fromPanel('business.pr_check.enabled') ? compiled.business.prCheck.enabled : current.prCheck.enabled,
-        conflictWarning: fromPanel('business.pr_check.conflict_warning') ? compiled.business.prCheck.conflictWarning : current.prCheck.conflictWarning,
-        requireIssueRef: fromPanel('business.pr_check.require_linked_issue') ? compiled.business.prCheck.requireLinkedIssue : current.prCheck.requireIssueRef,
+        enabled: shouldSync('business.pr_check.enabled') ? compiled.business.prCheck.enabled : current.prCheck.enabled,
+        conflictWarning: shouldSync('business.pr_check.conflict_warning') ? compiled.business.prCheck.conflictWarning : current.prCheck.conflictWarning,
+        requireIssueRef: shouldSync('business.pr_check.require_linked_issue') ? compiled.business.prCheck.requireLinkedIssue : current.prCheck.requireIssueRef,
       },
       ciDoctor: {
         ...current.ciDoctor,
-        enabled: fromPanel('business.ci_doctor.enabled') ? compiled.business.ciDoctor.enabled : current.ciDoctor.enabled,
+        enabled: shouldSync('business.ci_doctor.enabled') ? compiled.business.ciDoctor.enabled : current.ciDoctor.enabled,
       },
       stale: {
         ...current.stale,
-        enabled: fromPanel('business.stale.enabled') ? compiled.business.stale.enabled : current.stale.enabled,
-        issueWarnDays: fromPanel('business.stale.days_before_stale') ? compiled.business.stale.daysBeforeStale : current.stale.issueWarnDays,
-        issueCloseDays: fromPanel('business.stale.days_before_close') ? compiled.business.stale.daysBeforeClose : current.stale.issueCloseDays,
-        staleLabel: fromPanel('business.stale.stale_label') ? compiled.business.stale.staleLabel : current.stale.staleLabel,
-        exemptLabels: fromPanel('business.stale.exempt_labels') ? [...compiled.business.stale.exemptLabels] : current.stale.exemptLabels,
+        enabled: shouldSync('business.stale.enabled') ? compiled.business.stale.enabled : current.stale.enabled,
+        issueWarnDays: shouldSync('business.stale.days_before_stale') ? compiled.business.stale.daysBeforeStale : current.stale.issueWarnDays,
+        issueCloseDays: shouldSync('business.stale.days_before_close') ? compiled.business.stale.daysBeforeClose : current.stale.issueCloseDays,
+        staleLabel: shouldSync('business.stale.stale_label') ? compiled.business.stale.staleLabel : current.stale.staleLabel,
+        exemptLabels: shouldSync('business.stale.exempt_labels') ? [...compiled.business.stale.exemptLabels] : current.stale.exemptLabels,
       },
       review: {
         ...current.review,
-        ownership: fromPanel('business.review.roster') ? compiled.business.review.roster : current.review.ownership,
+        ownership: shouldSync('business.review.roster') ? compiled.business.review.roster : current.review.ownership,
       },
     }
     this.store.saveSettings(next, {
@@ -1267,6 +1378,7 @@ export class PolicyEngineBridge {
     try {
       this.communityYaml = yamlText
       this.store.set(KV.policyEngine.communityYaml, yamlText)
+      this.syncEffectiveToStore()
       this.bumpRevision()
       this.updateHealth(`Community L-Org reloaded (${res.orgBaseline?.communityName ?? 'default'}, rev #${this.revision})`)
       return { ok: true, currentRevision: this.revision, effective: this.effectiveView() }
@@ -1299,6 +1411,7 @@ export class PolicyEngineBridge {
     this.lastRepoSyncAt = new Date().toISOString()
     this.lastRepoSyncError = res.usedFallback && res.error ? res.error.message : undefined
     if (res.changed) {
+      this.syncEffectiveToStore(res.compiled)
       this.bumpRevision()
     }
     return res
@@ -1493,6 +1606,8 @@ export class PolicyEngineBridge {
       intercepts: this.stateStore.listIntercepts(repoKey, limit),
       traces: this.stateStore.listTraces(repoKey, limit),
       activeLeases: this.stateStore.listActiveWriteLeases(repoKey),
+      decisions: this.stateStore.listDecisions(repoKey, limit),
+      decisionStats: this.stateStore.summarizeDecisions(repoKey),
     }
   }
 

@@ -325,6 +325,15 @@ function routes(runtime: HttpHost): Routes {
         }],
       }
     },
+    'POST policy/sync-settings': ({ operator }) => {
+      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+      runtime.policyEngine.syncEffectiveToStore()
+      return {
+        ok: true,
+        settings: runtime.store.settings(),
+        effective: runtime.policyEngine.effectiveView(operator),
+      }
+    },
     'POST policy/simulate-rbac': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
       const req = z.object({
@@ -360,7 +369,7 @@ function routes(runtime: HttpHost): Routes {
         toolName: z.string().trim().min(1).max(80).optional(),
         toolArguments: z.unknown().optional(),
       }).parse(await body())
-      return runtime.policyEngine.decide(req)
+      return runtime.policyEngine.decide(req, { source: 'simulation' })
     },
     'GET policy/circuits': () => {
       if (!runtime.policyEngine) return { items: [] }
@@ -418,7 +427,22 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET policy/audit': ({ query }) => {
       if (!runtime.policyEngine) {
-        return { snapshots: [], drafts: [], shadows: [], intercepts: [], traces: [], activeLeases: [] }
+        return {
+          snapshots: [],
+          drafts: [],
+          shadows: [],
+          intercepts: [],
+          traces: [],
+          activeLeases: [],
+          decisions: [],
+          decisionStats: {
+            total: 0,
+            runtimeTotal: 0,
+            simulationTotal: 0,
+            byVerdict: { allow_auto: 0, hold_draft: 0, record_shadow: 0, quarantine: 0, deny: 0 },
+            byBlockingGate: {},
+          },
+        }
       }
       const lim = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 30)) : 30
       return runtime.policyEngine.auditView(lim)

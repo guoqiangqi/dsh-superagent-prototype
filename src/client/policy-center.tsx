@@ -13,6 +13,7 @@ import type { ApiResponse } from '../app/api.ts'
 import { getActiveProject, setActiveProject } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { policyCenterRoute, settingsRoute, type SettingsGroup } from './route.ts'
+import { useOptionalSettings } from './settings-kit.tsx'
 
 type EffectiveData = ApiResponse<'GET policy/effective'>
 type AuditData = ApiResponse<'GET policy/audit'>
@@ -146,9 +147,19 @@ const ROLE_LABELS: Record<string, string> = {
 const VERDICT_META: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'danger' }> = {
   allow_auto: { label: '放行 · 自动执行', tone: 'success' },
   require_draft: { label: '拦截 · 转草稿待审批', tone: 'warning' },
+  hold_draft: { label: '拦截 · 转草稿待审批', tone: 'warning' },
   shadow_only: { label: '影子演练 · 仅记录不外发', tone: 'info' },
+  record_shadow: { label: '影子演练 · 仅记录不外发', tone: 'info' },
   quarantine: { label: '风控拦截 · 隔离待核查', tone: 'danger' },
   deny: { label: '拒绝执行', tone: 'danger' },
+}
+
+const DECISION_SOURCE_META: Record<string, { label: string; tone: 'info' | 'warning' | 'danger' | 'neutral' }> = {
+  runtime: { label: '运行时', tone: 'info' },
+  tool_guard: { label: '工具守卫', tone: 'danger' },
+  egress: { label: '外发门禁', tone: 'warning' },
+  rbac: { label: '权限校验', tone: 'warning' },
+  simulation: { label: '模拟演练', tone: 'neutral' },
 }
 
 const GATE_LABELS: Record<string, string> = {
@@ -300,8 +311,10 @@ function buildCommunityYamlFromForm(form: CommunityFormState): string {
  * Compact inheritance & deep-link bar placed at the top of existing settings pages.
  */
 export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
-  const { call, navigate, t } = usePanel()
+  const { call, navigate, notify, t } = usePanel()
+  const settingsCtx = useOptionalSettings()
   const [effective, setEffective] = useState<EffectiveData>()
+  const [syncing, setSyncing] = useState(false)
   const activeProject = getActiveProject()
   const sectionId = SETTINGS_TO_POLICY_SECTION[group]
   const meta = POLICY_RULE_SECTIONS.find(s => s.id === sectionId)
@@ -317,26 +330,42 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
 
   if (!meta) return null
 
+  const syncFromPolicyCenter = async () => {
+    setSyncing(true)
+    try {
+      const res = await call('POST policy/sync-settings')
+      if (res.effective) setEffective(res.effective)
+      await settingsCtx?.reload()
+      notify(t('policyRefSynced'))
+    } catch {
+      const latest = await call('GET policy/effective').catch(() => undefined)
+      if (latest) setEffective(latest)
+      await settingsCtx?.reload()
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   const entries = effective ? filterSectionProvenance(effective.provenance, meta.prefixes) : []
   const origins = [...new Set(entries.map(([, o]) => o))]
   const moduleComparisons = effective?.fieldComparisons?.filter(c => c.module === meta.id) ?? []
   const clampedCount = moduleComparisons.filter(c => c.clamped).length
   const hasClamped = clampedCount > 0 || origins.includes('l-sys') || origins.includes('l-org')
-  const isStrict = effective?.sourceMode === 'repo-strict'
   const isGitOps = effective?.sourceMode !== 'sa-panel'
   const fmt = (v: unknown) => Array.isArray(v) ? (v.length ? v.join(',') : '空') : String(v)
 
   return <div className="dt-banner dt-policy-ref" role="region" aria-label={t('policyRefPrefix')}>
     <div className="dt-policy-ref-main">
       <div className="dt-policy-ref-head">
+        <span className="dt-tag" data-tone="info">{t('policyRefPrefix')}</span>
         <span className="dt-tag" data-tone={meta.kind === 'service' ? 'info' : 'neutral'}>
           {t(`policySection.${meta.id}`)}
         </span>
-        {effective && <span className="dt-tag" data-tone={isStrict ? 'warning' : 'outline'}>
-          {t('policyRefModeLabel')}: {effective.sourceMode} · Rev #{effective.revision}
-        </span>}
         {effective?.repoPolicy && <span className="dt-tag" data-tone={effective.repoPolicy.found ? 'success' : 'warning'}>
           {effective.repoPolicy.found ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
+        </span>}
+        {effective && <span className="dt-tag" data-tone="outline">
+          {t('policyCenterRevision')} #{effective.revision}
         </span>}
         {activeProject !== 'default' && <span className="dt-tag" data-tone="info">
           {t('policyCenterScopeRepo', { project: activeProject })}
@@ -344,21 +373,25 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
         {clampedCount > 0 && <span className="dt-tag" data-tone="warning">
           {t('policyCenterFieldClamped')}: {clampedCount}
         </span>}
-        {origins.map(origin => {
-          const badge = ORIGIN_META[origin] ?? { label: origin, tone: 'neutral' as const }
-          return <span key={origin} className="dt-tag" data-tone={badge.tone}>{badge.label}</span>
-        })}
       </div>
       {moduleComparisons.length > 0 && <div className="dt-hint">
         {t('policyRefEffectiveSummary')}：
         {moduleComparisons.slice(0, 3).map(c =>
-          `${c.field.split('.').slice(-1)[0]}=${fmt(c.effective)}${c.clamped ? ` (${t('policyCenterFieldClamped')}, ${t('policyCenterFieldOverride')}=${fmt(c.override)})` : ''}`,
+          `${c.field.split('.').slice(-1)[0]}=${fmt(c.effective)}${c.clamped ? ` (${t('policyCenterFieldClamped')})` : ''}`,
         ).join(' · ')}
       </div>}
       {isGitOps && <div className="dt-hint">{t('policyRefReadOnlyHint')}</div>}
       {!isGitOps && hasClamped && <div className="dt-hint">{t('policyRefClampedHint')}</div>}
     </div>
     <div className="dt-actions">
+      <button
+        type="button"
+        className="dt-btn dt-btn-sm dt-btn-ghost"
+        disabled={syncing}
+        onClick={() => void syncFromPolicyCenter()}
+      >
+        {t('policyRefSyncNow')}
+      </button>
       <button
         type="button"
         className="dt-btn dt-btn-sm dt-btn-ghost"
@@ -469,6 +502,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const [activeTab, setActiveTab] = useState<CenterTab>(parsed.tab)
   const [serviceGroup, setServiceGroup] = useState<ServiceGroupId | undefined>(parsed.serviceGroup)
   const [businessGroup, setBusinessGroup] = useState<BusinessGroupId | undefined>(parsed.businessGroup)
+  const [decisionSubTab, setDecisionSubTab] = useState<'status' | 'sop' | 'sim'>('status')
+  const [decisionFilter, setDecisionFilter] = useState<'all' | 'runtime' | 'blocked'>('all')
   const [inspectedProject, setInspectedProject] = useState<string>(() => getActiveProject())
 
   const [effective, setEffective] = useState<EffectiveData>()
@@ -654,7 +689,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     try {
       const [eff, aud, list] = await Promise.all([
         call('GET policy/effective', { project: proj }),
-        call('GET policy/audit', { query: { limit: 20 }, project: proj }),
+        call('GET policy/audit', { query: { limit: 30 }, project: proj }),
         call('GET community/projects').catch(() => ({ items: [] as ProjectRow[] })),
       ])
       setEffective(eff)
@@ -816,6 +851,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           ...(decToolCmd.trim() ? { toolName: 'bash', toolArguments: { command: decToolCmd.trim() } } : {}),
         },
       }))
+      const freshAudit = await call('GET policy/audit', { query: { limit: 30 }, project: inspectedProject }).catch(() => undefined)
+      if (freshAudit) setAudit(freshAudit)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
@@ -835,6 +872,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           isQuarantined: simQuarantined,
         },
       }))
+      const freshAudit = await call('GET policy/audit', { query: { limit: 30 }, project: inspectedProject }).catch(() => undefined)
+      if (freshAudit) setAudit(freshAudit)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
@@ -962,6 +1001,22 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const fallbackRepoCount = Math.max(0, totalRepos - onboardedYamlCount)
   const totalCircuits = overviewProjects.reduce((sum, p) => sum + (p.policy?.activeCircuits ?? 0), 0)
   const totalDrafts = overviewProjects.reduce((sum, p) => sum + (p.policy?.pendingDrafts ?? 0), 0)
+  const decisionStats = audit?.decisionStats ?? {
+    total: 0,
+    runtimeTotal: 0,
+    simulationTotal: 0,
+    byVerdict: { allow_auto: 0, hold_draft: 0, record_shadow: 0, quarantine: 0, deny: 0 },
+    byBlockingGate: {} as Record<string, number>,
+  }
+  const decisionList = audit?.decisions ?? []
+  const filteredDecisions = decisionList.filter(d => {
+    if (decisionFilter === 'runtime') return d.source !== 'simulation'
+    if (decisionFilter === 'blocked') return !d.allowed
+    return true
+  })
+  const communityDecisionTotal = overviewProjects.reduce((sum, p) => sum + (p.policy?.decisionCount ?? 0), 0) || decisionStats.total
+  const communityBlockedTotal = overviewProjects.reduce((sum, p) => sum + (p.policy?.blockedDecisionCount ?? 0), 0)
+    || (decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine + decisionStats.byVerdict.hold_draft)
   const orgFloor = effective?.orgBaseline?.lockedFloors
 
   // ============================================================================
@@ -1422,13 +1477,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </div>
         </div>
         <div className="dt-kpi-card">
-          <div className="dt-kpi-label">安全与待审</div>
+          <div className="dt-kpi-label">决策与安全</div>
           <div>
             <span className="dt-tag" data-tone={totalCircuits > 0 || totalDrafts > 0 ? 'warning' : 'success'}>
-              {totalCircuits === 0 && totalDrafts === 0 ? '正常' : `熔断 ${totalCircuits} · 待审 ${totalDrafts}`}
+              {totalCircuits === 0 && totalDrafts === 0 ? '运行正常' : `熔断 ${totalCircuits} · 待审 ${totalDrafts}`}
             </span>
           </div>
-          <div className="dt-hint">平台红线已启用</div>
+          <div className="dt-hint">决策 {communityDecisionTotal} 次 · 拦截 {communityBlockedTotal} 次</div>
         </div>
       </div>
 
@@ -1768,10 +1823,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     </section>}
 
     {/* ===================================================================== */}
-    {/* TAB 3: PROCEDURES (SOP) & UNIFIED 5-GATE DECISION SIMULATOR           */}
+    {/* TAB 3: POLICY DECISIONS (Telemetry / SOP / Simulator & RBAC)          */}
     {/* ===================================================================== */}
     {effective && activeTab === 'decisions' && <>
-      {/* Repo Selector Strip inside SOP & Decision Simulator */}
+      {/* Repo Selector & Decision Sub-Nav */}
       <section className="dt-form dt-block">
         <div className="dt-head">
           <div className="dt-actions">
@@ -1786,15 +1841,156 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <span className="dt-tag" data-tone={effective.repoPolicy?.found ? 'success' : 'warning'}>
               {effective.repoPolicy?.found ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
             </span>
-            <span className="dt-tag" data-tone="outline">{effective.sourceMode} · {t('policyCenterRevision')} #{effective.revision}</span>
+            <span className="dt-tag" data-tone="outline">{t('policyCenterRevision')} #{effective.revision}</span>
           </div>
           <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
             {t('policyCenterRefresh')}
           </button>
         </div>
+
+        <div className="dt-actions">
+          <button type="button" className={`dt-pill${decisionSubTab === 'status' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('status')}>
+            {t('policyCenterDecisionTabStatus')}
+          </button>
+          <button type="button" className={`dt-pill${decisionSubTab === 'sop' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('sop')}>
+            {t('policyCenterDecisionTabSop')}
+          </button>
+          <button type="button" className={`dt-pill${decisionSubTab === 'sim' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('sim')}>
+            {t('policyCenterDecisionTabSim')}
+          </button>
+        </div>
       </section>
 
-      <section className="dt-form dt-block">
+      {/* Sub-view 1: Live Decision Telemetry & 5-Gate Engine Status */}
+      {decisionSubTab === 'status' && <>
+        <section className="dt-form dt-block">
+          <div className="dt-kpi-grid dt-kpi-grid-4">
+            <div className="dt-kpi-card">
+              <div className="dt-kpi-label">累计决策</div>
+              <strong>{decisionStats.total} 次</strong>
+              <div className="dt-hint">运行时 {decisionStats.runtimeTotal} · 模拟 {decisionStats.simulationTotal}</div>
+            </div>
+            <div className="dt-kpi-card">
+              <div className="dt-kpi-label">自动放行</div>
+              <strong>{decisionStats.byVerdict.allow_auto} 次</strong>
+              <div className="dt-hint">通过全部 5 道门禁</div>
+            </div>
+            <div className="dt-kpi-card">
+              <div className="dt-kpi-label">草稿 / 影子降级</div>
+              <strong>{decisionStats.byVerdict.hold_draft + decisionStats.byVerdict.record_shadow} 次</strong>
+              <div className="dt-hint">待审草稿 {effective.pendingDraftCount} 条</div>
+            </div>
+            <div className="dt-kpi-card">
+              <div className="dt-kpi-label">拦截与隔离</div>
+              <strong>{decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine} 次</strong>
+              <div className="dt-hint">隔离 {decisionStats.byVerdict.quarantine} · 拒绝 {decisionStats.byVerdict.deny}</div>
+            </div>
+          </div>
+
+          <h4 className="dt-section-title">{t('policyCenterDecisionGatesTitle')}</h4>
+          <table className="dt-policy-matrix">
+            <thead>
+              <tr>
+                <th>决策门禁</th>
+                <th>运行状态</th>
+                <th>当前约束摘要</th>
+                <th>累计拦截</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>{GATE_LABELS.G1_INGRESS}</strong></td>
+                <td><span className="dt-tag" data-tone={effective.service.ingress?.guard?.enabled ? 'success' : 'neutral'}>{effective.service.ingress?.guard?.enabled ? '运行中' : '已关闭'}</span></td>
+                <td><span className="dt-hint">限流 {effective.service.ingress?.guard?.burstLimitPer10m ?? 10}/10m · 信任名册 {effective.service.ingress?.guard?.trustRoster ?? 'either'}</span></td>
+                <td><strong>{decisionStats.byBlockingGate.G1_INGRESS ?? 0} 次</strong></td>
+              </tr>
+              <tr>
+                <td><strong>{GATE_LABELS.G_RBAC}</strong></td>
+                <td><span className="dt-tag" data-tone="success">运行中</span></td>
+                <td><span className="dt-hint">管理员 {effective.service.rbac?.admins?.length ?? 0} 人 · 维护者 {effective.service.rbac?.maintainers?.length ?? 0} 人</span></td>
+                <td><strong>{decisionStats.byBlockingGate.G_RBAC ?? 0} 次</strong></td>
+              </tr>
+              <tr>
+                <td><strong>{GATE_LABELS.G2_PROCEDURE}</strong></td>
+                <td><span className="dt-tag" data-tone={effective.activeCircuits.length > 0 ? 'warning' : 'success'}>{effective.activeCircuits.length > 0 ? `已熔断 ${effective.activeCircuits.length} 项` : '正常编排'}</span></td>
+                <td><span className="dt-hint">{(effective.procedures ?? []).filter(p => p.enabled).length} / {(effective.procedures ?? []).length} 条治理规程已启用</span></td>
+                <td><strong>{decisionStats.byBlockingGate.G2_PROCEDURE ?? 0} 次</strong></td>
+              </tr>
+              <tr>
+                <td><strong>{GATE_LABELS.G0_TOOL_GUARD}</strong></td>
+                <td><span className="dt-tag" data-tone="danger">硬锁定</span></td>
+                <td><span className="dt-hint">拦截强推主分支、--admin 绕过、敏感路径越权与接管期写入</span></td>
+                <td><strong>{decisionStats.byBlockingGate.G0_TOOL_GUARD ?? 0} 次</strong></td>
+              </tr>
+              <tr>
+                <td><strong>{GATE_LABELS.G3_EGRESS}</strong></td>
+                <td><span className="dt-tag" data-tone={effective.gate3Enforced ? 'info' : 'warning'}>{effective.gate3Enforced ? '严格拦截' : '仅观察'}</span></td>
+                <td><span className="dt-hint">按 9 场景自动化等级决定自动外发、转草稿待审或影子记账</span></td>
+                <td><strong>{decisionStats.byBlockingGate.G3_EGRESS ?? 0} 次</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section className="dt-form dt-block">
+          <div className="dt-head">
+            <h3 className="dt-block-title">{t('policyCenterDecisionLogTitle')}（{filteredDecisions.length}）</h3>
+            <div className="dt-actions">
+              <button type="button" className={`dt-pill${decisionFilter === 'all' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('all')}>全部</button>
+              <button type="button" className={`dt-pill${decisionFilter === 'runtime' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('runtime')}>仅运行时</button>
+              <button type="button" className={`dt-pill${decisionFilter === 'blocked' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionFilter('blocked')}>仅拦截</button>
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setDecisionSubTab('sim')}>
+                发起模拟演练 →
+              </button>
+            </div>
+          </div>
+
+          {filteredDecisions.length === 0
+            ? <p className="dt-hint">{t('policyCenterDecisionEmpty')}</p>
+            : <div className="dt-policy-repo-scroll">
+                <table className="dt-policy-matrix">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>来源</th>
+                      <th>触发与账号</th>
+                      <th>判定结果</th>
+                      <th>依据与门禁链</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredDecisions.map(rec => {
+                      const src = DECISION_SOURCE_META[rec.source] ?? { label: rec.source, tone: 'neutral' as const }
+                      const v = VERDICT_META[rec.verdict] ?? { label: rec.verdict, tone: rec.allowed ? 'success' as const : 'danger' as const }
+                      return <tr key={rec.id}>
+                        <td><span className="dt-hint">{rec.recordedAt.slice(11, 19)}</span></td>
+                        <td><span className="dt-tag" data-tone={src.tone}>{src.label}</span></td>
+                        <td>
+                          <strong>{TRIGGER_SHORT[rec.trigger] ?? rec.trigger}</strong>
+                          <div className="dt-hint">@{rec.actorLogin}{rec.effectiveRole ? ` (${ROLE_LABELS[rec.effectiveRole] ?? rec.effectiveRole})` : ''}</div>
+                        </td>
+                        <td><span className="dt-tag" data-tone={v.tone}>{v.label}</span></td>
+                        <td>
+                          <div>{rec.summary}</div>
+                          {rec.gateChain.length > 0 && <details>
+                            <summary className="dt-hint"><code>{rec.reasonCode}</code> · 查看门禁链（{rec.gateChain.length} 步）</summary>
+                            {rec.gateChain.map((g, idx) => (
+                              <div key={idx} className="dt-hint">
+                                {GATE_LABELS[g.gate] ?? g.gate}：{g.passed ? '通过' : '拦截'} — {g.summary}
+                              </div>
+                            ))}
+                          </details>}
+                        </td>
+                      </tr>
+                    })}
+                  </tbody>
+                </table>
+              </div>}
+        </section>
+      </>}
+
+      {/* Sub-view 2: Compiled Governance Procedures (SOP) */}
+      {decisionSubTab === 'sop' && <section className="dt-form dt-block">
         <h3 className="dt-block-title">{t('policyCenterProceduresTitle')}</h3>
         <p className="dt-hint">以下标准规程由「{effective.repoKey}」当前生效的平台红线、社区底线/兜底与仓库策略实时编排生成。</p>
         <div className="dt-section">
@@ -1829,70 +2025,73 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             </div>
           ))}
         </div>
-      </section>
+      </section>}
 
-      <section className="dt-form dt-block">
-        <h3 className="dt-block-title">{t('policyCenterDecisionSimTitle')}</h3>
-        <p className="dt-hint">针对「{effective.repoKey}」输入模拟事件，即时演练 5 道门禁如何判定放行、转草稿或拦截。</p>
-        <div className="dt-actions">
-          <select value={decTrigger} onChange={e => setDecTrigger(e.target.value as ProcedureTrigger)}>
-            {TRIGGER_LABELS.map(tr => <option key={tr.id} value={tr.id}>{tr.label}</option>)}
-          </select>
-          <input type="text" placeholder="触发人账号" value={decActor} onChange={e => setDecActor(e.target.value)} style={{ width: '130px' }} />
-          <select value={decAction} onChange={e => setDecAction(e.target.value as '' | PolicyAction)}>
-            <option value="">不限定具体动作</option>
-            {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
-          </select>
-          <input type="text" placeholder="PR 作者 (可选)" value={decAuthor} onChange={e => setDecAuthor(e.target.value)} style={{ width: '120px' }} />
-          <label>10分钟内提交数: <input type="number" min={0} max={500} value={decBurst} onChange={e => setDecBurst(e.target.value)} style={{ width: '64px' }} /></label>
-          <input type="text" placeholder="模拟命令 (如 git push -f)" value={decToolCmd} onChange={e => setDecToolCmd(e.target.value)} style={{ width: '190px' }} />
-          <label><input type="checkbox" checked={decTakenOver} onChange={e => setDecTakenOver(e.target.checked)} /> 人工接管中</label>
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={runDecisionSim}>
-            {t('policyCenterRunDecision')}
-          </button>
-        </div>
-        {decResult && <div className="dt-section">
-          <div className="dt-head-title">
-            <span className="dt-tag" data-tone={VERDICT_META[decResult.verdict]?.tone ?? (decResult.allowed ? 'success' : 'danger')}>
-              {VERDICT_META[decResult.verdict]?.label ?? decResult.verdict}
-            </span>
-            <span>{decResult.summary}</span>
-            <span className="dt-hint"><code>{decResult.reasonCode}</code></span>
+      {/* Sub-view 3: Interactive 5-Gate Simulator & RBAC Quick-Check */}
+      {decisionSubTab === 'sim' && <>
+        <section className="dt-form dt-block">
+          <h3 className="dt-block-title">{t('policyCenterDecisionSimTitle')}</h3>
+          <p className="dt-hint">针对「{effective.repoKey}」输入模拟事件，即时演练 5 道门禁如何判定放行、转草稿或拦截，结果同步写入决策流水。</p>
+          <div className="dt-actions">
+            <select value={decTrigger} onChange={e => setDecTrigger(e.target.value as ProcedureTrigger)}>
+              {TRIGGER_LABELS.map(tr => <option key={tr.id} value={tr.id}>{tr.label}</option>)}
+            </select>
+            <input type="text" placeholder="触发人账号" value={decActor} onChange={e => setDecActor(e.target.value)} style={{ width: '130px' }} />
+            <select value={decAction} onChange={e => setDecAction(e.target.value as '' | PolicyAction)}>
+              <option value="">不限定具体动作</option>
+              {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+            </select>
+            <input type="text" placeholder="PR 作者 (可选)" value={decAuthor} onChange={e => setDecAuthor(e.target.value)} style={{ width: '120px' }} />
+            <label>10分钟内提交数: <input type="number" min={0} max={500} value={decBurst} onChange={e => setDecBurst(e.target.value)} style={{ width: '64px' }} /></label>
+            <input type="text" placeholder="模拟命令 (如 git push -f)" value={decToolCmd} onChange={e => setDecToolCmd(e.target.value)} style={{ width: '190px' }} />
+            <label><input type="checkbox" checked={decTakenOver} onChange={e => setDecTakenOver(e.target.checked)} /> 人工接管中</label>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={runDecisionSim}>
+              {t('policyCenterRunDecision')}
+            </button>
           </div>
-          <div className="dt-section">
-            {decResult.gateChain.map((g, idx) => (
-              <div key={idx} className="dt-policy-sop-step">
-                <span className="dt-tag" data-tone={g.passed ? 'success' : 'danger'}>{GATE_LABELS[g.gate] ?? g.gate}</span>
-                <span>{g.summary}</span>
-                <span className="dt-hint"><code>{g.reasonCode}</code></span>
-              </div>
-            ))}
-          </div>
-        </div>}
-      </section>
+          {decResult && <div className="dt-section">
+            <div className="dt-head-title">
+              <span className="dt-tag" data-tone={VERDICT_META[decResult.verdict]?.tone ?? (decResult.allowed ? 'success' : 'danger')}>
+                {VERDICT_META[decResult.verdict]?.label ?? decResult.verdict}
+              </span>
+              <span>{decResult.summary}</span>
+              <span className="dt-hint"><code>{decResult.reasonCode}</code></span>
+            </div>
+            <div className="dt-section">
+              {decResult.gateChain.map((g, idx) => (
+                <div key={idx} className="dt-policy-sop-step">
+                  <span className="dt-tag" data-tone={g.passed ? 'success' : 'danger'}>{GATE_LABELS[g.gate] ?? g.gate}</span>
+                  <span>{g.summary}</span>
+                  <span className="dt-hint"><code>{g.reasonCode}</code></span>
+                </div>
+              ))}
+            </div>
+          </div>}
+        </section>
 
-      <section className="dt-form dt-block">
-        <h3 className="dt-block-title">{t('policyCenterRbacSim')}</h3>
-        <div className="dt-actions">
-          <input type="text" placeholder="账号 login" value={simLogin} onChange={e => setSimLogin(e.target.value)} />
-          <select value={simAction} onChange={e => setSimAction(e.target.value as PolicyAction)}>
-            {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
-          </select>
-          <input type="text" placeholder="PR/Issue 作者 (可选)" value={simAuthor} onChange={e => setSimAuthor(e.target.value)} />
-          <input type="text" placeholder="变更路径,逗号分隔 (可选)" value={simPaths} onChange={e => setSimPaths(e.target.value)} />
-          <label><input type="checkbox" checked={simQuarantined} onChange={e => setSimQuarantined(e.target.checked)} /> 已风控隔离</label>
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !simLogin.trim()} onClick={simulateRbac}>
-            {t('policyCenterSimulate')}
-          </button>
-        </div>
-        {simResult && <dl className="dt-kv">
-          <dt>判定结果</dt><dd><span className="dt-tag" data-tone={simResult.allowed ? 'success' : 'danger'}>{simResult.allowed ? '允许执行' : '拒绝执行'}</span></dd>
-          <dt>识别角色</dt><dd><strong>{ROLE_LABELS[simResult.role] ?? simResult.role}</strong> <code>({simResult.role})</code></dd>
-          <dt>判定依据</dt><dd><code>{simResult.reasonCode}</code></dd>
-          <dt>所需最低角色</dt><dd>{simResult.requiredRoles.map(r => ROLE_LABELS[r] ?? r).join(' / ')}</dd>
-          <dt>名册命中来源</dt><dd><code>{simResult.actorResolution.matchedSources.join(', ') || '默认开发者'}</code></dd>
-        </dl>}
-      </section>
+        <section className="dt-form dt-block">
+          <h3 className="dt-block-title">{t('policyCenterRbacSim')}</h3>
+          <div className="dt-actions">
+            <input type="text" placeholder="账号 login" value={simLogin} onChange={e => setSimLogin(e.target.value)} />
+            <select value={simAction} onChange={e => setSimAction(e.target.value as PolicyAction)}>
+              {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+            </select>
+            <input type="text" placeholder="PR/Issue 作者 (可选)" value={simAuthor} onChange={e => setSimAuthor(e.target.value)} />
+            <input type="text" placeholder="变更路径,逗号分隔 (可选)" value={simPaths} onChange={e => setSimPaths(e.target.value)} />
+            <label><input type="checkbox" checked={simQuarantined} onChange={e => setSimQuarantined(e.target.checked)} /> 已风控隔离</label>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !simLogin.trim()} onClick={simulateRbac}>
+              {t('policyCenterSimulate')}
+            </button>
+          </div>
+          {simResult && <dl className="dt-kv">
+            <dt>判定结果</dt><dd><span className="dt-tag" data-tone={simResult.allowed ? 'success' : 'danger'}>{simResult.allowed ? '允许执行' : '拒绝执行'}</span></dd>
+            <dt>识别角色</dt><dd><strong>{ROLE_LABELS[simResult.role] ?? simResult.role}</strong> <code>({simResult.role})</code></dd>
+            <dt>判定依据</dt><dd><code>{simResult.reasonCode}</code></dd>
+            <dt>所需最低角色</dt><dd>{simResult.requiredRoles.map(r => ROLE_LABELS[r] ?? r).join(' / ')}</dd>
+            <dt>名册命中来源</dt><dd><code>{simResult.actorResolution.matchedSources.join(', ') || '默认开发者'}</code></dd>
+          </dl>}
+        </section>
+      </>}
     </>}
 
     {/* ===================================================================== */}

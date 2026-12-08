@@ -57,6 +57,8 @@ export interface CommunityProjectStatus {
     clampedCount?: number
     enabledWorkflows?: readonly string[]
     reviewMaxFiles?: number
+    decisionCount?: number
+    blockedDecisionCount?: number
   }
 }
 
@@ -395,6 +397,7 @@ export class CommunityManager {
         : null
       const insights = host?.community?.insights(7)
       const policyEff = host?.policyEngine?.effectiveView()
+      const decisionStats = host?.policyEngine?.auditView(1)?.decisionStats
       return {
         id: project.id,
         name: project.name,
@@ -422,6 +425,8 @@ export class CommunityManager {
             burstLimitPer10m: policyEff.service.ingress.guard.burstLimitPer10m,
             clampedCount: policyEff.fieldComparisons.filter(c => c.clamped).length,
             reviewMaxFiles: policyEff.business.review.maxFiles,
+            decisionCount: decisionStats?.total ?? 0,
+            blockedDecisionCount: (decisionStats?.byVerdict.deny ?? 0) + (decisionStats?.byVerdict.quarantine ?? 0),
             enabledWorkflows: [
               ...(policyEff.service.ingress.guard.enabled ? ['guard'] : []),
               ...(policyEff.business.dedup.enabled ? ['dedup'] : []),

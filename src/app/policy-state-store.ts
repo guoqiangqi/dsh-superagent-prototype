@@ -18,9 +18,52 @@ import type {
   WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
 
+/** Compact per-gate step captured on every Policy Engine decision. */
+export interface PersistedDecisionGateStep {
+  readonly gate: string
+  readonly passed: boolean
+  readonly reasonCode: string
+  readonly summary: string
+}
+
+/** Durable Policy Engine decision record stored in SQLite for the Policy Center Decision Panel. */
+export interface PersistedDecisionRecord {
+  readonly id: string
+  readonly repoKey: string
+  readonly source: 'runtime' | 'simulation' | 'tool_guard' | 'egress' | 'rbac'
+  readonly trigger: string
+  readonly actorLogin: string
+  readonly verdict: 'allow_auto' | 'hold_draft' | 'record_shadow' | 'quarantine' | 'deny'
+  readonly allowed: boolean
+  readonly reasonCode: string
+  readonly summary: string
+  readonly effectiveRole?: string
+  readonly effectiveEgressMode?: string
+  readonly blockingGate?: string
+  readonly gateChain: readonly PersistedDecisionGateStep[]
+  readonly snapshotId: string
+  readonly recordedAt: string
+}
+
+/** Aggregated live statistics for the Policy Center Decision sub-panel. */
+export interface PolicyDecisionStats {
+  readonly total: number
+  readonly runtimeTotal: number
+  readonly simulationTotal: number
+  readonly byVerdict: {
+    readonly allow_auto: number
+    readonly hold_draft: number
+    readonly record_shadow: number
+    readonly quarantine: number
+    readonly deny: number
+  }
+  readonly byBlockingGate: Readonly<Record<string, number>>
+  readonly lastDecisionAt?: string
+}
+
 /** Durable SQLite-backed implementation of `PolicyStateStore` with bounded retention per table. */
 export class SqlitePolicyStateStore implements PolicyStateStore {
-  private readonly bounds: Required<PolicyStateStoreBounds>
+  private readonly bounds: Required<PolicyStateStoreBounds> & { readonly maxDecisions: number }
   private readonly compiledLkg = new Map<string, CompiledPolicy>()
 
   constructor(private readonly db: DatabaseSync, bounds: PolicyStateStoreBounds = {}) {
@@ -31,6 +74,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       maxInterceptRecords: Math.max(1, bounds.maxInterceptRecords ?? 1000),
       maxTraces: Math.max(1, bounds.maxTraces ?? 2000),
       maxSeenDeliveries: Math.max(1, bounds.maxSeenDeliveries ?? 5000),
+      maxDecisions: 1000,
     }
     this.ensureTables()
   }
@@ -102,6 +146,18 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         delivery_id TEXT UNIQUE NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS policy_decisions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
+        repo_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        blocking_gate TEXT,
+        recorded_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_decisions_repo ON policy_decisions(repo_key, seq DESC);
     `)
   }
 
@@ -337,5 +393,72 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   hasSeenDelivery(deliveryId: string): boolean {
     const row = this.db.prepare('SELECT 1 FROM policy_deliveries WHERE delivery_id = ?').get(deliveryId)
     return row !== undefined
+  }
+
+  // ==========================================================================
+  // Bounded Policy Decisions Ledger & Telemetry
+  // ==========================================================================
+
+  appendDecision(record: PersistedDecisionRecord): void {
+    this.db.prepare(
+      'INSERT INTO policy_decisions (id, repo_key, source, verdict, blocking_gate, recorded_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      record.id,
+      record.repoKey,
+      record.source,
+      record.verdict,
+      record.blockingGate ?? null,
+      record.recordedAt,
+      JSON.stringify(record),
+    )
+    this.trimTable('policy_decisions', this.bounds.maxDecisions)
+  }
+
+  listDecisions(repoKey?: string, limit = 50): readonly PersistedDecisionRecord[] {
+    const params: (string | number)[] = []
+    const where = repoKey ? 'WHERE repo_key = ?' : ''
+    if (repoKey) params.push(repoKey)
+    const sql = limit >= 0
+      ? `SELECT payload FROM policy_decisions ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT payload FROM policy_decisions ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as PersistedDecisionRecord))
+  }
+
+  summarizeDecisions(repoKey?: string): PolicyDecisionStats {
+    const params: string[] = []
+    const where = repoKey ? 'WHERE repo_key = ?' : ''
+    if (repoKey) params.push(repoKey)
+    const rows = this.db.prepare(
+      `SELECT source, verdict, blocking_gate, recorded_at FROM policy_decisions ${where} ORDER BY seq DESC`,
+    ).all(...params) as Array<{ source: string; verdict: string; blocking_gate: string | null; recorded_at: string }>
+    const byVerdict = {
+      allow_auto: 0,
+      hold_draft: 0,
+      record_shadow: 0,
+      quarantine: 0,
+      deny: 0,
+    }
+    const byBlockingGate: Record<string, number> = {}
+    let runtimeTotal = 0
+    let simulationTotal = 0
+    for (const row of rows) {
+      if (row.source === 'simulation') simulationTotal += 1
+      else runtimeTotal += 1
+      if (row.verdict in byVerdict) {
+        byVerdict[row.verdict as keyof typeof byVerdict] += 1
+      }
+      if (row.blocking_gate) {
+        byBlockingGate[row.blocking_gate] = (byBlockingGate[row.blocking_gate] ?? 0) + 1
+      }
+    }
+    return {
+      total: rows.length,
+      runtimeTotal,
+      simulationTotal,
+      byVerdict,
+      byBlockingGate,
+      ...(rows[0]?.recorded_at ? { lastDecisionAt: rows[0].recorded_at } : {}),
+    }
   }
 }

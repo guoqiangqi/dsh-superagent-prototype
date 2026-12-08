@@ -1037,6 +1037,24 @@ locked_floors:
     expect(projItems.find(p => p.id === 'ops-nn')?.policy).toMatchObject({ repoPolicyFound: true, usingOrgFallback: false, reviewMaxFiles: 18 })
     expect(projItems.find(p => p.id === 'default')?.policy).toMatchObject({ repoPolicyFound: false, usingOrgFallback: true, reviewMaxFiles: 22 })
 
+    // Verify Policy Center → Settings Store automatic sync (L-Org fallback defaults on `default` AND L-Org floor clamp 20->5 on `ops-nn`)
+    const syncDefaultRes = await callHttp('POST', 'policy/sync-settings')
+    expect(syncDefaultRes.status).toBe(200)
+    expect((syncDefaultRes.body.settings as { stale?: { enabled?: boolean } }).stale?.enabled).toBe(true)
+    const syncOpsRes = await callHttp('POST', 'policy/sync-settings?project=ops-nn')
+    expect(syncOpsRes.status).toBe(200)
+    expect((syncOpsRes.body.settings as { guard?: { burstLimitPerTenMin?: number }; stale?: { enabled?: boolean } }).guard?.burstLimitPerTenMin).toBe(5)
+    expect((syncOpsRes.body.settings as { stale?: { enabled?: boolean } }).stale?.enabled).toBe(true)
+
+    // Verify durable decision persistence & telemetry in Policy Center audit view
+    defaultBridge.decide({ trigger: 'issue.opened', actorLogin: 'ext-user' })
+    defaultBridge.evaluateToolGuard({ name: 'bash', arguments: { command: 'git push --force origin main' } })
+    const auditAfter = defaultBridge.auditView(10)
+    expect(auditAfter.decisionStats.total).toBeGreaterThanOrEqual(2)
+    expect(auditAfter.decisionStats.byBlockingGate.G0_TOOL_GUARD).toBeGreaterThanOrEqual(1)
+    expect(auditAfter.decisions.some(d => d.source === 'tool_guard' && !d.allowed)).toBe(true)
+    expect(auditAfter.decisions.some(d => d.source === 'runtime')).toBe(true)
+
     await manager.stop()
   })
 })

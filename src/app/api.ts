@@ -65,6 +65,7 @@ export interface Api {
   'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView; propagatedProjects?: readonly string[] } }
   'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
   'POST policy/refresh-all': { response: { items: ReadonlyArray<{ id: string; repoKey: string; found: boolean; changed: boolean; usedFallback: boolean; error?: string }> } }
+  'POST policy/sync-settings': { response: { ok: boolean; effective: PolicyEffectiveView } }
   'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
   'POST policy/decide': { body: PolicyDecisionRequest; response: PolicyDecisionResult }
   'GET policy/circuits': { response: { items: readonly CircuitRecord[] } }

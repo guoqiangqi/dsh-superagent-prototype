@@ -20,6 +20,9 @@ export function useSettings(): SettingsData {
   if (!value) throw new Error('A settings block rendered outside the settings')
   return value
 }
+export function useOptionalSettings(): SettingsData | undefined {
+  return useContext(SettingsContext)
+}
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
