@@ -114,7 +114,13 @@ export class Runtime extends Service implements SourceHost {
     ctx: Context,
     readonly machine: Machine,
     restart: () => void,
-    options: { mountHttp?: boolean; serviceName?: string; beforeInit?: (runtime: Runtime) => void } = {},
+    options: {
+      mountHttp?: boolean
+      serviceName?: string
+      beforeInit?: (runtime: Runtime) => void
+      initialCommunityYaml?: string
+      isChildRuntime?: boolean
+    } = {},
   ) {
     super(ctx, (options.serviceName ?? 'orchestrator') as 'orchestrator')
     this.mountHttp = options.mountHttp ?? true
@@ -168,6 +174,8 @@ export class Runtime extends Service implements SourceHost {
         getForges: () => forgesRef,
         health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
         log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        ...(options.initialCommunityYaml ? { initialCommunityYaml: options.initialCommunityYaml } : {}),
+        ...(options.isChildRuntime ? { isChildRuntime: true } : {}),
       })
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, policyEngine, health: board.claim('models'), masterId,
         lifetime: this.lifetime,

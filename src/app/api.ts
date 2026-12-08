@@ -62,7 +62,7 @@ export interface Api {
   'POST policy/validate': { body: { yaml: string }; response: PolicyValidationResult }
   'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
   'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
-  'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView } }
+  'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView; propagatedProjects?: readonly string[] } }
   'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
   'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
   'POST policy/decide': { body: PolicyDecisionRequest; response: PolicyDecisionResult }

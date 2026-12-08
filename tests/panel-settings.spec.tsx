@@ -263,3 +263,12 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await click(zh.policyCenterApplyYaml)
   expect(text()).toContain('snap_test')
 })
+
+it('policy center shows multi-repo scope tags and community L-Org propagation status', async () => {
+  await mount()
+  await click(tab(zh['tab.policy-center']))
+  expect(text()).toContain('L-Org 全社区共享')
+  expect(text()).toContain('L-Repo 当前仓：default')
+  await click(zh.policyCenterSaveCommunity)
+  expect(text()).toContain('已热重载并广播至 1 个仓库：default')
+})

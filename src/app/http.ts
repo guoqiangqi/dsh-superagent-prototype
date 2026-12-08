@@ -502,7 +502,11 @@ const UpdateProjectBody = z.object({
  * - Serves community-wide multi-repo management endpoints (`community/projects`, `community/overview`).
  * - Routes all single-repo endpoints transparently to the project selected via `x-orchestrator-project` header or `?project=` query (defaulting to `default`).
  */
-export function registerCommunityHttp(ctx: Context, manager: Pick<CommunityManager, 'ready' | 'resolveHost' | 'listProjects' | 'overview' | 'createProject' | 'updateProject' | 'removeProject'>): () => void {
+export function registerCommunityHttp(
+  ctx: Context,
+  manager: Pick<CommunityManager, 'ready' | 'resolveHost' | 'listProjects' | 'overview' | 'createProject' | 'updateProject' | 'removeProject'>
+    & Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml'>>,
+): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
@@ -549,6 +553,18 @@ export function registerCommunityHttp(ctx: Context, manager: Pick<CommunityManag
         const operator = typeof req.headers['x-dsh-operator'] === 'string' && req.headers['x-dsh-operator'].trim()
           ? req.headers['x-dsh-operator'].trim()
           : undefined
+        // Multi-repo community-level L-Org broadcast: updating `PUT policy/community` propagates across ALL managed repositories.
+        if (method === 'PUT' && segments.length === 2 && segments[0] === 'policy' && segments[1] === 'community' && manager.broadcastCommunityPolicyYaml) {
+          if (!host.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+          const decision = host.policyEngine.checkPanelAccess('policy.edit.org', operator)
+          if (!decision.allowed) throw new RouteError(403, decision.reason)
+          const parsed = z.object({
+            yaml: z.string().max(256 * 1024),
+            expectedRevision: z.number().int().positive().optional(),
+          }).parse(await readBody(req))
+          json(res, 200, manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
+          return
+        }
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))
       } catch (error) {
         if (error instanceof Error && /already exists|cannot be disabled|cannot be removed|not found/i.test(error.message)) {

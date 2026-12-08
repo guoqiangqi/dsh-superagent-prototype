@@ -2,10 +2,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { parseCommunityPolicyYaml } from '@community-workflows/policy-engine'
 import { z } from 'zod'
 import type { Machine } from '../deployment.ts'
+import { KV } from '../kv.ts'
 import { sourceContext } from '../sources/host.ts'
 import type { HttpHost } from './http.ts'
+import type { PolicyEffectiveView } from './policy-engine-bridge.ts'
 import { Runtime } from './runtime.ts'
 import { Store } from './store.ts'
 
@@ -40,6 +43,14 @@ export interface CommunityProjectStatus {
   openIssues: number
   openPulls: number
   createdAt: string
+  /** Live Policy Engine summary for this repository project (when running). */
+  policy?: {
+    sourceMode: 'sa-panel' | 'hybrid' | 'repo-strict'
+    revision: number
+    snapshotId: string
+    activeCircuits: number
+    pendingDrafts: number
+  }
 }
 
 export interface CommunityOverview {
@@ -82,6 +93,8 @@ export interface UpdateProjectInput {
  */
 export class CommunityManager {
   private readonly registryPath: string
+  private readonly communityPolicyPath: string
+  private communityPolicyYaml = ''
   private projects: CommunityProject[] = []
   private readonly runtimes = new Map<string, Runtime>()
   private readonly sourceLoops = new Map<string, { controller: AbortController; tasks: Promise<void>[] }>()
@@ -93,12 +106,39 @@ export class CommunityManager {
     private readonly ctx: Context,
     private readonly rootMachine: Machine,
     private readonly restartDefault: () => void,
-    private readonly options: { runtimeFactory?: (ctx: Context, machine: Machine, restart: () => void) => Runtime } = {},
+    private readonly options: {
+      runtimeFactory?: (
+        ctx: Context,
+        machine: Machine,
+        restart: () => void,
+        extra?: { initialCommunityYaml?: string; isChildRuntime?: boolean },
+      ) => Runtime
+    } = {},
   ) {
     mkdirSync(rootMachine.stateDir, { recursive: true, mode: 0o700 })
     this.registryPath = join(rootMachine.stateDir, 'projects.json')
+    this.communityPolicyPath = join(rootMachine.stateDir, 'community-policy.yaml')
+    this.communityPolicyYaml = this.loadSharedCommunityPolicyYaml()
     this.projects = this.loadRegistry()
     this.ready = this.bootAll()
+  }
+
+  private loadSharedCommunityPolicyYaml(): string {
+    if (existsSync(this.communityPolicyPath)) {
+      try {
+        const text = readFileSync(this.communityPolicyPath, 'utf8')
+        if (text.trim()) {
+          parseCommunityPolicyYaml(text)
+          return text
+        }
+      } catch { /* fall through */ }
+    }
+    return ''
+  }
+
+  private saveSharedCommunityPolicyYaml(yamlText: string): void {
+    this.communityPolicyYaml = yamlText
+    writeFileSync(this.communityPolicyPath, yamlText, { mode: 0o600 })
   }
 
   private loadRegistry(): CommunityProject[] {
@@ -156,10 +196,15 @@ export class CommunityManager {
       }
     }
 
+    const extraPolicyOpts = {
+      ...(this.communityPolicyYaml.trim() ? { initialCommunityYaml: this.communityPolicyYaml } : {}),
+      ...(project.id !== DEFAULT_PROJECT_ID ? { isChildRuntime: true } : {}),
+    }
     const runtime = this.options.runtimeFactory
-      ? this.options.runtimeFactory(runtimeCtx, machine, restart)
+      ? this.options.runtimeFactory(runtimeCtx, machine, restart, extraPolicyOpts)
       : new Runtime(runtimeCtx, machine, restart, {
         mountHttp: false,
+        ...extraPolicyOpts,
         ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}:${++this.spawnSeq}`, beforeInit } : {}),
       })
     this.runtimes.set(project.id, runtime)
@@ -200,6 +245,16 @@ export class CommunityManager {
     if (primary && primary.enabled) {
       const rt = this.spawnRuntime(primary)
       await rt.ready
+      // Migrate existing single-repo community-policy.yaml from default SQLite into shared <rootStateDir>/community-policy.yaml.
+      if (!this.communityPolicyYaml.trim()) {
+        const persisted = rt.store?.get?.(KV.policyEngine.communityYaml)?.trim()
+        if (persisted) {
+          try {
+            parseCommunityPolicyYaml(persisted)
+            this.saveSharedCommunityPolicyYaml(persisted)
+          } catch { /* ignore invalid legacy yaml */ }
+        }
+      }
     }
     for (const project of this.projects) {
       if (project.id === DEFAULT_PROJECT_ID || !project.enabled) continue
@@ -209,6 +264,66 @@ export class CommunityManager {
       } catch (error) {
         this.ctx.logger.warn('dsh-superagent project %s failed to start: %s', project.id, String(error))
       }
+    }
+  }
+
+  /**
+   * Community-wide L-Org update: validates `community-policy.yaml`, persists it to `<rootStateDir>/community-policy.yaml`,
+   * and atomically hot-reloads it across ALL running repository runtimes.
+   */
+  broadcastCommunityPolicyYaml(
+    yamlText: string,
+    expectedRevision?: number,
+    originProjectId: string = DEFAULT_PROJECT_ID,
+  ): {
+    readonly ok: boolean
+    readonly errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'
+    readonly currentRevision?: number
+    readonly error?: string
+    readonly effective?: PolicyEffectiveView
+    readonly propagatedProjects?: readonly string[]
+  } {
+    // 1. Validate YAML syntax & schema before mutating any repository.
+    try {
+      parseCommunityPolicyYaml(yamlText)
+    } catch (err) {
+      return { ok: false, errorCode: 'VALIDATION_FAILED', error: err instanceof Error ? err.message : String(err) }
+    }
+
+    // 2. Check optimistic revision against the originating repository first.
+    const originHost = this.resolveHost(originProjectId)
+    if (originHost?.policyEngine && expectedRevision !== undefined && originHost.policyEngine.getRevision() !== expectedRevision) {
+      return {
+        ok: false,
+        errorCode: 'REVISION_CONFLICT',
+        currentRevision: originHost.policyEngine.getRevision(),
+        error: `Revision conflict on project "${originProjectId}": expected rev #${expectedRevision}, current is rev #${originHost.policyEngine.getRevision()}.`,
+      }
+    }
+
+    // 3. Hot-reload every running project's PolicyEngineBridge with rollback on failure.
+    const prevSharedYaml = this.communityPolicyYaml
+    const propagated: string[] = []
+    for (const [id, rt] of this.runtimes.entries()) {
+      const engine = rt.policyEngine ?? (typeof rt.httpHost === 'function' ? rt.httpHost()?.policyEngine : undefined)
+      if (!engine) continue
+      const res = engine.updateCommunityPolicyYaml(yamlText)
+      if (!res.ok) {
+        // Roll back already-updated projects
+        for (const doneId of propagated) {
+          if (prevSharedYaml.trim()) this.runtimes.get(doneId)?.policyEngine?.updateCommunityPolicyYaml(prevSharedYaml)
+        }
+        return { ok: false, errorCode: res.errorCode ?? 'VALIDATION_FAILED', error: res.error }
+      }
+      propagated.push(id)
+    }
+
+    this.saveSharedCommunityPolicyYaml(yamlText)
+    return {
+      ok: true,
+      currentRevision: originHost?.policyEngine?.getRevision(),
+      effective: originHost?.policyEngine?.effectiveView(),
+      propagatedProjects: propagated,
     }
   }
 
@@ -238,6 +353,7 @@ export class CommunityManager {
         ? settings.sources.gitcode.config.repository.trim()
         : null
       const insights = host?.community?.insights(7)
+      const policyEff = host?.policyEngine?.effectiveView()
       return {
         id: project.id,
         name: project.name,
@@ -252,6 +368,15 @@ export class CommunityManager {
         openIssues: insights?.summary.openIssues ?? 0,
         openPulls: insights?.summary.openPulls ?? 0,
         createdAt: project.createdAt,
+        ...(policyEff ? {
+          policy: {
+            sourceMode: policyEff.sourceMode,
+            revision: policyEff.revision,
+            snapshotId: policyEff.snapshot.snapshotId,
+            activeCircuits: policyEff.activeCircuits.length,
+            pendingDrafts: policyEff.pendingDraftCount,
+          },
+        } : {}),
       }
     })
   }
@@ -334,6 +459,18 @@ export class CommunityManager {
             }
           }
           store.saveSettings({ ...base, sources: clonedSources })
+          // Inherit shared community-level L-Org policy and, when cloning, also copy Policy Engine mode/gate3/overlay.
+          if (this.communityPolicyYaml.trim()) {
+            store.set(KV.policyEngine.communityYaml, this.communityPolicyYaml)
+          }
+          if (sourceRt) {
+            const srcMode = sourceRt.store.get(KV.policyEngine.sourceMode)
+            const srcGate3 = sourceRt.store.get(KV.policyEngine.gate3Enforced)
+            const srcOverlay = sourceRt.store.get(KV.policyEngine.panelOverlayYaml)
+            if (srcMode) store.set(KV.policyEngine.sourceMode, srcMode)
+            if (srcGate3 !== undefined) store.set(KV.policyEngine.gate3Enforced, srcGate3)
+            if (srcOverlay) store.set(KV.policyEngine.panelOverlayYaml, srcOverlay)
+          }
         } finally {
           store.close()
         }

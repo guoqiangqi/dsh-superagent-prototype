@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CommunityManager } from '../src/app/community-manager.ts'
 import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
 import { SqlitePolicyStateStore } from '../src/app/policy-state-store.ts'
-import { registerHttp, type HttpHost } from '../src/app/http.ts'
+import { registerCommunityHttp, registerHttp, type HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
@@ -12,6 +14,7 @@ import { CorpusStore } from '../src/analysis/corpus.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import type { Commands } from '../src/infra/commands.ts'
+import type { Machine } from '../src/deployment.ts'
 
 function createTempDir(): string {
   return mkdtempSync(join(tmpdir(), 'sa-policy-int-'))
@@ -721,5 +724,160 @@ locked_floors:
     bridge2.dispose()
     corpus.close()
     store2.close()
+  })
+
+  it('broadcasts L-Org across all CommunityManager repos, clones policy overlay via cloneFrom, and isolates child tool-guard registration', async () => {
+    const rootDir = createTempDir()
+    dirs.push(rootDir)
+    const ctx = new Context()
+    let toolGuardRegistrations = 0
+    const mockHostCtx = {
+      tools: {
+        guard: () => {
+          toolGuardRegistrations += 1
+          return () => {}
+        },
+      },
+    }
+    const machine: Machine = {
+      stateDir: rootDir,
+      promptMaxChars: { get: () => 100_000 },
+      admissionContextMaxPages: { get: () => 10 },
+      admissionContextTimeoutMs: { get: () => 15_000 },
+    }
+    const bridges = new Map<string, PolicyEngineBridge>()
+
+    const manager = new CommunityManager(ctx, machine, () => {}, {
+      runtimeFactory: (_c, m, _restart, extra) => {
+        const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
+        const bridge = new PolicyEngineBridge({
+          ctx: mockHostCtx as never,
+          store,
+          getRepository: () => {
+            const gh = store.settings().sources.github?.config.repository
+            return typeof gh === 'string' && gh.trim() ? gh.trim() : 'org/default'
+          },
+          initialCommunityYaml: extra?.initialCommunityYaml,
+          isChildRuntime: extra?.isChildRuntime,
+        })
+        bridges.set(m.stateDir, bridge)
+        const host = {
+          ready: Promise.resolve(),
+          store,
+          policyEngine: bridge,
+          executor: { activeCount: () => 0 },
+          community: {
+            insights: () => ({
+              generatedAt: new Date().toISOString(), windowDays: 7,
+              summary: { indexedItems: 0, openIssues: 0, openPulls: 0, recentItems: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0, dedupReopenRate: 0 },
+              byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+            }),
+          },
+        }
+        return {
+          store,
+          policyEngine: bridge,
+          sources: { declarations: () => [], kind: () => undefined, register: () => {} },
+          ready: Promise.resolve(),
+          health: { runtime: { state: 'ready', detail: 'ok' } },
+          configured: () => true,
+          httpHost: () => host,
+          stop: async () => { bridge.dispose(); store.close() },
+        } as never
+      },
+    })
+
+    await manager.ready
+    const defaultBridge = bridges.get(rootDir)!
+    expect(toolGuardRegistrations).toBe(1)
+
+    // Configure custom L-Repo policy overlay & mode on default project
+    defaultBridge.setSourceMode('hybrid')
+    defaultBridge.setGate3Enforced(true)
+    const seededPatch = defaultBridge.applyPatchAndSyncSettings({
+      service: { egress: { scenarios: { issue_auto_response: 'draft' } } },
+      business: { review: { max_files: 27 } },
+    }, 'admin-alice')
+    expect(seededPatch.ok).toBe(true)
+
+    // Create child repo cloning from default: inherits sourceMode, gate3Enforced, and panelOverlayYaml
+    const opsProject = await manager.createProject({
+      id: 'ops-nn',
+      name: 'Ops NN',
+      cloneFrom: 'default',
+      githubRepository: 'cann/ops-nn',
+    })
+    expect(opsProject.policy).toMatchObject({ sourceMode: 'hybrid', activeCircuits: 0, pendingDrafts: 0 })
+    // Child runtime must NOT duplicate process-level ctx.tools.guard registration
+    expect(toolGuardRegistrations).toBe(1)
+
+    const opsBridge = bridges.get(join(rootDir, 'projects', 'ops-nn'))!
+    expect(opsBridge.getSourceMode()).toBe('hybrid')
+    expect(opsBridge.isGate3Enforced()).toBe(true)
+    expect(opsBridge.businessRules().review.maxFiles).toBe(27)
+    expect(opsBridge.serviceRules().egress.scenarios.issue_auto_response).toBe('draft')
+
+    // Wire registerCommunityHttp and update L-Org from child repo context (`x-orchestrator-project: ops-nn`)
+    type Handler = (req: unknown, res: unknown) => Promise<void>
+    let handler: Handler = async () => {}
+    const httpCtx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+    registerCommunityHttp(httpCtx as never, manager)
+
+    const callCommunityHttp = async (method: string, path: string, body?: unknown, project = 'default') => {
+      let status = 0, text = ''
+      const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+      const req = {
+        method,
+        url: `/orchestrator/api/${path}`,
+        headers: {
+          host: '127.0.0.1:3082',
+          'x-orchestrator-request': '1',
+          'x-orchestrator-project': project,
+        },
+        async *[Symbol.asyncIterator]() { yield* chunks },
+      }
+      await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+      return { status, body: JSON.parse(text) as Record<string, unknown> }
+    }
+
+    const orgUpdate = await callCommunityHttp('PUT', 'policy/community', {
+      yaml: [
+        'version: 2',
+        'kind: CommunityPolicy',
+        'community_name: cann-multi-repo',
+        'locked_floors:',
+        '  max_burst_limit_per_10m: 3',
+        '  max_egress_mode: shadow',
+      ].join('\n'),
+      expectedRevision: opsBridge.getRevision(),
+    }, 'ops-nn')
+
+    expect(orgUpdate.status).toBe(200)
+    expect(orgUpdate.body.ok).toBe(true)
+    expect(orgUpdate.body.propagatedProjects).toEqual(['default', 'ops-nn'])
+
+    // Both repos are immediately clamped by the shared L-Org floor and <rootStateDir>/community-policy.yaml is persisted
+    expect(defaultBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(3)
+    expect(opsBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(3)
+    expect(defaultBridge.serviceRules().egress.scenarios.issue_auto_response).toBe('shadow')
+    expect(opsBridge.serviceRules().egress.scenarios.issue_auto_response).toBe('shadow')
+    const sharedFile = join(rootDir, 'community-policy.yaml')
+    expect(existsSync(sharedFile)).toBe(true)
+    expect(readFileSync(sharedFile, 'utf8')).toContain('cann-multi-repo')
+
+    // GET community/projects exposes per-repo live policy status
+    const projList = await callCommunityHttp('GET', 'community/projects')
+    expect(projList.status).toBe(200)
+    const items = projList.body.items as Array<{ id: string; policy?: { sourceMode: string; revision: number } }>
+    expect(items.find(i => i.id === 'default')?.policy?.sourceMode).toBe('hybrid')
+    expect(items.find(i => i.id === 'ops-nn')?.policy?.sourceMode).toBe('hybrid')
+
+    // A brand-new repo created WITHOUT cloneFrom still inherits shared L-Org baseline
+    await manager.createProject({ id: 'sdk-go', name: 'Go SDK', githubRepository: 'cann/sdk-go' })
+    const goBridge = bridges.get(join(rootDir, 'projects', 'sdk-go'))!
+    expect(goBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(3)
+    expect(toolGuardRegistrations).toBe(1)
+
+    await manager.stop()
   })
 })

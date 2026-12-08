@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
+import { getActiveProject, setActiveProject } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { policyCenterRoute, settingsRoute, type SettingsGroup } from './route.ts'
 
@@ -16,6 +17,7 @@ type AuditData = ApiResponse<'GET policy/audit'>
 type ValidateData = ApiResponse<'POST policy/validate'>
 type RbacSimData = ApiResponse<'POST policy/simulate-rbac'>
 type DecisionData = ApiResponse<'POST policy/decide'>
+type ProjectRow = ApiResponse<'GET community/projects'>['items'][number]
 type EgressMode = 'off' | 'shadow' | 'draft' | 'auto'
 type ProcedureTrigger = 'issue.opened' | 'pr.opened' | 'pr.review' | 'ci.failed' | 'command.mention' | 'schedule.stale'
 type ScenarioKey =
@@ -169,6 +171,7 @@ function buildCommunityYamlFromForm(form: {
 export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
   const { call, navigate, t } = usePanel()
   const [effective, setEffective] = useState<EffectiveData>()
+  const activeProject = getActiveProject()
   const sectionId = SETTINGS_TO_POLICY_SECTION[group]
   const meta = POLICY_RULE_SECTIONS.find(s => s.id === sectionId)
 
@@ -200,6 +203,9 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
         </span>
         {effective && <span className="dt-tag" data-tone={isStrict ? 'warning' : 'outline'}>
           {t('policyRefModeLabel')}: {effective.sourceMode} · Rev #{effective.revision}
+        </span>}
+        {activeProject !== 'default' && <span className="dt-tag" data-tone="info">
+          {t('policyCenterScopeRepo', { project: activeProject })}
         </span>}
         {clampedCount > 0 && <span className="dt-tag" data-tone="warning">
           {t('policyCenterFieldClamped')}: {clampedCount}
@@ -330,6 +336,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   const [effective, setEffective] = useState<EffectiveData>()
   const [audit, setAudit] = useState<AuditData>()
+  const [projects, setProjects] = useState<ProjectRow[]>([])
+  const activeProject = getActiveProject()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -461,12 +469,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const reload = useCallback(async () => {
     setError('')
     try {
-      const [eff, aud] = await Promise.all([
+      const [eff, aud, proj] = await Promise.all([
         call('GET policy/effective'),
         call('GET policy/audit', { query: { limit: 20 } }),
+        call('GET community/projects').catch(() => ({ items: [] as ProjectRow[] })),
       ])
       setEffective(eff)
       setAudit(aud)
+      setProjects(proj.items)
       hydrateForms(eff)
       setCandidateYaml(eff.effectiveYaml)
       setCommunityYaml(eff.communityYaml)
@@ -548,7 +558,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         else setError(res.error ?? 'Invalid community-policy.yaml')
         return
       }
-      setNotice(t('policyCenterCommunitySaved'))
+      setNotice(
+        res.propagatedProjects?.length
+          ? t('policyCenterCommunityPropagated', { count: res.propagatedProjects.length, projects: res.propagatedProjects.join(', ') })
+          : t('policyCenterCommunitySaved'),
+      )
       await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -992,6 +1006,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head-title">
           <h3 className="dt-block-title">{t('policyCenterSnapshot')}</h3>
           <span className="dt-tag" data-tone="outline">{t('policyCenterRevision')} #{effective.revision}</span>
+          <span className="dt-tag" data-tone="warning">{t('policyCenterScopeCommunity', { count: Math.max(1, projects.length) })}</span>
+          <span className="dt-tag" data-tone="info">{t('policyCenterScopeRepo', { project: activeProject })}</span>
           {effective.access && <span className="dt-tag" data-tone={effective.access.owner || effective.access.role === 'admin' ? 'info' : 'neutral'}>
             {t('policyCenterOperatorRole')}: {effective.access.role}
           </span>}
@@ -1021,6 +1037,67 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       {effective.warnings.length > 0 && <ul className="dt-list">
         {effective.warnings.map((w, i) => <li key={i} className="dt-hint"><code>[{w.code}]</code> {w.message}</li>)}
       </ul>}
+    </section>}
+
+    {/* Multi-Repo Policy Overview (shown when community manages 2+ repositories) */}
+    {projects.length > 1 && <section className="dt-form dt-block">
+      <div className="dt-head">
+        <div className="dt-head-title">
+          <h3 className="dt-block-title">{t('policyCenterMultiRepoTitle')}</h3>
+          <span className="dt-tag" data-tone="warning">{t('policyCenterScopeCommunity', { count: projects.length })}</span>
+        </div>
+      </div>
+      <div className="dt-policy-matrix-wrap">
+        <table className="dt-policy-matrix">
+          <thead>
+            <tr>
+              <th>Repo / Project</th>
+              <th>GitHub / GitCode</th>
+              <th>{t('policyCenterSourceMode')}</th>
+              <th>{t('policyCenterCircuitsAndDrafts')}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {projects.map(p => (
+              <tr key={p.id}>
+                <td>
+                  <span className="dt-policy-rule-name">
+                    {p.name} <code>({p.id})</code>{' '}
+                    {p.id === activeProject && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
+                  </span>
+                </td>
+                <td><code>{p.githubRepo ?? p.gitcodeRepo ?? '—'}</code></td>
+                <td>
+                  {p.policy
+                    ? <span className="dt-tag" data-tone={p.policy.sourceMode === 'repo-strict' ? 'warning' : 'outline'}>
+                        {p.policy.sourceMode} · Rev #{p.policy.revision}
+                      </span>
+                    : <span className="dt-tag" data-tone="neutral">{p.health}</span>}
+                </td>
+                <td>
+                  {p.policy
+                    ? <span className="dt-hint">
+                        熔断 {p.policy.activeCircuits} · 待审草稿 {p.policy.pendingDrafts}
+                      </span>
+                    : <span className="dt-hint">—</span>}
+                </td>
+                <td>
+                  {p.id !== activeProject && p.running && (
+                    <button
+                      type="button"
+                      className="dt-btn dt-btn-sm dt-btn-outline"
+                      onClick={() => { setActiveProject(p.id); window.location.reload() }}
+                    >
+                      {t('policyCenterOpenRepoPolicy')} →
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>}
 
     {/* LAYER 1: Service Policies | Business Policies | Procedures & Decisions | YAML | Runtime */}

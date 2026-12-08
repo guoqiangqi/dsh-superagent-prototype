@@ -146,6 +146,10 @@ export interface PolicyEngineBridgeOptions {
   readonly log?: (message: string) => void
   readonly initialSourceMode?: PolicySourceMode
   readonly initialGate3Enforced?: boolean
+  /** Shared community-level `community-policy.yaml` injected by `CommunityManager` across all repos. */
+  readonly initialCommunityYaml?: string
+  /** True for non-default child runtimes under `CommunityManager` so process-level shared guards are not duplicated. */
+  readonly isChildRuntime?: boolean
 }
 
 const EVAL_CIRCUIT_WINDOW = 10
@@ -207,7 +211,11 @@ export class PolicyEngineBridge {
     this.revision = options.store.get(KV.policyEngine.revision) ?? 1
     this.sourceMode = options.store.get(KV.policyEngine.sourceMode) ?? options.initialSourceMode ?? 'sa-panel'
     this.gate3Enforced = options.store.get(KV.policyEngine.gate3Enforced) ?? options.initialGate3Enforced ?? false
-    this.communityYaml = options.store.get(KV.policyEngine.communityYaml) ?? ''
+    const injectedCommunity = options.initialCommunityYaml?.trim()
+    this.communityYaml = injectedCommunity ? options.initialCommunityYaml! : (options.store.get(KV.policyEngine.communityYaml) ?? '')
+    if (injectedCommunity && injectedCommunity !== (options.store.get(KV.policyEngine.communityYaml) ?? '').trim()) {
+      options.store.set(KV.policyEngine.communityYaml, this.communityYaml)
+    }
 
     let orgBaseline: LOrgBaseline = DEFAULT_L_ORG_BASELINE
     if (this.communityYaml.trim()) {
@@ -266,8 +274,10 @@ export class PolicyEngineBridge {
       this.updateHealth(`Snapshot ${ev.nextSnapshotId.slice(0, 14)} (${this.sourceMode})`)
       this.notifyRemoteAccessChanged()
     })
-    this.installDshToolGuard()
-    this.installDshRemoteAccessBridge()
+    if (!options.isChildRuntime) {
+      this.installDshToolGuard()
+      this.installDshRemoteAccessBridge()
+    }
     this.updateHealth(`Ready (${this.sourceMode})`)
   }
 

@@ -425,6 +425,9 @@ export function CommunityProjectsSection() {
           {p.githubRepo && <span className="dt-tag dt-mono" data-tone="outline">GitHub: {p.githubRepo}</span>}
           {p.gitcodeRepo && <span className="dt-tag dt-mono" data-tone="outline">GitCode: {p.gitcodeRepo}</span>}
           {!p.githubRepo && !p.gitcodeRepo && <span className="dt-tag" data-tone="quiet">{t('govProjectUnbound')}</span>}
+          {p.policy && <span className="dt-tag dt-mono" data-tone={p.policy.activeCircuits > 0 ? 'warning' : 'outline'}>
+            Policy: {p.policy.sourceMode} · Rev #{p.policy.revision}{p.policy.activeCircuits > 0 ? ` · 熔断 ${p.policy.activeCircuits}` : ''}
+          </span>}
           <span className="dt-muted dt-mono">indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}</span>
         </div>
         {editingId === p.id && <form className="dt-form" onSubmit={e => { void saveEdit(e, p.id) }}>
