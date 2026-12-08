@@ -52,6 +52,7 @@ export class DedupDispatch {
     corpus?: CorpusStore,
     onMergedPull?: (forge: Forge, item: CorpusItem) => void,
     private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
+    private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }) => { readonly allowed: boolean; readonly reasonCode: string },
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
@@ -63,6 +64,17 @@ export class DedupDispatch {
   async run(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<DedupRunOutcome> {
     const config = this.settings().dedup
     if (!config.enabled) return { verdict: 'accept', blocked: false }
+    if (this.policyDecide) {
+      const dec = this.policyDecide({
+        trigger: pull ? 'pr.opened' : 'issue.opened',
+        actorLogin: preloaded?.user?.login ?? 'external',
+        scenarioId: 'issue_root_cause_dedup',
+      })
+      if (!dec.allowed) {
+        this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return { verdict: 'accept', blocked: false }
+      }
+    }
     const lockKey = `${source}:${pull ? 'pull' : 'issue'}:${number}`
     if (this.running.has(lockKey)) return { verdict: 'accept', blocked: false }
     const forge = this.forges.get(source)

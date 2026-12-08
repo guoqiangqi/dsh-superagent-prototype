@@ -215,30 +215,33 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
   expect(text()).toContain('准入风控底线')
   await click(find(`${zh.policyRefJump} →`, 'button'))
-  // Deep-linked directly into top-level Policy Center tab (right after Settings) highlighting the `guard` module section
+  // Deep-linked directly into top-level Policy Center tab (right after Settings), Service tab highlighting `guard`
   expect(tab(zh['tab.policy-center']).getAttribute('aria-selected')).toBe('true')
   const guardSection = document.querySelector('[data-policy-section="guard"]')
   expect(guardSection).toBeTruthy()
   expect(guardSection?.textContent).toContain(zh.policyCenterSaveModule)
-  expect(guardSection?.textContent).toContain(zh.policyCenterFieldInherited)
-  expect(text()).toContain(zh.policyCenterTierSys)
-  expect(text()).toContain('L-SYS-TOOL-GUARD-01')
+  // Horizontal multi-tier comparison columns (L-Sys | L-Org | L-Repo/Panel | Effective)
+  expect(guardSection?.textContent).toContain(zh.policyCenterColSys)
+  expect(guardSection?.textContent).toContain(zh.policyCenterColOrg)
+  expect(guardSection?.textContent).toContain(zh.policyCenterColRepo)
+  expect(guardSection?.textContent).toContain(zh.policyCenterColEffective)
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
   expect(text()).toContain(`${zh.policyCenterOperatorRole}: owner`)
-  expect(text()).toContain(zh.policyCenterTierOrg)
-  expect(text()).toContain(zh.policyCenterModeForm)
-  expect(text()).toContain('community_name')
   expect(text()).toContain('snap_test')
-  // Toggle L-Org between Structured Form and YAML Source
-  await click(find(zh.policyCenterModeYaml, 'button'))
-  expect(text()).toContain(zh.policyCenterSaveCommunity)
-  await click(find(zh.policyCenterModeForm, 'button'))
-  // Round-trip jump back to the original feature page
+  // Switch to Business Policies tab and verify workflow-stage grouping
+  await click(find(zh.policyCenterTabBusiness, '[role="tab"]'))
+  expect(text()).toContain('阶段 1 · 准入预处理')
+  expect(text()).toContain('阶段 5 · 长周期治理')
+  // Round-trip jump back to the original feature page (from Service -> guard)
+  await click(find(zh.policyCenterTabService, '[role="tab"]'))
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
-  // Re-enter Policy Center from top-level tab and test RBAC Simulator & YAML Workbench tabs
+  // Re-enter Policy Center from top-level tab and test Procedures & Decision Simulator + RBAC Simulator + YAML Workbench
   await click(tab(zh['tab.policy-center']))
-  await click(find(zh.policyCenterTabRbac, '[role="tab"]'))
+  await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
+  expect(text()).toContain('Issue 接入、核验与分级响应规程')
+  await click(zh.policyCenterRunDecision)
+  expect(text()).toContain('EGRESS_AUTO_ALLOWED')
   const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!
   expect(loginInput).toBeTruthy()
   await type(loginInput, 'alice')

@@ -479,3 +479,12 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-policy-ref { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; background: var(--dsw-alias-bg-module-platform); border: 0.5px solid var(--dsw-alias-border-l3); }
 .dt-policy-ref-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dt-policy-ref-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dt-policy-matrix-wrap { width: 100%; overflow-x: auto; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+.dt-policy-matrix { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 18px; }
+.dt-policy-matrix th { text-align: left; padding: 8px 10px; font-weight: 600; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border-bottom: 0.5px solid var(--dsw-alias-border-l3); white-space: nowrap; }
+.dt-policy-matrix td { padding: 8px 10px; vertical-align: top; border-bottom: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary); }
+.dt-policy-matrix tr:last-child td { border-bottom: 0; }
+.dt-policy-rule-name { font-weight: 600; color: var(--dsw-alias-label-primary); display: block; }
+.dt-policy-rule-desc { font-size: 11px; color: var(--dsw-alias-label-caption); display: block; margin-top: 2px; }
+.dt-policy-cell-eff { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.dt-policy-sop-step { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--dsw-alias-bg-module-platform); font-size: 12px; }

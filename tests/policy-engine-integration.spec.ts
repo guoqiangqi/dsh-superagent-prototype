@@ -613,6 +613,30 @@ locked_floors:
     const adminFreshMode = await callAs('admin-alice', 'PUT', 'policy/source-mode', { sourceMode: 'hybrid', expectedRevision: bridge.getRevision() })
     expect(adminFreshMode.status).toBe(200)
 
+    // Unified 5-Gate Policy Decision API (`POST policy/decide`) & live SOP procedures
+    const effWithProcs = await callAs('admin-alice', 'GET', 'policy/effective')
+    expect(Array.isArray(effWithProcs.body.procedures)).toBe(true)
+    expect((effWithProcs.body.procedures as unknown[]).length).toBe(5)
+
+    const decideBurst = await callAs('admin-alice', 'POST', 'policy/decide', {
+      trigger: 'issue.opened',
+      actorLogin: 'spam-user',
+      burstCountIn10m: 99,
+    })
+    expect(decideBurst.status).toBe(200)
+    expect(decideBurst.body.verdict).toBe('quarantine')
+
+    const decideForcePush = await callAs('admin-alice', 'POST', 'policy/decide', {
+      trigger: 'command.mention',
+      actorLogin: 'admin-alice',
+      action: 'pull.code',
+      toolName: 'bash',
+      toolArguments: { command: 'git push -f origin main' },
+    })
+    expect(decideForcePush.status).toBe(200)
+    expect(decideForcePush.body.allowed).toBe(false)
+    expect(decideForcePush.body.reasonCode).toBe('L_SYS_FORCE_PUSH_PROTECTED')
+
     bridge.dispose()
     expect(registeredToolGuard).toBeUndefined()
     store.close()

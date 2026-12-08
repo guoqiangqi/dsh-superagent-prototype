@@ -37,7 +37,8 @@ export class ReviewDispatch {
   constructor(private readonly ctx: Context, private readonly commands: () => Commands, private readonly signal: AbortSignal,
     private readonly log: (message: string) => void, private readonly settings: () => Settings,
     private readonly store: Pick<Store, 'get' | 'set'>, private readonly tell?: (id: string, text: string) => void,
-    private readonly stateDir?: () => string, forges?: ForgeRegistry) {
+    private readonly stateDir?: () => string, forges?: ForgeRegistry,
+    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }) => { readonly allowed: boolean; readonly reasonCode: string }) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       gitcode: () => {
@@ -65,6 +66,13 @@ export class ReviewDispatch {
     const sourceRoster = resolveReviewRosterFiles(this.settings(), source)
     const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
+    if (!force && this.policyDecide) {
+      const dec = this.policyDecide({ trigger: 'pr.review', actorLogin: 'external', scenarioId: 'pr_incremental_review' })
+      if (!dec.allowed) {
+        this.log(`review of ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     const asked = force ? { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) } : plan
     const running = this.run(review, number, when, asked, saved.maxRounds, source)
     void running.catch((error: unknown) => {

@@ -6,11 +6,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   buildPanelAccessSnapshot,
+  compileGovernanceProcedures,
   computePolicyFieldComparisons,
   createCordisPolicyEngineService,
   DEFAULT_L_ORG_BASELINE,
   evaluateMonotonicToolGuard,
   evaluatePanelAccess,
+  evaluatePolicyDecision,
   exportCommunityPolicyYaml,
   fromSaSettingsV2,
   normalizePolicyInput,
@@ -34,6 +36,7 @@ import {
   type ExecutionPlan,
   type ExecutionPlanInput,
   type GoalMandateDraft,
+  type GovernanceProcedure,
   type IngressDecision,
   type IngressEventInput,
   type InterceptLedgerRecord,
@@ -44,6 +47,8 @@ import {
   type PolicyAccessDecision,
   type PolicyAccessSnapshot,
   type PolicyChangeEvent,
+  type PolicyDecisionRequest,
+  type PolicyDecisionResult,
   type PolicyEngineCordisService,
   type PolicyFieldComparison,
   type PolicyOriginLayer,
@@ -80,6 +85,7 @@ export interface PolicyEffectiveView {
   readonly snapshot: PolicySnapshot
   readonly provenance: Readonly<Record<string, PolicyOriginLayer>>
   readonly fieldComparisons: readonly PolicyFieldComparison[]
+  readonly procedures: readonly GovernanceProcedure[]
   readonly access: PolicyAccessSnapshot
   readonly service: {
     readonly rbac: Omit<CompiledServiceRules['rbac'], 'trustedBots'> & { readonly trustedBots: readonly string[] }
@@ -446,6 +452,23 @@ export class PolicyEngineBridge {
   /** P2: Fail-closed capability check for Policy Center management endpoints. */
   checkPanelAccess(capability: PolicyPanelCapability, operatorLogin?: string): PolicyAccessDecision {
     return evaluatePanelAccess(this.accessSnapshot(operatorLogin), capability)
+  }
+
+  /** Compiles the live stage-ordered Governance Procedures (SOPs) from the active compiled policy and circuits. */
+  listProcedures(): readonly GovernanceProcedure[] {
+    const repoKey = this.currentRepoKey()
+    const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+    return compileGovernanceProcedures(compiled, this.service.getCircuitBreaker().snapshot())
+  }
+
+  /**
+   * Unified 5-gate Policy Decision Engine entrypoint (`G1 Ingress -> G_RBAC -> G2 Procedure -> G0 ToolGuard -> G3 Egress`).
+   * Used by both SuperAgent runtime dispatchers and the Policy Center Decision Simulator.
+   */
+  decide(request: PolicyDecisionRequest): PolicyDecisionResult {
+    const repoKey = this.currentRepoKey()
+    const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+    return evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
   }
 
   private currentRepoKey(): string {
@@ -815,6 +838,7 @@ export class PolicyEngineBridge {
       snapshot: eff.compiled.snapshot,
       provenance: eff.provenance,
       fieldComparisons,
+      procedures: compileGovernanceProcedures(eff.compiled, this.service.getCircuitBreaker().snapshot()),
       access: this.accessSnapshot(operatorLogin),
       service: {
         rbac: {

@@ -9,7 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
-import { POLICY_ACTIONS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
+import { POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
 import type { CommunityDispatch } from './community-dispatch.ts'
 import type { CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
@@ -327,6 +327,25 @@ function routes(runtime: HttpHost): Routes {
         ...(req.changedPaths ? { changedPaths: req.changedPaths } : {}),
         ...(req.isQuarantined !== undefined ? { isQuarantined: req.isQuarantined } : {}),
       })
+    },
+    'POST policy/decide': async ({ body }) => {
+      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+      const req = z.object({
+        trigger: z.enum(['issue.opened', 'pr.opened', 'pr.review', 'ci.failed', 'command.mention', 'schedule.stale']),
+        actorLogin: z.string().trim().min(1).max(120),
+        isHuman: z.boolean().optional(),
+        action: z.enum(POLICY_ACTIONS).optional(),
+        authorLogin: z.string().trim().max(120).optional(),
+        changedPaths: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
+        scenarioId: z.enum(SCENARIO_IDS).optional(),
+        isQuarantined: z.boolean().optional(),
+        burstCountIn10m: z.number().int().min(0).max(10_000).optional(),
+        mandateStrength: z.enum(['explicit', 'inferred']).optional(),
+        ticketTakenOver: z.boolean().optional(),
+        toolName: z.string().trim().min(1).max(80).optional(),
+        toolArguments: z.unknown().optional(),
+      }).parse(await body())
+      return runtime.policyEngine.decide(req)
     },
     'GET policy/circuits': () => {
       if (!runtime.policyEngine) return { items: [] }

@@ -26,7 +26,8 @@ export class IssueCheckDispatch {
   constructor(private readonly ctx: Context, commands: () => Commands,
     private readonly store: Pick<Store, 'get' | 'set' | 'keys'>, private readonly settings: () => Settings,
     private readonly signal: AbortSignal, private readonly log: (message: string) => void,
-    private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry) {
+    private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry,
+    private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }) => { readonly allowed: boolean; readonly reasonCode: string }) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
   }
   /** Re-checks stored results from older revisions across all configured code hosts. */
@@ -68,6 +69,13 @@ export class IssueCheckDispatch {
     const config = this.settings().issueCheck
     const lockKey = `${source}:${number}`
     if (!config.enabled || this.running.has(lockKey)) return
+    if (this.policyDecide) {
+      const dec = this.policyDecide({ trigger: 'issue.opened', actorLogin: 'external', scenarioId: 'issue_missing_info' })
+      if (!dec.allowed) {
+        this.log(`issue check ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     const forge = this.forges.get(source)
     if (!forge) return
     this.running.add(lockKey)

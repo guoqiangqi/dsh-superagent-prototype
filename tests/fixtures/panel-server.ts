@@ -405,6 +405,14 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     fieldComparisons: [
       { field: 'service.ingress.guard.burst_limit_per_10m', module: 'guard', effective: 10, inherited: 10, origin: 'panel', clamped: false },
     ],
+    procedures: [
+      {
+        id: 'sop.issue.intake', domain: 'business', trigger: 'issue.opened', name: 'Issue 接入、核验与分级响应规程',
+        summary: '新 Issue 进入社区后依次执行防刷准入、去重、规范检查、验证与自动答疑。',
+        enabled: true, requiredEvidence: ['issue_body'], escalationTarget: 'maintainer',
+        steps: [{ id: 'issue.step.guard', order: 1, stage: 'intake', name: '入口风控与防刷准入', description: '10 分钟限流', module: 'guard', status: 'active', origin: 'panel', onFailure: 'quarantine' }],
+      },
+    ],
     access: {
       principal: 'owner', owner: true, role: 'owner',
       capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
@@ -421,6 +429,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'hybrid', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
     provenance: {},
     fieldComparisons: [],
+    procedures: [],
     access: {
       principal: 'owner', owner: true, role: 'owner',
       capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
@@ -443,6 +452,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'sa-panel', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
       provenance: {},
       fieldComparisons: [],
+      procedures: [],
       access: {
         principal: 'owner', owner: true, role: 'owner',
         capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
@@ -459,6 +469,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     allowed: true, role: 'maintainer', requiredRoles: ['maintainer', 'admin'], reasonCode: 'AUTHORIZED_MAINTAINER',
     actorResolution: { login: 'alice', role: 'maintainer', isTrustedBot: false, isAdmin: false, isMaintainer: true, isSigMaintainer: false, isSigCommitter: false, isPathOwner: true, isCandidateCommitter: false, isTrustedContributor: false, matchedModules: [], matchedSources: [], trace: { snapshotId: 'snap_test', evaluatedDomainHash: 'srbac_1', baselineCommitSha: 'panel:test', gate: 'G_RBAC', circuitTripped: false, reasonCode: 'ROLE_MAINTAINER' } },
     trace: { snapshotId: 'snap_test', evaluatedDomainHash: 'srbac_1', baselineCommitSha: 'panel:test', gate: 'G_RBAC', circuitTripped: false, reasonCode: 'AUTHORIZED_MAINTAINER' },
+  }) },
+  'POST policy/decide': { body: true, answer: () => ({
+    verdict: 'allow_auto', allowed: true, reasonCode: 'EGRESS_AUTO_ALLOWED',
+    summary: '策略决策通过：允许按「Issue 接入、核验与分级响应规程」自动执行并外发。',
+    effectiveRole: 'maintainer', effectiveEgressMode: 'auto',
+    gateChain: [
+      { gate: 'G1_INGRESS', passed: true, reasonCode: 'INGRESS_ADMITTED', summary: '入口风控放行' },
+      { gate: 'G3_EGRESS', passed: true, reasonCode: 'EGRESS_AUTO_ALLOWED', summary: '自动模式放行' },
+    ],
+    snapshotId: 'snap_test', evaluatedAt: '2026-12-08T00:00:00Z',
   }) },
   'GET policy/circuits': { answer: () => ({ items: [] }) },
   'POST policy/circuits/trip': { body: true, answer: () => ({ circuit: { targetKey: 'scenario:issue_auto_response', cappedMode: 'shadow', trippedBy: 'human_emergency', reason: 'test', trippedAt: '2026-12-08T00:00:00Z', cooldownUntil: '2026-12-09T00:00:00Z' } }) },

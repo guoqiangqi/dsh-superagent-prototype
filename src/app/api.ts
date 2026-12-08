@@ -9,6 +9,8 @@ import type {
   PanelPatchResult,
   PolicyAccessSnapshot,
   PolicyAction,
+  PolicyDecisionRequest,
+  PolicyDecisionResult,
   PolicySourceMode,
   PolicyValidationResult,
   TakeoverSessionRecord,
@@ -63,6 +65,7 @@ export interface Api {
   'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView } }
   'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
   'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
+  'POST policy/decide': { body: PolicyDecisionRequest; response: PolicyDecisionResult }
   'GET policy/circuits': { response: { items: readonly CircuitRecord[] } }
   'POST policy/circuits/trip': { body: { targetKey: CircuitTargetKey; targetMode: CircuitCappedMode; reason: string }; response: { circuit: CircuitRecord } }
   'POST policy/circuits/reset': { body: { targetKey: CircuitTargetKey; operatorLogin: string; auditReason: string; forceBeforeCooldown?: boolean }; response: { ok: boolean; errorCode?: 'UNAUTHORIZED' | 'COOLDOWN_ACTIVE' } }
