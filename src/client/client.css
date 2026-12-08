@@ -480,6 +480,8 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-policy-ref-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dt-policy-ref-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .dt-policy-matrix-wrap { width: 100%; overflow-x: auto; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+.dt-policy-repo-scroll { width: 100%; max-height: 185px; overflow: auto; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+.dt-policy-repo-scroll thead th { position: sticky; top: 0; z-index: 1; }
 .dt-policy-matrix { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 18px; }
 .dt-policy-matrix th { text-align: left; padding: 8px 10px; font-weight: 600; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border-bottom: 0.5px solid var(--dsw-alias-border-l3); white-space: nowrap; }
 .dt-policy-matrix td { padding: 8px 10px; vertical-align: top; border-bottom: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary); }

@@ -264,16 +264,19 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(text()).toContain('snap_test')
 })
 
-it('policy center keeps 5-tab Service/Business layout with inline L-Org fallback defaults and expandable multi-repo table', async () => {
+it('policy center keeps compact Overview repo list, 5-tab layout, repo selector in Decisions, and inline L-Org fallback save', async () => {
   await mount()
   await click(tab(zh['tab.policy-center']))
-  expect(text()).toContain(zh.policyRefRepoYamlLoaded)
-  expect(text()).toContain(zh.policyCenterGitOpsBanner)
-  expect(text()).toContain('全社区共享')
-  // Toggle Multi-Repo Policy Overview table in-place (zero reload)
-  await click(find(`${zh.policyCenterMultiRepoTitle} (1) ▼`, 'button'))
+  // Top Overview renders stats + fixed-height scrollable repo list directly
+  expect(text()).toContain(zh.policyCenterSnapshot)
+  expect(document.querySelector('.dt-policy-repo-scroll')).toBeTruthy()
   expect(text()).toContain('当前查看')
-  // Inline L-Org floor & fallback defaults save broadcasts to all repos
+  expect(text()).toContain(zh.policyRefRepoYamlLoaded)
+  // SOP & Decision Simulator includes a repository selector for per-repo simulation
+  await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
+  expect(document.querySelector(`select[aria-label="${zh.policyCenterInspectRepoLabel}"]`)).toBeTruthy()
+  // Inline L-Org floor & fallback defaults save in Service tab broadcasts to all repos
+  await click(find(zh.policyCenterTabService, '[role="tab"]'))
   await click(find(zh.policyCenterSaveCommunity, 'button'))
   expect(text()).toContain('社区底线与兜底规则已保存并广播至 1 个仓库：default')
 })

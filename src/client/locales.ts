@@ -668,7 +668,7 @@ const TEXT = {
   policyCenterTierOrg: ['社区级（L-Org · 社区基线与底线）', 'Community Tier (L-Org · Baseline & Floors)'],
   policyCenterTierRepo: ['仓库级（L-Repo · 模块规则引用与覆写）', 'Repository Tier (L-Repo · Module Rules & Overrides)'],
   policyCenterIntro: ['社区管理者在此设定全社区通用的安全底线（L-Org），并统一读取各仓库维护者通过 .community-workflow/policy.yaml 定制的仓库级策略（L-Repo）。', 'Community managers configure organization-wide floors (L-Org) here while reading per-repo policies (L-Repo) maintained via .community-workflow/policy.yaml.'],
-  policyCenterSnapshot: ['治理总览与策略生效方式', 'Governance Overview & Policy Mode'],
+  policyCenterSnapshot: ['总览', 'Overview'],
   policyCenterRefresh: ['重新读取仓库策略', 'Reload Repo Policy'],
   policyCenterRefreshAll: ['同步全部仓库策略', 'Sync All Repos'],
   policyCenterRefreshAllDone: ['已完成 {count} 个仓库的 policy.yaml 同步（已接入 {found} 仓）', 'Synced policy.yaml across {count} repos ({found} onboarded)'],
