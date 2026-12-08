@@ -484,6 +484,9 @@ export class Runtime extends Service implements SourceHost {
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
+    // Load repository OWNERS/MAINTAINERS and optional `.community-workflow/policy.yaml` from the live repo baseline.
+    void this.policyEngine.refreshBaseline({ force: true }).catch(err =>
+      this.ctx.logger.warn('dsh-superagent: initial policy baseline refresh failed: %s', String(err)))
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
     this.executor.resume()

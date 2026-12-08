@@ -143,26 +143,29 @@ export class PolicyEngineBridge {
 
     const initialSettings = options.store.settings()
     const repoKey = this.currentRepoKey()
+    const initialV2 = fromSaSettingsV2(this.toLegacySettingsLike(initialSettings))
 
     this.service = createCordisPolicyEngineService({
       defaultRepoKey: repoKey,
       defaultBranch: 'main',
       sourceMode: this.sourceMode,
       orgBaseline,
-      initialRepoPolicy: fromSaSettingsV2(this.toLegacySettingsLike(initialSettings)),
+      ...(this.sourceMode === 'repo-strict' ? { initialRepoPolicy: initialV2 } : { initialPanelOverlay: initialV2 }),
       stateStore: this.stateStore,
       baselineFetcher: {
         reader: {
           readFileAtProtectedSha: async (path, ref) => {
             const forge = this.primaryForge()
             if (!forge) return undefined
-            return await forge.readFile(path, ref || undefined).catch(() => undefined)
+            const isSynthetic = !ref || ref.startsWith('protected:') || ref.startsWith('panel:') || ref.startsWith('baseline:')
+            const gitRef = isSynthetic ? undefined : ref
+            return await forge.readFile(path, gitRef).catch(() => undefined)
           },
         },
         loadExternalRosterFile: async (ref) => {
           const forge = this.primaryForge()
           if (!forge) return undefined
-          return await forge.readFile(ref, undefined).catch(() => undefined)
+          return await forge.maintainers(ref).catch(() => undefined)
         },
         ownersCandidatePaths: ['OWNERS', 'MAINTAINERS'],
       },
@@ -480,14 +483,9 @@ export class PolicyEngineBridge {
   setSourceMode(mode: PolicySourceMode): PolicyEffectiveView {
     this.sourceMode = mode
     this.store.set(KV.policyEngine.sourceMode, mode)
-    // Re-sync policy engine snapshot with updated mode metadata
-    const repoKey = this.currentRepoKey()
-    const currentYaml = this.service.exportEffectiveYaml(repoKey)
-    this.service.core.updateOrgBaselineFromYaml(this.communityYaml || 'version: 2\n')
+    this.service.core.setSourceMode(mode)
     if (mode !== 'repo-strict') {
       this.syncFromSettings(this.store.settings())
-    } else {
-      void currentYaml
     }
     this.updateHealth(`Mode changed to ${mode}`)
     return this.effectiveView()
@@ -556,73 +554,76 @@ export class PolicyEngineBridge {
 
   private projectCompiledBackToStore(compiled: CompiledPolicy): void {
     const current = this.store.settings()
+    const fromPanel = (field: string): boolean => compiled.provenance[field] === 'panel'
     const next: Settings = {
       ...current,
-      paused: compiled.service.ingress.paused,
+      paused: fromPanel('service.ingress.paused') ? compiled.service.ingress.paused : current.paused,
       eval: {
         ...current.eval,
-        mode: compiled.service.ingress.evalMode,
-        timeoutSeconds: Math.max(10, Math.round(compiled.service.ingress.evalTimeoutMs / 1000)),
+        mode: fromPanel('service.ingress.eval_mode') ? compiled.service.ingress.evalMode : current.eval.mode,
+        timeoutSeconds: fromPanel('service.ingress.eval_timeout_ms')
+          ? Math.max(10, Math.round(compiled.service.ingress.evalTimeoutMs / 1000))
+          : current.eval.timeoutSeconds,
       },
       policy: {
         ...current.policy,
         workflow: {
           ...current.policy.workflow,
-          roster: compiled.business.workflow.roster,
-          prByPath: compiled.business.workflow.prByPath,
-          fallbackToRoot: compiled.business.workflow.fallbackToRoot,
-          requireCiForMerge: compiled.business.workflow.requireCiForMerge,
+          roster: fromPanel('business.workflow.roster') ? compiled.business.workflow.roster : current.policy.workflow.roster,
+          prByPath: fromPanel('business.workflow.pr_by_path') ? compiled.business.workflow.prByPath : current.policy.workflow.prByPath,
+          fallbackToRoot: fromPanel('business.workflow.fallback_to_root') ? compiled.business.workflow.fallbackToRoot : current.policy.workflow.fallbackToRoot,
+          requireCiForMerge: fromPanel('business.workflow.require_ci_for_merge') ? compiled.business.workflow.requireCiForMerge : current.policy.workflow.requireCiForMerge,
         },
       },
       guard: {
         ...current.guard,
-        enabled: compiled.service.ingress.guard.enabled,
-        trustRoster: compiled.service.ingress.guard.trustRoster,
-        burstLimitPerTenMin: compiled.service.ingress.guard.burstLimitPer10m,
-        quarantineLabel: /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(compiled.service.ingress.guard.quarantineLabel)
+        enabled: fromPanel('service.ingress.guard.enabled') ? compiled.service.ingress.guard.enabled : current.guard.enabled,
+        trustRoster: fromPanel('service.ingress.guard.trust_roster') ? compiled.service.ingress.guard.trustRoster : current.guard.trustRoster,
+        burstLimitPerTenMin: fromPanel('service.ingress.guard.burst_limit_per_10m') ? compiled.service.ingress.guard.burstLimitPer10m : current.guard.burstLimitPerTenMin,
+        quarantineLabel: fromPanel('service.ingress.guard.quarantine_label') && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(compiled.service.ingress.guard.quarantineLabel)
           ? compiled.service.ingress.guard.quarantineLabel
           : current.guard.quarantineLabel,
-        trustedLogins: [...compiled.service.ingress.guard.trustedAuthors],
+        trustedLogins: fromPanel('service.ingress.guard.trusted_authors') ? [...compiled.service.ingress.guard.trustedAuthors] : current.guard.trustedLogins,
       },
       dedup: {
         ...current.dedup,
-        enabled: compiled.business.dedup.enabled,
+        enabled: fromPanel('business.dedup.enabled') ? compiled.business.dedup.enabled : current.dedup.enabled,
       },
       autoResponder: {
         ...current.autoResponder,
-        enabled: compiled.business.issue.autoResponder.enabled,
-        verifyValidity: compiled.business.issue.autoResponder.verifyValidity,
-        sourceAttribution: compiled.business.issue.autoResponder.sourceAttribution,
+        enabled: fromPanel('business.issue.auto_responder.enabled') ? compiled.business.issue.autoResponder.enabled : current.autoResponder.enabled,
+        verifyValidity: fromPanel('business.issue.auto_responder.verify_validity') ? compiled.business.issue.autoResponder.verifyValidity : current.autoResponder.verifyValidity,
+        sourceAttribution: fromPanel('business.issue.auto_responder.source_attribution') ? compiled.business.issue.autoResponder.sourceAttribution : current.autoResponder.sourceAttribution,
       },
       issueCheck: {
         ...current.issueCheck,
-        enabled: compiled.business.issue.check.enabled,
+        enabled: fromPanel('business.issue.check.enabled') ? compiled.business.issue.check.enabled : current.issueCheck.enabled,
       },
       triageLabel: {
         ...current.triageLabel,
-        enabled: compiled.business.issue.triageLabel.enabled,
+        enabled: fromPanel('business.issue.triage_label.enabled') ? compiled.business.issue.triageLabel.enabled : current.triageLabel.enabled,
       },
       prCheck: {
         ...current.prCheck,
-        enabled: compiled.business.prCheck.enabled,
-        conflictWarning: compiled.business.prCheck.conflictWarning,
-        requireIssueRef: compiled.business.prCheck.requireLinkedIssue,
+        enabled: fromPanel('business.pr_check.enabled') ? compiled.business.prCheck.enabled : current.prCheck.enabled,
+        conflictWarning: fromPanel('business.pr_check.conflict_warning') ? compiled.business.prCheck.conflictWarning : current.prCheck.conflictWarning,
+        requireIssueRef: fromPanel('business.pr_check.require_linked_issue') ? compiled.business.prCheck.requireLinkedIssue : current.prCheck.requireIssueRef,
       },
       ciDoctor: {
         ...current.ciDoctor,
-        enabled: compiled.business.ciDoctor.enabled,
+        enabled: fromPanel('business.ci_doctor.enabled') ? compiled.business.ciDoctor.enabled : current.ciDoctor.enabled,
       },
       stale: {
         ...current.stale,
-        enabled: compiled.business.stale.enabled,
-        issueWarnDays: compiled.business.stale.daysBeforeStale,
-        issueCloseDays: compiled.business.stale.daysBeforeClose,
-        staleLabel: compiled.business.stale.staleLabel,
-        exemptLabels: [...compiled.business.stale.exemptLabels],
+        enabled: fromPanel('business.stale.enabled') ? compiled.business.stale.enabled : current.stale.enabled,
+        issueWarnDays: fromPanel('business.stale.days_before_stale') ? compiled.business.stale.daysBeforeStale : current.stale.issueWarnDays,
+        issueCloseDays: fromPanel('business.stale.days_before_close') ? compiled.business.stale.daysBeforeClose : current.stale.issueCloseDays,
+        staleLabel: fromPanel('business.stale.stale_label') ? compiled.business.stale.staleLabel : current.stale.staleLabel,
+        exemptLabels: fromPanel('business.stale.exempt_labels') ? [...compiled.business.stale.exemptLabels] : current.stale.exemptLabels,
       },
       review: {
         ...current.review,
-        ownership: compiled.business.review.roster,
+        ownership: fromPanel('business.review.roster') ? compiled.business.review.roster : current.review.ownership,
       },
     }
     this.store.saveSettings(next, {
@@ -648,6 +649,9 @@ export class PolicyEngineBridge {
     const repoKey = this.currentRepoKey()
     const targetBranch = params?.targetBranch ?? 'main'
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
+    if (this.sourceMode !== 'repo-strict') {
+      this.syncFromSettings(this.store.settings())
+    }
     return await this.service.refreshBaseline({
       repoKey,
       targetBranch,

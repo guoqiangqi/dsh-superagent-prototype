@@ -207,3 +207,22 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   await click(find(zh.sourceSubtabProjects, '[role="tab"]'))
   expect(text()).toContain(zh.govProjectAddCard)
 })
+
+it('renders the Policy Center page with snapshot, RBAC simulator, and YAML validator', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['settingsGroup.policy-center'], '.dt-settings-link'))
+  expect(text()).toContain(zh.policyCenterSnapshot)
+  expect(text()).toContain('snap_test')
+  expect(text()).toContain(zh.policyCenterRbacSim)
+  expect(text()).toContain(zh.policyCenterYamlWorkbench)
+  // Run RBAC simulation directly in the UI
+  const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!
+  expect(loginInput).toBeTruthy()
+  await type(loginInput, 'alice')
+  await click(zh.policyCenterSimulate)
+  expect(text()).toContain('AUTHORIZED_MAINTAINER')
+  // Run candidate YAML validation directly in the UI
+  await click(zh.policyCenterValidateYaml)
+  expect(text()).toContain('VALID')
+})
