@@ -92,7 +92,7 @@ const WORKFLOW_PILL_LABELS: Record<string, string> = {
   verify: '答疑',
   triage: '打标',
   review: '评审',
-  ci: 'CI诊断',
+  ci: 'CI',
   stale: '沉寂',
 }
 
@@ -143,12 +143,6 @@ const ROLE_LABELS: Record<string, string> = {
   developer: '普通开发者',
 }
 
-const SOURCE_MODE_DESC: Record<'hybrid' | 'repo-strict' | 'sa-panel', string> = {
-  hybrid: '维护者通过仓库 .community-workflow/policy.yaml 定制本仓规则；未检测到规则文件或未配置项自动走「社区兜底默认规则」。',
-  'repo-strict': '严格只读：仅采信仓库受保护分支的 .community-workflow/policy.yaml（缺失项走社区兜底），禁用面板覆写。',
-  'sa-panel': '兼容模式：允许管理者直接在面板中覆写当前仓库规则（适合尚未接入仓库 YAML 的过渡期）。',
-}
-
 const VERDICT_META: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'danger' }> = {
   allow_auto: { label: '放行 · 自动执行', tone: 'success' },
   require_draft: { label: '拦截 · 转草稿待审批', tone: 'warning' },
@@ -179,14 +173,6 @@ const STEP_STATUS_META: Record<string, { label: string; tone: 'success' | 'warni
   shadow: { label: '影子记账', tone: 'info' },
   circuit_tripped: { label: '已熔断降级', tone: 'danger' },
   disabled: { label: '已关闭', tone: 'neutral' },
-}
-
-function formatShortTime(iso?: string): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 function filterSectionProvenance(
@@ -1407,61 +1393,54 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head-title">
           <h3 className="dt-block-title">{t('policyCenterSnapshot')}</h3>
           {effective.access && <span className="dt-tag" data-tone={effective.access.owner || effective.access.role === 'admin' ? 'info' : 'neutral'}>
-            {t('policyCenterOperatorRole')}：{ROLE_LABELS[effective.access.role] ?? effective.access.role}
+            {ROLE_LABELS[effective.access.role] ?? effective.access.role}
           </span>}
-          <span className="dt-tag" data-tone="warning">{t('policyCenterScopeCommunity', { count: Math.max(1, totalRepos) })}</span>
         </div>
-        <div className="dt-actions">
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditOrg} onClick={() => void refreshAllBaselines()}>
-            {totalRepos > 1 ? t('policyCenterRefreshAll') : t('policyCenterRefresh')}
-          </button>
-        </div>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditOrg} onClick={() => void refreshAllBaselines()}>
+          {totalRepos > 1 ? t('policyCenterRefreshAll') : t('policyCenterRefresh')}
+        </button>
       </div>
 
-      {/* 4 Compact Community Overview KPIs */}
+      {/* 4 Crisp Community-Wide KPI Cards */}
       <div className="dt-kpi-grid dt-kpi-grid-4">
         <div className="dt-kpi-card">
-          <div className="dt-kpi-label">纳管仓库与项目</div>
-          <strong>{totalRepos} 个仓库</strong>
-          <div className="dt-hint">运行中 {runningRepos} 仓 · {t('policyCenterScopeRepo', { project: inspectedProject })}</div>
+          <div className="dt-kpi-label">纳管仓库</div>
+          <strong>{totalRepos} 个</strong>
+          <div className="dt-hint">运行中 {runningRepos} 个</div>
         </div>
         <div className="dt-kpi-card">
-          <div className="dt-kpi-label">仓库策略文件接入</div>
-          <strong>{onboardedYamlCount} / {totalRepos} 已接入 YAML</strong>
+          <div className="dt-kpi-label">YAML 接入</div>
+          <strong>{onboardedYamlCount} / {totalRepos}</strong>
+          <div className="dt-hint">{fallbackRepoCount > 0 ? `${fallbackRepoCount} 个走社区兜底` : '已全部接入'}</div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">社区底线</div>
+          <strong>{t('policyCenterRevision')} #{effective.revision}</strong>
           <div className="dt-hint">
-            {fallbackRepoCount > 0 ? `${fallbackRepoCount} 仓未检测到 YAML，执行社区兜底` : '全部仓库已接入 policy.yaml'}
+            限流{orgFloor?.maxBurstLimitPer10m !== undefined ? `≤${orgFloor.maxBurstLimitPer10m}` : '不限'}
+            {' · '}外发{orgFloor?.maxEgressMode ? `≤${orgFloor.maxEgressMode}` : '不限'}
           </div>
         </div>
         <div className="dt-kpi-card">
-          <div className="dt-kpi-label">社区底线与版本</div>
-          <strong>{effective.orgBaseline?.communityName ?? 'default-community'} · {t('policyCenterRevision')} #{effective.revision}</strong>
-          <div className="dt-hint">
-            限流 {orgFloor?.maxBurstLimitPer10m !== undefined ? `≤${orgFloor.maxBurstLimitPer10m}` : '不限'}
-            {' · '}外发 {orgFloor?.maxEgressMode ? `≤${orgFloor.maxEgressMode}` : '不限'}
-            {' · '}<code>{effective.snapshot.snapshotId}</code>
-          </div>
-        </div>
-        <div className="dt-kpi-card">
-          <div className="dt-kpi-label">全社区安全与待审</div>
+          <div className="dt-kpi-label">安全与待审</div>
           <div>
             <span className="dt-tag" data-tone={totalCircuits > 0 || totalDrafts > 0 ? 'warning' : 'success'}>
-              {totalCircuits === 0 && totalDrafts === 0 ? '运行正常' : `熔断 ${totalCircuits} 项 · 待审 ${totalDrafts} 条`}
+              {totalCircuits === 0 && totalDrafts === 0 ? '正常' : `熔断 ${totalCircuits} · 待审 ${totalDrafts}`}
             </span>
           </div>
-          <div className="dt-hint">平台红线强制保护 · 社区底线全仓生效</div>
+          <div className="dt-hint">平台红线已启用</div>
         </div>
       </div>
 
-      {/* Fixed-Height Scrollable Repo & Project List (does not push tabs down) */}
+      {/* Fixed-Height Scrollable Repo & Project List */}
       <div className="dt-policy-repo-scroll">
         <table className="dt-policy-matrix">
           <thead>
             <tr>
               <th>仓库 / 项目</th>
               <th>{t('policyCenterRepoYamlColHeader')}</th>
-              <th>生效模式与限流</th>
-              <th>已启用治理能力</th>
-              <th>运行状态</th>
+              <th>策略摘要</th>
+              <th>状态</th>
               <th></th>
             </tr>
           </thead>
@@ -1471,48 +1450,36 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
               const isSelected = p.id === inspectedProject
               return <tr key={p.id}>
                 <td>
-                  <span className="dt-policy-rule-name">
-                    {p.name} <code>({p.id})</code>
-                  </span>
-                  <span className="dt-policy-rule-desc"><code>{p.githubRepo ?? p.gitcodeRepo ?? '未绑定仓库'}</code></span>
+                  <strong>{p.name}</strong> <span className="dt-hint"><code>{p.githubRepo ?? p.gitcodeRepo ?? p.id}</code></span>
                 </td>
                 <td>
                   {pol
-                    ? <div className="dt-policy-cell-eff">
-                        <span className="dt-tag" data-tone={pol.repoPolicyFound ? 'success' : 'warning'}>
-                          {pol.repoPolicyFound ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
-                        </span>
-                        {pol.repoPolicySyncedAt && <span className="dt-hint">{formatShortTime(pol.repoPolicySyncedAt)}</span>}
-                      </div>
+                    ? <span className="dt-tag" data-tone={pol.repoPolicyFound ? 'success' : 'warning'}>
+                        {pol.repoPolicyFound ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
+                      </span>
                     : <span className="dt-hint">未运行</span>}
                 </td>
                 <td>
                   {pol
                     ? <span className="dt-hint">
-                        <code>{pol.sourceMode}</code> · 限流 {pol.burstLimitPer10m ?? 10}条/10m · 评审 ≤{pol.reviewMaxFiles ?? 50}
+                        限流 {pol.burstLimitPer10m ?? 10}/10m · 评审 ≤{pol.reviewMaxFiles ?? 50}
+                        {(pol.enabledWorkflows?.length ?? 0) > 0 ? ` · ${pol.enabledWorkflows!.slice(0, 4).map(w => WORKFLOW_PILL_LABELS[w] ?? w).join('/')}` : ''}
                       </span>
-                    : <span className="dt-tag" data-tone="neutral">{p.health}</span>}
-                </td>
-                <td>
-                  <div className="dt-actions">
-                    {(pol?.enabledWorkflows ?? []).map(w => (
-                      <span key={w} className="dt-tag" data-tone="neutral">{WORKFLOW_PILL_LABELS[w] ?? w}</span>
-                    ))}
-                  </div>
+                    : <span className="dt-hint">—</span>}
                 </td>
                 <td>
                   {pol
                     ? <span className="dt-tag" data-tone={pol.activeCircuits > 0 || pol.pendingDrafts > 0 ? 'warning' : 'success'}>
                         {pol.activeCircuits === 0 && pol.pendingDrafts === 0 ? '正常' : `熔断 ${pol.activeCircuits} · 待审 ${pol.pendingDrafts}`}
                       </span>
-                    : <span className="dt-hint">—</span>}
+                    : <span className="dt-tag" data-tone="neutral">{p.health}</span>}
                 </td>
                 <td>
                   {isSelected
-                    ? <span className="dt-tag" data-tone="info">当前查看</span>
+                    ? <span className="dt-tag" data-tone="info">已选中</span>
                     : p.running && (
                       <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => inspectRepo(p.id)}>
-                        {t('policyCenterOpenRepoPolicy')} →
+                        查看
                       </button>
                     )}
                 </td>
@@ -1543,46 +1510,25 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* TAB 1: SERVICE POLICIES -> 4 Control Objects                          */}
     {/* ===================================================================== */}
     {effective && activeTab === 'service' && <section className="dt-form dt-block">
-      {/* Per-Repo Control Plane Mode & Egress Enforcement (moved out of top Overview) */}
-      <dl className="dt-kv">
-        <dt>{t('policyCenterSourceMode')}</dt>
-        <dd>
-          <div className="dt-actions">
+      {/* Compact 1-line Control Plane Bar */}
+      <div className="dt-head">
+        <div className="dt-actions">
+          <label>{t('policyCenterSourceMode')}：
             <select value={effective.sourceMode} disabled={busy || !canEditOrg}
               onChange={e => void changeMode({ sourceMode: e.target.value as 'sa-panel' | 'hybrid' | 'repo-strict' })}>
-              <option value="hybrid">优先读取仓库 YAML（推荐）</option>
-              <option value="repo-strict">仅允许仓库 YAML（严格只读）</option>
-              <option value="sa-panel">面板兼容模式（允许面板直接覆写）</option>
+              <option value="hybrid">仓库 YAML 优先（推荐）</option>
+              <option value="repo-strict">仅仓库 YAML（只读）</option>
+              <option value="sa-panel">面板兼容模式</option>
             </select>
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
-              {t('policyCenterRefresh')}
-            </button>
-            <span className="dt-hint">{SOURCE_MODE_DESC[effective.sourceMode]}</span>
-          </div>
-        </dd>
-        <dt>AI 外发审批拦截</dt>
-        <dd>
-          <label>
+          </label>
+          <label title="草稿模式进入待审批队列，影子模式仅内部记账不对外发布">
             <input type="checkbox" checked={effective.gate3Enforced} disabled={busy || !canEditOrg}
               onChange={e => void changeMode({ gate3Enforced: e.target.checked })} />{' '}
             {t('policyCenterGate3Toggle')}
           </label>
-        </dd>
-      </dl>
-      <div className="dt-hint">
-        生效优先级：<strong>平台红线（L-Sys）</strong> &gt; <strong>社区硬底线（L-Org）</strong> &gt; <strong>仓库策略（维护者 .community-workflow/policy.yaml）</strong> &gt; <strong>社区兜底默认规则（无规则文件时生效）</strong>
-      </div>
-      {effective.warnings.length > 0 && <ul className="dt-list">
-        {effective.warnings.map((w, i) => <li key={i} className="dt-hint"><code>[{w.code}]</code> {w.message}</li>)}
-      </ul>}
-
-      <div className="dt-head">
-        <div className="dt-actions">
-          <button type="button" className={`dt-pill${!serviceGroup ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup(undefined)}>全部服务策略</button>
-          <button type="button" className={`dt-pill${serviceGroup === 'rbac' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('rbac')}>1. 权限与角色 (RBAC)</button>
-          <button type="button" className={`dt-pill${serviceGroup === 'guard' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('guard')}>2. 入口风控与准入</button>
-          <button type="button" className={`dt-pill${serviceGroup === 'egress' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('egress')}>3. 外发门禁与自动化</button>
-          <button type="button" className={`dt-pill${serviceGroup === 'sandbox' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('sandbox')}>4. 执行安全与沙箱</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
+            {t('policyCenterRefresh')}
+          </button>
         </div>
         <div className="dt-actions">
           {orgDirty && <span className="dt-tag" data-tone="warning">{t('policyCenterOrgUnsaved')}</span>}
@@ -1591,12 +1537,23 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </button>
         </div>
       </div>
-      {isGitOpsMode && <div className="dt-banner dt-head">
-        <span>{t('policyCenterGitOpsBanner')}</span>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setActiveTab('yaml')}>
+
+      <div className="dt-head">
+        <div className="dt-actions">
+          <button type="button" className={`dt-pill${!serviceGroup ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup(undefined)}>全部服务</button>
+          <button type="button" className={`dt-pill${serviceGroup === 'rbac' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('rbac')}>1. 权限与角色</button>
+          <button type="button" className={`dt-pill${serviceGroup === 'guard' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('guard')}>2. 入口风控</button>
+          <button type="button" className={`dt-pill${serviceGroup === 'egress' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('egress')}>3. 外发自动化</button>
+          <button type="button" className={`dt-pill${serviceGroup === 'sandbox' ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup('sandbox')}>4. 执行沙箱</button>
+        </div>
+        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setActiveTab('yaml')}>
           {t('policyCenterOpenYamlTemplate')} →
-        </button>
-      </div>}
+        </button>}
+      </div>
+      <p className="dt-hint" style={{ margin: 0 }}>{t('policyCenterGitOpsBanner')}</p>
+      {effective.warnings.length > 0 && <ul className="dt-list">
+        {effective.warnings.map((w, i) => <li key={i} className="dt-hint"><code>[{w.code}]</code> {w.message}</li>)}
+      </ul>}
 
       {(!serviceGroup || serviceGroup === 'rbac') && <div className="dt-section" data-policy-section="rbac">
         <div className="dt-head">
@@ -1698,12 +1655,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </button>
         </div>
       </div>
-      {isGitOpsMode && <div className="dt-banner dt-head">
-        <span>{t('policyCenterGitOpsBanner')}</span>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setActiveTab('yaml')}>
+      <div className="dt-head">
+        <p className="dt-hint" style={{ margin: 0 }}>{t('policyCenterGitOpsBanner')}</p>
+        {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setActiveTab('yaml')}>
           {t('policyCenterOpenYamlTemplate')} →
-        </button>
-      </div>}
+        </button>}
+      </div>
 
       {(!businessGroup || businessGroup === 'stage1') && <div className="dt-section" data-policy-section={parsed.section === 'check' ? 'check' : 'dedup'}>
         <div className="dt-head">
@@ -1956,7 +1913,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       </section>
 
       <section className="dt-form dt-block">
-        <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {effective.repoKey}</h3>
+        <div className="dt-head">
+          <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {effective.repoKey}</h3>
+          <span className="dt-hint">快照 <code>{effective.snapshot.snapshotId}</code></span>
+        </div>
         <p className="dt-hint">{t('policyCenterYamlHint')}</p>
         <textarea rows={18} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={candidateYaml}
           onChange={e => setCandidateYaml(e.target.value)} />

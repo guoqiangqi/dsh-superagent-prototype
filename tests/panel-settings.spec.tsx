@@ -230,7 +230,6 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   expect(guardSection?.textContent).toContain(zh.policyCenterColEffective)
   expect(text()).toContain(`${zh.policyCenterRevision} #1`)
   expect(text()).toContain('社区管理者（本机）')
-  expect(text()).toContain('snap_test')
   // Switch to Business Policies tab and verify workflow-stage grouping & exact return links
   await click(find(zh.policyCenterTabBusiness, '[role="tab"]'))
   expect(text()).toContain('阶段 1 · 准入预处理')
@@ -270,7 +269,7 @@ it('policy center keeps compact Overview repo list, 5-tab layout, repo selector 
   // Top Overview renders stats + fixed-height scrollable repo list directly
   expect(text()).toContain(zh.policyCenterSnapshot)
   expect(document.querySelector('.dt-policy-repo-scroll')).toBeTruthy()
-  expect(text()).toContain('当前查看')
+  expect(text()).toContain('已选中')
   expect(text()).toContain(zh.policyRefRepoYamlLoaded)
   // SOP & Decision Simulator includes a repository selector for per-repo simulation
   await click(find(zh.policyCenterTabDecisions, '[role="tab"]'))
@@ -278,5 +277,5 @@ it('policy center keeps compact Overview repo list, 5-tab layout, repo selector 
   // Inline L-Org floor & fallback defaults save in Service tab broadcasts to all repos
   await click(find(zh.policyCenterTabService, '[role="tab"]'))
   await click(find(zh.policyCenterSaveCommunity, 'button'))
-  expect(text()).toContain('社区底线与兜底规则已保存并广播至 1 个仓库：default')
+  expect(text()).toContain('已保存并广播至 1 个仓库：default')
 })
