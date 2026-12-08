@@ -2,6 +2,7 @@
  * Runtime settings schemas, assessment validation, and policy gate evaluation.
  * Who may originate work is configured per Source in that Source's own identities; the Policy never maps a person across Sources.
  */
+import { RosterChoiceSchema, RosterPathSchema } from './hosting/roster.ts'
 import { LIMITS } from './limits.ts'
 import { AutoResponderSettingsSchema } from './plugins/auto-responder/settings.ts'
 import { CiDoctorSettingsSchema } from './plugins/ci-doctor/settings.ts'
@@ -85,7 +86,6 @@ export const AdmissionRowSchema: z.ZodType<AdmissionRow> = z.object({ listedUnad
 export const AdmissionTableSchema = z.record(z.string(), AdmissionRowSchema)
 export const SourcePolicySchema = z.object({ allowed: z.array(AllowedSchema).default([]), admission: AdmissionTableSchema.default({}) }).catchall(z.unknown())
 export type SourcePolicy = z.infer<typeof SourcePolicySchema>
-const RelativePath = z.string().regex(/^[A-Za-z0-9_./-]+$/).refine(path => !path.split('/').includes('..'), 'A relative path')
 export const PolicyConfigSchema = z.object({
   rules: z.array(RuleSchema).refine(rules => new Set(rules.map(rule => rule.id)).size === rules.length, 'Duplicate rule IDs').default(DEFAULT_RULES),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourcePolicySchema).default({}),
@@ -95,17 +95,19 @@ export const PolicyConfigSchema = z.object({
     implement: z.boolean().default(false),
     merge: z.boolean().default(false),
   }).default({ accept: false, implement: false, merge: false }),
-  /** Workflow triage and merge switches; per-host fallback owners live under `policy.sources.<source>.fallback`. */
+  /** Workflow triage and merge switches; per-host fallback owners live under `policy.sources.<source>.fallback`, and roster paths under `sources.<source>.config`. */
   workflow: z.object({
-    /** Repository maintainers file shared by workflow triage and PR review. */
-    maintainersFile: RelativePath.default('MAINTAINERS'),
+    /** Which source-configured roster file(s) workflow triage and role permissions follow (`maintainers`, `owners`, or `either`). */
+    roster: RosterChoiceSchema.default('maintainers'),
+    /** Legacy fallback path used when the Source does not configure `maintainersFile`. */
+    maintainersFile: RosterPathSchema.default('MAINTAINERS'),
     /** A pull request matches module paths before labels. An issue matches labels, then template/semantic modules. */
     prByPath: z.boolean().default(true),
     /** Require passing CI checks before `@superagent` merges a pull request. */
     requireCiForMerge: z.boolean().default(true),
-    /** Fall back to root-level MAINTAINERS entries before panel fallback owners when no module matches. */
+    /** Fall back to root-level MAINTAINERS/OWNERS entries before panel fallback owners when no module matches. */
     fallbackToRoot: z.boolean().default(false),
-  }).default({ maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
+  }).default({ roster: 'maintainers', maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false }),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),

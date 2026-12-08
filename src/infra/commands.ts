@@ -94,6 +94,26 @@ export class Commands {
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }
+  /**
+   * Strictly read-only GET of a raw file from a same-host repository (e.g. a centralized community MAINTAINERS/OWNERS repo).
+   * Validates repository and path segments to prevent traversal or arbitrary endpoint access.
+   */
+  async readRepoFile(repository: string, filePath: string, ref?: string): Promise<string> {
+    const parts = repository.split('/')
+    if (parts.length !== 2 || parts.some(part => !/^[A-Za-z0-9_.-]+$/.test(part) || part === '.' || part === '..')) {
+      throw new Error('Invalid external GitHub repository name')
+    }
+    const segs = filePath.split('/').filter(Boolean)
+    if (!segs.length || segs.some(seg => seg === '.' || seg === '..')) {
+      throw new Error('Invalid external GitHub file path')
+    }
+    if (ref !== undefined && (ref.startsWith('/') || ref.endsWith('/') || ref.split('/').some(seg => !seg || seg === '.' || seg === '..'))) {
+      throw new Error('Invalid external GitHub ref')
+    }
+    const encoded = segs.map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    return this.run(this.githubCli, ['api', `repos/${encodeURIComponent(parts[0]!)}/${encodeURIComponent(parts[1]!)}/contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw'])
+  }
   /** POSTs a JSON body to a GitHub API path in the configured repository. */
   async post(path: string, body: unknown): Promise<string> { return this.send('POST', path, body) }
   /** PUTs a JSON body to a GitHub API path in the configured repository. */

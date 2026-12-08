@@ -253,7 +253,7 @@ describe('settings migration', () => {
       rules: [{ id: 'visual', name: 'V', enabled: true, instruction: 'x' }],
       sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' }], syncChat: CHAT, admission: {} }, github: { allowed: [{ id: 'alice' }, { id: 'carol' }], admission: {} } },
       maintainer: { accept: false, implement: false, merge: false },
-      workflow: { maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false },
+      workflow: { roster: 'maintainers', maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false },
     })
     expect(saved).toMatchObject({ paused: false, executor: { model: null, maxWorkers: 2, directory: '', prepare: '', blockedCommands: [] } })
     expect(saved.sources.feishu).toEqual({ enabled: true, config: { chats: [], directMessages: true } })
@@ -267,7 +267,7 @@ describe('settings migration', () => {
       paused: true,
       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } },
-        maintainer: { accept: false, implement: false, merge: false }, workflow: { maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false } },
+        maintainer: { accept: false, implement: false, merge: false }, workflow: { roster: 'maintainers', maintainersFile: 'MAINTAINERS', prByPath: true, requireCiForMerge: true, fallbackToRoot: false } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [], defaultForge: 'github' },
       review: ReviewSettingsSchema.parse({}),

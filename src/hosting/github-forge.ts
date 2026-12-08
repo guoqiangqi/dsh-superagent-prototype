@@ -8,6 +8,7 @@ import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { redactSandboxOutput } from '../plugins/auto-responder/verify.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
 const Person = z.object({ login: z.string() })
 const ItemSchema = z.object({
@@ -51,6 +52,7 @@ const EntrySchema = z.object({ name: z.string(), path: z.string(), type: z.strin
 export class GithubForge implements Forge {
   readonly source = 'github' as const
   readonly hostLabel = 'GitHub' as const
+  private readonly externalCache = new ExternalFileCache()
   constructor(private readonly commands: () => Commands) {}
   get repository(): string { return this.commands().deployment?.githubRepository ?? this.commands().deployment?.repository ?? '' }
   get login(): string { return this.commands().deployment?.github?.login ?? '' }
@@ -258,6 +260,14 @@ export class GithubForge implements Forge {
     }
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
+    const parsed = parseRosterPath(path)
+    if (parsed?.external) {
+      const cacheKey = `${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
+      return this.externalCache.getOrFetch(cacheKey, async () => {
+        try { return await this.call(signal).readRepoFile(parsed.repository, parsed.path, parsed.ref) }
+        catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
+      })
+    }
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     try { return await this.call(signal).api(`contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw') }

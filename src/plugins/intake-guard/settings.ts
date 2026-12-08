@@ -15,6 +15,8 @@ export const GuardSettingsSchema = z.object({
   blockPromptInjection: z.boolean().default(true),
   /** Extra-trusted logins (in addition to repo maintainers / allowed overrides) exempt from rate limits. */
   trustedLogins: z.array(z.string().trim().min(1).max(80)).default([]),
+  /** Source-configured roster file(s) automatically trusted as maintainers by intake-guard (`none`, `maintainers`, `owners`, or `either`). */
+  trustRoster: z.enum(['none', 'maintainers', 'owners', 'either']).default('maintainers'),
   /** Label added when an item is quarantined by the security/anti-spam guard. */
   quarantineLabel: Label.default('needs-human-review'),
 }).strict()

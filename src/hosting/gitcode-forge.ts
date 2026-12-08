@@ -7,6 +7,7 @@ import type { ReviewFile } from '../plugins/review/registry.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
+import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
 interface Person { login?: string }
 interface RawItem {
@@ -103,6 +104,7 @@ export class GitcodeForge implements Forge {
   private readonly owner: string
   private readonly repo: string
   private readonly token: string
+  private readonly externalCache = new ExternalFileCache()
   constructor(
     private readonly client: GitcodeClient,
     readonly login: string,
@@ -217,6 +219,11 @@ export class GitcodeForge implements Forge {
     return { state: 'unknown', detail: status }
   }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
+    const parsed = parseRosterPath(path)
+    if (parsed?.external) {
+      const cacheKey = `${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
+      return this.externalCache.getOrFetch(cacheKey, () => gitcodeFile(this.client, path, undefined, signal))
+    }
     return gitcodeFile(this.client, path, ref, signal)
   }
   async listPage(options: ForgeListPageOptions, signal?: AbortSignal): Promise<ForgeListPage> {

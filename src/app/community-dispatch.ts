@@ -10,8 +10,12 @@ import type { CorpusItem } from '../analysis/retrieve.ts'
 import { filterChangedPaths } from '../analysis/sync.ts'
 import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeComment, type ForgeItem, type ForgeSource } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
+import { ExternalFileCache, resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import type { Commands } from '../infra/commands.ts'
+import { sameName } from '../infra/text.ts'
 import { allowedSender, type Settings } from '../policy.ts'
+import { parseOwnership } from '../plugins/review/owners.ts'
+import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { governanceRelay } from './notices.ts'
 import {
   AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
@@ -52,6 +56,7 @@ export interface StaleSweepSummary {
 export class CommunityDispatch {
   private readonly forges: ForgeRegistry
   private readonly docCache = new Map<string, { snippets: { path: string; excerpt: string }[]; at: number }>()
+  private readonly rosterCache = new ExternalFileCache(180_000)
   private staleTimer?: ReturnType<typeof setInterval>
 
   constructor(
@@ -128,11 +133,14 @@ export class CommunityDispatch {
       if (cached && cached.fingerprint === fingerprint) return cached.result
 
       const login = item.user.login
+      const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
+      const inTrusted = config.trustedLogins.some(t => sameName(t, login))
+      const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, login)
       const profileCtx: ProfileContext = {
         source: forge.source,
         repo: forge.repository,
         login,
-        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: login })),
+        isMaintainerOrAllowed: listedAllowed || inRoster,
         trustedLogins: config.trustedLogins,
       }
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
@@ -206,8 +214,10 @@ export class CommunityDispatch {
     const forge = this.forges.get(input.source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     try {
-      const isMaintainer = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
-        || config.trustedLogins.some(t => t.toLowerCase() === input.login.toLowerCase())
+      const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
+      const inTrusted = config.trustedLogins.some(t => sameName(t, input.login))
+      const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, input.login)
+      const isMaintainer = listedAllowed || inTrusted || inRoster
       // Block non-maintainer @mentions on Issues or PRs still quarantined by intake-guard so malicious bodies cannot be smuggled into LLM context.
       if (!isMaintainer) {
         const parent = await forge.load(input.number, input.pull, this.signal).catch(() => undefined)
@@ -225,7 +235,7 @@ export class CommunityDispatch {
         source: forge.source,
         repo: forge.repository,
         login: input.login,
-        isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login })),
+        isMaintainerOrAllowed: listedAllowed || inRoster,
         trustedLogins: config.trustedLogins,
       }
       // Refresh sliding-window rate-limit counters without inflating `issuesOpened`/`prsOpened`.
@@ -865,6 +875,26 @@ export class CommunityDispatch {
       clearInterval(this.staleTimer)
       this.staleTimer = undefined
     }
+  }
+
+  /** Checks whether `login` is listed in the Source's configured roster file(s) selected by `guard.trustRoster`. Fails closed (false) on fetch errors. */
+  private async isRosterMaintainer(forge: Forge, login: string): Promise<boolean> {
+    const settings = this.settings()
+    const choice = settings.guard.trustRoster
+    if (choice === 'none') return false
+    const files = resolveSourceRosterFiles(settings, forge.source)
+    const paths = selectRosterPaths(choice, files)
+    for (const path of paths) {
+      const cacheKey = `${forge.source}:${forge.repository}:${path}`
+      const text = await this.rosterCache.getOrFetch(cacheKey, () => forge.maintainers(path, this.signal)).catch(() => '')
+      if (!text) continue
+      const people = [
+        ...parseOwnership(withoutModulesSection(text)).people,
+        ...parseModules(text).flatMap(mod => mod.people),
+      ]
+      if (people.some(person => sameName(person, login))) return true
+    }
+    return false
   }
 
   private notifyMain(input: Parameters<typeof governanceRelay>[0]): void {

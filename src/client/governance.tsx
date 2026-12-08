@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { getActiveProject, setActiveProject, type Settings } from './api.ts'
-import { Button, InfoTip, Input, Switch } from './controls.tsx'
+import { Button, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
@@ -20,6 +20,7 @@ const RECOMMENDED_GUARD: Settings['guard'] = {
   blockSpam: true,
   blockPromptInjection: true,
   trustedLogins: [],
+  trustRoster: 'maintainers',
   quarantineLabel: 'needs-human-review',
 }
 
@@ -165,7 +166,7 @@ export function PipelineFlowBar({ activeGroup }: { activeGroup: GovernanceStageG
     group: 'workflow',
     label: t('govStageWorkflow'),
     enabled: true,
-    detail: `MAINTAINERS: ${workflowCfg?.maintainersFile ?? 'MAINTAINERS'} · CI门禁: ${workflowCfg?.requireCiForMerge ?? true ? t('govStageOn') : t('govStageOff')}`,
+    detail: `${t('workflowRoster')}: ${t(`workflowRoster.${workflowCfg?.roster ?? 'maintainers'}`)} · CI门禁: ${workflowCfg?.requireCiForMerge ?? true ? t('govStageOn') : t('govStageOff')}`,
   }
   const reviewEnabled = blocks.review.value.when.length > 0 && blocks.review.value.agents.some(a => a.enabled)
   const reviewNode: StageNode = {
@@ -781,6 +782,11 @@ function GuardBlock() {
       <Field label={t('govGuardQuarantineLabel')} hint={t('govGuardQuarantineHint')}>
         <Input className="dt-mono" value={v.quarantineLabel} onChange={e => edit({ quarantineLabel: e.target.value })} />
       </Field>
+      <Field label={t('govGuardTrustRoster')} hint={t('govGuardTrustRosterHint')}>
+        <SegmentedControl label={t('govGuardTrustRoster')} value={v.trustRoster ?? 'maintainers'}
+          onChange={trustRoster => edit({ trustRoster })}
+          options={(['none', 'maintainers', 'owners', 'either'] as const).map(item => ({ value: item, label: t(`govGuardTrustRoster.${item}`) }))} />
+      </Field>
       <Field label={t('govGuardTrustedLogins')} hint={t('govGuardTrustedHint')}>
         <CommaListInput value={v.trustedLogins} onChange={trustedLogins => edit({ trustedLogins })} placeholder="alice, bob" />
       </Field>
@@ -1048,6 +1054,7 @@ export function WorkflowTriageSettingsPage() {
   const draft = useBlockDraft('policy', block.value, block.revision)
   const policy = draft.value
   const workflow = {
+    roster: policy.workflow?.roster ?? 'maintainers' as const,
     maintainersFile: policy.workflow?.maintainersFile ?? 'MAINTAINERS',
     prByPath: policy.workflow?.prByPath ?? true,
     requireCiForMerge: policy.workflow?.requireCiForMerge ?? true,
@@ -1058,13 +1065,14 @@ export function WorkflowTriageSettingsPage() {
     <Fields disabled={draft.busy}>
       <div className="dt-block-head">
         <h3 className="dt-block-title">{t('workflowTriage')}<InfoTip text={t('workflowTriageHint')} /></h3>
-        <Button type="button" onClick={() => editWorkflow({ maintainersFile: 'MAINTAINERS', prByPath: true, fallbackToRoot: false, requireCiForMerge: true })}>
+        <Button type="button" onClick={() => editWorkflow({ roster: 'maintainers', maintainersFile: 'MAINTAINERS', prByPath: true, fallbackToRoot: false, requireCiForMerge: true })}>
           {t('govRestoreDefaults')}
         </Button>
       </div>
-      <Field label={t('workflowMaintainersFile')} hint={t('workflowMaintainersFileHint')}>
-        <Input className="dt-mono" required spellCheck={false} value={workflow.maintainersFile}
-          onChange={e => editWorkflow({ maintainersFile: e.target.value })} />
+      <Field label={t('workflowRoster')} hint={t('workflowRosterHint')}>
+        <SegmentedControl label={t('workflowRoster')} value={workflow.roster}
+          onChange={roster => editWorkflow({ roster })}
+          options={(['maintainers', 'owners', 'either'] as const).map(item => ({ value: item, label: t(`workflowRoster.${item}`) }))} />
       </Field>
       <div className="dt-switch-row">
         <div className="dt-field-head">{t('workflowPrByPath')}<InfoTip text={t('workflowPrByPathHint')} /></div>

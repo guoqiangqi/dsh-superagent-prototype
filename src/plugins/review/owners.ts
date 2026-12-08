@@ -1,4 +1,5 @@
 /** OWNERS and MAINTAINERS matching: which changed files a review rule covers, and which review agents they name. */
+import { isExternalRosterPath } from '../../hosting/roster.ts'
 
 export type OwnershipKind = 'owners' | 'maintainers' | 'either'
 export interface OwnershipFile {
@@ -15,10 +16,13 @@ export interface Coverage {
 
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
 const AGENT = /^[a-z][a-z0-9-]{0,40}$/
-const KEY = /^(approvers|reviewers|maintainers|owners|agents)\s*:\s*(.*)$/i
+const KEY = /^(approvers|reviewers|maintainers|owners|committers|agents)\s*:\s*(.*)$/i
+const SIG_ID_LINE = /^[-*]?\s*(?:gitcode_id|github_id|gitee_id)\s*:\s*["']?@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)["']?\s*$/i
+const OTHER_YAML_KEY = /^[A-Za-z_][A-Za-z0-9_-]*\s*:/
 
-/** Paths of `name` from the changed file's directory up to the repository root, nearest first. */
+/** Paths of `name` from the changed file's directory up to the repository root, nearest first. External repo specs (`owner/repo:path[@ref]`) apply globally as-is. */
 export function ancestorFiles(file: string, name: string): string[] {
+  if (isExternalRosterPath(name)) return [name]
   const dirs = file.split('/').slice(0, -1).filter(part => part && part !== '.' && part !== '..')
   const paths: string[] = []
   for (let i = dirs.length; i >= 0; i--) paths.push([...dirs.slice(0, i), name].join('/'))
@@ -31,12 +35,12 @@ function unique(values: string[]): string[] {
 }
 
 function loginOf(text: string): string | undefined {
-  const mentioned = /@([A-Za-z0-9-]+)/.exec(text)?.[1]
+  const mentioned = /(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9-]+)/.exec(text)?.[1]
   const word = (mentioned ?? text.replace(/^[-*]\s+/, '').split(/\s+/)[0] ?? '').replace(/[<>,"']/g, '')
   return LOGIN.test(word) ? word : undefined
 }
 
-/** Reads people and optional `agents` from an OWNERS or MAINTAINERS document. Markdown `@login` lines count as people. */
+/** Reads people and optional `agents` from an OWNERS, MAINTAINERS, or community SIG YAML document. Markdown `@login` lines count as people. */
 export function parseOwnership(text: string): OwnershipFile {
   const people: string[] = []
   const agents: string[] = []
@@ -45,13 +49,23 @@ export function parseOwnership(text: string): OwnershipFile {
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
+    const sigId = SIG_ID_LINE.exec(line)
+    if (sigId?.[1]) {
+      people.push(sigId[1])
+      continue
+    }
     const key = KEY.exec(line)
     if (key) {
       const name = key[1]!.toLowerCase()
       section = name === 'agents' ? 'agents' : 'people'
       if (name === 'agents') agentsKey = true
       const inline = key[2]?.trim()
-      if (inline) collect(section, inline, people, agents)
+      if (inline) collectInline(section, inline, people, agents)
+      continue
+    }
+    if (section !== 'skip' && !line.startsWith('-') && !line.startsWith('*') && OTHER_YAML_KEY.test(line)) {
+      // A non-roster YAML top-level/nested key (e.g. `name:`, `email:`, `repositories:`) ends the previous section.
+      if (!/^\s+/.test(raw)) section = 'skip'
       continue
     }
     if (section === 'skip') {
@@ -62,6 +76,15 @@ export function parseOwnership(text: string): OwnershipFile {
     collect(section, line, people, agents)
   }
   return { people: unique(people), ...agentsKey ? { agents: unique(agents) } : {} }
+}
+
+function collectInline(section: 'people' | 'agents', text: string, people: string[], agents: string[]): void {
+  const stripped = text.replace(/^\[/, '').replace(/\]$/, '').trim()
+  if (!stripped) return
+  for (const part of stripped.split(/[,，]/)) {
+    const item = part.trim()
+    if (item) collect(section, item, people, agents)
+  }
 }
 
 function collect(section: 'people' | 'agents' | 'skip', text: string, people: string[], agents: string[]): void {

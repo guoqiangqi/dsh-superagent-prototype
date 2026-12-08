@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
+import { RosterPathSchema } from '../../hosting/roster.ts'
 import { ReviewRegistry, type ReviewModel } from './registry.ts'
 
 export const name = 'dsh-superagent-review'
@@ -11,8 +12,8 @@ const When = z.enum(['pr_bound', 'head_advanced'])
 const RulesSchema = z.object({
   when: z.array(When).min(1),
   ownership: z.enum(['owners', 'maintainers', 'either']),
-  ownersFile: z.string().regex(/^[A-Za-z0-9_./-]+$/).refine(path => !path.split('/').includes('..'), 'A relative path'),
-  maintainersFile: z.string().regex(/^[A-Za-z0-9_./-]+$/).refine(path => !path.split('/').includes('..'), 'A relative path'),
+  ownersFile: RosterPathSchema,
+  maintainersFile: RosterPathSchema,
   requireOwnership: z.boolean(),
 }).strict()
 export const Config = s.object({

@@ -72,6 +72,12 @@ export class GitcodeClient {
     const suffix = path.replace(/^\//, '')
     return this.send<T>('GET', `${this.base}/${suffix}`, undefined, signal)
   }
+  /** Strictly read-only GET relative to another repository `/repos/{owner}/{repo}` on the same GitCode host. */
+  async getRepo<T>(owner: string, repo: string, path: string, signal?: AbortSignal): Promise<T> {
+    const suffix = path.replace(/^\//, '')
+    const url = `${this.base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}${suffix ? `/${suffix}` : ''}`
+    return this.send<T>('GET', url, undefined, signal)
+  }
   /** GET every page of a list. `path` has no query string. */
   async list(path: string, query: Record<string, string> = {}, signal?: AbortSignal): Promise<unknown[]> {
     const rows: unknown[] = []

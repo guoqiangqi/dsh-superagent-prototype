@@ -1,9 +1,8 @@
 /** Review settings the management panel saves. They override the installed agents when a pull request is reviewed. */
 import { z } from 'zod'
+import { OptionalRosterPathSchema, RosterPathSchema } from '../../hosting/roster.ts'
 import type { ReviewAgent, ReviewRules } from './registry.ts'
 import { reviewerOf } from './reviewer.ts'
-
-const RelativePath = z.string().regex(/^[A-Za-z0-9_./-]+$/).refine(path => !path.split('/').includes('..'), 'A relative path')
 const ModelChoiceSchema = z.object({
   provider: z.string().trim().min(1).max(80),
   model: z.string().trim().min(1).max(120),
@@ -32,9 +31,10 @@ export const DEFAULT_REVIEW_AGENTS = [
 export const ReviewSettingsSchema = z.object({
   when: z.array(z.enum(['pr_bound', 'head_advanced'])).min(1).default(['pr_bound', 'head_advanced']),
   ownership: z.enum(['owners', 'maintainers', 'either']).default('either'),
-  ownersFile: RelativePath.default('OWNERS'),
-  /** Optional override; empty string inherits `policy.workflow.maintainersFile`. */
-  maintainersFile: z.union([z.literal(''), RelativePath]).default(''),
+  /** Legacy fallback path used when the Source does not configure `ownersFile`. */
+  ownersFile: RosterPathSchema.default('OWNERS'),
+  /** Legacy optional override; empty string inherits the Source or workflow `maintainersFile`. */
+  maintainersFile: OptionalRosterPathSchema.default(''),
   /** When false, pull requests are reviewed even in repositories without OWNERS/MAINTAINERS files. */
   requireOwnership: z.boolean().default(false),
   /** Automated comments from one agent on one pull request. After this, that agent stops and a maintainer is asked to merge or close. */
@@ -48,14 +48,21 @@ export type ReviewSettings = z.infer<typeof ReviewSettingsSchema>
  * The rule and agents a review uses. A saved row replaces the installed agent with the same id.
  * An installed agent with no saved row keeps the plugin values.
  */
-export function appliedReview(installed: readonly ReviewAgent[], saved: ReviewSettings, workflowMaintainersFile = 'MAINTAINERS'): { rules: ReviewRules; agents: ReviewAgent[] } {
+export function appliedReview(
+  installed: readonly ReviewAgent[],
+  saved: ReviewSettings,
+  workflowMaintainersFile = 'MAINTAINERS',
+  sourceRoster?: { maintainersFile?: string; ownersFile?: string },
+): { rules: ReviewRules; agents: ReviewAgent[] } {
   const rows = new Map(saved.agents.map(agent => [agent.id, agent]))
+  const ownersFile = sourceRoster?.ownersFile?.trim() || saved.ownersFile
+  const maintainersFile = sourceRoster?.maintainersFile?.trim() || saved.maintainersFile || workflowMaintainersFile
   return {
     rules: {
       when: saved.when,
       ownership: saved.ownership,
-      ownersFile: saved.ownersFile,
-      maintainersFile: saved.maintainersFile || workflowMaintainersFile,
+      ownersFile,
+      maintainersFile,
       requireOwnership: saved.requireOwnership,
     },
     agents: installed.map(agent => { const row = rows.get(agent.id); return row ? reviewerOf(row) : agent }),

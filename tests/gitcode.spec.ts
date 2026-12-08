@@ -133,7 +133,7 @@ it('gives an assessment the GitCode review discussion and the issue conversation
     if (path.endsWith('/issues/3/comments')) return json([{ id: 8, body: 'looks fine', html_url: 'https://gitcode.com/acme/demo/issues/3#note_8', user: { login: 'owner' }, created_at: '2026-09-02T00:00:00Z' }])
     return json([])
   }) as typeof globalThis.fetch
-  const config = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
+  const config = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3, maintainersFile: '', ownersFile: '', observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const inline: Trigger = { id: 'c1', source: 'gitcode', threads: [{ source: 'gitcode', id: '9' }], actor: { source: 'gitcode', id: 'carol' }, human: true, at: '2026-09-09T00:00:00Z', text: '这一行', url: 'https://gitcode.com/acme/demo/pull/9#note_root', meta: { number: 9, isPr: true, kind: 'inline', commentId: 'root' } }
   try {
     const thread = await gitcodeThreadContext.read({} as Commands, inline, 'thread', undefined, config)
@@ -276,7 +276,7 @@ it('routes a GitCode mention through the forge and leaves the GitHub CLI untouch
 
 it('delegates a mention on the poll after the cursor exists, and ignores the agent itself', async () => {
   const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
-    observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
+    maintainersFile: '', ownersFile: '', observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const rows = new Map<string, unknown>()
   const delegated: Trigger[] = []
   const ctx = { state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
@@ -400,7 +400,7 @@ it('keeps GitCode Issue #1 and PR #1 separate and routes PR comments to pulls/1/
 
 it('captures PR inline diff comments and nested replies during pollRound', async () => {
   const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
-    observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
+    maintainersFile: '', ownersFile: '', observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const rows = new Map<string, unknown>([[KV.gitcode.since, '2026-09-09T00:00:00.000Z']])
   const delegated: Trigger[] = []
   const ctx = {
@@ -428,7 +428,7 @@ it('captures PR inline diff comments and nested replies during pollRound', async
 
 it('routes bot comments on GitCode to ctx.receive (for Policy machineGate) instead of ctx.delegate', async () => {
   const config: GitcodeConfig = { repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
-    observeIssues: false, observePulls: false, observeComments: true, observeCi: false }
+    maintainersFile: '', ownersFile: '', observeIssues: false, observePulls: false, observeComments: true, observeCi: false }
   const rows = new Map<string, unknown>([[KV.gitcode.since, '2026-09-09T00:00:00.000Z']])
   const delegated: Trigger[] = []
   const received: Trigger[] = []

@@ -6,6 +6,7 @@ import { GitcodeError, gitcodeHost } from '../../hosting/gitcode-api.ts'
 import { sameName } from '../../infra/text.ts'
 import { KV } from '../../kv.ts'
 import { health, sourceContext, type SourceContext } from '../../sources/host.ts'
+import { OptionalRosterPathSchema } from '../../hosting/roster.ts'
 import type { Localized, SourceKind } from '../../sources/kind.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads } from '../../sources/poll.ts'
 import { clientOf, gitcodeLink, sendGitcode } from './gitcode-channel.ts'
@@ -16,6 +17,8 @@ import { gitcodeBranchCiTrigger, gitcodeCiTrigger, gitcodeCommentTrigger, gitcod
 const GitcodeConfigSchema = GitcodeAccountsSchema.extend({
   pollSeconds: z.number().int().min(60).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
+  maintainersFile: OptionalRosterPathSchema.default(''),
+  ownersFile: OptionalRosterPathSchema.default(''),
   observeIssues: z.boolean().default(false),
   observePulls: z.boolean().default(false),
   observeComments: z.boolean().default(false),
@@ -81,6 +84,10 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
       hint: { zh: '用来识别 @ 与提交身份。不会把这个账号指派成负责人。', en: 'Used to recognize mentions and commit identity. This account is not assigned as the owner.' } },
     { key: 'token', type: 'text', secret: true, label: { zh: '个人访问令牌', en: 'Personal access token' },
       hint: { zh: '以密码框编辑并脱敏保存，不会暴露给模型上下文，仅用于 API 访问与 worker git 凭据。', en: 'Edited as a masked secret and redacted from model context; used only for API calls and worker git credentials.' } },
+    { key: 'maintainersFile', type: 'text', label: { zh: 'MAINTAINERS 名单路径', en: 'MAINTAINERS file path' },
+      hint: { zh: '留空默认读取当前仓库根目录 MAINTAINERS。支持本仓相对路径（如 docs/MAINTAINERS）或同平台外部社区仓库路径（如 cann/community:sigs/ops/MAINTAINERS@master）。工作流分诊、代码评审与准入风控共用此名单。', en: 'Empty defaults to MAINTAINERS at repository root. Supports a local relative path (e.g. docs/MAINTAINERS) or a same-host external repo path (e.g. cann/community:sigs/ops/MAINTAINERS@master). Shared by workflow triage, code review, and intake-guard.' } },
+    { key: 'ownersFile', type: 'text', label: { zh: 'OWNERS 名单路径', en: 'OWNERS file path' },
+      hint: { zh: '留空默认读取当前仓库 OWNERS（评审时按改动文件目录逐级向上查找）。支持本仓路径或同平台外部社区仓库路径（如 cann/community:sigs/ops/OWNERS@master）。工作流分诊、代码评审与准入风控共用此名单。', en: 'Empty defaults to OWNERS (resolved nearest-ancestor for local files). Supports a local relative path or a same-host external repo path (e.g. cann/community:sigs/ops/OWNERS@master). Shared by workflow triage, code review, and intake-guard.' } },
     { key: 'host', type: 'text', advanced: true, label: { zh: 'GitCode 域名（默认 gitcode.com）', en: 'GitCode host (default gitcode.com)' },
       hint: { zh: '私有化部署可填写自定义域名（不含 https://），留空使用 gitcode.com。', en: 'Optional custom host name for self-hosted instances (without https://); empty uses gitcode.com.' } },
     { key: 'apiBase', type: 'text', advanced: true, label: { zh: 'API v5 地址（可选）', en: 'API v5 base URL (optional)' },

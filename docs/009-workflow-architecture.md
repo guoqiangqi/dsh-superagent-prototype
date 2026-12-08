@@ -345,10 +345,10 @@ flowchart TB
 ## 5. 配置体系、独立开关与可观测看板
 
 ### 5.1 独立配置块一览（均支持版本并发校验与独立保存）
-- **核心协作块**：`sources`（GitHub / GitCode / Feishu 源配置）、`policy`（规则、终极介入管理员名单、按平台分诊兜底、`requireCiForMerge`）、`eval`、`executor`（含 `defaultForge`）、`review`、`issueCheck`。
+- **核心协作块**：`sources`（GitHub / GitCode / Feishu 源配置，并统一维护各来源的 `maintainersFile` / `ownersFile` 路径，支持本仓相对路径及同平台外部社区仓库路径如 `org/community:sigs/ops/OWNERS@main`）、`policy`（规则、终极介入管理员名单、按平台分诊兜底、工作流遵循名单 `workflow.roster`、`requireCiForMerge`）、`eval`、`executor`（含 `defaultForge`）、`review`（选择遵循名单 `ownership` 及 3-Agent 开关）、`issueCheck`。
 - **社区治理块（均含独立 `enabled` 开关，默认 `false`）**：
   - `dedup`（查重与归并开关、自动关闭/归并策略、本地语料索引上限 20–5000、`duplicateLabel`）；
-  - `guard`（频控阈值、反垃圾、Prompt Injection 防护、额外信任账号、隔离标签）；
+  - `guard`（频控阈值、反垃圾、Prompt Injection 防护、自动信任来源名单 `trustRoster`、额外信任账号、隔离标签）；
   - `autoResponder`（首响模型、最多引用数、是否扫描仓库文档；以及默认关闭的 Issue 有效性验证 `verifyValidity`、只读源码归因 `sourceAttribution`、沙箱复现验证 `sandboxVerify` / `sandboxTimeoutSeconds` / `sandboxCommand`）；
   - `triageLabel`（自动优先级、`good-first-issue`、Bug 根因初诊开关）；
   - `prCheck`（关联 Issue、最小描述长度、敏感文件阻断、DCO、大 PR 阈值、冲突预警、失败阻断评审开关）；

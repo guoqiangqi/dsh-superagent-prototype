@@ -411,6 +411,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/hosting/gitcode-forge.ts` | `GitcodeForge`: those operations on one GitCode repository, including issue updates that repeat the title |
 | `src/hosting/gitcode-review.ts` | Loads one GitCode pull request into the shared review scheduler: files, earlier comments, a bare checkout authenticated by a header, a summary comment, and line comments on the file line |
 | `src/hosting/gitcode-workspace.ts` | The checkout for a GitCode ticket: clones that repository, and installs `gitcode` so push and opening a pull request use the GitCode account. The token stays in an auth file, not the remote URL |
+| `src/hosting/roster.ts` | Unified `MAINTAINERS` / `OWNERS` roster path parser (local relative paths and same-host external repo `owner/repo:path[@ref]` specs), source-level resolution with legacy fallback, and TTL + LKG cache |
 | `src/plugins/gitcode-watch/gitcode.ts` | The GitCode kind and plugin entry, exported as `./gitcode-watch`. A poll reads issues, updated pull requests and comments since the cursor, then the same check, triage, review and pipeline hooks GitHub uses. The first poll only stores the cursor |
 | `src/plugins/gitcode-watch/gitcode-pr.ts` | Binds a pull request the GitCode account opened, when the branch's last segment is the ticket name and the ticket follows no other open pull request, writes `Fixes #<issue>`, copies assignees, and closes that issue after the merge |
 | `src/plugins/gitcode-watch/gitcode-trigger.ts` | A GitCode comment, pipeline change, or default-branch pipeline as a Trigger on thread `gitcode:<number>` |
@@ -472,6 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/review.spec.ts` | OWNERS and MAINTAINERS selection, and which review agents post, skip or fail |
+| `tests/roster.spec.ts` | Unified source-level `MAINTAINERS`/`OWNERS` path resolution (including external community repo `owner/repo:path[@ref]` reads and LKG cache), SIG YAML parsing, and roster selection across workflow, review, and intake-guard |
 | `tests/issue-check.spec.ts` | Issue template scanning, the pass and fail reminder, and the accept block |
 | `tests/dedup.spec.ts` | Shared analysis normalization/retrieval, intake dedup decision guardrails, and `DedupDispatch` duplicate/consolidate/related/accept execution |
 | `tests/governance.spec.ts` | Developer profiling, intake-guard, auto-responder, issue-triage-label, pr-check/conflicts, ci-doctor, stale-lifecycle, and weekly community insights |

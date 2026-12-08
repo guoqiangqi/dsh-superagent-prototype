@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_GITCODE_HOST, GitcodeClient, GitcodeError, gitcodeHost } from './gitcode-api.ts'
 import { gitcodeState } from './gitcode-forge.ts'
+import { parseRosterPath } from './roster.ts'
 import type { ReviewComment } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 
@@ -84,9 +85,18 @@ export async function gitcodeNotes(client: GitcodeClient, number: number, signal
     })
   return flatten(pull)
 }
-/** File text at `ref`. A missing file is undefined, as on GitHub. */
+/** File text at `ref`. Supports local relative paths and same-host external repo paths (`owner/repo:path[@ref]`). A missing file is undefined. */
 export async function gitcodeFile(client: GitcodeClient, path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
+    const parsed = parseRosterPath(path)
+    if (parsed?.external) {
+      const encoded = parsed.path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+      const query = parsed.ref ? `?ref=${encodeURIComponent(parsed.ref)}` : ''
+      const raw = await client.getRepo<string | { content?: string; encoding?: string }>(parsed.owner, parsed.repo, `contents/${encoded}${query}`, signal)
+      if (typeof raw === 'string') return raw
+      if (raw.encoding === 'base64' && raw.content) return Buffer.from(raw.content, 'base64').toString('utf8')
+      return raw.content
+    }
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     const raw = await client.get<string | { content?: string; encoding?: string }>(`contents/${encoded}${query}`, signal)

@@ -37,12 +37,6 @@ export function ReviewSettingsPage() {
         <SegmentedControl label={t('reviewOwnership')} value={value.ownership} onChange={ownership => edit({ ownership })}
           options={(['owners', 'maintainers', 'either'] as const).map(item => ({ value: item, label: t(`reviewOwnership.${item}`) }))} />
       </Field>
-      <Field label={t('reviewOwnersFile')}><Input className="dt-mono" required spellCheck={false} value={value.ownersFile}
-        onChange={event => edit({ ownersFile: event.target.value })} /></Field>
-      <Field label={t('reviewMaintainersFile')} hint={t('reviewMaintainersFileHint')}>
-        <Input className="dt-mono" spellCheck={false} placeholder="MAINTAINERS" value={value.maintainersFile}
-          onChange={event => edit({ maintainersFile: event.target.value })} />
-      </Field>
       <div className="dt-switch-row">
         <div className="dt-field-head">{t('reviewRequireOwnership')}</div>
         <Switch checked={value.requireOwnership} onChange={requireOwnership => edit({ requireOwnership })} label={t('reviewRequireOwnership')} />

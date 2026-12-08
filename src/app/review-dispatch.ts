@@ -15,6 +15,7 @@ import type { Settings } from '../policy.ts'
 import { ForgeRegistry, type Forge } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
+import { resolveReviewRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import { claudeBin, claudePrompt, claudeSections, discussionOf, profileRoutes, providerKey, providerRoute, runClaude } from '../plugins/review/claude.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
 import { inheritReviewModel, reviewRounds, type ReviewAgent, type ReviewCause, type ReviewModel, type ReviewPlan, type ReviewRegistry, type ReviewWhen } from '../plugins/review/registry.ts'
@@ -61,7 +62,8 @@ export class ReviewDispatch {
     const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
     if (!review) return
     const saved = this.settings().review
-    const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile)
+    const sourceRoster = resolveReviewRosterFiles(this.settings(), source)
+    const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
     const asked = force ? { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) } : plan
     const running = this.run(review, number, when, asked, saved.maxRounds, source)
@@ -137,12 +139,21 @@ export class ReviewDispatch {
   private async askMaintainer(forge: Forge, number: number, plan: ReviewPlan, maxRounds: number): Promise<void> {
     const record = forge.source === 'gitcode' ? KV.gitcode.reviewLimit(String(number)) : KV.review.limit(String(number))
     if (this.store.get(record)) return
-    const text = await forge.maintainers(plan.rules.maintainersFile, this.signal)
-    const people = parseOwnership(text).people
+    const rosterPaths = selectRosterPaths(plan.rules.ownership, plan.rules)
+    const texts = await Promise.all(rosterPaths.map(path => forge.maintainers(path, this.signal).catch(() => '')))
+    const seen = new Set<string>()
+    const people: string[] = []
+    for (const text of texts) {
+      for (const person of parseOwnership(text).people) {
+        const key = person.toLowerCase()
+        if (!seen.has(key)) { seen.add(key); people.push(person) }
+      }
+    }
     const who = people.map(person => `@${person}`).join(' ')
+    const rosterLabel = plan.rules.ownership === 'owners' ? 'OWNERS' : plan.rules.ownership === 'maintainers' ? 'MAINTAINERS' : 'OWNERS / MAINTAINERS'
     const line = people.length
       ? `自动评审已经进行了 ${maxRounds} 轮，仍未合入。请 ${who} 决定合入或关闭这条 PR。`
-      : `自动评审已经进行了 ${maxRounds} 轮，仍未合入。请仓库的 MAINTAINERS 决定合入或关闭这条 PR。`
+      : `自动评审已经进行了 ${maxRounds} 轮，仍未合入。请仓库的 ${rosterLabel} 决定合入或关闭这条 PR。`
     await forge.comment(number, `This is by an automated agent, not a human.\n\n${line}`, true, this.signal)
     this.store.set(record, { number })
     const relay = workflowRelay(number, 'review_limit', { place: 'pull', rounds: maxRounds, ...(people.length ? { login: people.join(',') } : {}) }, forge.source)

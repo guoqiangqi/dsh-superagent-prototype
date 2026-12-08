@@ -11,6 +11,7 @@ import { allowed, classify, contextFor, matchModulesByText, namedAssignees, pars
 import { workflowRelay } from './notices.ts'
 import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
+import { resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
 import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import type { Store } from './store.ts'
@@ -106,9 +107,7 @@ export class WorkflowDispatch {
     const sha = item.head?.sha
     const account = this.account(forge)
     if (saved?.login && (!pull || saved.sha === sha)) return []
-    const maintainersText = await forge.maintainers(this.settings().policy.workflow.maintainersFile)
-    const modules = parseModules(maintainersText)
-    const rootMaintainers = parseOwnership(withoutModulesSection(maintainersText)).people
+    const { modules, rootMaintainers } = await this.loadRoster(forge)
     const fallback = workflowFallback(this.settings(), source)
     const names = [...rootMaintainers, ...modules.flatMap(mod => mod.people), ...fallback]
     const assignees = item.assignees ?? []
@@ -379,11 +378,35 @@ export class WorkflowDispatch {
     await this.reply(number, `已把 ${added.map(login => `@${login}`).join('、')} 加为负责人。`, undefined, said, forge.source, pull)
     this.progress(number, 'assigned', { login: added.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said }, forge.source)
   }
-  /** Repository MAINTAINERS people only. Fallback accounts only become responsible once the platform actually accepts them as assignees (or if listed as admins). */
+  /** Loads the configured roster file(s) (`maintainers`, `owners`, or `either`) from the Source's unified paths. */
+  private async loadRoster(forge: Forge): Promise<{ modules: ModuleOwner[]; rootMaintainers: string[] }> {
+    const settings = this.settings()
+    const files = resolveSourceRosterFiles(settings, forge.source)
+    const paths = selectRosterPaths(settings.policy.workflow.roster, files)
+    const texts = await Promise.all(paths.map(path => forge.maintainers(path).catch(() => '')))
+    const modules: ModuleOwner[] = []
+    const rootMaintainers: string[] = []
+    const seen = new Set<string>()
+    for (const text of texts) {
+      if (!text) continue
+      modules.push(...parseModules(text))
+      for (const person of parseOwnership(withoutModulesSection(text)).people) {
+        const key = person.toLowerCase()
+        if (!seen.has(key)) { seen.add(key); rootMaintainers.push(person) }
+      }
+    }
+    return { modules, rootMaintainers }
+  }
+  /** Repository roster people only. Fallback accounts only become responsible once the platform actually accepts them as assignees (or if listed as admins). */
   private async ownerNames(forge: Forge): Promise<string[]> {
-    const text = await forge.maintainers(this.settings().policy.workflow.maintainersFile)
-    const modules: ModuleOwner[] = parseModules(text)
-    return [...parseOwnership(withoutModulesSection(text)).people, ...modules.flatMap(mod => mod.people)]
+    const { modules, rootMaintainers } = await this.loadRoster(forge)
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const login of [...rootMaintainers, ...modules.flatMap(mod => mod.people)]) {
+      const key = login.toLowerCase()
+      if (!seen.has(key)) { seen.add(key); out.push(login) }
+    }
+    return out
   }
   private async publishTriage(forge: Forge, number: number, pull: boolean, body: string): Promise<void> {
     const comments = await forge.comments(number, pull).catch(() => [])
