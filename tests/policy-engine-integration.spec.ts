@@ -996,19 +996,46 @@ locked_floors:
     expect(opsEff.provenance['business.review.max_files']).toBe('l-repo-yaml')
     expect(opsEff.service.ingress.guard.burstLimitPer10m).toBe(20)
 
-    // Manager tightens community L-Org floor (`max_burst_limit_per_10m: 5`) -> clamps ops-nn's 20 -> 5 while keeping max_files=18
+    // Manager tightens community L-Org floor (`max_burst_limit_per_10m: 5`) AND sets fallback defaults
+    // (`review.max_files: 22`, `issue_auto_response: draft`, `stale.enabled: true`) for repos without policy.yaml
     const orgRes = await callHttp('PUT', 'policy/community', {
-      yaml: 'version: 2\nkind: CommunityPolicy\ncommunity_name: cann-gov\nlocked_floors:\n  max_burst_limit_per_10m: 5\n',
+      yaml: [
+        'version: 2',
+        'kind: CommunityPolicy',
+        'community_name: cann-gov',
+        'locked_floors:',
+        '  max_burst_limit_per_10m: 5',
+        'defaults:',
+        '  service:',
+        '    egress:',
+        '      scenarios:',
+        '        issue_auto_response: draft',
+        '  business:',
+        '    review:',
+        '      max_files: 22',
+        '    stale:',
+        '      enabled: true',
+      ].join('\n'),
     })
     expect(orgRes.status).toBe(200)
+    // ops-nn (has repo YAML): burst clamped 20->5 by floor, keeps own max_files=18, inherits omitted stale.enabled=true
     expect(opsBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(5)
     expect(opsBridge.businessRules().review.maxFiles).toBe(18)
+    expect(opsBridge.businessRules().stale.enabled).toBe(true)
 
-    // Multi-repo projects listing reports `repoPolicyFound` per repo
+    // default (NO repo YAML): automatically governed by Manager's fallback defaults (`max_files=22`, `draft`, `stale=true`)
+    const defaultBridge = bridges.get(rootDir)!
+    expect(defaultBridge.businessRules().review.maxFiles).toBe(22)
+    expect(defaultBridge.serviceRules().egress.scenarios.issue_auto_response).toBe('draft')
+    expect(defaultBridge.businessRules().stale.enabled).toBe(true)
+    expect(defaultBridge.effectiveView().provenance['business.review.max_files']).toBe('l-org')
+    expect(defaultBridge.effectiveView().orgBaseline.defaults?.review?.maxFiles).toBe(22)
+
+    // Multi-repo projects listing reports `repoPolicyFound`, `usingOrgFallback`, and `reviewMaxFiles` per repo
     const projRes = await callHttp('GET', 'community/projects')
-    const projItems = projRes.body.items as Array<{ id: string; policy?: { repoPolicyFound: boolean } }>
-    expect(projItems.find(p => p.id === 'ops-nn')?.policy?.repoPolicyFound).toBe(true)
-    expect(projItems.find(p => p.id === 'default')?.policy?.repoPolicyFound).toBe(false)
+    const projItems = projRes.body.items as Array<{ id: string; policy?: { repoPolicyFound: boolean; usingOrgFallback?: boolean; reviewMaxFiles?: number } }>
+    expect(projItems.find(p => p.id === 'ops-nn')?.policy).toMatchObject({ repoPolicyFound: true, usingOrgFallback: false, reviewMaxFiles: 18 })
+    expect(projItems.find(p => p.id === 'default')?.policy).toMatchObject({ repoPolicyFound: false, usingOrgFallback: true, reviewMaxFiles: 22 })
 
     await manager.stop()
   })

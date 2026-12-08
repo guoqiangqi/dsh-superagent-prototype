@@ -118,6 +118,25 @@ export interface PolicyEffectiveView {
       readonly enforceGuardEnabled?: boolean
       readonly lockedAdmins: readonly string[]
     }
+    /** Community fallback defaults applied automatically when a repository has no `.community-workflow/policy.yaml` (or omits a field). */
+    readonly defaults?: {
+      readonly guard?: {
+        readonly enabled?: boolean
+        readonly trustRoster?: 'none' | 'maintainers' | 'owners' | 'either'
+        readonly burstLimitPer10m?: number
+      }
+      readonly scenarios?: Readonly<Partial<Record<ScenarioId, EgressMode>>>
+      readonly maxPendingPerMaintainer?: number
+      readonly dedup?: { readonly enabled?: boolean; readonly similarityThreshold?: number }
+      readonly issueCheck?: { readonly enabled?: boolean }
+      readonly prCheck?: { readonly enabled?: boolean }
+      readonly autoResponder?: { readonly enabled?: boolean; readonly verifyValidity?: boolean; readonly sourceAttribution?: boolean }
+      readonly triageLabel?: { readonly enabled?: boolean }
+      readonly workflow?: { readonly roster?: 'maintainers' | 'owners' | 'either'; readonly prByPath?: boolean; readonly fallbackToRoot?: boolean; readonly requireCiForMerge?: boolean }
+      readonly review?: { readonly enabled?: boolean; readonly roster?: 'maintainers' | 'owners' | 'either'; readonly maxFiles?: number }
+      readonly ciDoctor?: { readonly enabled?: boolean }
+      readonly stale?: { readonly enabled?: boolean; readonly daysBeforeStale?: number; readonly daysBeforeClose?: number }
+    }
   }
   readonly warnings: CompiledPolicy['warnings']
   readonly activeCircuits: readonly CircuitRecord[]
@@ -979,6 +998,56 @@ export class PolicyEngineBridge {
           ...(org.lockedFloors?.requireCiForMerge !== undefined ? { requireCiForMerge: org.lockedFloors.requireCiForMerge } : {}),
           ...(org.lockedFloors?.enforceGuardEnabled !== undefined ? { enforceGuardEnabled: org.lockedFloors.enforceGuardEnabled } : {}),
           lockedAdmins: [...(org.lockedFloors?.lockedAdmins ?? [])],
+        },
+        defaults: {
+          ...(org.defaultService?.ingress?.guard ? {
+            guard: {
+              ...(org.defaultService.ingress.guard.enabled !== undefined ? { enabled: org.defaultService.ingress.guard.enabled } : {}),
+              ...(org.defaultService.ingress.guard.trustRoster !== undefined ? { trustRoster: org.defaultService.ingress.guard.trustRoster } : {}),
+              ...(org.defaultService.ingress.guard.burstLimitPer10m !== undefined ? { burstLimitPer10m: org.defaultService.ingress.guard.burstLimitPer10m } : {}),
+            },
+          } : {}),
+          ...(org.defaultService?.egress?.scenarios ? { scenarios: { ...org.defaultService.egress.scenarios } } : {}),
+          ...(org.defaultService?.egress?.maxPendingPerMaintainer !== undefined ? { maxPendingPerMaintainer: org.defaultService.egress.maxPendingPerMaintainer } : {}),
+          ...(org.defaultBusiness?.dedup ? {
+            dedup: {
+              ...(org.defaultBusiness.dedup.enabled !== undefined ? { enabled: org.defaultBusiness.dedup.enabled } : {}),
+              ...(org.defaultBusiness.dedup.similarityThreshold !== undefined ? { similarityThreshold: org.defaultBusiness.dedup.similarityThreshold } : {}),
+            },
+          } : {}),
+          ...(org.defaultBusiness?.issue?.check ? { issueCheck: { enabled: org.defaultBusiness.issue.check.enabled } } : {}),
+          ...(org.defaultBusiness?.prCheck ? { prCheck: { enabled: org.defaultBusiness.prCheck.enabled } } : {}),
+          ...(org.defaultBusiness?.issue?.autoResponder ? {
+            autoResponder: {
+              ...(org.defaultBusiness.issue.autoResponder.enabled !== undefined ? { enabled: org.defaultBusiness.issue.autoResponder.enabled } : {}),
+              ...(org.defaultBusiness.issue.autoResponder.verifyValidity !== undefined ? { verifyValidity: org.defaultBusiness.issue.autoResponder.verifyValidity } : {}),
+              ...(org.defaultBusiness.issue.autoResponder.sourceAttribution !== undefined ? { sourceAttribution: org.defaultBusiness.issue.autoResponder.sourceAttribution } : {}),
+            },
+          } : {}),
+          ...(org.defaultBusiness?.issue?.triageLabel ? { triageLabel: { enabled: org.defaultBusiness.issue.triageLabel.enabled } } : {}),
+          ...(org.defaultBusiness?.workflow ? {
+            workflow: {
+              ...(org.defaultBusiness.workflow.roster !== undefined ? { roster: org.defaultBusiness.workflow.roster } : {}),
+              ...(org.defaultBusiness.workflow.prByPath !== undefined ? { prByPath: org.defaultBusiness.workflow.prByPath } : {}),
+              ...(org.defaultBusiness.workflow.fallbackToRoot !== undefined ? { fallbackToRoot: org.defaultBusiness.workflow.fallbackToRoot } : {}),
+              ...(org.defaultBusiness.workflow.requireCiForMerge !== undefined ? { requireCiForMerge: org.defaultBusiness.workflow.requireCiForMerge } : {}),
+            },
+          } : {}),
+          ...(org.defaultBusiness?.review ? {
+            review: {
+              ...(org.defaultBusiness.review.enabled !== undefined ? { enabled: org.defaultBusiness.review.enabled } : {}),
+              ...(org.defaultBusiness.review.roster !== undefined ? { roster: org.defaultBusiness.review.roster } : {}),
+              ...(org.defaultBusiness.review.maxFiles !== undefined ? { maxFiles: org.defaultBusiness.review.maxFiles } : {}),
+            },
+          } : {}),
+          ...(org.defaultBusiness?.ciDoctor ? { ciDoctor: { enabled: org.defaultBusiness.ciDoctor.enabled } } : {}),
+          ...(org.defaultBusiness?.stale ? {
+            stale: {
+              ...(org.defaultBusiness.stale.enabled !== undefined ? { enabled: org.defaultBusiness.stale.enabled } : {}),
+              ...(org.defaultBusiness.stale.daysBeforeStale !== undefined ? { daysBeforeStale: org.defaultBusiness.stale.daysBeforeStale } : {}),
+              ...(org.defaultBusiness.stale.daysBeforeClose !== undefined ? { daysBeforeClose: org.defaultBusiness.stale.daysBeforeClose } : {}),
+            },
+          } : {}),
         },
       },
       warnings: eff.compiled.warnings,

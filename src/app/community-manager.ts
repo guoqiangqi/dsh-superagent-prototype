@@ -52,6 +52,11 @@ export interface CommunityProjectStatus {
     pendingDrafts: number
     repoPolicyFound: boolean
     repoPolicySyncedAt?: string
+    usingOrgFallback?: boolean
+    burstLimitPer10m?: number
+    clampedCount?: number
+    enabledWorkflows?: readonly string[]
+    reviewMaxFiles?: number
   }
 }
 
@@ -413,6 +418,20 @@ export class CommunityManager {
             pendingDrafts: policyEff.pendingDraftCount,
             repoPolicyFound: policyEff.repoPolicy.found,
             ...(policyEff.repoPolicy.syncedAt ? { repoPolicySyncedAt: policyEff.repoPolicy.syncedAt } : {}),
+            usingOrgFallback: !policyEff.repoPolicy.found,
+            burstLimitPer10m: policyEff.service.ingress.guard.burstLimitPer10m,
+            clampedCount: policyEff.fieldComparisons.filter(c => c.clamped).length,
+            reviewMaxFiles: policyEff.business.review.maxFiles,
+            enabledWorkflows: [
+              ...(policyEff.service.ingress.guard.enabled ? ['guard'] : []),
+              ...(policyEff.business.dedup.enabled ? ['dedup'] : []),
+              ...(policyEff.business.issue.check.enabled ? ['check'] : []),
+              ...(policyEff.business.issue.autoResponder.enabled ? ['verify'] : []),
+              ...(policyEff.business.issue.triageLabel.enabled ? ['triage'] : []),
+              ...(policyEff.business.review.enabled ? ['review'] : []),
+              ...(policyEff.business.ciDoctor.enabled ? ['ci'] : []),
+              ...(policyEff.business.stale.enabled ? ['stale'] : []),
+            ],
           },
         } : {}),
       }

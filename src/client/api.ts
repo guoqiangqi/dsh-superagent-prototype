@@ -46,9 +46,9 @@ export function setActiveProject(id: string): void {
 }
 
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
-async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
+async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, projectOverride?: string): Promise<T> {
   let response: Response
-  const project = getActiveProject()
+  const project = (projectOverride?.trim() || getActiveProject())
   const projectHeader: Record<string, string> = project !== 'default' ? { 'x-orchestrator-project': project } : {}
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
   try {
@@ -120,17 +120,19 @@ export type DecisionFilter = typeof DECISION_FILTERS[number]
 export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 'accept,reopen', stop: 'stop', ignore: 'ignore',
   unavailable: 'unavailable', all: '' }
 
-export type Call = <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
-  => Promise<ApiResponse<K>>
+export type Call = <K extends keyof Api>(
+  route: K,
+  ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K> & { project?: string }] : [request: ApiRequest<K> & { project?: string }]
+) => Promise<ApiResponse<K>>
 /** Build a typed route caller that resolves localized error messages on each request. */
 export function caller(messages: () => ApiMessages): Call {
   return (route, ...[request]) => {
     const [method, pattern] = route.split(' ') as [string, string]
-    const values = (request ?? {}) as Record<string, unknown> & { query?: Record<string, unknown>; body?: unknown }
+    const values = (request ?? {}) as Record<string, unknown> & { query?: Record<string, unknown>; body?: unknown; project?: string }
     const path = pattern.replace(/:(\w+)/g, (_match, name: string) => encodeURIComponent(String(values[name])))
     const query = Object.entries(values.query ?? {}).filter(([, value]) => value !== undefined && value !== '')
       .map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join('&')
-    return api(messages(), query ? `${path}?${query}` : path, method, values.body)
+    return api(messages(), query ? `${path}?${query}` : path, method, values.body, values.project)
   }
 }
 
