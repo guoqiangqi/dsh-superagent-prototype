@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { usePanel } from './provider.tsx'
-import { settingsRoute, type SettingsGroup } from './route.ts'
+import { policyCenterRoute, settingsRoute, type SettingsGroup } from './route.ts'
 
 type EffectiveData = ApiResponse<'GET policy/effective'>
 type AuditData = ApiResponse<'GET policy/audit'>
@@ -137,7 +137,7 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
     <button
       type="button"
       className="dt-btn dt-btn-sm dt-btn-outline"
-      onClick={() => navigate(settingsRoute('policy-center', { tab: meta.id }), true)}
+      onClick={() => navigate(policyCenterRoute(meta.id))}
     >
       {t('policyRefJump')} →
     </button>

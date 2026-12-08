@@ -4,9 +4,9 @@ import type { SetupPlace } from '../setup.ts'
 import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
 import type { T } from './text.ts'
 
-export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'settings'] as const
+export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'settings', 'policy-center'] as const
 export type Tab = typeof TABS[number]
-export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale', 'policy-center', 'prompts', 'deployment'] as const
+export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
 export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
@@ -15,9 +15,12 @@ export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undef
   | { page: 'execution'; id?: undefined; query?: { filter?: TicketFilter } }
   | { page: 'execution'; id: string; query?: undefined }
   | { page: 'settings'; id?: undefined; query: { group: SettingsGroup; source?: string; version?: string; tab?: string } }
+  | { page: 'policy-center'; id?: undefined; query?: { tab?: string } }
 export const HOME: Route = { page: 'overview' }
 export const settingsRoute = (group: SettingsGroup, query: { source?: string; version?: string; tab?: string } = {}): Route =>
   ({ page: 'settings', query: { group, ...query } })
+export const policyCenterRoute = (tab?: string): Route =>
+  ({ page: 'policy-center', ...(tab ? { query: { tab } } : {}) })
 export const setupPage = (place: SetupPlace): Route =>
   place === 'deployment' ? settingsRoute('deployment') : settingsRoute('source', { source: place })
 export const routeLabel = (t: T, route: Route): string =>
@@ -45,6 +48,7 @@ export function parseRoute(value: unknown): Route | undefined {
       return { page, query: { group: pick(SETTINGS_GROUPS, rawGroup) ?? 'source',
         ...compact({ source: text('source'), version: text('version'), tab: text('tab') }) } }
     }
+    case 'policy-center': return { page, ...(text('tab') ? { query: { tab: text('tab') } } : {}) }
     default: return undefined
   }
 }

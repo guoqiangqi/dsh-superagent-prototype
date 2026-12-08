@@ -4,7 +4,7 @@ import type { StateView } from './api.ts'
 import { DeploymentPage, type DeploymentForm } from './deployment.tsx'
 import { EvalSettings } from './eval.tsx'
 import { ExecutionSettings } from './execution.tsx'
-import { PolicyCenterPage, PolicyInheritanceBar } from './policy-center.tsx'
+import { PolicyInheritanceBar } from './policy-center.tsx'
 import { PromptsPage } from './prompts.tsx'
 import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
@@ -20,7 +20,7 @@ const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', .
 const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
   { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
   { label: 'settingsNavGovernance', items: GOVERNANCE_STAGES },
-  { label: 'settingsNavSystem', items: ['policy-center', 'prompts', 'deployment'] },
+  { label: 'settingsNavSystem', items: ['prompts', 'deployment'] },
 ]
 
 export function SettingsPage({ group, query, state, deploymentForm }: {
@@ -48,7 +48,6 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'review': return renderGovernance('review', <ReviewSettingsPage />)
       case 'ci': return renderGovernance('ci', <CiDoctorSettingsPage />)
       case 'stale': return renderGovernance('stale', <StaleSettingsPage />)
-      case 'policy-center': return <PolicyCenterPage focus={query.tab} />
       case 'prompts': return <PromptsPage />
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} />
     }

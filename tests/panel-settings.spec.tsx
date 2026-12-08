@@ -128,7 +128,7 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '策略中心', '提示词', '部署'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
   expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
@@ -215,8 +215,8 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
   expect(text()).toContain('准入风控底线')
   await click(find(`${zh.policyRefJump} →`, 'button'))
-  // Deep-linked directly into Policy Center highlighting the `guard` module section
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.policy-center'])
+  // Deep-linked directly into top-level Policy Center tab (right after Settings) highlighting the `guard` module section
+  expect(tab(zh['tab.policy-center']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('[data-policy-section="guard"]')).toBeTruthy()
   expect(text()).toContain(zh.policyCenterTierSys)
   expect(text()).toContain(zh.policyCenterTierOrg)
@@ -224,8 +224,8 @@ it('shows PolicyInheritanceBar on existing pages, deep-links into the matching P
   // Round-trip jump back to the original feature page
   await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
-  // Re-enter Policy Center and test RBAC Simulator & YAML Workbench tabs
-  await click(find(zh['settingsGroup.policy-center'], '.dt-settings-link'))
+  // Re-enter Policy Center from top-level tab and test RBAC Simulator & YAML Workbench tabs
+  await click(tab(zh['tab.policy-center']))
   await click(find(zh.policyCenterTabRbac, '[role="tab"]'))
   const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!
   expect(loginInput).toBeTruthy()
