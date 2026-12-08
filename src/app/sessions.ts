@@ -21,6 +21,15 @@ import { KV } from '../kv.ts'
 import { mergeRefusal } from '../plugins/review/confirm.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
+/** Minimal Policy Engine port consumed by `Sessions` for P0 monotonic tool guards and P2 session presets. */
+export interface SessionPolicyGuard {
+  evaluateToolGuard(
+    execution: { name?: string; arguments?: unknown } | undefined,
+    opts?: { readonly ticketId?: string; readonly sessionRole?: 'orchestrator' | 'worker' | 'subagent' | 'sandbox' },
+  ): string | undefined
+  resolveSessionPermissionPreset(role: 'orchestrator' | 'worker'): 'workspace-write' | 'danger-full-access'
+}
+
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
@@ -28,6 +37,8 @@ export interface SessionsHost {
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
+  /** Optional Policy Engine bridge enforcing P0 monotonic tool guards and P2 session permission presets. */
+  readonly policyEngine?: SessionPolicyGuard
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
   readonly masterId: string
@@ -164,7 +175,8 @@ export class Sessions {
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    const preset = this.host.policyEngine?.resolveSessionPermissionPreset(role) ?? 'danger-full-access'
+    ctx.permissionPresets.set(result.agent.session, preset)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -279,7 +291,10 @@ export class Sessions {
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent)) ?? refuseMerge(host.store, execution)))
+        agent.ctx.tools.guard(execution =>
+          host.policyEngine?.evaluateToolGuard(execution, { sessionRole: 'orchestrator' })
+          ?? noWait(execution, () => this.routed(agent))
+          ?? refuseMerge(host.store, execution)))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -311,6 +326,8 @@ export class Sessions {
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      const policyRefusal = this.host.policyEngine?.evaluateToolGuard(execution, { ticketId, sessionRole: 'worker' })
+      if (policyRefusal) return policyRefusal
       const onGitcode = (current.follows ?? []).some(item => item.thread.startsWith('gitcode:'))
       return refuseMerge(store, execution, onGitcode ? 'gitcode' : undefined)
     })]

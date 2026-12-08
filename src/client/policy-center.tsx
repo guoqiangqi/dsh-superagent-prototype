@@ -92,6 +92,7 @@ const L_SYS_REDLINES: readonly { code: string; domain: string; desc: string }[] 
   { code: 'L-SYS-BASELINE-01', domain: 'service.ingress', desc: '策略与名册仅从受保护分支基线读取，严禁加载未合入 PR 分支配置' },
   { code: 'L-SYS-SSRF-01', domain: 'service.rbac', desc: '跨仓名册路径（owner/repo:path@ref）严格受社区级 L-Org 白名单约束' },
   { code: 'L-SYS-CIRCUIT-01', domain: 'service.egress', desc: '运行期熔断仅允许单向向安全侧降级（auto → draft → shadow → off），禁止自动升级' },
+  { code: 'L-SYS-TOOL-GUARD-01', domain: 'ctx.tools.guard', desc: 'DSH 单调工具守卫强制拦截强推保护分支、--admin 绕过、擅改策略/名册文件、凭据外传与接管期写操作' },
 ]
 
 function filterSectionProvenance(
@@ -162,7 +163,9 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
 
   const entries = effective ? filterSectionProvenance(effective.provenance, meta.prefixes) : []
   const origins = [...new Set(entries.map(([, o]) => o))]
-  const hasClamped = origins.includes('l-sys') || origins.includes('l-org')
+  const moduleComparisons = effective?.fieldComparisons?.filter(c => c.module === meta.id) ?? []
+  const clampedCount = moduleComparisons.filter(c => c.clamped).length
+  const hasClamped = clampedCount > 0 || origins.includes('l-sys') || origins.includes('l-org')
   const isStrict = effective?.sourceMode === 'repo-strict'
 
   return <div className="dt-banner dt-policy-ref" role="region" aria-label={t('policyRefPrefix')}>
@@ -172,7 +175,10 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
           {t(`policySection.${meta.id}`)}
         </span>
         {effective && <span className="dt-tag" data-tone={isStrict ? 'warning' : 'outline'}>
-          {t('policyRefModeLabel')}: {effective.sourceMode}
+          {t('policyRefModeLabel')}: {effective.sourceMode} · Rev #{effective.revision}
+        </span>}
+        {clampedCount > 0 && <span className="dt-tag" data-tone="warning">
+          {t('policyCenterFieldClamped')}: {clampedCount}
         </span>}
         {origins.map(origin => {
           const badge = ORIGIN_META[origin] ?? { label: origin, tone: 'neutral' as const }
@@ -509,12 +515,20 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
   const changeMode = async (patch: { sourceMode?: 'sa-panel' | 'hybrid' | 'repo-strict'; gate3Enforced?: boolean }) => {
     setBusy(true); setError(''); setNotice('')
     try {
-      const next = await call('PUT policy/source-mode', { body: patch })
+      const next = await call('PUT policy/source-mode', {
+        body: { ...patch, ...(effective ? { expectedRevision: effective.revision } : {}) },
+      })
       setEffective(next)
       setCandidateYaml(next.effectiveYaml)
       setNotice(t('policyCenterSaved'))
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('REVISION_CONFLICT')) {
+        setError(t('policyCenterRevisionConflict'))
+        await reload()
+      } else {
+        setError(msg)
+      }
     } finally { setBusy(false) }
   }
 
@@ -545,9 +559,21 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
     setBusy(true); setError(''); setNotice('')
     try {
       const res = await call('POST policy/apply-yaml', {
-        body: { yaml: candidateYaml, operatorLogin: operatorLogin.trim() || 'panel-admin' },
+        body: {
+          yaml: candidateYaml,
+          operatorLogin: operatorLogin.trim() || 'panel-admin',
+          ...(effective ? { expectedRevision: effective.revision } : {}),
+        },
       })
-      if (!res.ok) { setError(res.errors?.join('; ') ?? res.errorCode ?? 'Apply YAML failed'); return }
+      if (!res.ok) {
+        if (res.errorCode === 'REVISION_CONFLICT') {
+          setError(t('policyCenterRevisionConflict'))
+          await reload()
+        } else {
+          setError(res.errors?.join('; ') ?? res.errorCode ?? 'Apply YAML failed')
+        }
+        return
+      }
       setNotice(t('policyCenterYamlApplied'))
       await reload()
     } catch (err) {
@@ -559,9 +585,21 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
     setBusy(true); setError(''); setNotice('')
     try {
       const res = await call('POST policy/apply-patch', {
-        body: { patch, operatorLogin: operatorLogin.trim() || 'panel-admin' },
+        body: {
+          patch,
+          operatorLogin: operatorLogin.trim() || 'panel-admin',
+          ...(effective ? { expectedRevision: effective.revision } : {}),
+        },
       })
-      if (!res.ok) { setError(res.errors?.join('; ') ?? res.errorCode ?? 'Save failed'); return }
+      if (!res.ok) {
+        if (res.errorCode === 'REVISION_CONFLICT') {
+          setError(t('policyCenterRevisionConflict'))
+          await reload()
+        } else {
+          setError(res.errors?.join('; ') ?? res.errorCode ?? 'Save failed')
+        }
+        return
+      }
       setNotice(t('policyCenterModuleSaved'))
       await reload()
     } catch (err) {
@@ -583,8 +621,18 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
       : communityYaml)
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await call('PUT policy/community', { body: { yaml: yamlToSave } })
-      if (!res.ok) { setError(res.error ?? 'Invalid community-policy.yaml'); return }
+      const res = await call('PUT policy/community', {
+        body: { yaml: yamlToSave, ...(effective ? { expectedRevision: effective.revision } : {}) },
+      })
+      if (!res.ok) {
+        if (res.errorCode === 'REVISION_CONFLICT') {
+          setError(t('policyCenterRevisionConflict'))
+          await reload()
+        } else {
+          setError(res.error ?? 'Invalid community-policy.yaml')
+        }
+        return
+      }
       if (res.effective) {
         setEffective(res.effective)
         hydrateOrgForm(res.effective)
@@ -663,6 +711,12 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
 
   const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending') ?? []
   const isStrict = effective?.sourceMode === 'repo-strict'
+  const caps = new Set(effective?.access?.capabilities ?? [])
+  const canEditOrg = !effective?.access || caps.has('policy.edit.org')
+  const canEditRepo = !effective?.access || caps.has('policy.edit.repo')
+  const canTripCircuit = !effective?.access || caps.has('policy.circuit.trip')
+  const canResetCircuit = !effective?.access || caps.has('policy.circuit.reset')
+  const canResolveDraft = !effective?.access || caps.has('policy.draft.resolve')
 
   return <div className="dt-section">
     <p className="dt-hint">{t('policyCenterIntro')}</p>
@@ -672,8 +726,14 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
     {/* Header: Snapshot, Authority Mode & Sub-tab Switcher */}
     {effective && <section className="dt-form dt-block">
       <div className="dt-head">
-        <h3 className="dt-block-title">{t('policyCenterSnapshot')}</h3>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={refreshBaseline}>
+        <div className="dt-head-title">
+          <h3 className="dt-block-title">{t('policyCenterSnapshot')}</h3>
+          <span className="dt-tag" data-tone="outline">{t('policyCenterRevision')} #{effective.revision}</span>
+          {effective.access && <span className="dt-tag" data-tone={effective.access.owner || effective.access.role === 'admin' ? 'info' : 'neutral'}>
+            {t('policyCenterOperatorRole')}: {effective.access.role}
+          </span>}
+        </div>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
           {t('policyCenterRefresh')}
         </button>
       </div>
@@ -682,14 +742,14 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
         <dt>Snapshot</dt><dd><code>{effective.snapshot.snapshotId}</code> · <code>{effective.snapshot.targetBranch}@{effective.snapshot.baselineCommitSha}</code></dd>
         <dt>{t('policyCenterSourceMode')}</dt>
         <dd className="dt-actions">
-          <select value={effective.sourceMode} disabled={busy}
+          <select value={effective.sourceMode} disabled={busy || !canEditOrg}
             onChange={e => void changeMode({ sourceMode: e.target.value as 'sa-panel' | 'hybrid' | 'repo-strict' })}>
             <option value="sa-panel">sa-panel（面板主导 · 表单与 YAML 均可直接生效）</option>
             <option value="hybrid">hybrid（仓库 policy.yaml 优先 + 面板补位）</option>
             <option value="repo-strict">repo-strict（受保护分支严格只读）</option>
           </select>
           <label>
-            <input type="checkbox" checked={effective.gate3Enforced} disabled={busy}
+            <input type="checkbox" checked={effective.gate3Enforced} disabled={busy || !canEditOrg}
               onChange={e => void changeMode({ gate3Enforced: e.target.checked })} />{' '}
             {t('policyCenterGate3Toggle')}
           </label>
@@ -768,7 +828,7 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
         </dl> : <textarea rows={10} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={communityYaml}
           onChange={e => setCommunityYaml(e.target.value)} />}
         <div className="dt-actions">
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={() => void saveCommunityYaml()}>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canEditOrg} onClick={() => void saveCommunityYaml()}>
             {t('policyCenterSaveCommunity')}
           </button>
         </div>
@@ -814,9 +874,20 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
               <RepoModuleQuickEditor
                 sectionId={sec.id}
                 effective={effective}
-                disabled={busy || isStrict}
+                disabled={busy || isStrict || !canEditRepo}
                 onSavePatch={saveModulePatch}
               />
+              {(effective.fieldComparisons?.filter(c => c.module === sec.id) ?? []).length > 0 && <div className="dt-actions">
+                {effective.fieldComparisons.filter(c => c.module === sec.id).slice(0, 6).map(comp => {
+                  const badge = ORIGIN_META[comp.origin] ?? { label: comp.origin, tone: 'neutral' as const }
+                  const fmt = (v: unknown) => Array.isArray(v) ? `[${v.join(',')}]` : String(v)
+                  return <span key={comp.field} className="dt-tag" data-tone={comp.clamped ? 'warning' : badge.tone}>
+                    {comp.field.split('.').slice(-1)[0]}: {fmt(comp.effective)} ({t('policyCenterFieldInherited')}={fmt(comp.inherited)}
+                    {comp.override !== undefined ? ` / ${t('policyCenterFieldOverride')}=${fmt(comp.override)}` : ''}
+                    {comp.clamped ? ` · ${t('policyCenterFieldClamped')}` : ''})
+                  </span>
+                })}
+              </div>}
               {fields.length > 0 && <div className="dt-actions">
                 {fields.slice(0, 8).map(([field, origin]) => {
                   const badge = ORIGIN_META[origin] ?? { label: origin, tone: 'neutral' as const }
@@ -870,7 +941,7 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
         <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={validateYaml}>
           {t('policyCenterValidateYaml')}
         </button>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || isStrict} onClick={applyYaml}>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || isStrict || !canEditRepo} onClick={applyYaml}>
           {t('policyCenterApplyYaml')}
         </button>
         <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.effectiveYaml)}>
@@ -896,14 +967,14 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
           <option value="off">off</option>
         </select>
         <input type="text" placeholder="紧急降级原因" value={tripReason} onChange={e => setTripReason(e.target.value)} />
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !tripReason.trim()} onClick={tripCircuit}>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canTripCircuit || !tripReason.trim()} onClick={tripCircuit}>
           {t('policyCenterTripCircuit')}
         </button>
       </div>
       {effective.activeCircuits.length > 0 && <ul className="dt-list">
         {effective.activeCircuits.map(c => <li key={c.targetKey} className="dt-row">
           <code>{c.targetKey}</code> → <strong>{c.cappedMode}</strong> ({c.reason})
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void resetCircuit(c.targetKey)}>Reset</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResetCircuit} onClick={() => void resetCircuit(c.targetKey)}>Reset</button>
         </li>)}
       </ul>}
       {pendingDrafts.length > 0 && <div className="dt-section">
@@ -911,8 +982,8 @@ export function PolicyCenterPage({ focus }: { focus?: string }) {
         <ul className="dt-list">
           {pendingDrafts.map(d => <li key={d.draftId} className="dt-row">
             <code>{d.draftId}</code> [{d.kind}] {d.scenarioId ?? ''}
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={() => void resolveDraft(d.draftId, 'approved')}>Approve</button>
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void resolveDraft(d.draftId, 'rejected')}>Reject</button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>Approve</button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>Reject</button>
           </li>)}
         </ul>
       </div>}

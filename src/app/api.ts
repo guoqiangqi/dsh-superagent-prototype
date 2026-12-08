@@ -7,6 +7,7 @@ import type {
   CircuitTargetKey,
   DraftQueueRecord,
   PanelPatchResult,
+  PolicyAccessSnapshot,
   PolicyAction,
   PolicySourceMode,
   PolicyValidationResult,
@@ -53,12 +54,13 @@ export interface Api {
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
-  'GET policy/effective': { response: PolicyEffectiveView }
-  'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean }; response: PolicyEffectiveView }
+  'GET policy/access': { query?: { operator?: string }; response: PolicyAccessSnapshot }
+  'GET policy/effective': { query?: { operator?: string }; response: PolicyEffectiveView }
+  'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean; expectedRevision?: number }; response: PolicyEffectiveView }
   'POST policy/validate': { body: { yaml: string }; response: PolicyValidationResult }
-  'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string }; response: PanelPatchResult }
-  'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string }; response: PanelPatchResult }
-  'PUT policy/community': { body: { yaml: string }; response: { ok: boolean; error?: string; effective?: PolicyEffectiveView } }
+  'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
+  'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
+  'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView } }
   'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
   'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
   'GET policy/circuits': { response: { items: readonly CircuitRecord[] } }

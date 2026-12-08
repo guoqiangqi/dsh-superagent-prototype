@@ -410,19 +410,37 @@ export class CommunityDispatch {
       if (!cmd) {
         sandbox = { status: 'skipped' }
       } else {
-        try {
-          const { stdout, stderr } = await execFileAsync('sh', ['-lc', cmd], {
-            timeout: config.sandboxTimeoutSeconds * 1000,
-            maxBuffer: 256 * 1024,
-            env: sanitizedSandboxEnv(current.number),
-          })
-          sandbox = { status: 'not_reproduced', exitCode: 0, output: redactSandboxOutput(`${stdout}\n${stderr}`.trim()).slice(0, 1200) }
-        } catch (err) {
-          const e = err as { code?: number | string; killed?: boolean; stdout?: string; stderr?: string; message?: string }
-          const out = redactSandboxOutput(`${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || '')
-          sandbox = e.killed
-            ? { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
-            : { status: 'reproduced', exitCode: typeof e.code === 'number' ? e.code : 1, output: out.slice(0, 1200) }
+        const rawArgv = ['sh', '-lc', cmd]
+        const confinement = this.policyEngine
+          ? await this.policyEngine.confineSandboxCommand(rawArgv, { workspaceRoot: process.cwd(), mode: 'read-only', signal: this.signal })
+          : { argv: rawArgv, enforcement: 'env-sanitized' as const, denialSignatures: [], runnerFailureRules: [] }
+        if (confinement.blockedReason) {
+          sandbox = { status: 'error', output: confinement.blockedReason }
+        } else {
+          const [execBin, ...execArgs] = confinement.argv
+          try {
+            const { stdout, stderr } = await execFileAsync(execBin ?? 'sh', execArgs, {
+              timeout: config.sandboxTimeoutSeconds * 1000,
+              maxBuffer: 256 * 1024,
+              env: sanitizedSandboxEnv(current.number),
+            })
+            sandbox = { status: 'not_reproduced', exitCode: 0, output: redactSandboxOutput(`${stdout}\n${stderr}`.trim()).slice(0, 1200) }
+          } catch (err) {
+            const e = err as { code?: number | string; killed?: boolean; stdout?: string; stderr?: string; message?: string }
+            const exitCode = typeof e.code === 'number' ? e.code : 1
+            const rawStderr = `${e.stderr ?? ''}\n${e.message ?? ''}`
+            const out = redactSandboxOutput(`${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || '')
+            if (e.killed) {
+              sandbox = { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
+            } else {
+              const kind = this.policyEngine?.classifySandboxFailure(exitCode, rawStderr, confinement) ?? 'reproduced'
+              sandbox = kind === 'runner_failed'
+                ? { status: 'error', exitCode, output: `[sandbox runner failure] ${out}`.slice(0, 1200) }
+                : kind === 'sandbox_denied'
+                  ? { status: 'error', exitCode, output: `[sandbox read-only denial] ${out}`.slice(0, 1200) }
+                  : { status: 'reproduced', exitCode, output: out.slice(0, 1200) }
+            }
+          }
         }
       }
     }

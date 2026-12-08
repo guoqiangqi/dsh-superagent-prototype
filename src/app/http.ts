@@ -9,7 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
-import { POLICY_ACTIONS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicySourceMode } from '@community-workflows/policy-engine'
+import { POLICY_ACTIONS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
 import type { CommunityDispatch } from './community-dispatch.ts'
 import type { CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
@@ -67,7 +67,7 @@ export interface HttpHost {
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 403 | 404 | 409, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -148,7 +148,7 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 export type PromptsView = ReturnType<typeof promptsView>
 
 interface Input<K extends keyof Api> {
-  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; operator?: string
 }
 type CommunityOnlyRoute = 'GET community/projects' | 'POST community/projects' | 'PATCH community/projects/:id' | 'DELETE community/projects/:id' | 'GET community/overview'
 type RepoRoute = Exclude<keyof Api, CommunityOnlyRoute>
@@ -173,6 +173,11 @@ function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+  const requirePolicyAccess = (capability: PolicyPanelCapability, operator?: string) => {
+    if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    const decision = runtime.policyEngine.checkPanelAccess(capability, operator)
+    if (!decision.allowed) throw new RouteError(403, decision.reason)
+  }
   return {
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
@@ -227,48 +232,68 @@ function routes(runtime: HttpHost): Routes {
       return runtime.settings.save(block, request.value, request.revision, 'panel')
     },
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
-    'GET policy/effective': () => {
+    'GET policy/access': ({ query, operator }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      return runtime.policyEngine.effectiveView()
+      return runtime.policyEngine.accessSnapshot(operator ?? query.operator)
     },
-    'PUT policy/source-mode': async ({ body }) => {
+    'GET policy/effective': ({ query, operator }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+      return runtime.policyEngine.effectiveView(operator ?? query.operator)
+    },
+    'PUT policy/source-mode': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.org', operator)
       const req = z.object({
         sourceMode: z.enum(['sa-panel', 'hybrid', 'repo-strict']).optional(),
         gate3Enforced: z.boolean().optional(),
+        expectedRevision: z.number().int().positive().optional(),
       }).parse(await body())
-      if (req.sourceMode !== undefined) runtime.policyEngine.setSourceMode(req.sourceMode as PolicySourceMode)
-      if (req.gate3Enforced !== undefined) runtime.policyEngine.setGate3Enforced(req.gate3Enforced)
-      return runtime.policyEngine.effectiveView()
+      try {
+        if (req.sourceMode !== undefined) runtime.policyEngine!.setSourceMode(req.sourceMode as PolicySourceMode, req.expectedRevision)
+        if (req.gate3Enforced !== undefined) {
+          const rev = req.sourceMode !== undefined ? undefined : req.expectedRevision
+          runtime.policyEngine!.setGate3Enforced(req.gate3Enforced, rev)
+        }
+        return runtime.policyEngine!.effectiveView(operator)
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('REVISION_CONFLICT:')) {
+          throw new RouteError(409, err.message)
+        }
+        throw err
+      }
     },
     'POST policy/validate': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
       const req = z.object({ yaml: z.string().max(256 * 1024) }).parse(await body())
       return runtime.policyEngine.validateCandidateYaml(req.yaml)
     },
-    'POST policy/apply-yaml': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/apply-yaml': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
       const req = z.object({
         yaml: z.string().max(256 * 1024),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
+        expectedRevision: z.number().int().positive().optional(),
       }).parse(await body())
-      return runtime.policyEngine.applyRepoYaml(req.yaml, req.operatorLogin)
+      return runtime.policyEngine!.applyRepoYaml(req.yaml, operator ?? req.operatorLogin, req.expectedRevision)
     },
-    'POST policy/apply-patch': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/apply-patch': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
       const req = z.object({
         patch: z.record(z.string(), z.unknown()),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
+        expectedRevision: z.number().int().positive().optional(),
       }).parse(await body())
-      return runtime.policyEngine.applyPatchAndSyncSettings(req.patch, req.operatorLogin)
+      return runtime.policyEngine!.applyPatchAndSyncSettings(req.patch, operator ?? req.operatorLogin, req.expectedRevision)
     },
-    'PUT policy/community': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      const req = z.object({ yaml: z.string().max(256 * 1024) }).parse(await body())
-      return runtime.policyEngine.updateCommunityPolicyYaml(req.yaml)
+    'PUT policy/community': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.org', operator)
+      const req = z.object({
+        yaml: z.string().max(256 * 1024),
+        expectedRevision: z.number().int().positive().optional(),
+      }).parse(await body())
+      return runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision)
     },
-    'POST policy/refresh': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/refresh': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
       let raw: unknown = {}
       try { raw = await body() } catch { raw = {} }
       const req = z.object({
@@ -276,12 +301,12 @@ function routes(runtime: HttpHost): Routes {
         baselineCommitSha: z.string().trim().min(1).max(120).optional(),
         force: z.boolean().optional(),
       }).parse(raw ?? {})
-      const res = await runtime.policyEngine.refreshBaseline(req)
+      const res = await runtime.policyEngine!.refreshBaseline(req)
       return {
         usedFallback: res.usedFallback,
         changed: res.changed,
         changedDomains: res.changedDomains,
-        effective: runtime.policyEngine.effectiveView(),
+        effective: runtime.policyEngine!.effectiveView(operator),
         ...(res.error ? { error: res.error.message } : {}),
       }
     },
@@ -307,14 +332,14 @@ function routes(runtime: HttpHost): Routes {
       if (!runtime.policyEngine) return { items: [] }
       return { items: runtime.policyEngine.listCircuits() }
     },
-    'POST policy/circuits/trip': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/circuits/trip': async ({ body, operator }) => {
+      requirePolicyAccess('policy.circuit.trip', operator)
       const req = z.object({
         targetKey: z.string().trim().regex(/^(?:scenario|plugin):[A-Za-z0-9._-]+$/),
         targetMode: z.enum(['draft', 'shadow', 'off']),
         reason: z.string().trim().min(1).max(400),
       }).parse(await body())
-      const circuit = runtime.policyEngine.tripCircuit({
+      const circuit = runtime.policyEngine!.tripCircuit({
         targetKey: req.targetKey as CircuitTargetKey,
         targetMode: req.targetMode as CircuitCappedMode,
         trippedBy: 'human_emergency',
@@ -322,17 +347,17 @@ function routes(runtime: HttpHost): Routes {
       })
       return { circuit }
     },
-    'POST policy/circuits/reset': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/circuits/reset': async ({ body, operator }) => {
+      requirePolicyAccess('policy.circuit.reset', operator)
       const req = z.object({
         targetKey: z.string().trim().regex(/^(?:scenario|plugin):[A-Za-z0-9._-]+$/),
         operatorLogin: z.string().trim().min(1).max(120),
         auditReason: z.string().trim().min(1).max(400),
         forceBeforeCooldown: z.boolean().optional(),
       }).parse(await body())
-      return runtime.policyEngine.resetCircuit({
+      return runtime.policyEngine!.resetCircuit({
         targetKey: req.targetKey as CircuitTargetKey,
-        operatorLogin: req.operatorLogin,
+        operatorLogin: operator ?? req.operatorLogin,
         auditReason: req.auditReason,
         forceBeforeCooldown: req.forceBeforeCooldown,
       })
@@ -345,16 +370,16 @@ function routes(runtime: HttpHost): Routes {
       const lim = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 50)) : 50
       return { items: runtime.policyEngine.listDrafts(status, lim) }
     },
-    'POST policy/drafts/:id/resolve': async ({ params, body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/drafts/:id/resolve': async ({ params, body, operator }) => {
+      requirePolicyAccess('policy.draft.resolve', operator)
       const req = z.object({
         decision: z.enum(['approved', 'rejected']),
         operatorLogin: z.string().trim().min(1).max(120),
       }).parse(await body())
-      return await runtime.policyEngine.resolveDraft({
+      return await runtime.policyEngine!.resolveDraft({
         draftId: params.id,
         decision: req.decision,
-        operatorLogin: req.operatorLogin,
+        operatorLogin: operator ?? req.operatorLogin,
       })
     },
     'GET policy/audit': ({ query }) => {
@@ -364,17 +389,18 @@ function routes(runtime: HttpHost): Routes {
       const lim = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 30)) : 30
       return runtime.policyEngine.auditView(lim)
     },
-    'POST policy/takeover': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+    'POST policy/takeover': async ({ body, operator }) => {
+      requirePolicyAccess('policy.takeover', operator)
       const req = z.object({
         ticketId: z.string().trim().min(1).max(120),
         action: z.enum(['start', 'resume']),
         operatorLogin: z.string().trim().min(1).max(120),
         reason: z.string().trim().max(400).optional(),
       }).parse(await body())
+      const actor = operator ?? req.operatorLogin
       const session = req.action === 'start'
-        ? runtime.policyEngine.startTakeover(req.ticketId, req.operatorLogin, req.reason)
-        : runtime.policyEngine.resumeTakeover(req.ticketId, req.operatorLogin, req.reason)
+        ? runtime.policyEngine!.startTakeover(req.ticketId, actor, req.reason)
+        : runtime.policyEngine!.resumeTakeover(req.ticketId, actor, req.reason)
       return { session }
     },
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
@@ -428,7 +454,10 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+        const operator = typeof req.headers['x-dsh-operator'] === 'string' && req.headers['x-dsh-operator'].trim()
+          ? req.headers['x-dsh-operator'].trim()
+          : undefined
+        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }
@@ -498,7 +527,10 @@ export function registerCommunityHttp(ctx: Context, manager: Pick<CommunityManag
         const table = routes(host)
         const route = match(table, method, segments)
         if (!route) throw new RouteError(404, 'Unknown operation')
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+        const operator = typeof req.headers['x-dsh-operator'] === 'string' && req.headers['x-dsh-operator'].trim()
+          ? req.headers['x-dsh-operator'].trim()
+          : undefined
+        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))
       } catch (error) {
         if (error instanceof Error && /already exists|cannot be disabled|cannot be removed|not found/i.test(error.message)) {
           json(res, /not found/i.test(error.message) ? 404 : 400, { error: error.message }); return

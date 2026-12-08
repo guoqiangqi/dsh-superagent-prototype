@@ -393,10 +393,23 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { restarting, revision: server.revisions[block] }
   } },
   'GET policy/history': { answer: () => server.history },
-  'GET policy/effective': { answer: () => ({
-    repoKey: 'owner/repo', sourceMode: 'sa-panel', gate3Enforced: false,
+  'GET policy/access': { query: ['operator'], answer: () => ({
+    principal: 'owner', owner: true, role: 'owner',
+    capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
+    matchedSources: ['local-owner'],
+  }) },
+  'GET policy/effective': { query: ['operator'], answer: () => ({
+    repoKey: 'owner/repo', revision: 1, sourceMode: 'sa-panel', gate3Enforced: false,
     snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'sa-panel', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
     provenance: {},
+    fieldComparisons: [
+      { field: 'service.ingress.guard.burst_limit_per_10m', module: 'guard', effective: 10, inherited: 10, origin: 'panel', clamped: false },
+    ],
+    access: {
+      principal: 'owner', owner: true, role: 'owner',
+      capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
+      matchedSources: ['local-owner'],
+    },
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
@@ -404,9 +417,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
   }) },
   'PUT policy/source-mode': { body: true, answer: () => ({
-    repoKey: 'owner/repo', sourceMode: 'hybrid', gate3Enforced: false,
+    repoKey: 'owner/repo', revision: 2, sourceMode: 'hybrid', gate3Enforced: false,
     snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'hybrid', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
     provenance: {},
+    fieldComparisons: [],
+    access: {
+      principal: 'owner', owner: true, role: 'owner',
+      capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
+      matchedSources: ['local-owner'],
+    },
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
@@ -414,20 +433,26 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
   }) },
   'POST policy/validate': { body: true, answer: () => ({ valid: true, errors: [], warnings: [] }) },
-  'POST policy/apply-yaml': { body: true, answer: () => ({ ok: true }) },
-  'POST policy/apply-patch': { body: true, answer: () => ({ ok: true }) },
-  'PUT policy/community': { body: true, answer: () => ({ ok: true }) },
+  'POST policy/apply-yaml': { body: true, answer: () => ({ ok: true, revision: 2 }) },
+  'POST policy/apply-patch': { body: true, answer: () => ({ ok: true, revision: 2 }) },
+  'PUT policy/community': { body: true, answer: () => ({ ok: true, currentRevision: 2 }) },
   'POST policy/refresh': { answer: () => ({
     usedFallback: false, changed: false, changedDomains: [],
     effective: {
-      repoKey: 'owner/repo', sourceMode: 'sa-panel', gate3Enforced: false,
+      repoKey: 'owner/repo', revision: 1, sourceMode: 'sa-panel', gate3Enforced: false,
       snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'sa-panel', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
       provenance: {},
+      fieldComparisons: [],
+      access: {
+        principal: 'owner', owner: true, role: 'owner',
+        capabilities: ['policy.read', 'policy.simulate', 'policy.edit.repo', 'policy.edit.org', 'policy.circuit.trip', 'policy.circuit.reset', 'policy.draft.resolve', 'policy.takeover'],
+        matchedSources: ['local-owner'],
+      },
       service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
       business: {} as never,
       effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-    orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
-    warnings: [], activeCircuits: [], pendingDraftCount: 0,
+      orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
+      warnings: [], activeCircuits: [], pendingDraftCount: 0,
     },
   }) },
   'POST policy/simulate-rbac': { body: true, answer: () => ({

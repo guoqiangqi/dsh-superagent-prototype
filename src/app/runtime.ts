@@ -154,10 +154,6 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime,
-        closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const rosterCache = new ExternalFileCache(180_000)
       let forgesRef: ForgeRegistry | undefined
       const policyEngine = this.policyEngine = new PolicyEngineBridge({
@@ -173,6 +169,10 @@ export class Runtime extends Service implements SourceHost {
         health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
         log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
       })
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, policyEngine, health: board.claim('models'), masterId,
+        lifetime: this.lifetime,
+        closing: () => this.closing(), environment,
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() },

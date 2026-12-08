@@ -5,8 +5,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
+  buildPanelAccessSnapshot,
+  computePolicyFieldComparisons,
   createCordisPolicyEngineService,
   DEFAULT_L_ORG_BASELINE,
+  evaluateMonotonicToolGuard,
+  evaluatePanelAccess,
   exportCommunityPolicyYaml,
   fromSaSettingsV2,
   normalizePolicyInput,
@@ -37,9 +41,13 @@ import {
   type PanelPatchResult,
   type PersistedSnapshotRecord,
   type PluginManifest,
+  type PolicyAccessDecision,
+  type PolicyAccessSnapshot,
   type PolicyChangeEvent,
   type PolicyEngineCordisService,
+  type PolicyFieldComparison,
   type PolicyOriginLayer,
+  type PolicyPanelCapability,
   type PolicyRefreshResult,
   type PolicySnapshot,
   type PolicySourceMode,
@@ -66,10 +74,13 @@ declare module '@deepseek-ai/cordis' {
 
 export interface PolicyEffectiveView {
   readonly repoKey: string
+  readonly revision: number
   readonly sourceMode: PolicySourceMode
   readonly gate3Enforced: boolean
   readonly snapshot: PolicySnapshot
   readonly provenance: Readonly<Record<string, PolicyOriginLayer>>
+  readonly fieldComparisons: readonly PolicyFieldComparison[]
+  readonly access: PolicyAccessSnapshot
   readonly service: {
     readonly rbac: Omit<CompiledServiceRules['rbac'], 'trustedBots'> & { readonly trustedBots: readonly string[] }
     readonly ingress: CompiledServiceRules['ingress']
@@ -93,6 +104,20 @@ export interface PolicyEffectiveView {
   readonly warnings: CompiledPolicy['warnings']
   readonly activeCircuits: readonly CircuitRecord[]
   readonly pendingDraftCount: number
+}
+
+export interface SandboxRunnerFailureRule {
+  readonly allowedExitCodes?: readonly number[]
+  readonly fatalSignatures: readonly string[]
+  readonly informationalLines?: readonly string[]
+}
+
+export interface SandboxConfinementResult {
+  readonly argv: readonly string[]
+  readonly enforcement: 'full' | 'partial' | 'env-sanitized'
+  readonly denialSignatures: readonly string[]
+  readonly runnerFailureRules: readonly SandboxRunnerFailureRule[]
+  readonly blockedReason?: string
 }
 
 export interface PolicyAuditView {
@@ -122,6 +147,7 @@ const EVAL_CIRCUIT_FAILURE_RATIO = 0.4
 export class PolicyEngineBridge {
   readonly stateStore: SqlitePolicyStateStore
   readonly service: PolicyEngineCordisService
+  private readonly ctx?: Context
   private readonly store: Store
   private readonly getRepository: () => string
   private readonly getForges?: () => ForgeRegistry | undefined
@@ -129,6 +155,8 @@ export class PolicyEngineBridge {
   private readonly log: (message: string) => void
   private readonly scopeStorage = new AsyncLocalStorage<EgressExecutionScope>()
   private readonly evalHistory = new Map<ScenarioId, boolean[]>()
+  private readonly bridgeDisposers: (() => void)[] = []
+  private revision: number
   private sourceMode: PolicySourceMode
   private gate3Enforced: boolean
   private communityYaml: string
@@ -136,6 +164,7 @@ export class PolicyEngineBridge {
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
 
   constructor(options: PolicyEngineBridgeOptions) {
+    this.ctx = options.ctx
     this.store = options.store
     this.getRepository = options.getRepository
     this.getForges = options.getForges
@@ -143,6 +172,7 @@ export class PolicyEngineBridge {
     this.log = options.log ?? (() => {})
     this.stateStore = new SqlitePolicyStateStore(options.store.db)
 
+    this.revision = options.store.get(KV.policyEngine.revision) ?? 1
     this.sourceMode = options.store.get(KV.policyEngine.sourceMode) ?? options.initialSourceMode ?? 'sa-panel'
     this.gate3Enforced = options.store.get(KV.policyEngine.gate3Enforced) ?? options.initialGate3Enforced ?? false
     this.communityYaml = options.store.get(KV.policyEngine.communityYaml) ?? ''
@@ -188,8 +218,234 @@ export class PolicyEngineBridge {
 
     this.service.onPolicyChanged((ev) => {
       this.updateHealth(`Snapshot ${ev.nextSnapshotId.slice(0, 14)} (${this.sourceMode})`)
+      this.notifyRemoteAccessChanged()
     })
+    this.installDshToolGuard()
+    this.installDshRemoteAccessBridge()
     this.updateHealth(`Ready (${this.sourceMode})`)
+  }
+
+  /** Safely reads an optional Cordis service via `ctx.get(key)` (avoiding Cordis inject-throw) with plain-object fallback for tests. */
+  private readOptionalService<T>(key: string): T | undefined {
+    const raw = this.ctx as unknown as { get?: (name: string) => unknown } & Record<string, unknown> | undefined
+    if (!raw) return undefined
+    try {
+      if (typeof raw.get === 'function') return raw.get(key) as T | undefined
+      return raw[key] as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** P0: Registers a process-level monotonic tool guard on DSH `ctx.tools.guard()` when available. */
+  private installDshToolGuard(): void {
+    const tools = this.readOptionalService<{ guard?: (fn: (exec: { name?: string; arguments?: unknown }) => string | undefined) => () => void }>('tools')
+    if (typeof tools?.guard !== 'function') return
+    try {
+      const dispose = tools.guard(execution => this.evaluateToolGuard(execution))
+      if (typeof dispose === 'function') this.bridgeDisposers.push(dispose)
+    } catch (err) {
+      this.log(`policy-engine: could not register DSH monotonic tool guard: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /** P2: Bridges PolicyEngine RBAC into optional DSH `ctx.remoteAccess` when mounted by the host. */
+  private installDshRemoteAccessBridge(): void {
+    const remoteAccess = this.readOptionalService<{
+      registerPolicy?: (kind: string, policy: { bindings: (principal: { login?: string; id?: string }) => unknown[] }) => () => void
+      invalidate?: () => void
+    }>('remoteAccess')
+    if (typeof remoteAccess?.registerPolicy !== 'function') return
+    try {
+      const dispose = remoteAccess.registerPolicy('community-operator', {
+        bindings: (principal) => {
+          const login = principal.login ?? principal.id ?? ''
+          const snap = this.accessSnapshot(login || undefined)
+          return [{
+            role: { name: `policy:${snap.role}`, resource: 'global', actions: snap.capabilities },
+            resource: { kind: 'global', id: 'global' },
+          }]
+        },
+      })
+      if (typeof dispose === 'function') this.bridgeDisposers.push(dispose)
+    } catch {
+      // Optional seam: host may already register this principal kind or not expose `remoteAccess`.
+    }
+  }
+
+  private notifyRemoteAccessChanged(): void {
+    const remoteAccess = this.readOptionalService<{ invalidate?: () => void }>('remoteAccess')
+    try { remoteAccess?.invalidate?.() } catch { /* best-effort invalidation */ }
+  }
+
+  /**
+   * P0: Monotonic tool guard for DSH `ctx.tools.guard()` and `Sessions`.
+   * Returns a non-empty refusal string on L-Sys/L-Org violation, or `undefined` to abstain.
+   */
+  evaluateToolGuard(
+    execution: { name?: string; arguments?: unknown } | undefined,
+    opts?: {
+      readonly ticketId?: string
+      readonly sessionRole?: 'orchestrator' | 'worker' | 'subagent' | 'sandbox'
+    },
+  ): string | undefined {
+    if (!execution?.name) return undefined
+    const repoKey = this.currentRepoKey()
+    const effectivePolicy = this.service.effectiveWithProvenance(repoKey).compiled
+    const takenOver = opts?.ticketId ? this.isTicketTakenOver(opts.ticketId) : false
+    const activeScope = this.scopeStorage.getStore()
+    const decision = evaluateMonotonicToolGuard({
+      toolName: execution.name,
+      arguments: execution.arguments,
+      sessionRole: opts?.sessionRole,
+      ticketId: opts?.ticketId,
+      takenOver,
+      explicitMandate: activeScope?.mandate?.strength === 'explicit',
+      targetBranch: effectivePolicy.snapshot.targetBranch,
+      effectivePolicy,
+    })
+    if (!decision.allowed && decision.reason) {
+      const nowIso = new Date().toISOString()
+      const id = `tg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const traceMeta = {
+        snapshotId: effectivePolicy.snapshot.snapshotId,
+        evaluatedDomainHash: effectivePolicy.snapshot.domainsV2?.serviceEgress ?? effectivePolicy.snapshot.domains.egress,
+        baselineCommitSha: effectivePolicy.snapshot.baselineCommitSha,
+        gate: 'G3_EGRESS' as const,
+        circuitTripped: false,
+        reasonCode: decision.ruleId ?? 'L_SYS_TOOL_GUARD',
+      }
+      this.stateStore.appendTrace({
+        id: `tr_${id}`,
+        repoKey,
+        trace: traceMeta,
+        recordedAt: nowIso,
+      })
+      this.stateStore.appendIntercept({
+        id: `ic_${id}`,
+        repoKey,
+        actionId: `${execution.name}:${id}`,
+        kind: 'push_branch',
+        reason: decision.ruleId === 'L_SYS_TAKEOVER_ACTIVE' ? 'TICKET_TAKEN_OVER_OR_LEASE_REVOKED' : 'L_SYS_VIOLATION',
+        trace: traceMeta,
+        recordedAt: nowIso,
+      })
+      return decision.reason
+    }
+    return undefined
+  }
+
+  /** P2: Resolves the DSH permission preset for a Session based on active L-Org/L-Repo policy strictness. */
+  resolveSessionPermissionPreset(role: 'orchestrator' | 'worker'): 'workspace-write' | 'danger-full-access' {
+    const org = this.service.core.getOrgBaseline()
+    const maxEgress = org.lockedFloors?.maxEgressMode
+    if (role === 'worker' && (maxEgress === 'off' || maxEgress === 'shadow')) {
+      return 'workspace-write'
+    }
+    return 'danger-full-access'
+  }
+
+  /**
+   * P2: Confines a verification shell command using DSH `ctx.sandbox.confine()` when available,
+   * always running the P0 monotonic tool guard first so L-Sys red-lines hold even without OS sandbox.
+   */
+  async confineSandboxCommand(
+    argv: readonly string[],
+    opts: { readonly workspaceRoot: string; readonly mode?: 'read-only' | 'workspace-write'; readonly signal?: AbortSignal },
+  ): Promise<SandboxConfinementResult> {
+    const commandText = argv.at(-1) ?? argv.join(' ')
+    const guardRefusal = this.evaluateToolGuard(
+      { name: 'bash', arguments: { command: commandText } },
+      { sessionRole: 'sandbox' },
+    )
+    if (guardRefusal) {
+      return {
+        argv,
+        enforcement: 'env-sanitized',
+        denialSignatures: [],
+        runnerFailureRules: [],
+        blockedReason: guardRefusal,
+      }
+    }
+
+    const sandbox = this.readOptionalService<{
+      confine?: (
+        argv: readonly string[],
+        policy: { mode: 'read-only' | 'workspace-write'; workspaceRoot: string },
+        signal?: AbortSignal,
+      ) => Promise<{
+        argv: string[]
+        enforcement: 'full' | 'partial'
+        denialSignatures: readonly string[]
+        runnerFailureRules: readonly SandboxRunnerFailureRule[]
+      }>
+    }>('sandbox')
+
+    if (typeof sandbox?.confine === 'function') {
+      const confined = await sandbox.confine(
+        argv,
+        { mode: opts.mode ?? 'read-only', workspaceRoot: opts.workspaceRoot },
+        opts.signal,
+      )
+      return {
+        argv: confined.argv,
+        enforcement: confined.enforcement,
+        denialSignatures: confined.denialSignatures,
+        runnerFailureRules: confined.runnerFailureRules,
+      }
+    }
+
+    return {
+      argv: [...argv],
+      enforcement: 'env-sanitized',
+      denialSignatures: [],
+      runnerFailureRules: [],
+    }
+  }
+
+  /**
+   * P2: Classifies a failed confined command using DSH's two-stage stderr dialect:
+   * runnerFailureRules first (infrastructure fault), then denialSignatures (sandbox worked), else reproduced.
+   */
+  classifySandboxFailure(
+    exitCode: number,
+    stderr: string,
+    confinement: Pick<SandboxConfinementResult, 'denialSignatures' | 'runnerFailureRules'>,
+  ): 'runner_failed' | 'sandbox_denied' | 'reproduced' {
+    const rawLines = stderr.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    for (const rule of confinement.runnerFailureRules) {
+      if (rule.allowedExitCodes && rule.allowedExitCodes.length > 0 && !rule.allowedExitCodes.includes(exitCode)) {
+        continue
+      }
+      const excluded = new Set((rule.informationalLines ?? []).map(line => line.trim().toLowerCase()))
+      const remaining = rawLines.filter(line => !excluded.has(line.toLowerCase()))
+      for (const line of remaining) {
+        const lower = line.toLowerCase()
+        if (rule.fatalSignatures.some(sig => sig && lower.includes(sig.toLowerCase()))) {
+          return 'runner_failed'
+        }
+      }
+    }
+    const lowerStderr = stderr.toLowerCase()
+    if (confinement.denialSignatures.some(sig => sig && lowerStderr.includes(sig.toLowerCase()))) {
+      return 'sandbox_denied'
+    }
+    return 'reproduced'
+  }
+
+  /** P2: Builds the RBAC capability snapshot for a panel caller (local `owner` when `operatorLogin` omitted). */
+  accessSnapshot(operatorLogin?: string): PolicyAccessSnapshot {
+    const trimmed = operatorLogin?.trim()
+    if (!trimmed || trimmed === 'owner') {
+      return buildPanelAccessSnapshot({ principal: 'owner', isOwner: true })
+    }
+    const roleResolution = this.resolveActorRole({ login: trimmed, isHuman: true })
+    return buildPanelAccessSnapshot({ principal: trimmed, isOwner: false, roleResolution })
+  }
+
+  /** P2: Fail-closed capability check for Policy Center management endpoints. */
+  checkPanelAccess(capability: PolicyPanelCapability, operatorLogin?: string): PolicyAccessDecision {
+    return evaluatePanelAccess(this.accessSnapshot(operatorLogin), capability)
   }
 
   private currentRepoKey(): string {
@@ -491,18 +747,38 @@ export class PolicyEngineBridge {
   // P5 — Policy Center Management, YAML/Panel Sync, Circuits & Drafts
   // ==========================================================================
 
+  getRevision(): number {
+    return this.revision
+  }
+
+  private bumpRevision(): number {
+    this.revision += 1
+    this.store.set(KV.policyEngine.revision, this.revision)
+    return this.revision
+  }
+
+  private revisionConflictError(expectedRevision?: number): string | undefined {
+    if (expectedRevision !== undefined && expectedRevision !== this.revision) {
+      return `Revision conflict: expected rev #${expectedRevision}, current is rev #${this.revision}. Reload latest policy before retrying.`
+    }
+    return undefined
+  }
+
   getSourceMode(): PolicySourceMode {
     return this.sourceMode
   }
 
-  setSourceMode(mode: PolicySourceMode): PolicyEffectiveView {
+  setSourceMode(mode: PolicySourceMode, expectedRevision?: number): PolicyEffectiveView {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) throw new Error(`REVISION_CONFLICT: ${conflict}`)
     this.sourceMode = mode
     this.store.set(KV.policyEngine.sourceMode, mode)
     this.service.core.setSourceMode(mode)
     if (mode !== 'repo-strict') {
       this.syncFromSettings(this.store.settings())
     }
-    this.updateHealth(`Mode changed to ${mode}`)
+    this.bumpRevision()
+    this.updateHealth(`Mode changed to ${mode} (rev #${this.revision})`)
     return this.effectiveView()
   }
 
@@ -510,24 +786,36 @@ export class PolicyEngineBridge {
     return this.gate3Enforced
   }
 
-  setGate3Enforced(enforced: boolean): PolicyEffectiveView {
+  setGate3Enforced(enforced: boolean, expectedRevision?: number): PolicyEffectiveView {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) throw new Error(`REVISION_CONFLICT: ${conflict}`)
     this.gate3Enforced = enforced
     this.store.set(KV.policyEngine.gate3Enforced, enforced)
-    this.updateHealth(`Gate3 ${enforced ? 'enforced' : 'observe'}`)
+    this.bumpRevision()
+    this.updateHealth(`Gate3 ${enforced ? 'enforced' : 'observe'} (rev #${this.revision})`)
     return this.effectiveView()
   }
 
-  effectiveView(): PolicyEffectiveView {
+  effectiveView(operatorLogin?: string): PolicyEffectiveView {
     const repoKey = this.currentRepoKey()
     const eff = this.service.effectiveWithProvenance(repoKey)
     const pendingDrafts = this.stateStore.listDrafts({ repoKey, status: 'pending' })
     const org = this.service.core.getOrgBaseline()
+    const rawSettings = this.store.settings()
+    const fieldComparisons = computePolicyFieldComparisons(eff.compiled, org, {
+      guardEnabled: rawSettings.guard.enabled,
+      guardBurst: rawSettings.guard.burstLimitPerTenMin,
+      requireCiForMerge: rawSettings.policy.workflow.requireCiForMerge,
+    })
     return {
       repoKey,
+      revision: this.revision,
       sourceMode: this.sourceMode,
       gate3Enforced: this.gate3Enforced,
       snapshot: eff.compiled.snapshot,
       provenance: eff.provenance,
+      fieldComparisons,
+      access: this.accessSnapshot(operatorLogin),
       service: {
         rbac: {
           ...eff.compiled.service.rbac,
@@ -561,11 +849,21 @@ export class PolicyEngineBridge {
     return this.service.validateCandidateYaml(yamlText, this.currentRepoKey())
   }
 
-  applyRepoYaml(yamlText: string, operatorLogin: string): PanelPatchResult {
+  applyRepoYaml(yamlText: string, operatorLogin: string, expectedRevision?: number): PanelPatchResult {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) {
+      return {
+        ok: false,
+        errorCode: 'REVISION_CONFLICT',
+        currentRevision: this.revision,
+        errors: [conflict],
+      }
+    }
     if (this.sourceMode === 'repo-strict') {
       return {
         ok: false,
         errorCode: 'READ_ONLY_IN_REPO_STRICT',
+        currentRevision: this.revision,
         errors: ['Panel YAML apply is read-only in repo-strict mode; submit a PR to .community-workflow/policy.yaml instead.'],
       }
     }
@@ -575,33 +873,81 @@ export class PolicyEngineBridge {
       const patch: Record<string, unknown> = {}
       if (normalized.service) patch.service = normalized.service
       if (normalized.business) patch.business = normalized.business
-      return this.applyPatchAndSyncSettings(patch, operatorLogin)
+      return this.applyPatchAndSyncSettings(patch, operatorLogin, expectedRevision)
     } catch (err) {
       return {
         ok: false,
         errorCode: 'VALIDATION_FAILED',
+        currentRevision: this.revision,
         errors: [err instanceof Error ? err.message : String(err)],
       }
     }
   }
 
-  applyPatchAndSyncSettings(patch: Readonly<Record<string, unknown>>, operatorLogin: string): PanelPatchResult {
+  applyPatchAndSyncSettings(
+    patch: Readonly<Record<string, unknown>>,
+    operatorLogin: string,
+    expectedRevision?: number,
+  ): PanelPatchResult {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) {
+      return {
+        ok: false,
+        errorCode: 'REVISION_CONFLICT',
+        currentRevision: this.revision,
+        errors: [conflict],
+      }
+    }
     if (this.sourceMode === 'repo-strict') {
       return {
         ok: false,
         errorCode: 'READ_ONLY_IN_REPO_STRICT',
+        currentRevision: this.revision,
         errors: ['Panel rule edits are read-only in repo-strict mode; submit a PR to .community-workflow/policy.yaml instead.'],
       }
     }
+    const prevSettings = this.store.settings()
+    const prevEffectiveYaml = this.effectiveView().effectiveYaml
     const res = this.service.applyPanelPatch({
       repoKey: this.currentRepoKey(),
       patch,
       operatorLogin,
     })
     if (res.ok && res.compiled) {
-      this.projectCompiledBackToStore(res.compiled)
+      try {
+        this.projectCompiledBackToStore(res.compiled)
+        const nextRev = this.bumpRevision()
+        return { ...res, revision: nextRev, currentRevision: nextRev }
+      } catch (err) {
+        // Atomic rollback: restore both PolicyEngineCore overlay and Store.settings() on persistence failure.
+        try {
+          const rollbackParsed = normalizePolicyInput(parsePolicyYaml(prevEffectiveYaml)).v2
+          this.service.applyPanelPatch({
+            repoKey: this.currentRepoKey(),
+            patch: {
+              ...(rollbackParsed.service ? { service: rollbackParsed.service } : {}),
+              ...(rollbackParsed.business ? { business: rollbackParsed.business } : {}),
+            },
+            operatorLogin: 'system-rollback',
+          })
+          this.store.saveSettings(prevSettings, {
+            source: 'internal',
+            policyVersion: 'rollback',
+            policyChanged: true,
+            notified: [],
+          })
+        } catch {
+          // Best-effort rollback already attempted
+        }
+        return {
+          ok: false,
+          errorCode: 'VALIDATION_FAILED',
+          currentRevision: this.revision,
+          errors: [`Atomic rollback triggered after persistence error: ${err instanceof Error ? err.message : String(err)}`],
+        }
+      }
     }
-    return res
+    return { ...res, currentRevision: this.revision }
   }
 
   private projectCompiledBackToStore(compiled: CompiledPolicy): void {
@@ -686,15 +1032,36 @@ export class PolicyEngineBridge {
     })
   }
 
-  updateCommunityPolicyYaml(yamlText: string): { readonly ok: boolean; readonly error?: string; readonly effective?: PolicyEffectiveView } {
+  updateCommunityPolicyYaml(
+    yamlText: string,
+    expectedRevision?: number,
+  ): { readonly ok: boolean; readonly errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; readonly currentRevision?: number; readonly error?: string; readonly effective?: PolicyEffectiveView } {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) {
+      return { ok: false, errorCode: 'REVISION_CONFLICT', currentRevision: this.revision, error: conflict }
+    }
+    const prevYaml = this.communityYaml
     const res = this.service.core.updateOrgBaselineFromYaml(yamlText)
     if (!res.ok) {
-      return { ok: false, error: res.error }
+      return { ok: false, errorCode: 'VALIDATION_FAILED', currentRevision: this.revision, error: res.error }
     }
-    this.communityYaml = yamlText
-    this.store.set(KV.policyEngine.communityYaml, yamlText)
-    this.updateHealth(`Community L-Org reloaded (${res.orgBaseline?.communityName ?? 'default'})`)
-    return { ok: true, effective: this.effectiveView() }
+    try {
+      this.communityYaml = yamlText
+      this.store.set(KV.policyEngine.communityYaml, yamlText)
+      this.bumpRevision()
+      this.updateHealth(`Community L-Org reloaded (${res.orgBaseline?.communityName ?? 'default'}, rev #${this.revision})`)
+      return { ok: true, currentRevision: this.revision, effective: this.effectiveView() }
+    } catch (err) {
+      // Atomic rollback of L-Org baseline on persistence error.
+      this.communityYaml = prevYaml
+      if (prevYaml.trim()) this.service.core.updateOrgBaselineFromYaml(prevYaml)
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_FAILED',
+        currentRevision: this.revision,
+        error: `Atomic rollback triggered: ${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
   }
 
   async refreshBaseline(params?: { readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
@@ -905,6 +1272,9 @@ export class PolicyEngineBridge {
   }
 
   dispose(): void {
+    for (const dispose of this.bridgeDisposers.splice(0).reverse()) {
+      try { dispose() } catch { /* ignore teardown errors */ }
+    }
     this.service.dispose()
   }
 }
