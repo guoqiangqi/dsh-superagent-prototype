@@ -144,6 +144,34 @@ flowchart TD
   A12 -. "巡检上报" .-> G3
 ```
 
+### 1.2 开源社区全生命周期角色能力图谱（四角色 × 五阶段）
+
+下表将四大角色在社区全生命周期五个阶段中的职责边界、关键动作与协同接口做结构化展开：
+
+| 角色泳道 | ① 提报与准入门禁 | ② 核验、打标与分诊 | ③ `@` 协作与自动开发 | ④ PR 治理、评审与 CI | ⑤ 合入闭环与持续巡检 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **外部开发者 / 贡献者**<br/>（Issue/PR 作者、旁观者） | 提交 Issue/PR；若缺模板或触发频控，按指引编辑原文触发自动复检 | 阅读查重关联提示、AI 源码归因与自助排查方案，补充缺失上下文 | 作者可 `@` 请求 `explain`、`close`、`stop`（PR 下可 `design`）；越权 `code` 或旁观者操作被拒 | 按 `pr-check`/CI 报错修复重推；可 `@ 拒绝` 自撤回 PR，**严禁自合 `merge`** | 收到 `stale` 预警后回复评论自动摘标保活；PR 合入累积信用晋升 `trusted` |
+| **SuperAgent 自动化引擎**<br/>（7 大治理插件 + Worker + 3-Agent 评审团） | `intake-guard`（信用动态限流/注入隔离）→ `intake-dedup`（查重关单/关联）→ `issue-check`（模板校验 + `blockAccept`） | `issue-verify`（AI Hypothesis + 脱敏沙箱复现）+ `auto-responder` 合并首响 → `issue-triage-label` + `MAINTAINERS` 自动指派 | `WorkflowDispatch` 8 类意图路由鉴权 → `DshExecutor` 隔离 worktree 编码/单测/提 PR（`Fixes #N`）、支持 `steer` 追问与 `stopTicket` 中止 | `pr-check`（diff 密钥扫描/并发冲突预警/阻断评审）→ `ReviewDispatch`（同提交去重 + 3-Agent 独立评审）→ `ci-doctor` + `gate-rules-db`（重跑/唤醒自愈） | `requireCiForMerge` 门禁合入 → 自动关关联 Issue → `recordMergedPull` 计信用；`stale-lifecycle` 两阶段巡检与 `unstale` 摘标 |
+| **仓库维护者 / 模块负责人**<br/>（`MAINTAINERS` / Assignee） | 穿透 `needs-human-review` 隔离区安全排查；误判时添加 `guard-override` / `dedup-override` 豁免 | 复核 AI 核验结论做最终裁决；通过 `@ 转派给 @成员` 调整负责人，维护 `MAINTAINERS` | 掌握研发授权闸门：委派 `design` / `code`、多轮追问细化约束或随时 `@ 停止` 叫停 | 复核 3-Agent Review 结论（正确性/安全/可维护性）；接管 `eng_infra_fault` CI 工程故障 | 批准 `@ 合入` 或 `@ 拒绝`；为长期议题加 `pinned`/`security`/`keep-open` 豁免陈旧关闭 |
+| **社区管理者 / 平台管理员**<br/>（`policy.allowed` + 控制面板） | Web 管理面板热配置风控限额、查重、模板、PR 门禁、CI 与 `stale` 策略；`CommunityManager` 多仓独立隔离托管 | 配置 `allowed` 终极介入白名单与各平台 `fallback` 兜底负责人，保障分诊零卡死 | 拥有全阶段兜底干预权（无 Assignee 或协作者权限受限时可直接委派开发与合入） | 通过 **Main Session** 低噪汇聚 `governance_report`、`workflow_relay`、`review_summary` 与异常告警 | 查看 `communityInsights` 洞察大盘（拦截率、节省算力、热点冲突文件、开发者信用分布）并支持手动 `stale sweep` |
+
+### 1.3 核心工具与检查门禁能力清单（12 项）
+
+| 阶段 | 工具 / 组件名称 | 能力定位 | 核心检查与执行能力 |
+| :--- | :--- | :--- | :--- |
+| **准入安全** | `intake-guard` | 安全阻断 | 开发者信用画像动态频控 + 反垃圾 + Prompt Injection 隔离（`needs-human-review`）+ 隔离区非维护者 `@` 静默拦截 |
+| **语义查重** | `intake-dedup` | 去重收敛 | SQLite FTS5 本地语料检索 + LLM 判重；重复单自动打标关闭指向旧主单（防互关链），关联单输出上下文提示 |
+| **规范门禁** | `issue-check` | 质量把关 | 解析 `.github/ISSUE_TEMPLATE` 表单，分段核对必填项与陈述矛盾，未通过时借 `blockAccept` 阻断无效派单 |
+| **核验首响** | `issue-verify` & `auto-responder` | AI Hypothesis | 只读源码定位 + 脱敏隔离沙箱复现（剥离环境变量与凭据，原始输出不外发）+ 知识库首响，按 `verdict` 定制下一步建议 |
+| **打标分诊** | `issue-triage-label` & `workflow-triage` | 自动路由 | 自动打 `kind/*`、`priority/*`、`area/*`、`good-first-issue`，按 `MAINTAINERS` 路径/标签/语义路由指派并校验平台指派结果 |
+| **协同执行** | `WorkflowDispatch` & `DshExecutor` | 自主研发 | 8 类 `@` 意图识别鉴权 + 隔离 `git worktree` 编码/跑单测/提 PR + `engine.steer` 多轮追问 + `stopTicket` 实时中止 |
+| **PR 门禁** | `pr-check` | 前置拦损 | 检查描述长度、Issue 关联、敏感文件、**代码 diff 新增行（`+`）硬编码密钥扫描（零明文回显）**与并发开放 PR 冲突预警，失败即阻断评审 |
+| **多专家评审** | `ReviewDispatch`（3-Agent） | 深度审查 | 只读 `review-worktree` 并行运行 `Correctness` / `Security` / `Maintainability` 三视角评审，自动触发跨 `pr_bound`/`head_advanced` 同提交去重 |
+| **CI 自愈** | `ci-doctor` + `@local/gate-rules-db` | 440 条规则 | 拉取脱敏 Actions 失败日志（含首轮快速失败），三路归因：`flaky_infra` 自动重跑 / `code_failure` 直接 `wakeWorker` 自愈 / `eng_infra_fault` 转维护者 |
+| **生命周期** | `stale-lifecycle` | 队列整洁 | 分层阈值两阶段预警 → 宽限期自动关闭；人工互动自动 `unstale` 摘除 `stale` 并保留其余标签，豁免 `pinned`/`security`/`keep-open` |
+| **评论体验** | `formatGovernanceReport` & `publishMarkedComment` | 统一规范 | 全部检查评论统一「标题 + 检查表 + 结论 + 详情 + 下一步建议」结构，并严格保持时间线因果顺序（存在后续评论时底部追加而非改写历史） |
+| **管理控制面** | Web 面板 & Main Session & `CommunityManager` | 多仓可观测 | 乐观锁热更新全部策略插件、多仓独立 SQLite 隔离运行、低噪同步高价值事件至主会话与社区周报洞察大盘 |
+
 ---
 
 ## 2. 治理插件能力与规则规范
@@ -219,6 +247,8 @@ flowchart TD
 | **PR：`assign`（转派）** | 允许 | 允许 | 允许 | 拒绝 | 拒绝 |
 | **PR：`reject`（关闭 PR，不关 Issue）** | 允许 | 允许 | 允许 | 允许（撤回自己的 PR） | 拒绝 |
 | **PR：`merge`（合入 PR 并关关联 Issue）** | 允许（受 CI 门禁） | 允许（受 CI 门禁） | 仅在分配后 | 拒绝 | 拒绝 |
+| **Issue / PR：`stop`（实时中止运行中工单）** | 允许（豁免检查） | 允许 | 允许 | 允许（己单） | 拒绝 |
+| **隔离区穿透（`needs-human-review`）** | 允许安全穿透 | 需维护者/管理员 | 允许安全穿透 | 静默拦截 | 静默拦截 |
 
 关键约束：
 1. **平台指派强校验**：`GithubForge.addAssignee` 与 `GitcodeForge.addAssignee` 均会校验 API 返回体中的 `assignees` 列表；若平台静默拒绝指派（如账号无仓库协作权限），系统**不会**把该账号视为有效责任人，并明确评论提示指派失败。
