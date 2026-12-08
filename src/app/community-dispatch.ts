@@ -191,12 +191,13 @@ export class CommunityDispatch {
         isMaintainerOrAllowed: listedAllowed || inRoster,
         trustedLogins: config.trustedLogins,
       }
+      const isEdit = Boolean(cached)
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
       const decision = plugin
-        ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull }, config).decision
+        ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull, isEdit }, config).decision
         : (() => {
-          const profile = touchDeveloperProfile(this.corpus, profileCtx, pull)
-          const res = evaluateGuard({ title: item.title, body: item.body ?? '', pull, profile, settings: config })
+          const profile = touchDeveloperProfile(this.corpus, profileCtx, pull, Date.now(), !isEdit, !isEdit)
+          const res = evaluateGuard({ title: item.title, body: item.body ?? '', pull, isEdit, profile, settings: config })
           if (res.outcome === 'spam') recordDeveloperSignal(this.corpus, profileCtx, { spamHits: 1 })
           if (res.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
           return res
@@ -223,6 +224,7 @@ export class CommunityDispatch {
           quarantine: decision.quarantine,
           reasonCode: `GUARD_${decision.outcome.toUpperCase()}`,
           summary: `入口风控拦截 ${forge.source} #${number}（${decision.outcome}）：${decision.reason}`,
+          repoKey: forge.repository,
         })
         if (decision.quarantine) {
           await forge.setLabels(number, config.quarantineLabel, '', this.signal, pull).catch(() => {})
@@ -287,6 +289,7 @@ export class CommunityDispatch {
             quarantine: true,
             reasonCode: 'GUARD_QUARANTINED_MENTION',
             summary: `隔离区静默拦截 ${forge.source} #${input.number} 非维护者 @ 指令`,
+            repoKey: forge.repository,
           })
           return {
             outcome: 'prompt_injection',
@@ -323,6 +326,7 @@ export class CommunityDispatch {
           quarantine: decision.quarantine,
           reasonCode: `GUARD_COMMENT_${decision.outcome.toUpperCase()}`,
           summary: `入口风控拦截评论 ${forge.source} #${input.number}（${decision.outcome}）：${decision.reason}`,
+          repoKey: forge.repository,
         })
         this.corpus.recordEvent({
           source: forge.source,
@@ -536,7 +540,10 @@ export class CommunityDispatch {
     const config = this.settings().autoResponder
     if (!verification && !isAutoRespondCandidate(current)) return
     if (this.policyEngine) {
-      const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' })
+      const dec = this.policyEngine.decide(
+        { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' },
+        { repoKey: forge.repository, targetLabel: `${forge.source} #${current.number}` },
+      )
       if (!dec.allowed) {
         this.log(`auto-responder ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
         return
@@ -600,7 +607,10 @@ export class CommunityDispatch {
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
     if (this.policyEngine) {
-      const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'reviewer_recommendation' })
+      const dec = this.policyEngine.decide(
+        { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'reviewer_recommendation' },
+        { repoKey: forge.repository, targetLabel: `${forge.source} #${current.number}` },
+      )
       if (!dec.allowed) {
         this.log(`issue-triage-label ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
         return
@@ -637,12 +647,23 @@ export class CommunityDispatch {
         : buildTriageLabelPlan({ item: current, moduleNames, recentMerged, settings: config }))
       : preliminary
 
-    for (const label of plan.labelsToAdd) {
+    // Suppress contradictory feature/priority/good-first-issue labels when issue-verify already concluded invalid/out-of-scope/already-fixed.
+    const verifyDraft = this.settings().autoResponder.verifyValidity
+      ? this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)?.result?.draft
+      : undefined
+    const verified = Boolean(verifyDraft)
+    const isVerifiedInvalid = Boolean(
+      verifyDraft
+      && verifyDraft.confidence === 'high'
+      && (verifyDraft.verdict === 'out_of_scope' || verifyDraft.verdict === 'already_fixed' || verifyDraft.verdict === 'expected_behavior'),
+    ) || current.labels.some(l => l.toLowerCase() === 'invalid')
+    const labelsToApply = isVerifiedInvalid
+      ? plan.labelsToAdd.filter(label => !/^(?:good-first-issue|priority\/|kind\/)/i.test(label))
+      : plan.labelsToAdd
+
+    for (const label of labelsToApply) {
       await forge.setLabels(current.number, label, '', this.signal).catch(() => {})
     }
-    // Suppress redundant static root-cause hint comment if deep Issue verification already published root-cause analysis.
-    const verified = this.settings().autoResponder.verifyValidity
-      && Boolean(this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)?.result?.draft)
     if (plan.rootCauseComment && !verified) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, current.number, false, comments, TRIAGE_CONTEXT_MARKER, plan.rootCauseComment)
@@ -650,8 +671,8 @@ export class CommunityDispatch {
     this.corpus.setPluginCache(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number, fingerprint, { done: true })
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'issue-triage-label', kind: 'issue',
-      number: current.number, outcome: plan.kind, blocked: false, savedWork: plan.labelsToAdd.length > 0 || Boolean(plan.rootCauseComment),
-      detail: plan.labelsToAdd.join(','),
+      number: current.number, outcome: isVerifiedInvalid ? 'skipped_invalid' : plan.kind, blocked: false, savedWork: labelsToApply.length > 0 || Boolean(plan.rootCauseComment && !verified),
+      detail: labelsToApply.join(','),
     })
   }
 
@@ -783,7 +804,10 @@ export class CommunityDispatch {
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
       if (this.policyEngine) {
-        const dec = this.policyEngine.decide({ trigger: 'ci.failed', actorLogin: pr.user?.login || 'ci-runner', scenarioId: 'pr_ci_diagnosis' })
+        const dec = this.policyEngine.decide(
+          { trigger: 'ci.failed', actorLogin: pr.user?.login || 'ci-runner', scenarioId: 'pr_ci_diagnosis' },
+          { repoKey: forge.repository, targetLabel: `${forge.source} !${number}` },
+        )
         if (!dec.allowed) {
           this.log(`ci-doctor ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
           return
@@ -881,7 +905,10 @@ export class CommunityDispatch {
     const enabled = this.policyEngine ? this.policyEngine.businessRules().stale.enabled : config.enabled
     if (!enabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
     if (this.policyEngine) {
-      const dec = this.policyEngine.decide({ trigger: 'schedule.stale', actorLogin: 'stale-bot', scenarioId: 'stale_lifecycle' })
+      const dec = this.policyEngine.decide(
+        { trigger: 'schedule.stale', actorLogin: 'stale-bot', scenarioId: 'stale_lifecycle' },
+        { targetLabel: 'stale-sweep' },
+      )
       if (!dec.allowed) {
         this.log(`stale-lifecycle sweep skipped by policy decision (${dec.reasonCode})`)
         return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }

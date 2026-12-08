@@ -167,6 +167,15 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     ).run(maxRows)
   }
 
+  private repoWhere(repoKey?: string | readonly string[]): { clause: string; params: string[] } {
+    if (!repoKey) return { clause: '', params: [] }
+    if (typeof repoKey === 'string') return { clause: 'repo_key = ?', params: [repoKey] }
+    const keys = [...new Set(repoKey.filter(Boolean))]
+    if (keys.length === 0) return { clause: '', params: [] }
+    if (keys.length === 1) return { clause: 'repo_key = ?', params: [keys[0]!] }
+    return { clause: `repo_key IN (${keys.map(() => '?').join(', ')})`, params: keys }
+  }
+
   // ==========================================================================
   // LKG Snapshots
   // ==========================================================================
@@ -247,10 +256,10 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.saveWriteLease(updated)
   }
 
-  listActiveWriteLeases(repoKey?: string): readonly WriteLeaseRecord[] {
-    const rows = repoKey
-      ? this.db.prepare('SELECT payload FROM policy_write_leases WHERE repo_key = ? AND revoked = 0').all(repoKey)
-      : this.db.prepare('SELECT payload FROM policy_write_leases WHERE revoked = 0').all()
+  listActiveWriteLeases(repoKey?: string | readonly string[]): readonly WriteLeaseRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const where = filter.clause ? `WHERE ${filter.clause} AND revoked = 0` : 'WHERE revoked = 0'
+    const rows = this.db.prepare(`SELECT payload FROM policy_write_leases ${where}`).all(...filter.params)
     return Object.freeze(rows.map(r => JSON.parse(String(r.payload)) as WriteLeaseRecord))
   }
 
@@ -307,13 +316,14 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }
 
   listDrafts(filter?: {
-    readonly repoKey?: string
+    readonly repoKey?: string | readonly string[]
     readonly status?: DraftQueueRecord['status']
     readonly limit?: number
   }): readonly DraftQueueRecord[] {
     const clauses: string[] = []
     const params: (string | number)[] = []
-    if (filter?.repoKey) { clauses.push('repo_key = ?'); params.push(filter.repoKey) }
+    const repoFilter = this.repoWhere(filter?.repoKey)
+    if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
     if (filter?.status) { clauses.push('status = ?'); params.push(filter.status) }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const sql = filter?.limit !== undefined && filter.limit >= 0
@@ -334,10 +344,10 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.trimTable('policy_shadows', this.bounds.maxShadowRecords)
   }
 
-  listShadows(repoKey?: string, limit?: number): readonly ShadowLedgerRecord[] {
-    const params: (string | number)[] = []
-    const where = repoKey ? 'WHERE repo_key = ?' : ''
-    if (repoKey) params.push(repoKey)
+  listShadows(repoKey?: string | readonly string[], limit?: number): readonly ShadowLedgerRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
     const sql = limit !== undefined && limit >= 0
       ? `SELECT payload FROM (SELECT seq, payload FROM policy_shadows ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`
       : `SELECT payload FROM policy_shadows ${where} ORDER BY seq ASC`
@@ -351,10 +361,10 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.trimTable('policy_intercepts', this.bounds.maxInterceptRecords)
   }
 
-  listIntercepts(repoKey?: string, limit?: number): readonly InterceptLedgerRecord[] {
-    const params: (string | number)[] = []
-    const where = repoKey ? 'WHERE repo_key = ?' : ''
-    if (repoKey) params.push(repoKey)
+  listIntercepts(repoKey?: string | readonly string[], limit?: number): readonly InterceptLedgerRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
     const sql = limit !== undefined && limit >= 0
       ? `SELECT payload FROM (SELECT seq, payload FROM policy_intercepts ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`
       : `SELECT payload FROM policy_intercepts ${where} ORDER BY seq ASC`
@@ -368,10 +378,10 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.trimTable('policy_traces', this.bounds.maxTraces)
   }
 
-  listTraces(repoKey?: string, limit?: number): readonly CausalTraceRecord[] {
-    const params: (string | number)[] = []
-    const where = repoKey ? 'WHERE repo_key = ?' : ''
-    if (repoKey) params.push(repoKey)
+  listTraces(repoKey?: string | readonly string[], limit?: number): readonly CausalTraceRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
     const sql = limit !== undefined && limit >= 0
       ? `SELECT payload FROM (SELECT seq, payload FROM policy_traces ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`
       : `SELECT payload FROM policy_traces ${where} ORDER BY seq ASC`
@@ -414,10 +424,10 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.trimTable('policy_decisions', this.bounds.maxDecisions)
   }
 
-  listDecisions(repoKey?: string, limit = 50): readonly PersistedDecisionRecord[] {
-    const params: (string | number)[] = []
-    const where = repoKey ? 'WHERE repo_key = ?' : ''
-    if (repoKey) params.push(repoKey)
+  listDecisions(repoKey?: string | readonly string[], limit = 50): readonly PersistedDecisionRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
     const sql = limit >= 0
       ? `SELECT payload FROM policy_decisions ${where} ORDER BY seq DESC LIMIT ?`
       : `SELECT payload FROM policy_decisions ${where} ORDER BY seq DESC`
@@ -425,13 +435,12 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as PersistedDecisionRecord))
   }
 
-  summarizeDecisions(repoKey?: string): PolicyDecisionStats {
-    const params: string[] = []
-    const where = repoKey ? 'WHERE repo_key = ?' : ''
-    if (repoKey) params.push(repoKey)
+  summarizeDecisions(repoKey?: string | readonly string[]): PolicyDecisionStats {
+    const filter = this.repoWhere(repoKey)
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
     const rows = this.db.prepare(
       `SELECT source, verdict, blocking_gate, recorded_at FROM policy_decisions ${where} ORDER BY seq DESC`,
-    ).all(...params) as Array<{ source: string; verdict: string; blocking_gate: string | null; recorded_at: string }>
+    ).all(...filter.params) as Array<{ source: string; verdict: string; blocking_gate: string | null; recorded_at: string }>
     const byVerdict = {
       allow_auto: 0,
       hold_draft: 0,

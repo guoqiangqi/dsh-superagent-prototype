@@ -11,7 +11,7 @@ import type { ReviewComment } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 
 const exec = promisify(execFile)
-export interface GitcodePull { number: number; title: string; body: string; head: string; base: string; state: string }
+export interface GitcodePull { number: number; title: string; body: string; head: string; base: string; state: string; author?: string }
 interface RawFile { filename?: string; status?: string | null; patch?: string | { diff?: string } }
 interface RawNote {
   id?: number | string
@@ -57,11 +57,11 @@ export function diffPosition(patch: string, line: number, side: 'LEFT' | 'RIGHT'
 }
 /** One pull request, or undefined when it is not open or has no commits to review. */
 export async function loadGitcodePull(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<GitcodePull | undefined> {
-  const raw = await client.get<{ number?: number; title?: string; body?: string | null; state?: string; head?: { sha?: string }; base?: { sha?: string } }>(`pulls/${number}`, signal)
+  const raw = await client.get<{ number?: number; title?: string; body?: string | null; state?: string; user?: { login?: string } | null; head?: { sha?: string }; base?: { sha?: string } }>(`pulls/${number}`, signal)
   const head = raw.head?.sha
   const base = raw.base?.sha
   if (gitcodeState(raw.state) !== 'open' || !head || !base) return undefined
-  return { number: raw.number ?? number, title: raw.title ?? '', body: raw.body ?? '', head, base, state: 'open' }
+  return { number: raw.number ?? number, title: raw.title ?? '', body: raw.body ?? '', head, base, state: 'open', ...(raw.user?.login ? { author: raw.user.login } : {}) }
 }
 /** Changed files, with the diff text the scheduler numbers. */
 export async function gitcodeFiles(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<ReviewFile[]> {

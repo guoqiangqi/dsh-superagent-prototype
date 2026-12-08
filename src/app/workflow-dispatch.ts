@@ -86,6 +86,8 @@ export class WorkflowDispatch {
     if (rbacRole?.isMaintainer && !names.some(n => sameName(n, actor))) names.push(actor)
     const assignees = (item.assignees ?? []).map(person => person.login)
     const policyAction = (action === 'reject' ? 'pull.reject' : `${place}.${action}`) as Parameters<PolicyEngineBridge['authorizeAction']>[0]['action']
+    const isAuthor = sameName(actor, item.user.login)
+    const authorSelfServiceActions = new Set(['issue.close', 'issue.assign', 'issue.stop', 'pull.reject', 'pull.stop'])
     const engineBlocked = this.policyEngine
       ? (() => {
           const auth = this.policyEngine.authorizeAction({
@@ -93,8 +95,16 @@ export class WorkflowDispatch {
             action: policyAction,
             authorLogin: item.user.login,
             mandateStrength: 'explicit',
+          }, {
+            repoKey: forge.repository,
+            targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
           })
-          return !auth.allowed && (auth.reasonCode.startsWith('L_SYS_') || auth.reasonCode === 'BLOCKED_AUTHOR_DENIED')
+          if (auth.allowed) return false
+          if (auth.reasonCode.startsWith('L_SYS_') || auth.reasonCode === 'BLOCKED_AUTHOR_DENIED' || auth.reasonCode === 'QUARANTINED_ITEM_NON_MAINTAINER_BLOCKED') {
+            return true
+          }
+          // Honor Policy Center RBAC permission restrictions unless this is an author self-service action on their own item.
+          return !(isAuthor && authorSelfServiceActions.has(policyAction))
         })()
       : false
     if (engineBlocked || !allowed(action, place, actor, item.user.login, assignees, names, admin)) {
@@ -118,7 +128,7 @@ export class WorkflowDispatch {
       })
       return
     }
-    if (action === 'merge') { await runScoped(() => this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login)); return }
+    if (action === 'merge') { await runScoped(() => this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login, item)); return }
     if (action === 'assign') { await runScoped(() => this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull)); return }
     if (action === 'stop') { await runScoped(() => this.stopTickets(forge, number, pull, said, actor, trigger.id)); return }
     await runScoped(() => this.delegate(forge, trigger, action, item))
@@ -151,9 +161,14 @@ export class WorkflowDispatch {
         catch (error) { this.log(`module classification for #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
       }
     }
-    const chosen = existingResponsible.length
+    const rawChosen = existingResponsible.length
       ? existingResponsible
       : resolveOwners({ modules, labels, paths, fallback, agent: account, prByPath: pull && prByPath, semanticModules, rootMaintainers, fallbackToRoot })
+    // On a PR, prefer non-author reviewers so hosts like GitCode do not reject self-assignment (`author cannot operate their own merge request`).
+    const nonAuthorChosen = pull && !existingResponsible.length
+      ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
+      : rawChosen
+    const chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
     const assigned: string[] = []
     let lastAssignError = ''
     if (!saved?.login && chosen.length) {
@@ -172,20 +187,30 @@ export class WorkflowDispatch {
     const mentions = assigned.map(person => `@${person}`).join(' ')
     const placeLabel = pull ? 'PR' : 'issue'
     if (!saved) {
+      const selfAssignRejected = pull
+        && chosen.length > 0
+        && chosen.every(candidate => sameName(candidate, item.user.login))
+        && /author cannot operate|cannot assign.*author|self/i.test(lastAssignError)
       const summary = assigned.length
         ? `已指定 ${mentions} 负责这条 ${placeLabel}。`
         : chosen.length
-          ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。`
+          ? (selfAssignRejected
+            ? `唯一候选维护者 ${chosen.map(person => `@${person}`).join(' ')} 为当前 PR 作者，${forge.hostLabel} 禁止 PR 作者自指派为评审负责人。`
+            : `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。`)
           : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条 ${placeLabel} 还不能分配。`
       const result = assigned.length
         ? `已指派负责人（${mentions}）`
         : chosen.length
-          ? `指派未生效（候选：${chosen.map(person => `@${person}`).join(' ')}）`
+          ? (selfAssignRejected
+            ? `暂无法自指派（作者即唯一候选维护者：${chosen.map(person => `@${person}`).join(' ')}）`
+            : `指派未生效（候选：${chosen.map(person => `@${person}`).join(' ')}）`)
           : '未匹配到模块或兜底负责人'
       const nextStep = assigned.length
         ? `如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。`
         : chosen.length
-          ? '如需继续，请检查仓库协作者权限，或由仓库维护者/管理员账号 @ 智能体介入。'
+          ? (selfAssignRejected
+            ? '请由其他维护者在评论区介入评审，或使用 `@智能体 转派给 @其他维护者` 指定评审负责人。'
+            : '如需继续，请检查仓库协作者权限，或由仓库维护者/管理员账号 @ 智能体介入。')
           : '建议在仓库 `MAINTAINERS` 中补充对应模块负责人，或在管理面板配置兜底负责人。'
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',
@@ -297,7 +322,21 @@ export class WorkflowDispatch {
     await this.reply(number, `已关闭 issue ${targets.map(item => `#${item}`).join('、')}。`, undefined, said, forge.source, place === 'pull')
     this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
   }
-  private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string, author = ''): Promise<void> {
+  private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string, author = '', item?: ForgeItem): Promise<void> {
+    const prCheckCfg = this.settings().prCheck
+    const prCheckEnabled = this.policyEngine ? this.policyEngine.businessRules().prCheck.enabled : prCheckCfg.enabled
+    if (prCheckEnabled && item?.labels?.some(l => l.name.toLowerCase() === prCheckCfg.failedLabel.toLowerCase())) {
+      await this.reply(number, `PR 前置规范检查未通过（当前带有 \`${prCheckCfg.failedLabel}\` 标签，请先修复描述、密钥或冲突问题），暂不合入。`, undefined, said, forge.source, true)
+      this.progress(number, 'merge_blocked_pr_check', { actor, trigger, said }, forge.source)
+      return
+    }
+    const reviewStatusKey = forge.source === 'gitcode' ? KV.gitcode.reviewStatus(String(number)) : KV.review.status(String(number))
+    const reviewStatus = this.store.get(reviewStatusKey)
+    if (reviewStatus?.state === 'running' && (!item?.head?.sha || !reviewStatus.head || reviewStatus.head === item.head.sha)) {
+      await this.reply(number, '多专家代码评审仍在运行中，请等待评审完成后再 @ 智能体合入。', undefined, said, forge.source, true)
+      this.progress(number, 'merge_blocked_review', { actor, trigger, said }, forge.source)
+      return
+    }
     const requireCi = this.policyEngine ? this.policyEngine.businessRules().workflow.requireCiForMerge : this.settings().policy.workflow.requireCiForMerge
     if (requireCi && forge.checkStatus) {
       const ci = await forge.checkStatus(number).catch(() => ({ state: 'unknown' as const }))
@@ -333,7 +372,12 @@ export class WorkflowDispatch {
       }
     }
     const suffix = closed.length ? '关联的 issue 一并关闭。' : ''
-    await this.reply(number, `已按 @${actor} 的要求合入这条 PR。${suffix}`, undefined, said, forge.source, true)
+    try {
+      await this.reply(number, `已按 @${actor} 的要求合入这条 PR。${suffix}`, undefined, said, forge.source, true)
+    } catch (error) {
+      // Hosts like GitCode may disallow commenting on a PR immediately after merge (HTTP 405).
+      this.log(`post-merge reply on ${forge.source} #${number} skipped: ${error instanceof Error ? error.message : String(error)}`)
+    }
     this.progress(number, 'merged', { actor, trigger, said, ...(closed.length ? { issues: closed.join(',') } : {}) }, forge.source)
   }
   private said(text: string): string { return text.replace(/\s+/g, ' ').trim().slice(0, 180) }

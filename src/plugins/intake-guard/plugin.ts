@@ -25,14 +25,16 @@ export class IntakeGuard extends Service {
   check(
     store: CorpusStore,
     profileCtx: ProfileContext,
-    input: { title: string; body: string; pull: boolean },
+    input: { title: string; body: string; pull: boolean; isEdit?: boolean },
     settings: GuardSettings,
   ): { decision: GuardDecision; score: number; trustTier: string } {
-    const profile = touchDeveloperProfile(store, profileCtx, input.pull)
+    const isEdit = Boolean(input.isEdit)
+    const profile = touchDeveloperProfile(store, profileCtx, input.pull, Date.now(), !isEdit, !isEdit)
     const decision = evaluateGuard({
       title: input.title,
       body: input.body,
       pull: input.pull,
+      isEdit,
       profile,
       settings,
     })

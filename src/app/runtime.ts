@@ -281,11 +281,11 @@ export class Runtime extends Service implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges,
-        req => policyEngine.decide(req))
+        (req, opts) => policyEngine.decide(req, opts))
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
         (forge, login) => community.isTrustedMaintainer(forge, login),
-        req => policyEngine.decide(req))
+        (req, opts) => policyEngine.decide(req, opts))
       const wakeWorker = (source: 'github' | 'gitcode', number: number, headSha: string, payload: Record<string, unknown>): boolean => {
         const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, true), `gitcode:${number}`] : [`github:${number}`]
         const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
@@ -304,7 +304,7 @@ export class Runtime extends Service implements SourceHost {
       const community: CommunityDispatch = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
         () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges,
-        req => policyEngine.decide(req))
+        (req, opts) => policyEngine.decide(req, opts))
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
         const hit = this.itemCache.get(cacheKey)
@@ -433,6 +433,7 @@ export class Runtime extends Service implements SourceHost {
         reviewRequest: (number, source) => { reviews.request(number, source) },
         mergePull: (number, actor, source) => confirmation.mergePull(number, actor, source),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+        isPolicyAdmin: actor => policyEngine.resolveActorRole({ login: actor.id, isHuman: true }).role === 'admin',
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       options.beforeInit?.(this)
       this.ready = this.initialize()

@@ -52,7 +52,7 @@ export class DedupDispatch {
     corpus?: CorpusStore,
     onMergedPull?: (forge: Forge, item: CorpusItem) => void,
     private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
-    private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }) => { readonly allowed: boolean; readonly reasonCode: string },
+    private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
@@ -174,14 +174,32 @@ export class DedupDispatch {
     if (labels.some(name => name.toLowerCase() === OVERRIDE_LABEL)) return { verdict: 'accept', blocked: false }
 
     const key = this.recordKey(forge.source, pull, number)
-    const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}`
     const prior = this.store.get(key)
     const reopenedAfterClose = Boolean(prior?.closed)
-    if (prior?.fingerprint === fingerprint) {
-      // If previously closed by dedup and now reopened by a human without editing body/title, record reopen metric once.
+    const baseFingerprint = `${item.title}\n${item.body ?? ''}`
+    const headSha = item.head?.sha ?? ''
+    // Fast-path cache hit when title/body and headSha are unchanged (avoids redundant changedPaths API calls).
+    if (prior && (prior.fingerprint === `${baseFingerprint}\n${headSha}` || (prior.headSha === headSha && prior.fingerprint.startsWith(`${baseFingerprint}\n`)))) {
       if (reopenedAfterClose && prior.blocked) {
         this.corpus.recordMetric(forge.source, forge.repository, { reopened: 1 })
         this.store.set(key, { ...prior, blocked: false })
+        return { verdict: prior.verdict as DedupVerdict, blocked: false, ...(prior.target ? { target: prior.target } : {}) }
+      }
+      return { verdict: prior.verdict as DedupVerdict, blocked: prior.blocked, ...(prior.target ? { target: prior.target } : {}) }
+    }
+    const rawPaths = pull ? await forge.changedPaths(number, this.signal).catch(() => []) : []
+    const paths = filterChangedPaths(rawPaths)
+    // Content-stable fingerprint for PRs: pushing follow-up commits that touch the same files does not re-trigger dedup spam.
+    const fingerprint = pull
+      ? `${baseFingerprint}\n${[...paths].sort().join(',')}`
+      : `${baseFingerprint}\n`
+    if (prior?.fingerprint === fingerprint) {
+      if (headSha && prior.headSha !== headSha) {
+        this.store.set(key, { ...prior, headSha })
+      }
+      if (reopenedAfterClose && prior.blocked) {
+        this.corpus.recordMetric(forge.source, forge.repository, { reopened: 1 })
+        this.store.set(key, { ...prior, ...(headSha ? { headSha } : {}), blocked: false })
         return { verdict: prior.verdict as DedupVerdict, blocked: false, ...(prior.target ? { target: prior.target } : {}) }
       }
       return { verdict: prior.verdict as DedupVerdict, blocked: prior.blocked, ...(prior.target ? { target: prior.target } : {}) }
@@ -191,19 +209,20 @@ export class DedupDispatch {
     }
 
     if (this.policyDecide) {
-      const dec = this.policyDecide({
-        trigger: pull ? 'pr.opened' : 'issue.opened',
-        actorLogin: item.user.login || 'external',
-        scenarioId: 'issue_root_cause_dedup',
-      })
+      const dec = this.policyDecide(
+        {
+          trigger: pull ? 'pr.opened' : 'issue.opened',
+          actorLogin: item.user.login || 'external',
+          scenarioId: 'issue_root_cause_dedup',
+        },
+        { repoKey: forge.repository, targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}` },
+      )
       if (!dec.allowed) {
         this.log(`intake-dedup ${forge.source} ${pull ? 'PR' : 'issue'} #${number} skipped by policy decision (${dec.reasonCode})`)
         return { verdict: 'accept', blocked: false }
       }
     }
 
-    const rawPaths = pull ? await forge.changedPaths(number, this.signal).catch(() => []) : []
-    const paths = filterChangedPaths(rawPaths)
     const current: CorpusItem = {
       number, pull, title: item.title, body: item.body ?? '', state: 'open',
       author: item.user.login, labels, ...(paths.length ? { changedPaths: paths } : {}),
@@ -247,7 +266,14 @@ export class DedupDispatch {
       await forge.comment(decision.target.number, decision.targetComment, decision.target.pull, this.signal).catch(err =>
         this.log(`dedup target comment #${decision.target!.number} failed: ${err instanceof Error ? err.message : String(err)}`))
     }
-    if (decision.comment) {
+    const relatedTargets = [...new Set(decision.related.map(r => r.number))].sort((a, b) => a - b)
+    const priorRelated = [...new Set(prior?.relatedTargets ?? [])].sort((a, b) => a - b)
+    const sameRelatedHint = decision.verdict === 'related'
+      && prior?.verdict === 'related'
+      && relatedTargets.length > 0
+      && relatedTargets.length === priorRelated.length
+      && relatedTargets.every((num, idx) => num === priorRelated[idx])
+    if (decision.comment && !sameRelatedHint) {
       const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
       await this.publishComment(forge, number, pull, comments, decision.comment)
     }
@@ -294,6 +320,8 @@ export class DedupDispatch {
     const targetNumber = decision.target?.number
     this.store.set(key, {
       fingerprint, verdict: decision.verdict, blocked: decision.blocked,
+      ...(headSha ? { headSha } : {}),
+      ...(relatedTargets.length ? { relatedTargets } : {}),
       ...(decision.closeCurrent ? { closed: true } : prior?.closed ? { closed: true } : {}),
       ...(targetNumber ? { target: targetNumber } : {}),
     })

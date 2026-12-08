@@ -74,7 +74,7 @@ export const KV = {
     /** The issue-check progress relay already sent for one GitCode issue. */
     checkRelay: family<string, [number: string]>('gitcode-check-relay:'),
     /** Pre-intake duplicate/relation decision for one GitCode issue or PR. */
-    dedup: family<{ fingerprint: string; verdict: string; blocked: boolean; closed?: boolean; target?: number }, [target: string]>('gitcode-dedup:'),
+    dedup: family<{ fingerprint: string; verdict: string; blocked: boolean; closed?: boolean; target?: number; headSha?: string; relatedTargets?: number[] }, [target: string]>('gitcode-dedup:'),
     /** Pipeline status already reported for one pull request. The first observation is only a baseline. */
     ci: family<{ fingerprint: string; revision: number }, [number: string]>('gitcode-ci:'),
     /** Review state for one GitCode pull request. Separate from `review-status` so the same number on GitHub is a different pull request. */
@@ -111,7 +111,7 @@ export const KV = {
     notice: family<{ number: number }, [number: string]>('issue-check-notice:'),
     relay: family<string, [number: string]>('issue-check-relay:') },
   /** Intake-dedup: pre-check duplicate/relation result for GitHub issues and PRs. */
-  dedup: { result: family<{ fingerprint: string; verdict: string; blocked: boolean; closed?: boolean; target?: number }, [target: string]>('dedup:') },
+  dedup: { result: family<{ fingerprint: string; verdict: string; blocked: boolean; closed?: boolean; target?: number; headSha?: string; relatedTargets?: number[] }, [target: string]>('dedup:') },
   /** Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
    */

@@ -30,6 +30,7 @@ const PullDetailSchema = z.object({
   title: z.string().optional(),
   body: z.string().nullish(),
   state: z.string(),
+  user: z.object({ login: z.string() }).nullish(),
   head: z.object({ sha: z.string() }),
   base: z.object({ sha: z.string() }),
 })
@@ -329,7 +330,7 @@ export class GithubForge implements Forge {
   async loadOpenPull(number: number, signal?: AbortSignal): Promise<ForgePullDetail | undefined> {
     const pull = await this.call(signal).api(PullDetailSchema, `pulls/${number}`)
     if (pull.state !== 'open') return undefined
-    return { number: pull.number, title: pull.title ?? '', body: pull.body ?? '', head: pull.head.sha, base: pull.base.sha, state: 'open' }
+    return { number: pull.number, title: pull.title ?? '', body: pull.body ?? '', head: pull.head.sha, base: pull.base.sha, state: 'open', ...(pull.user?.login ? { author: pull.user.login } : {}) }
   }
   async pullFiles(number: number, signal?: AbortSignal): Promise<ReviewFile[]> {
     return this.call(signal).pages(FileSchema, `pulls/${number}/files?per_page=100`)

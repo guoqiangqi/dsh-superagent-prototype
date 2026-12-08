@@ -62,6 +62,7 @@ export function touchDeveloperProfile(
   pull: boolean,
   nowMs = Date.now(),
   countSubmission = true,
+  countRate = true,
 ): DeveloperProfileRecord {
   const nowIso = new Date(nowMs).toISOString()
   const loginLower = ctx.login.toLowerCase()
@@ -72,6 +73,7 @@ export function touchDeveloperProfile(
   const burstWindowExpired = !existing?.burstStartAt || nowMs - Date.parse(existing.burstStartAt) >= 600_000
   const issueDelta = countSubmission && !pull ? 1 : 0
   const pullDelta = countSubmission && pull ? 1 : 0
+  const rateDelta = countRate ? 1 : 0
 
   const base: DeveloperProfileRecord = existing
     ? {
@@ -79,9 +81,9 @@ export function touchDeveloperProfile(
       issuesOpened: existing.issuesOpened + issueDelta,
       prsOpened: existing.prsOpened + pullDelta,
       windowStartAt: hourWindowExpired ? nowIso : existing.windowStartAt,
-      windowCount: hourWindowExpired ? 1 : existing.windowCount + 1,
+      windowCount: hourWindowExpired ? rateDelta : existing.windowCount + rateDelta,
       burstStartAt: burstWindowExpired ? nowIso : existing.burstStartAt,
-      burstCount: burstWindowExpired ? 1 : existing.burstCount + 1,
+      burstCount: burstWindowExpired ? rateDelta : existing.burstCount + rateDelta,
       lastSeenAt: nowIso,
       updatedAt: nowIso,
     }
@@ -99,9 +101,9 @@ export function touchDeveloperProfile(
       injectionHits: 0,
       checkFailures: 0,
       windowStartAt: nowIso,
-      windowCount: 1,
+      windowCount: rateDelta,
       burstStartAt: nowIso,
-      burstCount: 1,
+      burstCount: rateDelta,
       lastSeenAt: nowIso,
       updatedAt: nowIso,
     }

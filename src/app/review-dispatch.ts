@@ -38,7 +38,7 @@ export class ReviewDispatch {
     private readonly log: (message: string) => void, private readonly settings: () => Settings,
     private readonly store: Pick<Store, 'get' | 'set'>, private readonly tell?: (id: string, text: string) => void,
     private readonly stateDir?: () => string, forges?: ForgeRegistry,
-    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }) => { readonly allowed: boolean; readonly reasonCode: string }) {
+    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string }) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       gitcode: () => {
@@ -85,7 +85,10 @@ export class ReviewDispatch {
     const token = `${source}:${scope}:${pull.number}:${pull.head}:${review.stamp(using)}:${maxRounds}`
     if (this.done.has(token) || this.inflight.has(token)) return
     if (when !== 'requested' && this.policyDecide) {
-      const dec = this.policyDecide({ trigger: 'pr.review', actorLogin: 'external', scenarioId: 'pr_incremental_review' })
+      const dec = this.policyDecide(
+        { trigger: 'pr.review', actorLogin: pull.author || 'external', scenarioId: 'pr_incremental_review' },
+        { repoKey: forge.repository, targetLabel: `${forge.source} !${number}` },
+      )
       if (!dec.allowed) {
         this.log(`review of ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
         return

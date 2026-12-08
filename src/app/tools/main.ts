@@ -41,6 +41,8 @@ export interface MainToolsHost {
   reviewRequest?(number: number, source?: string): void
   /** Merges one pull request because an allowed person asked. It does not enable auto-merge. */
   mergePull?(number: number, actor: string, source?: string): Promise<{ merged: true; sha?: string } | { refused: string }>
+  /** True when the actor is an admin via Policy Engine RBAC (multi-host consistent across GitHub & GitCode). */
+  isPolicyAdmin?(actor: { source: string; id: string }): boolean
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -184,7 +186,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       }).strict(),
       execute: async args => {
         const trigger = host.store.triggers.get(args.trigger_id)
-        if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
+        const isAllowed = trigger && (Boolean(allowedSender(host.store.settings(), trigger.actor)) || Boolean(host.isPolicyAdmin?.(trigger.actor)))
+        if (!trigger || !isAllowed || !mentionedPull(trigger, args.number)) {
           return { refused: 'A review starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
         }
         host.reviewRequest?.(args.number, trigger.source === 'gitcode' ? 'gitcode' : 'github')
@@ -200,7 +203,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       }).strict(),
       execute: async args => {
         const trigger = host.store.triggers.get(args.trigger_id)
-        if (!trigger || !allowedSender(host.store.settings(), trigger.actor) || !mentionedPull(trigger, args.number)) {
+        const isAllowed = trigger && (Boolean(allowedSender(host.store.settings(), trigger.actor)) || Boolean(host.isPolicyAdmin?.(trigger.actor)))
+        if (!trigger || !isAllowed || !mentionedPull(trigger, args.number)) {
           return { refused: 'A merge starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
         }
         const source = trigger.source === 'gitcode' ? 'gitcode' : 'github'

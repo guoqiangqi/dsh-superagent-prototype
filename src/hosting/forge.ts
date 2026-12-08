@@ -74,6 +74,7 @@ export interface ForgePullDetail {
   head: string
   base: string
   state: string
+  author?: string
 }
 
 /** One entry in a repository directory listing. */

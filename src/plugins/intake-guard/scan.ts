@@ -44,10 +44,11 @@ export function evaluateGuard(input: {
   body: string
   pull: boolean
   isComment?: boolean
+  isEdit?: boolean
   profile: DeveloperProfileRecord
   settings: GuardSettings
 }): GuardDecision {
-  const { title, body, pull, isComment = false, profile, settings } = input
+  const { title, body, pull, isComment = false, isEdit = false, profile, settings } = input
   const combined = `${title}\n${body}`.trim()
 
   // 1. Prompt-injection detection (blocks automated LLM execution & flags for human review)
@@ -101,9 +102,9 @@ export function evaluateGuard(input: {
     }
   }
 
-  // 3. Developer-profile-aware sliding-window rate limiting
+  // 3. Developer-profile-aware sliding-window rate limiting (edits to an existing item do not count as a new submission burst)
   const mult = rateMultiplier(profile.trustTier)
-  if (Number.isFinite(mult)) {
+  if (!isEdit && Number.isFinite(mult)) {
     const effectiveHourly = Math.max(1, Math.floor(settings.rateLimitPerHour * mult))
     const effectiveBurst = Math.max(1, Math.floor(settings.burstLimitPerTenMin * mult))
     if (profile.burstCount > effectiveBurst || profile.windowCount > effectiveHourly) {

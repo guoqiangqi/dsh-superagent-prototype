@@ -579,9 +579,10 @@ export class PolicyEngineBridge {
    */
   decide(
     request: PolicyDecisionRequest,
-    opts?: { readonly source?: 'runtime' | 'simulation' },
+    opts?: { readonly source?: 'runtime' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
   ): PolicyDecisionResult {
     const repoKey = this.currentRepoKey()
+    const recordRepoKey = opts?.repoKey?.trim() || repoKey
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
     const rawResult = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
     const isRuntime = (opts?.source ?? 'runtime') === 'runtime'
@@ -589,23 +590,30 @@ export class PolicyEngineBridge {
       && !this.gate3Enforced
       && (rawResult.verdict === 'record_shadow' || rawResult.verdict === 'hold_draft')
       && !rawResult.reasonCode.startsWith('CIRCUIT_')
+    const contextParts = [
+      ...(request.scenarioId ? [request.scenarioId] : []),
+      ...(opts?.targetLabel ? [opts.targetLabel] : []),
+    ]
+    const contextPrefix = contextParts.length ? `[${contextParts.join(' · ')}] ` : ''
     const result: PolicyDecisionResult = isObservePass
       ? {
           ...rawResult,
           verdict: 'allow_auto',
           allowed: true,
           reasonCode: 'EGRESS_OBSERVE_ALLOWED',
-          summary: `外发拦截未开启（观察模式放行），场景配置等级：${rawResult.effectiveEgressMode ?? 'shadow'}。`,
+          summary: `${contextPrefix}外发拦截未开启（观察模式放行），场景配置等级：${rawResult.effectiveEgressMode ?? 'shadow'}。`,
           gateChain: rawResult.gateChain.map(step => step.gate === 'G3_EGRESS'
-            ? { ...step, passed: true, reasonCode: 'EGRESS_OBSERVE_ALLOWED', summary: `观察模式放行（场景配置：${rawResult.effectiveEgressMode ?? 'shadow'}）` }
+            ? { ...step, passed: true, reasonCode: 'EGRESS_OBSERVE_ALLOWED', summary: `${contextPrefix}观察模式放行（场景配置：${rawResult.effectiveEgressMode ?? 'shadow'}）` }
             : step),
         }
-      : rawResult
+      : (contextPrefix && !rawResult.summary.startsWith(contextPrefix)
+          ? { ...rawResult, summary: `${contextPrefix}${rawResult.summary}` }
+          : rawResult)
     const failedGate = result.gateChain.find(g => !g.passed)?.gate
     const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.stateStore.appendDecision({
       id,
-      repoKey,
+      repoKey: recordRepoKey,
       source: opts?.source ?? 'runtime',
       trigger: request.trigger,
       actorLogin: request.actorLogin,
@@ -631,14 +639,16 @@ export class PolicyEngineBridge {
     readonly quarantine: boolean
     readonly reasonCode: string
     readonly summary: string
+    readonly repoKey?: string
   }): void {
     const repoKey = this.currentRepoKey()
+    const recordRepoKey = input.repoKey?.trim() || repoKey
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
     const nowIso = new Date().toISOString()
     const id = `ing_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.stateStore.appendDecision({
       id: `dec_${id}`,
-      repoKey,
+      repoKey: recordRepoKey,
       source: 'runtime',
       trigger: input.trigger,
       actorLogin: input.actorLogin || 'external',
@@ -661,6 +671,21 @@ export class PolicyEngineBridge {
   private currentRepoKey(): string {
     const repo = this.getRepository().trim()
     return repo || 'default/repo'
+  }
+
+  /** All repository keys active inside this runtime (primary repo plus any secondary mounted forges such as GitCode). */
+  private activeRepoKeys(): readonly string[] {
+    const keys = new Set<string>([this.currentRepoKey()])
+    for (const forge of this.rawForgeBySource.values()) {
+      const repo = forge.repository.trim()
+      if (repo) keys.add(repo)
+    }
+    const settings = this.store.settings()
+    const ghRepo = settings.sources.github?.config?.repository
+    const gcRepo = settings.sources.gitcode?.config?.repository
+    if (typeof ghRepo === 'string' && ghRepo.trim()) keys.add(ghRepo.trim())
+    if (typeof gcRepo === 'string' && gcRepo.trim()) keys.add(gcRepo.trim())
+    return [...keys]
   }
 
   private primaryForge(): Forge | undefined {
@@ -781,18 +806,23 @@ export class PolicyEngineBridge {
     return this.service.resolveActorRole(input, this.currentRepoKey())
   }
 
-  authorizeAction(input: ActionAuthInput, opts?: { readonly source?: 'rbac' | 'simulation' }): ActionAuthDecision {
+  authorizeAction(
+    input: ActionAuthInput,
+    opts?: { readonly source?: 'rbac' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
+  ): ActionAuthDecision {
     const repoKey = this.currentRepoKey()
+    const recordRepoKey = opts?.repoKey?.trim() || repoKey
     const decision = this.service.authorizeAction(input, repoKey)
     const nowIso = new Date().toISOString()
     const id = `rbac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+    const targetPrefix = opts?.targetLabel ? `[${opts.targetLabel}] ` : ''
     const summary = decision.allowed
-      ? `角色 ${decision.role} 允许执行 ${input.action}`
-      : `角色 ${decision.role} 无权执行 ${input.action}`
+      ? `${targetPrefix}角色 ${decision.role} 允许执行 ${input.action}`
+      : `${targetPrefix}角色 ${decision.role} 无权执行 ${input.action}`
     this.stateStore.appendDecision({
       id: `dec_${id}`,
-      repoKey,
+      repoKey: recordRepoKey,
       source: opts?.source ?? 'rbac',
       trigger: `action:${input.action}`,
       actorLogin: input.actor.login || 'unknown',
@@ -1111,7 +1141,7 @@ export class PolicyEngineBridge {
   effectiveView(operatorLogin?: string): PolicyEffectiveView {
     const repoKey = this.currentRepoKey()
     const eff = this.service.effectiveWithProvenance(repoKey)
-    const pendingDrafts = this.stateStore.listDrafts({ repoKey, status: 'pending' })
+    const pendingDrafts = this.stateStore.listDrafts({ repoKey: this.activeRepoKeys(), status: 'pending' })
     const org = this.service.core.getOrgBaseline()
     const rawSettings = this.store.settings()
     const fieldComparisons = computePolicyFieldComparisons(eff.compiled, org, {
@@ -1553,7 +1583,7 @@ export class PolicyEngineBridge {
   }
 
   listDrafts(status?: DraftQueueRecord['status'], limit = 50): readonly DraftQueueRecord[] {
-    return this.stateStore.listDrafts({ repoKey: this.currentRepoKey(), status, limit })
+    return this.stateStore.listDrafts({ repoKey: this.activeRepoKeys(), status, limit })
   }
 
   async resolveDraft(input: {
@@ -1568,7 +1598,7 @@ export class PolicyEngineBridge {
     if (!auth.allowed) {
       return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
     }
-    const existing = this.stateStore.listDrafts({ repoKey: this.currentRepoKey() }).find(d => d.draftId === input.draftId)
+    const existing = this.stateStore.listDrafts({ repoKey: this.activeRepoKeys() }).find(d => d.draftId === input.draftId)
     if (!existing) return { ok: false, error: 'Draft not found' }
     if (existing.status !== 'pending') return { ok: false, error: `Draft already ${existing.status}` }
 
@@ -1667,15 +1697,16 @@ export class PolicyEngineBridge {
 
   auditView(limit = 30): PolicyAuditView {
     const repoKey = this.currentRepoKey()
+    const repoKeys = this.activeRepoKeys()
     return {
       snapshots: this.stateStore.listSnapshots(repoKey, limit),
-      drafts: this.stateStore.listDrafts({ repoKey, limit }),
-      shadows: this.stateStore.listShadows(repoKey, limit),
-      intercepts: this.stateStore.listIntercepts(repoKey, limit),
-      traces: this.stateStore.listTraces(repoKey, limit),
-      activeLeases: this.stateStore.listActiveWriteLeases(repoKey),
-      decisions: this.stateStore.listDecisions(repoKey, limit),
-      decisionStats: this.stateStore.summarizeDecisions(repoKey),
+      drafts: this.stateStore.listDrafts({ repoKey: repoKeys, limit }),
+      shadows: this.stateStore.listShadows(repoKeys, limit),
+      intercepts: this.stateStore.listIntercepts(repoKeys, limit),
+      traces: this.stateStore.listTraces(repoKeys, limit),
+      activeLeases: this.stateStore.listActiveWriteLeases(repoKeys),
+      decisions: this.stateStore.listDecisions(repoKeys, limit),
+      decisionStats: this.stateStore.summarizeDecisions(repoKeys),
     }
   }
 
