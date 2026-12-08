@@ -1403,4 +1403,94 @@ locked_floors:
     corpus.close()
     store.close()
   })
+
+  it('prevents Gate 3 draftId collisions, coerces string GitCode targetNumber on approval, avoids GitOps delete contamination, and deduplicates @mentions', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      sources: {
+        github: { enabled: true, config: { repository: 'org/gh-repo' } },
+        gitcode: { enabled: true, config: { repository: 'org/gc-repo' } },
+      },
+      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }] } } },
+      stale: { issueWarnDays: 30 },
+    }))
+    let repoPolicyYaml: string | undefined = 'version: 2\nbusiness:\n  stale:\n    days_before_stale: 25\n'
+    const ghForge = makeFakeForge({
+      source: 'github',
+      hostLabel: 'GitHub',
+      repository: 'org/gh-repo',
+      async readFile(path) { return path === '.community-workflow/policy.yaml' ? repoPolicyYaml : undefined },
+    })
+    const gcForgeA = makeFakeForge({ source: 'gitcode', hostLabel: 'GitCode', repository: 'org/gc-repo' })
+    const gcForgeB = makeFakeForge({ source: 'gitcode', hostLabel: 'GitCode', repository: 'org/gc-repo' })
+    const forges = new ForgeRegistry({ github: () => ghForge, gitcode: () => gcForgeA })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'org/gh-repo',
+      getForges: () => forges,
+      initialGate3Enforced: true,
+    })
+
+    // 1. Two separate PolicyGatedForge instances (simulating per-poll creation / restart) must produce distinct draftIds without overwriting
+    bridge.applyPatchAndSyncSettings({ service: { egress: { scenarios: { issue_missing_info: 'draft' } } } }, 'admin-alice')
+    const gatedA = bridge.wrapForge(gcForgeA)
+    const gatedB = bridge.wrapForge(gcForgeB)
+    await gatedA.comment('15' as unknown as number, 'Check #15\n<!-- dsh-superagent-issue-check -->', false)
+    await gatedB.comment('16' as unknown as number, 'Check #16\n<!-- dsh-superagent-issue-check -->', false)
+    const pending = bridge.listDrafts('pending')
+    expect(pending.length).toBe(2)
+    expect(new Set(pending.map(d => d.draftId)).size).toBe(2)
+
+    // 2. Approving a draft whose targetNumber originated as string "15" coerces cleanly and delivers to the forge
+    const approved = await bridge.resolveDraft({ draftId: pending[0]!.draftId, decision: 'approved', operatorLogin: 'admin-alice' })
+    expect(approved.ok).toBe(true)
+    expect([...gcForgeA.postedComments, ...gcForgeB.postedComments].some(c => c.number === 15)).toBe(true)
+
+    // 3. GitOps repo YAML refresh -> delete repo YAML -> refresh MUST revert cleanly to panel default (30), never stuck at 25
+    await bridge.refreshBaseline({ force: true })
+    expect(bridge.businessRules().stale.daysBeforeStale).toBe(25)
+    expect(store.settings().stale.issueWarnDays).toBe(25)
+    repoPolicyYaml = undefined
+    await bridge.refreshBaseline({ force: true })
+    expect(bridge.businessRules().stale.daysBeforeStale).toBe(30)
+    expect(store.settings().stale.issueWarnDays).toBe(30)
+
+    // 4. WorkflowDispatch.mention deduplicates identical trigger.id across overlapping poll windows
+    const wf = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => 'tkt-1', steer: () => {} },
+      () => 'superagent-bot',
+      () => {},
+      undefined,
+      undefined,
+      async () => undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+    const before = gcForgeA.postedComments.length
+    const dupTrigger = {
+      id: 'same-mention-trigger-id-1',
+      source: 'gitcode',
+      threads: [{ source: 'gitcode', id: 'issue:15' }],
+      actor: { source: 'gitcode', id: 'admin-alice' },
+      human: true,
+      at: new Date().toISOString(),
+      text: '@superagent-bot',
+      addressed: 'mention' as const,
+      meta: { number: 15, isPr: false },
+    }
+    await wf.mention(dupTrigger)
+    await wf.mention(dupTrigger)
+    expect(gcForgeA.postedComments.length).toBe(before + 1)
+
+    bridge.dispose()
+    store.close()
+  })
 })

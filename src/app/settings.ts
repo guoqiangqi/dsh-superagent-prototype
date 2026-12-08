@@ -143,8 +143,8 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
-  /** Optional hook invoked after a settings block is saved (e.g. to dynamically start corpus sync). */
-  onSettingsSaved?(block: SettingsBlock, settings: SettingsValue): void
+  /** Optional hook invoked after a settings block or pause state is saved (e.g. to sync Policy Engine or corpus sync). */
+  onSettingsSaved?(block: SettingsBlock | 'pause', settings: SettingsValue): void
 }
 
 /**
@@ -308,6 +308,7 @@ export class Settings {
       store.saveSettings({ ...old, paused }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
     })
+    this.host.onSettingsSaved?.('pause', store.settings())
     await sessions.delivery('settings:pause')
     this.host.requestPass()
     return { paused }

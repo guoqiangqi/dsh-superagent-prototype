@@ -62,8 +62,9 @@ function people(item: RawItem): { login: string }[] {
   return logins.map(login => ({ login }))
 }
 function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
+  const num = Number(raw.number ?? number)
   return {
-    number: raw.number ?? number, title: raw.title ?? '', body: raw.body ?? '', state: gitcodeState(raw.state),
+    number: Number.isFinite(num) && num > 0 ? num : number, title: raw.title ?? '', body: raw.body ?? '', state: gitcodeState(raw.state),
     user: { login: raw.user?.login || 'ghost' },
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),

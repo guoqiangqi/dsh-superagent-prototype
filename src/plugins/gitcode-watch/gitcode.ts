@@ -295,8 +295,8 @@ async function readIssues(ctx: SourceContext, config: GitcodeConfig, round: Roun
   const issues = await client.list('issues', { state: 'open', sort: 'updated', direction: 'asc', since }, round.signal) as RawIssue[]
   for (const issue of issues) {
     if (round.signal.aborted) return
-    const number = issue.number ?? 0
-    if (!number || !issue.created_at || Date.parse(issue.created_at) < Date.parse(startedAt)) continue
+    const number = Number(issue.number ?? 0)
+    if (!Number.isFinite(number) || number <= 0 || !issue.created_at || Date.parse(issue.created_at) < Date.parse(startedAt)) continue
     if (sameName(issue.user?.login ?? '', config.login)) continue
     describeThread(ctx, config, number, false, issue.title ?? '', issue.html_url)
     await ctx.checkIssue?.(number, SOURCE)
@@ -317,15 +317,17 @@ async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round
   for (const pull of pulls) {
     if (round.signal.aborted) return
     if (!pull.number) continue
-    await adoptGitcodePull(ctx, client, pull, config.login, config.repository, config.host)
+    const pullNum = Number(pull.number ?? 0)
+    if (!Number.isFinite(pullNum) || pullNum <= 0) continue
+    await adoptGitcodePull(ctx, client, { ...pull, number: pullNum }, config.login, config.repository, config.host)
     const created = !!pull.created_at && Date.parse(pull.created_at) >= Date.parse(startedAt)
-    const known = !!ctx.state.get(KV.gitcode.owner(`pull:${pull.number}`))?.sha || !!ctx.state.get(KV.gitcode.owner(String(pull.number)))?.sha
+    const known = !!ctx.state.get(KV.gitcode.owner(`pull:${pullNum}`))?.sha || !!ctx.state.get(KV.gitcode.owner(String(pullNum)))?.sha
     if (!created && !known) continue
-    describeThread(ctx, config, pull.number, true, pull.title ?? '', pull.html_url)
-    await ctx.triagePull?.(pull.number, SOURCE)
-    await syncPipeline(ctx, pull)
+    describeThread(ctx, config, pullNum, true, pull.title ?? '', pull.html_url)
+    await ctx.triagePull?.(pullNum, SOURCE)
+    await syncPipeline(ctx, { ...pull, number: pullNum })
     if (created && !ctx.delegate && !sameName(pull.user?.login ?? '', config.login)) {
-      await ctx.receive(gitcodePullTrigger({ number: pull.number, title: pull.title ?? '', body: pull.body, login: pull.user?.login ?? 'ghost',
+      await ctx.receive(gitcodePullTrigger({ number: pullNum, title: pull.title ?? '', body: pull.body, login: pull.user?.login ?? 'ghost',
         ...(pull.user?.type ? { userType: pull.user.type } : {}), createdAt: pull.created_at!, ...(pull.html_url ? { url: pull.html_url } : {}) }, config.login))
     }
   }

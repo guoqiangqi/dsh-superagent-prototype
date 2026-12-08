@@ -999,8 +999,12 @@ export class PolicyEngineBridge {
           })
         } else if (decision.verdict === 'hold_draft') {
           const last = gated.draftQueue.at(-1)
+          const rawTarget = last?.targetNumber ?? last?.payload?.number
+          const coercedTarget = typeof rawTarget === 'number'
+            ? rawTarget
+            : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
           this.stateStore.enqueueDraft({
-            draftId: `draft_${last?.actionId ?? id}`,
+            draftId: `draft_${id}_${last?.actionId ?? '0'}`,
             repoKey,
             actionId: last?.actionId ?? id,
             kind,
@@ -1009,7 +1013,7 @@ export class PolicyEngineBridge {
             coReviewers: decision.coReviewers,
             payload: {
               ...(last?.payload ?? {}),
-              ...(last?.targetNumber !== undefined ? { targetNumber: last.targetNumber } : {}),
+              ...(coercedTarget !== undefined ? { targetNumber: coercedTarget } : {}),
               ...(last?.isPull !== undefined ? { isPull: last.isPull } : {}),
               source: forge.source,
             },
@@ -1497,9 +1501,6 @@ export class PolicyEngineBridge {
     const repoKey = this.currentRepoKey()
     const targetBranch = params?.targetBranch ?? 'main'
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
-    if (this.sourceMode !== 'repo-strict') {
-      this.syncFromSettings(this.store.settings())
-    }
     const res = await this.service.refreshBaseline({
       repoKey,
       targetBranch,
@@ -1607,9 +1608,15 @@ export class PolicyEngineBridge {
       // Execute human-approved draft on the underlying raw forge (after RBAC `governance.draft_approve` check)
       // so the proactive scenario marker inside the body does not re-hold the already-approved draft.
       const forge = this.rawForgeBySource.get(source) ?? this.getForges?.()?.get(source) ?? this.primaryForge()
-      const targetNumber = typeof existing.payload.targetNumber === 'number' ? existing.payload.targetNumber : undefined
-      const isPull = Boolean(existing.payload.isPull)
-      if (forge && targetNumber !== undefined) {
+      const rawTarget = existing.payload.targetNumber ?? existing.payload.number
+      const targetNumber = typeof rawTarget === 'number'
+        ? rawTarget
+        : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
+      const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
+      if (!forge || targetNumber === undefined) {
+        return { ok: false, error: `Cannot deliver approved draft: missing ${!forge ? 'forge' : 'targetNumber'}` }
+      }
+      try {
         if (existing.kind === 'post_comment' && typeof existing.payload.body === 'string') {
           await forge.comment(targetNumber, existing.payload.body, isPull)
         } else if (existing.kind === 'set_labels') {
@@ -1619,6 +1626,8 @@ export class PolicyEngineBridge {
         } else if (existing.kind === 'assign_reviewer' && typeof existing.payload.login === 'string') {
           await forge.addAssignee(targetNumber, existing.payload.login, isPull)
         }
+      } catch (err) {
+        return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }
       }
     }
 

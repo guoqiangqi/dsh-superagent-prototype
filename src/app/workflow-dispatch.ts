@@ -27,6 +27,8 @@ const MARKER = '<!-- dsh-superagent-triage -->'
  */
 export class WorkflowDispatch {
   private readonly forges: ForgeRegistry
+  private readonly handledMentions = new Set<string>()
+  private readonly inflightMentions = new Set<string>()
   constructor(commands: () => Commands, private readonly store: Pick<Store, 'get' | 'set' | 'threads' | 'tickets'>,
     private readonly settings: () => Settings, private readonly engine: Pick<Engine, 'openTask' | 'steer'> & Partial<Pick<Engine, 'stopTicket'>>,
     private readonly agent: () => string, private readonly log: (message: string) => void,
@@ -61,6 +63,20 @@ export class WorkflowDispatch {
   async mention(trigger: Trigger): Promise<void> {
     const number = Number(trigger.meta.number)
     if (!number) return
+    const deliveryKey = `mention:${trigger.id}`
+    if (this.inflightMentions.has(deliveryKey) || this.handledMentions.has(deliveryKey) || this.policyEngine?.stateStore.hasSeenDelivery(deliveryKey)) {
+      return
+    }
+    this.inflightMentions.add(deliveryKey)
+    try {
+      await this.handleMention(trigger, number)
+      this.handledMentions.add(deliveryKey)
+      this.policyEngine?.stateStore.markDeliverySeen(deliveryKey)
+    } finally {
+      this.inflightMentions.delete(deliveryKey)
+    }
+  }
+  private async handleMention(trigger: Trigger, number: number): Promise<void> {
     const source = trigger.source === 'gitcode' ? 'gitcode' : 'github'
     const place = trigger.meta.isPr === true ? 'pull' : 'issue'
     const pull = place === 'pull'
