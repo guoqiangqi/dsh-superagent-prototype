@@ -66,13 +66,6 @@ export class ReviewDispatch {
     const sourceRoster = resolveReviewRosterFiles(this.settings(), source)
     const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
-    if (!force && this.policyDecide) {
-      const dec = this.policyDecide({ trigger: 'pr.review', actorLogin: 'external', scenarioId: 'pr_incremental_review' })
-      if (!dec.allowed) {
-        this.log(`review of ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
-        return
-      }
-    }
     const asked = force ? { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) } : plan
     const running = this.run(review, number, when, asked, saved.maxRounds, source)
     void running.catch((error: unknown) => {
@@ -91,6 +84,13 @@ export class ReviewDispatch {
     const scope = when === 'requested' ? 'requested' : 'auto'
     const token = `${source}:${scope}:${pull.number}:${pull.head}:${review.stamp(using)}:${maxRounds}`
     if (this.done.has(token) || this.inflight.has(token)) return
+    if (when !== 'requested' && this.policyDecide) {
+      const dec = this.policyDecide({ trigger: 'pr.review', actorLogin: 'external', scenarioId: 'pr_incremental_review' })
+      if (!dec.allowed) {
+        this.log(`review of ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
+    }
     this.inflight.add(token)
     try {
       const files = await forge.pullFiles(number, this.signal)

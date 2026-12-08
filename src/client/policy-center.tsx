@@ -1631,6 +1631,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <div className="dt-actions">
             <span className="dt-pipeline-heading">服务安全防线</span>
+            <span className="dt-tag" data-tone="outline">{effective.repoKey}</span>
             <button type="button" className={`dt-pill${!serviceGroup ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup(undefined)}>全部服务</button>
           </div>
           {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
@@ -1748,6 +1749,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <div className="dt-actions">
             <span className="dt-pipeline-heading">{t('govPipelineTitle')}（已启用 {bizEnabledCount} / {bizAllNodes.length}）</span>
+            <span className="dt-tag" data-tone="outline">{effective.repoKey}</span>
             <button type="button" className={`dt-pill${!businessGroup ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup(undefined)}>全部节点</button>
           </div>
           <div className="dt-actions">

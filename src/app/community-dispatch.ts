@@ -216,6 +216,14 @@ export class CommunityDispatch {
       })
 
       if (decision.blocked) {
+        this.policyEngine?.recordIngressDecision({
+          trigger: pull ? 'pr.opened' : 'issue.opened',
+          actorLogin: login,
+          blocked: true,
+          quarantine: decision.quarantine,
+          reasonCode: `GUARD_${decision.outcome.toUpperCase()}`,
+          summary: `入口风控拦截 ${forge.source} #${number}（${decision.outcome}）：${decision.reason}`,
+        })
         if (decision.quarantine) {
           await forge.setLabels(number, config.quarantineLabel, '', this.signal, pull).catch(() => {})
         }
@@ -271,11 +279,20 @@ export class CommunityDispatch {
         const parent = await forge.load(input.number, input.pull, this.signal).catch(() => undefined)
         const parentLabels = (parent?.labels ?? []).map(l => l.name.toLowerCase())
         if (parentLabels.includes(config.quarantineLabel.toLowerCase()) && !parentLabels.includes('guard-override')) {
+          const reason = `当前条目处于 \`${config.quarantineLabel}\` 隔离状态，需由维护者人工核验放行后再 @ 智能体。`
+          this.policyEngine?.recordIngressDecision({
+            trigger: 'command.mention',
+            actorLogin: input.login,
+            blocked: true,
+            quarantine: true,
+            reasonCode: 'GUARD_QUARANTINED_MENTION',
+            summary: `隔离区静默拦截 ${forge.source} #${input.number} 非维护者 @ 指令`,
+          })
           return {
             outcome: 'prompt_injection',
             blocked: true,
             quarantine: true,
-            reason: `当前条目处于 \`${config.quarantineLabel}\` 隔离状态，需由维护者人工核验放行后再 @ 智能体。`,
+            reason,
           }
         }
       }
@@ -299,6 +316,14 @@ export class CommunityDispatch {
       if (decision.outcome === 'spam') recordDeveloperSignal(this.corpus, profileCtx, { spamHits: 1 })
       if (decision.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
       if (decision.blocked) {
+        this.policyEngine?.recordIngressDecision({
+          trigger: 'command.mention',
+          actorLogin: input.login,
+          blocked: true,
+          quarantine: decision.quarantine,
+          reasonCode: `GUARD_COMMENT_${decision.outcome.toUpperCase()}`,
+          summary: `入口风控拦截评论 ${forge.source} #${input.number}（${decision.outcome}）：${decision.reason}`,
+        })
         this.corpus.recordEvent({
           source: forge.source,
           repo: forge.repository,
@@ -505,6 +530,11 @@ export class CommunityDispatch {
   }
 
   private async runAutoResponder(forge: Forge, current: CorpusItem, verification?: IssueVerificationDraft | null): Promise<void> {
+    const fingerprint = `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
+    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return
+    const config = this.settings().autoResponder
+    if (!verification && !isAutoRespondCandidate(current)) return
     if (this.policyEngine) {
       const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' })
       if (!dec.allowed) {
@@ -512,11 +542,6 @@ export class CommunityDispatch {
         return
       }
     }
-    const fingerprint = `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
-    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
-    if (cached && cached.fingerprint === fingerprint) return
-    const config = this.settings().autoResponder
-    if (!verification && !isAutoRespondCandidate(current)) return
 
     await this.ensureCorpusFresh?.(forge.source).catch(() => {})
     const resolved = this.corpus.searchResolved(forge.source, forge.repository, current, config.maxRefs)
@@ -571,6 +596,9 @@ export class CommunityDispatch {
   }
 
   private async runTriageLabel(forge: Forge, current: CorpusItem): Promise<void> {
+    const fingerprint = `${current.title}\n${current.body}`
+    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
+    if (cached && cached.fingerprint === fingerprint) return
     if (this.policyEngine) {
       const dec = this.policyEngine.decide({ trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'reviewer_recommendation' })
       if (!dec.allowed) {
@@ -578,9 +606,6 @@ export class CommunityDispatch {
         return
       }
     }
-    const fingerprint = `${current.title}\n${current.body}`
-    const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
-    if (cached && cached.fingerprint === fingerprint) return
 
     const settings = this.settings()
     const config = settings.triageLabel
@@ -745,13 +770,6 @@ export class CommunityDispatch {
     const config = this.settings().ciDoctor
     const enabled = this.policyEngine ? this.policyEngine.businessRules().ciDoctor.enabled : config.enabled
     if (!enabled) return
-    if (this.policyEngine) {
-      const dec = this.policyEngine.decide({ trigger: 'ci.failed', actorLogin: 'ci-runner', scenarioId: 'pr_ci_diagnosis' })
-      if (!dec.allowed) {
-        this.log(`ci-doctor ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
-        return
-      }
-    }
     const forge = this.forges.get(source)
     if (!forge) return
     try {
@@ -764,6 +782,13 @@ export class CommunityDispatch {
       const fingerprint = `${headSha}\n${effectiveJobName ?? ''}\n${effectiveSummary.trim()}`
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
+      if (this.policyEngine) {
+        const dec = this.policyEngine.decide({ trigger: 'ci.failed', actorLogin: pr.user?.login || 'ci-runner', scenarioId: 'pr_ci_diagnosis' })
+        if (!dec.allowed) {
+          this.log(`ci-doctor ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
+          return
+        }
+      }
       const priorReruns = cached && cached.result.headSha === headSha ? cached.result.reruns : 0
 
       // Optional `@local/gate-rules-db` integration (fail-open if not installed or on transient error).

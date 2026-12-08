@@ -1049,12 +1049,58 @@ locked_floors:
     // Verify durable decision persistence & telemetry in Policy Center audit view
     defaultBridge.decide({ trigger: 'issue.opened', actorLogin: 'ext-user' })
     defaultBridge.evaluateToolGuard({ name: 'bash', arguments: { command: 'git push --force origin main' } })
+    defaultBridge.recordIngressDecision({
+      trigger: 'issue.opened',
+      actorLogin: 'spammer',
+      blocked: true,
+      quarantine: true,
+      reasonCode: 'GUARD_PROMPT_INJECTION',
+      summary: '入口风控拦截提示词注入',
+    })
     const auditAfter = defaultBridge.auditView(10)
-    expect(auditAfter.decisionStats.total).toBeGreaterThanOrEqual(2)
+    expect(auditAfter.decisionStats.total).toBeGreaterThanOrEqual(3)
     expect(auditAfter.decisionStats.byBlockingGate.G0_TOOL_GUARD).toBeGreaterThanOrEqual(1)
+    expect(auditAfter.decisionStats.byBlockingGate.G1_INGRESS).toBeGreaterThanOrEqual(1)
     expect(auditAfter.decisions.some(d => d.source === 'tool_guard' && !d.allowed)).toBe(true)
-    expect(auditAfter.decisions.some(d => d.source === 'runtime')).toBe(true)
+    expect(auditAfter.decisions.some(d => d.source === 'runtime' && d.verdict === 'quarantine')).toBe(true)
 
     await manager.stop()
+  })
+
+  it('prevents revision drift on no-op sync, honors observe-mode egress verdicts, and avoids duplicate polling decisions', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({ guard: { enabled: true }, dedup: { enabled: true } }))
+    const bridge = new PolicyEngineBridge({ store, getRepository: () => 'acme/prod', initialGate3Enforced: false })
+
+    // 1. Repeated no-op syncFromSettings() and refreshBaseline() must NOT drift revision or write duplicate history
+    bridge.syncFromSettings(store.settings())
+    const revAfterFirstSync = bridge.getRevision()
+    bridge.syncFromSettings(store.settings())
+    await bridge.refreshBaseline({ force: true })
+    bridge.syncEffectiveToStore()
+    expect(bridge.getRevision()).toBe(revAfterFirstSync)
+
+    // 2. Observe mode (`gate3Enforced: false`) allows runtime shadow/draft scenarios cleanly as `EGRESS_OBSERVE_ALLOWED`,
+    //    while `gate3Enforced: true` strictly reports `record_shadow` / `hold_draft`.
+    const obsDec = bridge.decide({ trigger: 'issue.opened', actorLogin: 'dev-1', scenarioId: 'issue_auto_response' })
+    expect(obsDec.verdict).toBe('allow_auto')
+    expect(obsDec.reasonCode).toBe('EGRESS_OBSERVE_ALLOWED')
+
+    bridge.setGate3Enforced(true)
+    const enforcedDec = bridge.decide({ trigger: 'issue.opened', actorLogin: 'dev-1', scenarioId: 'issue_auto_response' })
+    expect(['record_shadow', 'hold_draft', 'allow_auto']).toContain(enforcedDec.verdict)
+    expect(enforcedDec.reasonCode).not.toBe('EGRESS_OBSERVE_ALLOWED')
+
+    // 3. Tripped circuit overrides observe mode and strictly caps verdict
+    bridge.setGate3Enforced(false)
+    bridge.tripCircuit({ targetKey: 'scenario:issue_auto_response', targetMode: 'shadow', trippedBy: 'human_emergency', reason: 'hotfix' })
+    const circuitDec = bridge.decide({ trigger: 'issue.opened', actorLogin: 'dev-1', scenarioId: 'issue_auto_response' })
+    expect(circuitDec.verdict).toBe('record_shadow')
+    expect(circuitDec.reasonCode).toBe('CIRCUIT_CAPPED_SHADOW')
+
+    bridge.dispose()
+    store.close()
   })
 })

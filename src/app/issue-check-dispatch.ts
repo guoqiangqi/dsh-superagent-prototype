@@ -69,13 +69,6 @@ export class IssueCheckDispatch {
     const config = this.settings().issueCheck
     const lockKey = `${source}:${number}`
     if (!config.enabled || this.running.has(lockKey)) return
-    if (this.policyDecide) {
-      const dec = this.policyDecide({ trigger: 'issue.opened', actorLogin: 'external', scenarioId: 'issue_missing_info' })
-      if (!dec.allowed) {
-        this.log(`issue check ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
-        return
-      }
-    }
     const forge = this.forges.get(source)
     if (!forge) return
     this.running.add(lockKey)
@@ -100,6 +93,13 @@ export class IssueCheckDispatch {
     if (prior?.fingerprint === fingerprint) {
       this.report(number, prior.status, prior.passed, undefined, undefined, true, forge.source)
       return
+    }
+    if (this.policyDecide) {
+      const dec = this.policyDecide({ trigger: 'issue.opened', actorLogin: issue.user?.login || 'external', scenarioId: 'issue_missing_info' })
+      if (!dec.allowed) {
+        this.log(`issue check ${forge.source} #${number} skipped by policy decision (${dec.reasonCode})`)
+        return
+      }
     }
     const templates = await this.templates(forge)
     const comments = await forge.comments(number, false, this.signal)

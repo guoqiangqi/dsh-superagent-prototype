@@ -583,7 +583,24 @@ export class PolicyEngineBridge {
   ): PolicyDecisionResult {
     const repoKey = this.currentRepoKey()
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
-    const result = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
+    const rawResult = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
+    const isRuntime = (opts?.source ?? 'runtime') === 'runtime'
+    const isObservePass = isRuntime
+      && !this.gate3Enforced
+      && (rawResult.verdict === 'record_shadow' || rawResult.verdict === 'hold_draft')
+      && !rawResult.reasonCode.startsWith('CIRCUIT_')
+    const result: PolicyDecisionResult = isObservePass
+      ? {
+          ...rawResult,
+          verdict: 'allow_auto',
+          allowed: true,
+          reasonCode: 'EGRESS_OBSERVE_ALLOWED',
+          summary: `外发拦截未开启（观察模式放行），场景配置等级：${rawResult.effectiveEgressMode ?? 'shadow'}。`,
+          gateChain: rawResult.gateChain.map(step => step.gate === 'G3_EGRESS'
+            ? { ...step, passed: true, reasonCode: 'EGRESS_OBSERVE_ALLOWED', summary: `观察模式放行（场景配置：${rawResult.effectiveEgressMode ?? 'shadow'}）` }
+            : step),
+        }
+      : rawResult
     const failedGate = result.gateChain.find(g => !g.passed)?.gate
     const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.stateStore.appendDecision({
@@ -592,8 +609,6 @@ export class PolicyEngineBridge {
       source: opts?.source ?? 'runtime',
       trigger: request.trigger,
       actorLogin: request.actorLogin,
-      ...(request.action ? { action: request.action } : {}),
-      ...(request.scenarioId ? { scenarioId: request.scenarioId } : {}),
       verdict: result.verdict,
       allowed: result.allowed,
       reasonCode: result.reasonCode,
@@ -606,6 +621,41 @@ export class PolicyEngineBridge {
       recordedAt: result.evaluatedAt,
     })
     return result
+  }
+
+  /** Records a live Gate ① (`intake-guard`) block or quarantine event into the durable Policy Center decision ledger. */
+  recordIngressDecision(input: {
+    readonly trigger: 'issue.opened' | 'pr.opened' | 'command.mention'
+    readonly actorLogin: string
+    readonly blocked: boolean
+    readonly quarantine: boolean
+    readonly reasonCode: string
+    readonly summary: string
+  }): void {
+    const repoKey = this.currentRepoKey()
+    const compiled = this.service.effectiveWithProvenance(repoKey).compiled
+    const nowIso = new Date().toISOString()
+    const id = `ing_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    this.stateStore.appendDecision({
+      id: `dec_${id}`,
+      repoKey,
+      source: 'runtime',
+      trigger: input.trigger,
+      actorLogin: input.actorLogin || 'external',
+      verdict: input.blocked ? (input.quarantine ? 'quarantine' : 'deny') : 'allow_auto',
+      allowed: !input.blocked,
+      reasonCode: input.reasonCode,
+      summary: input.summary,
+      ...(input.blocked ? { blockingGate: 'G1_INGRESS' } : {}),
+      gateChain: [{
+        gate: 'G1_INGRESS',
+        passed: !input.blocked,
+        reasonCode: input.reasonCode,
+        summary: input.summary,
+      }],
+      snapshotId: compiled.snapshot.snapshotId,
+      recordedAt: nowIso,
+    })
   }
 
   private currentRepoKey(): string {
@@ -810,13 +860,23 @@ export class PolicyEngineBridge {
           : {}),
       }
     }
+    const mergedNext = deepMergeOverlay(
+      this.panelOverlayRaw as unknown as Record<string, unknown>,
+      patch,
+    )
+    mergedNext.version = 2
+    const nextOverlayYaml = stringifyYaml(mergedNext)
+    const prevOverlayYaml = this.store.get(KV.policyEngine.panelOverlayYaml) ?? stringifyYaml(this.panelOverlayRaw)
+    if (nextOverlayYaml === prevOverlayYaml) return
+
     const res = this.service.applyPanelPatch({
       repoKey: this.currentRepoKey(),
       patch,
       operatorLogin: 'settings-sync',
     })
     if (res.ok) {
-      this.persistPanelOverlay(patch)
+      this.panelOverlayRaw = mergedNext as unknown as PolicyV2Input
+      this.store.set(KV.policyEngine.panelOverlayYaml, nextOverlayYaml)
       this.bumpRevision()
     }
   }
@@ -1361,6 +1421,7 @@ export class PolicyEngineBridge {
           : {}),
       },
     }
+    if (JSON.stringify(next) === JSON.stringify(current)) return
     this.store.saveSettings(next, {
       source: 'internal',
       policyVersion: compiled.snapshot.snapshotId,
