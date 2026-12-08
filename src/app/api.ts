@@ -1,8 +1,21 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type {
+  ActionAuthDecision,
+  CircuitCappedMode,
+  CircuitRecord,
+  CircuitTargetKey,
+  DraftQueueRecord,
+  PanelPatchResult,
+  PolicyAction,
+  PolicySourceMode,
+  PolicyValidationResult,
+  TakeoverSessionRecord,
+} from '@community-workflows/policy-engine'
 import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/corpus.ts'
 import type { StaleSweepSummary } from './community-dispatch.ts'
 import type { CommunityOverview, CommunityProjectStatus, CreateProjectInput, UpdateProjectInput } from './community-manager.ts'
+import type { PolicyAuditView, PolicyEffectiveView } from './policy-engine-bridge.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -40,6 +53,20 @@ export interface Api {
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
+  'GET policy/effective': { response: PolicyEffectiveView }
+  'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean }; response: PolicyEffectiveView }
+  'POST policy/validate': { body: { yaml: string }; response: PolicyValidationResult }
+  'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string }; response: PanelPatchResult }
+  'PUT policy/community': { body: { yaml: string }; response: { ok: boolean; error?: string; effective?: PolicyEffectiveView } }
+  'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
+  'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
+  'GET policy/circuits': { response: { items: readonly CircuitRecord[] } }
+  'POST policy/circuits/trip': { body: { targetKey: CircuitTargetKey; targetMode: CircuitCappedMode; reason: string }; response: { circuit: CircuitRecord } }
+  'POST policy/circuits/reset': { body: { targetKey: CircuitTargetKey; operatorLogin: string; auditReason: string; forceBeforeCooldown?: boolean }; response: { ok: boolean; errorCode?: 'UNAUTHORIZED' | 'COOLDOWN_ACTIVE' } }
+  'GET policy/drafts': { query?: { status?: DraftQueueRecord['status']; limit?: number }; response: { items: readonly DraftQueueRecord[] } }
+  'POST policy/drafts/:id/resolve': { body: { decision: 'approved' | 'rejected'; operatorLogin: string }; response: { ok: boolean; draft?: DraftQueueRecord; error?: string } }
+  'GET policy/audit': { query?: { limit?: number }; response: PolicyAuditView }
+  'POST policy/takeover': { body: { ticketId: string; action: 'start' | 'resume'; operatorLogin: string; reason?: string }; response: { session: TakeoverSessionRecord } }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }
   'GET models': { response: ModelCatalog }

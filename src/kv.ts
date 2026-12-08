@@ -112,11 +112,16 @@ export const KV = {
     relay: family<string, [number: string]>('issue-check-relay:') },
   /** Intake-dedup: pre-check duplicate/relation result for GitHub issues and PRs. */
   dedup: { result: family<{ fingerprint: string; verdict: string; blocked: boolean; closed?: boolean; target?: number }, [target: string]>('dedup:') },
-  /**
-   * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
+  /** Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
    */
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
+  /** Policy Engine: authoritative source mode, community-level L-Org YAML, Gate ③ enforcement switch, and repo YAML baseline cache. */
+  policyEngine: {
+    sourceMode: record<'sa-panel' | 'hybrid' | 'repo-strict'>('policy-engine-source-mode'),
+    communityYaml: record<string>('policy-engine-community-yaml'),
+    gate3Enforced: record<boolean>('policy-engine-gate3-enforced'),
+  },
 }

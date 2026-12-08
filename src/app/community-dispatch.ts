@@ -17,6 +17,7 @@ import { allowedSender, type Settings } from '../policy.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
 import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { governanceRelay } from './notices.ts'
+import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
   AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
   type AutoResponder,
@@ -72,6 +73,7 @@ export class CommunityDispatch {
     private readonly ensureCorpusFresh?: (source: ForgeSource) => Promise<void>,
     private readonly wakeWorker?: (source: ForgeSource, number: number, headSha: string, payload: Record<string, unknown>) => boolean,
     rosterCache?: ExternalFileCache,
+    private readonly policyEngine?: PolicyEngineBridge,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.rosterCache = rosterCache ?? new ExternalFileCache(180_000)
@@ -89,11 +91,12 @@ export class CommunityDispatch {
     const config = this.settings().guard
     const existing = this.corpus.getDeveloperProfile(source, repo, login)
     const preserveRosterMaintainer = config.trustRoster !== 'none' && existing?.trustTier === 'maintainer'
+    const engineMaintainer = this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer ?? false
     recordDeveloperSignal(this.corpus, {
       source,
       repo,
       login,
-      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })) || preserveRosterMaintainer,
+      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })) || preserveRosterMaintainer || engineMaintainer,
       trustedLogins: config.trustedLogins,
     }, { prsMerged: 1 })
     this.corpus.setPluginCache(source, repo, 'profile-merged', 'pull', number, 'merged', { merged: true })
@@ -163,6 +166,7 @@ export class CommunityDispatch {
 
       const login = item.user.login
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
+        || Boolean(this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer)
       const inTrusted = config.trustedLogins.some(t => sameName(t, login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, login)
       const profileCtx: ProfileContext = {
@@ -918,9 +922,10 @@ export class CommunityDispatch {
     }
   }
 
-  /** True when `login` is an admin (`allowedSender`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
+  /** True when `login` is an admin (`allowedSender` or `service.rbac`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
   async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
     if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
+    if (this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer) return true
     if (this.settings().guard.trustedLogins.some(t => sameName(t, login))) return true
     return this.isRosterMaintainer(forge, login)
   }

@@ -4,6 +4,7 @@ import type { StateView } from './api.ts'
 import { DeploymentPage, type DeploymentForm } from './deployment.tsx'
 import { EvalSettings } from './eval.tsx'
 import { ExecutionSettings } from './execution.tsx'
+import { PolicyCenterPage } from './policy-center.tsx'
 import { PromptsPage } from './prompts.tsx'
 import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
@@ -16,10 +17,11 @@ import { SourceSettings } from './source.tsx'
 
 const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale']
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', ...GOVERNANCE_STAGES]
-const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
-  { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
-  { label: 'settingsNavGovernance', items: GOVERNANCE_STAGES },
-  { label: 'settingsNavSystem', items: ['prompts', 'deployment'] },
+const NAV_SECTIONS: readonly { label: 'settingsNavInfra' | 'settingsNavServiceRules' | 'settingsNavBusinessRules' | 'settingsNavPolicyCenter'; items: readonly SettingsGroup[] }[] = [
+  { label: 'settingsNavInfra', items: ['source', 'execution', 'prompts', 'deployment'] },
+  { label: 'settingsNavServiceRules', items: ['guard', 'eval'] },
+  { label: 'settingsNavBusinessRules', items: ['dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale'] },
+  { label: 'settingsNavPolicyCenter', items: ['policy-center'] },
 ]
 
 export function SettingsPage({ group, query, state, deploymentForm }: {
@@ -46,6 +48,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'review': return renderGovernance('review', <ReviewSettingsPage />)
       case 'ci': return renderGovernance('ci', <CiDoctorSettingsPage />)
       case 'stale': return renderGovernance('stale', <StaleSettingsPage />)
+      case 'policy-center': return <PolicyCenterPage />
       case 'prompts': return <PromptsPage />
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} />
     }

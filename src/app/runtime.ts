@@ -58,6 +58,7 @@ import { resolveAnalysisModel } from '../analysis/judge.ts'
 import { CommunityDispatch } from './community-dispatch.ts'
 import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
+import { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
 import { classifyModules, judgeIntent, readMention } from './intent.ts'
 import { classify } from '../workflow/task.ts'
@@ -83,6 +84,7 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
+  readonly policyEngine: PolicyEngineBridge
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
@@ -157,6 +159,20 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const rosterCache = new ExternalFileCache(180_000)
+      let forgesRef: ForgeRegistry | undefined
+      const policyEngine = this.policyEngine = new PolicyEngineBridge({
+        ctx,
+        store,
+        getRepository: () => {
+          if (setup.configured()) return setup.deployment.githubRepository ?? setup.deployment.gitcode?.repository ?? setup.deployment.repository
+          const gh = store.settings().sources.github?.config?.repository
+          const gc = store.settings().sources.gitcode?.config?.repository
+          return (typeof gh === 'string' && gh.trim()) ? gh.trim() : (typeof gc === 'string' && gc.trim()) ? gc.trim() : 'default/repo'
+        },
+        getForges: () => forgesRef,
+        health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
+        log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+      })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() },
@@ -164,6 +180,7 @@ export class Runtime extends Service implements SourceHost {
           if (block.startsWith('source:') || block === 'policy' || block === 'review' || block === 'guard') {
             rosterCache.clear()
           }
+          policyEngine.syncFromSettings(saved)
           if (this.needsCorpusSync(saved)) this.dedup?.startBackgroundSync()
         } })
       const log = (message: string) => { ctx.logger.warn('dsh-superagent: %s', message) }
@@ -173,15 +190,15 @@ export class Runtime extends Service implements SourceHost {
         const model = await evalOrDefaultModel()
         return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : false
       }
-      const forges = new ForgeRegistry({
-        github: () => setup.configured() && setup.deployment.github ? new GithubForge(() => commands, rosterCache) : undefined,
+      const forges = forgesRef = new ForgeRegistry({
+        github: () => setup.configured() && setup.deployment.github ? policyEngine.wrapForge(new GithubForge(() => commands, rosterCache)) : undefined,
         gitcode: () => {
           const saved = store.settings().sources.gitcode?.config
           const client = clientOf(saved)
           const repository = typeof saved?.repository === 'string' ? saved.repository : (setup.configured() ? setup.deployment.gitcode?.repository ?? '' : '')
           const login = typeof saved?.login === 'string' && saved.login.trim() ? saved.login.trim() : (setup.configured() ? setup.deployment.gitcode?.login ?? '' : '')
           const token = typeof saved?.token === 'string' && saved.token.trim() ? saved.token.trim() : (setup.configured() ? setup.deployment.gitcode?.token : undefined)
-          return client ? new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }, rosterCache) : undefined
+          return client ? policyEngine.wrapForge(new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }, rosterCache)) : undefined
         },
       })
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges)
@@ -211,7 +228,20 @@ export class Runtime extends Service implements SourceHost {
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
-      const policy = () => settingsPolicy(store.settings(), sources)
+      const policy = () => {
+        const base = settingsPolicy(store.settings(), sources)
+        return {
+          ...base,
+          revalidate: (mandate: Parameters<typeof base.revalidate>[0]) => {
+            if (mandate.scope && policyEngine.isTicketTakenOver(mandate.scope)) return false
+            if (mandate.basis.via === 'delegation' && mandate.basis.task === 'code') {
+              const role = policyEngine.resolveActorRole({ login: mandate.actor.id, isHuman: true })
+              if (role.role === 'admin' || role.role === 'maintainer') return true
+            }
+            return base.revalidate(mandate)
+          },
+        }
+      }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
@@ -262,7 +292,7 @@ export class Runtime extends Service implements SourceHost {
         return true
       }
       const community: CommunityDispatch = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
-        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache)
+        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges)
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
@@ -313,7 +343,7 @@ export class Runtime extends Service implements SourceHost {
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : []
         }, (source, number, author) => {
           community.recordMergedPull(source, number, author)
-        })
+        }, policyEngine)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -468,8 +498,8 @@ export class Runtime extends Service implements SourceHost {
   /** Exposes this repo Runtime's HTTP host interface so a multi-repo CommunityManager can route requests to it. */
   httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes, dedup, community } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, dedup, community,
+    const { store, sources, prompts, sessions, settings, policyEngine, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes, dedup, community } = this
+    return { store, sources, prompts, sessions, settings, policyEngine, engine, executor, health, machine, masterId, ready, sourceLinks, dedup, community,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
@@ -494,6 +524,7 @@ export class Runtime extends Service implements SourceHost {
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
+      try { this.policyEngine.dispose() } catch { /* ignore */ }
       try { this.community.close() } catch { /* ignore */ }
       try { this.dedup.close() } catch { /* ignore */ }
       try { this.corpus.close() } catch { /* ignore */ }

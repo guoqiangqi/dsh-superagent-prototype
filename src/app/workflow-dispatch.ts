@@ -14,6 +14,7 @@ import { GithubForge } from '../hosting/github-forge.ts'
 import { resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
 import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
+import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import type { Store } from './store.ts'
 
 const DISCLOSURE = 'This is by an automated agent, not a human.'
@@ -35,7 +36,8 @@ export class WorkflowDispatch {
     gitcode?: () => Forge | undefined,
     forges?: ForgeRegistry,
     private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>,
-    private readonly onPullMerged?: (source: 'github' | 'gitcode', number: number, author: string) => void) {
+    private readonly onPullMerged?: (source: 'github' | 'gitcode', number: number, author: string) => void,
+    private readonly policyEngine?: PolicyEngineBridge) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -65,7 +67,8 @@ export class WorkflowDispatch {
     const action = await this.actionOf(trigger.text, place)
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
-    const admin = Boolean(allowedSender(this.settings(), { source, id: actor }))
+    const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true })
+    const admin = Boolean(allowedSender(this.settings(), { source, id: actor })) || rbacRole?.role === 'admin'
     if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`、`停止任务`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
     const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign' || action === 'stop'
     if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
@@ -80,23 +83,45 @@ export class WorkflowDispatch {
     const addedAssignees = assigned.filter(login => !people.some(person => sameName(person.login, login))).map(login => ({ login }))
     const item = addedAssignees.length ? { ...loaded, assignees: [...people, ...addedAssignees] } : loaded
     const names = await this.ownerNames(forge)
+    if (rbacRole?.isMaintainer && !names.some(n => sameName(n, actor))) names.push(actor)
     const assignees = (item.assignees ?? []).map(person => person.login)
-    if (!allowed(action, place, actor, item.user.login, assignees, names, admin)) {
+    const policyAction = (action === 'reject' ? 'pull.reject' : `${place}.${action}`) as Parameters<PolicyEngineBridge['authorizeAction']>[0]['action']
+    const engineBlocked = this.policyEngine
+      ? (() => {
+          const auth = this.policyEngine.authorizeAction({
+            actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : names.some(n => sameName(n, actor)) ? 'maintainer' : 'contributor' },
+            action: policyAction,
+            authorLogin: item.user.login,
+            mandateStrength: 'explicit',
+          })
+          return !auth.allowed && (auth.reasonCode.startsWith('L_SYS_') || auth.reasonCode === 'BLOCKED_AUTHOR_DENIED')
+        })()
+      : false
+    if (engineBlocked || !allowed(action, place, actor, item.user.login, assignees, names, admin)) {
       await this.reply(number, this.refusal(action, assignees, place, sameName(actor, item.user.login)), undefined, said, source, pull)
       this.progress(number, 'refused', { reason: 'permission', action, actor, trigger: trigger.id, said }, source)
       return
     }
-    if (action === 'close') { await this.closeIssue(forge, number, place, item.body ?? '', said, actor, trigger.id); return }
+    const runScoped = async (fn: () => Promise<void>) => {
+      if (this.policyEngine) {
+        await this.policyEngine.withExplicitMandate(actor, { targetNumber: number, isPull: pull }, fn)
+      } else {
+        await fn()
+      }
+    }
+    if (action === 'close') { await runScoped(() => this.closeIssue(forge, number, place, item.body ?? '', said, actor, trigger.id)); return }
     if (action === 'reject') {
-      await forge.closePull(number)
-      await this.reply(number, `已按 @${actor} 的要求关闭这条 PR。关联的 issue 不关闭。`, undefined, said, source, true)
-      this.progress(number, 'rejected', { actor, trigger: trigger.id, said }, source)
+      await runScoped(async () => {
+        await forge.closePull(number)
+        await this.reply(number, `已按 @${actor} 的要求关闭这条 PR。关联的 issue 不关闭。`, undefined, said, source, true)
+        this.progress(number, 'rejected', { actor, trigger: trigger.id, said }, source)
+      })
       return
     }
-    if (action === 'merge') { await this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login); return }
-    if (action === 'assign') { await this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull); return }
-    if (action === 'stop') { await this.stopTickets(forge, number, pull, said, actor, trigger.id); return }
-    await this.delegate(forge, trigger, action, item)
+    if (action === 'merge') { await runScoped(() => this.merge(forge, number, actor, item.body ?? '', trigger.id, said, item.user.login)); return }
+    if (action === 'assign') { await runScoped(() => this.addAssignee(forge, number, trigger.text, said, actor, trigger.id, pull)); return }
+    if (action === 'stop') { await runScoped(() => this.stopTickets(forge, number, pull, said, actor, trigger.id)); return }
+    await runScoped(() => this.delegate(forge, trigger, action, item))
   }
   private async assign(number: number, pull: boolean, source = 'github'): Promise<string[]> {
     const key = this.ownerKey(number, pull, source)
@@ -115,7 +140,9 @@ export class WorkflowDispatch {
       && (!sameName(login, item.user.login) || names.some(name => sameName(name, login))))
     const labels = (item.labels ?? []).map(label => label.name)
     const paths = pull ? await forge.changedPaths(number) : []
-    const { prByPath, fallbackToRoot } = this.settings().policy.workflow
+    const wfRules = this.policyEngine?.businessRules().workflow
+    const prByPath = wfRules ? wfRules.prByPath : this.settings().policy.workflow.prByPath
+    const fallbackToRoot = wfRules ? wfRules.fallbackToRoot : this.settings().policy.workflow.fallbackToRoot
     let semanticModules: string[] = []
     if (!existingResponsible.length && !pull && modules.length && !labels.some(label => modules.some(mod => [mod.name, ...mod.labels].some(name => sameName(name, label))))) {
       semanticModules = matchModulesByText(modules, item.title, item.body ?? '')
@@ -227,6 +254,7 @@ export class WorkflowDispatch {
     for (const ticket of open) {
       try {
         this.engine.stopTicket?.(ticket.id, `Stopped by @${actor} via @mention`)
+        this.policyEngine?.startTakeover(ticket.id, actor, `Stopped by @${actor} via @mention`)
         stopped.push(`\`${ticket.id.slice(0, 8)}\``)
       } catch (error) {
         this.log(`stop ticket ${ticket.id} on #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -270,7 +298,8 @@ export class WorkflowDispatch {
     this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
   }
   private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string, author = ''): Promise<void> {
-    if (this.settings().policy.workflow.requireCiForMerge && forge.checkStatus) {
+    const requireCi = this.policyEngine ? this.policyEngine.businessRules().workflow.requireCiForMerge : this.settings().policy.workflow.requireCiForMerge
+    if (requireCi && forge.checkStatus) {
       const ci = await forge.checkStatus(number).catch(() => ({ state: 'unknown' as const }))
       if (ci.state === 'failure' || ci.state === 'pending') {
         const reason = ci.state === 'failure'

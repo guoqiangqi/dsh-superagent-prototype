@@ -128,8 +128,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '提示词', '部署'])
-  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '执行', '提示词', '部署', '准入风控', '评估', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '策略中心'])
+  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavInfra, zh.settingsNavServiceRules, zh.settingsNavBusinessRules, zh.settingsNavPolicyCenter])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
