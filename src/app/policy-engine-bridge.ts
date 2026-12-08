@@ -97,6 +97,16 @@ export interface PolicyEffectiveView {
   readonly business: CompiledBusinessRules
   readonly effectiveYaml: string
   readonly communityYaml: string
+  /** Repository-level `.community-workflow/policy.yaml` GitOps sync status (maintained by repo maintainers via PRs). */
+  readonly repoPolicy: {
+    readonly path: '.community-workflow/policy.yaml'
+    readonly found: boolean
+    readonly branch: string
+    readonly commitSha: string
+    readonly syncedAt?: string
+    readonly rawYaml?: string
+    readonly error?: string
+  }
   readonly orgBaseline: {
     readonly communityName: string
     readonly allowedRosterRepos: readonly string[]
@@ -154,6 +164,7 @@ export interface PolicyEngineBridgeOptions {
 
 const EVAL_CIRCUIT_WINDOW = 10
 const EVAL_CIRCUIT_FAILURE_RATIO = 0.4
+const REPO_POLICY_SYNC_INTERVAL_MS = 5 * 60_000
 
 function deepMergeOverlay(
   base: Record<string, unknown>,
@@ -196,6 +207,8 @@ export class PolicyEngineBridge {
   private gate3Enforced: boolean
   private communityYaml: string
   private panelOverlayRaw: PolicyV2Input
+  private lastRepoSyncAt?: string
+  private lastRepoSyncError?: string
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
 
@@ -209,7 +222,9 @@ export class PolicyEngineBridge {
     this.stateStore = new SqlitePolicyStateStore(options.store.db)
 
     this.revision = options.store.get(KV.policyEngine.revision) ?? 1
-    this.sourceMode = options.store.get(KV.policyEngine.sourceMode) ?? options.initialSourceMode ?? 'sa-panel'
+    // Default to GitOps-first `hybrid` mode: repo `.community-workflow/policy.yaml` maintained by repo maintainers
+    // takes precedence over panel fallback settings, while Manager's L-Org community-policy.yaml clamps all repos.
+    this.sourceMode = options.store.get(KV.policyEngine.sourceMode) ?? options.initialSourceMode ?? 'hybrid'
     this.gate3Enforced = options.store.get(KV.policyEngine.gate3Enforced) ?? options.initialGate3Enforced ?? false
     const injectedCommunity = options.initialCommunityYaml?.trim()
     this.communityYaml = injectedCommunity ? options.initialCommunityYaml! : (options.store.get(KV.policyEngine.communityYaml) ?? '')
@@ -277,6 +292,13 @@ export class PolicyEngineBridge {
     if (!options.isChildRuntime) {
       this.installDshToolGuard()
       this.installDshRemoteAccessBridge()
+    }
+    if (options.getForges) {
+      const syncTimer = setInterval(() => {
+        void this.refreshBaseline({ force: true }).catch(() => { /* best-effort background repo YAML sync */ })
+      }, REPO_POLICY_SYNC_INTERVAL_MS)
+      syncTimer.unref?.()
+      this.bridgeDisposers.push(() => clearInterval(syncTimer))
     }
     this.updateHealth(`Ready (${this.sourceMode})`)
   }
@@ -934,6 +956,19 @@ export class PolicyEngineBridge {
       business: eff.compiled.business,
       effectiveYaml: eff.effectiveYaml,
       communityYaml: this.communityYaml.trim() ? this.communityYaml : exportCommunityPolicyYaml(org),
+      repoPolicy: (() => {
+        const rawYaml = this.service.core.getRepoYaml(repoKey)
+        const found = Boolean(rawYaml && rawYaml.trim())
+        return {
+          path: '.community-workflow/policy.yaml' as const,
+          found,
+          branch: eff.compiled.snapshot.targetBranch,
+          commitSha: eff.compiled.snapshot.baselineCommitSha,
+          ...(this.lastRepoSyncAt ? { syncedAt: this.lastRepoSyncAt } : {}),
+          ...(found ? { rawYaml } : {}),
+          ...(this.lastRepoSyncError ? { error: this.lastRepoSyncError } : {}),
+        }
+      })(),
       orgBaseline: {
         communityName: org.communityName ?? 'default-community',
         allowedRosterRepos: [...org.allowedRosterRepos],
@@ -1186,12 +1221,18 @@ export class PolicyEngineBridge {
     if (this.sourceMode !== 'repo-strict') {
       this.syncFromSettings(this.store.settings())
     }
-    return await this.service.refreshBaseline({
+    const res = await this.service.refreshBaseline({
       repoKey,
       targetBranch,
       baselineCommitSha,
       force: params?.force,
     })
+    this.lastRepoSyncAt = new Date().toISOString()
+    this.lastRepoSyncError = res.usedFallback && res.error ? res.error.message : undefined
+    if (res.changed) {
+      this.bumpRevision()
+    }
+    return res
   }
 
   // ==========================================================================

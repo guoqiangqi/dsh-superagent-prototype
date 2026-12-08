@@ -310,6 +310,21 @@ function routes(runtime: HttpHost): Routes {
         ...(res.error ? { error: res.error.message } : {}),
       }
     },
+    'POST policy/refresh-all': async ({ operator }) => {
+      requirePolicyAccess('policy.edit.org', operator)
+      const res = await runtime.policyEngine!.refreshBaseline({ force: true })
+      const eff = runtime.policyEngine!.effectiveView(operator)
+      return {
+        items: [{
+          id: 'default',
+          repoKey: eff.repoKey,
+          found: eff.repoPolicy.found,
+          changed: res.changed,
+          usedFallback: res.usedFallback,
+          ...(res.error ? { error: res.error.message } : {}),
+        }],
+      }
+    },
     'POST policy/simulate-rbac': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
       const req = z.object({
@@ -505,7 +520,7 @@ const UpdateProjectBody = z.object({
 export function registerCommunityHttp(
   ctx: Context,
   manager: Pick<CommunityManager, 'ready' | 'resolveHost' | 'listProjects' | 'overview' | 'createProject' | 'updateProject' | 'removeProject'>
-    & Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml'>>,
+    & Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml' | 'refreshAllBaselines'>>,
 ): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const disposers = [
@@ -563,6 +578,14 @@ export function registerCommunityHttp(
             expectedRevision: z.number().int().positive().optional(),
           }).parse(await readBody(req))
           json(res, 200, manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
+          return
+        }
+        // Multi-repo GitOps sync: Manager pulls `.community-workflow/policy.yaml` across ALL running repositories.
+        if (method === 'POST' && segments.length === 2 && segments[0] === 'policy' && segments[1] === 'refresh-all' && manager.refreshAllBaselines) {
+          if (!host.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
+          const decision = host.policyEngine.checkPanelAccess('policy.edit.org', operator)
+          if (!decision.allowed) throw new RouteError(403, decision.reason)
+          json(res, 200, await manager.refreshAllBaselines())
           return
         }
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))

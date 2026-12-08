@@ -390,11 +390,12 @@ locked_floors:
       return { status, body: JSON.parse(text) as Record<string, unknown> }
     }
 
-    // 1. GET policy/effective
+    // 1. GET policy/effective (defaults to GitOps-first hybrid mode)
     const eff = await callHttp('GET', 'policy/effective')
     expect(eff.status).toBe(200)
     expect(eff.body.repoKey).toBe('cann/ops-nn')
-    expect(eff.body.sourceMode).toBe('sa-panel')
+    expect(eff.body.sourceMode).toBe('hybrid')
+    expect((eff.body.repoPolicy as { path?: string; found?: boolean }).path).toBe('.community-workflow/policy.yaml')
     expect((eff.body.snapshot as { domainsV2?: unknown }).domainsV2).toBeDefined()
     expect((eff.body.orgBaseline as { communityName?: string }).communityName).toBe('default-community')
     expect(String(eff.body.effectiveYaml)).toContain('kind: RepoPolicy')
@@ -609,6 +610,9 @@ locked_floors:
 
     const maintEditOrg = await callAs('core-bob', 'PUT', 'policy/community', { yaml: 'version: 2\n' })
     expect(maintEditOrg.status).toBe(403)
+    // Maintainer customizes repo rules via `.community-workflow/policy.yaml` PRs, not Policy Center mutations
+    const maintEditRepo = await callAs('core-bob', 'POST', 'policy/apply-patch', { patch: { business: { dedup: { enabled: false } } } })
+    expect(maintEditRepo.status).toBe(403)
 
     const adminStaleMode = await callAs('admin-alice', 'PUT', 'policy/source-mode', { sourceMode: 'hybrid', expectedRevision: 1 })
     expect(adminStaleMode.status).toBe(409)
@@ -877,6 +881,134 @@ locked_floors:
     const goBridge = bridges.get(join(rootDir, 'projects', 'sdk-go'))!
     expect(goBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(3)
     expect(toolGuardRegistrations).toBe(1)
+
+    await manager.stop()
+  })
+
+  it('reads maintainer-owned .community-workflow/policy.yaml across repos via refresh-all and enforces Manager L-Org clamping', async () => {
+    const rootDir = createTempDir()
+    dirs.push(rootDir)
+    const ctx = new Context()
+    const machine: Machine = {
+      stateDir: rootDir,
+      promptMaxChars: { get: () => 100_000 },
+      admissionContextMaxPages: { get: () => 10 },
+      admissionContextTimeoutMs: { get: () => 15_000 },
+    }
+    const bridges = new Map<string, PolicyEngineBridge>()
+    const repoYamlByDir = new Map<string, string | undefined>()
+
+    const manager = new CommunityManager(ctx, machine, () => {}, {
+      runtimeFactory: (_c, m, _restart, extra) => {
+        const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
+        const forge = makeFakeForge({
+          async readFile(path) {
+            if (path === '.community-workflow/policy.yaml') return repoYamlByDir.get(m.stateDir)
+            return undefined
+          },
+        })
+        const forges = new ForgeRegistry({ github: () => forge })
+        const bridge = new PolicyEngineBridge({
+          store,
+          getRepository: () => {
+            const gh = store.settings().sources.github?.config.repository
+            return typeof gh === 'string' && gh.trim() ? gh.trim() : 'cann/default-repo'
+          },
+          getForges: () => forges,
+          initialCommunityYaml: extra?.initialCommunityYaml,
+          isChildRuntime: extra?.isChildRuntime,
+        })
+        bridges.set(m.stateDir, bridge)
+        const host = {
+          ready: Promise.resolve(),
+          store,
+          policyEngine: bridge,
+          executor: { activeCount: () => 0 },
+          community: {
+            insights: () => ({
+              generatedAt: new Date().toISOString(), windowDays: 7,
+              summary: { indexedItems: 0, openIssues: 0, openPulls: 0, recentItems: 0, totalEvents: 0, blockedEvents: 0, savedDownstreamRuns: 0, dedupReopenRate: 0 },
+              byPlugin: [], hotPaths: [], profiles: [], repositories: [], weeklyHighlights: [],
+            }),
+          },
+        }
+        return {
+          store,
+          policyEngine: bridge,
+          sources: { declarations: () => [], kind: () => undefined, register: () => {} },
+          ready: Promise.resolve(),
+          health: { runtime: { state: 'ready', detail: 'ok' } },
+          configured: () => true,
+          httpHost: () => host,
+          stop: async () => { bridge.dispose(); store.close() },
+        } as never
+      },
+    })
+
+    await manager.ready
+    await manager.createProject({ id: 'ops-nn', name: 'Ops NN', githubRepository: 'cann/ops-nn' })
+
+    // Repo maintainer commits `.community-workflow/policy.yaml` in `ops-nn` repo, while `default` has none yet
+    const opsDir = join(rootDir, 'projects', 'ops-nn')
+    repoYamlByDir.set(opsDir, [
+      'version: 2',
+      'kind: RepoPolicy',
+      'service:',
+      '  ingress:',
+      '    guard:',
+      '      burst_limit_per_10m: 20',
+      'business:',
+      '  review:',
+      '    max_files: 18',
+    ].join('\n'))
+
+    // Manager triggers multi-repo GitOps sync via HTTP `POST policy/refresh-all`
+    type Handler = (req: unknown, res: unknown) => Promise<void>
+    let handler: Handler = async () => {}
+    const httpCtx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+    registerCommunityHttp(httpCtx as never, manager)
+
+    const callHttp = async (method: string, path: string, body?: unknown) => {
+      let status = 0, text = ''
+      const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+      const req = {
+        method,
+        url: `/orchestrator/api/${path}`,
+        headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+        async *[Symbol.asyncIterator]() { yield* chunks },
+      }
+      await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+      return { status, body: JSON.parse(text) as Record<string, unknown> }
+    }
+
+    const syncRes = await callHttp('POST', 'policy/refresh-all')
+    expect(syncRes.status).toBe(200)
+    const syncedItems = syncRes.body.items as Array<{ id: string; found: boolean }>
+    expect(syncedItems.find(i => i.id === 'ops-nn')?.found).toBe(true)
+    expect(syncedItems.find(i => i.id === 'default')?.found).toBe(false)
+
+    // Policy Center read maintainer's YAML: review.max_files=18 with provenance `l-repo-yaml`
+    const opsBridge = bridges.get(opsDir)!
+    const opsEff = opsBridge.effectiveView()
+    expect(opsEff.repoPolicy.found).toBe(true)
+    expect(opsEff.repoPolicy.rawYaml).toContain('max_files: 18')
+    expect(opsEff.business.review.maxFiles).toBe(18)
+    expect(opsEff.provenance['business.review.max_files']).toBe('l-repo-yaml')
+    expect(opsEff.service.ingress.guard.burstLimitPer10m).toBe(20)
+
+    // Manager tightens community L-Org floor (`max_burst_limit_per_10m: 5`) -> clamps ops-nn's 20 -> 5 while keeping max_files=18
+    const orgRes = await callHttp('PUT', 'policy/community', {
+      yaml: 'version: 2\nkind: CommunityPolicy\ncommunity_name: cann-gov\nlocked_floors:\n  max_burst_limit_per_10m: 5\n',
+    })
+    expect(orgRes.status).toBe(200)
+    expect(opsBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(5)
+    expect(opsBridge.businessRules().review.maxFiles).toBe(18)
+
+    // Multi-repo projects listing reports `repoPolicyFound` per repo
+    const projRes = await callHttp('GET', 'community/projects')
+    const projItems = projRes.body.items as Array<{ id: string; policy?: { repoPolicyFound: boolean } }>
+    expect(projItems.find(p => p.id === 'ops-nn')?.policy?.repoPolicyFound).toBe(true)
+    expect(projItems.find(p => p.id === 'default')?.policy?.repoPolicyFound).toBe(false)
 
     await manager.stop()
   })

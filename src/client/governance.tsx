@@ -428,6 +428,9 @@ export function CommunityProjectsSection() {
           {p.policy && <span className="dt-tag dt-mono" data-tone={p.policy.activeCircuits > 0 ? 'warning' : 'outline'}>
             Policy: {p.policy.sourceMode} · Rev #{p.policy.revision}{p.policy.activeCircuits > 0 ? ` · 熔断 ${p.policy.activeCircuits}` : ''}
           </span>}
+          {p.policy && <span className="dt-tag" data-tone={p.policy.repoPolicyFound ? 'success' : 'neutral'}>
+            {p.policy.repoPolicyFound ? 'YAML 已接入' : '未接入 YAML'}
+          </span>}
           <span className="dt-muted dt-mono">indexed={p.indexedItems} · open={p.openIssues}I/{p.openPulls}P · workers={p.activeWorkers}</span>
         </div>
         {editingId === p.id && <form className="dt-form" onSubmit={e => { void saveEdit(e, p.id) }}>

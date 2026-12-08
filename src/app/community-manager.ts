@@ -50,6 +50,8 @@ export interface CommunityProjectStatus {
     snapshotId: string
     activeCircuits: number
     pendingDrafts: number
+    repoPolicyFound: boolean
+    repoPolicySyncedAt?: string
   }
 }
 
@@ -327,6 +329,40 @@ export class CommunityManager {
     }
   }
 
+  /**
+   * Manager-level multi-repo GitOps sync: refreshes `.community-workflow/policy.yaml` and OWNERS/MAINTAINERS
+   * from each running repository's protected branch in parallel.
+   */
+  async refreshAllBaselines(): Promise<{
+    readonly items: ReadonlyArray<{
+      readonly id: string
+      readonly repoKey: string
+      readonly found: boolean
+      readonly changed: boolean
+      readonly usedFallback: boolean
+      readonly error?: string
+    }>
+  }> {
+    const entries = [...this.runtimes.entries()]
+    const items = await Promise.all(entries.map(async ([id, rt]) => {
+      const engine = rt.policyEngine ?? (typeof rt.httpHost === 'function' ? rt.httpHost()?.policyEngine : undefined)
+      if (!engine) {
+        return { id, repoKey: id, found: false, changed: false, usedFallback: false }
+      }
+      const res = await engine.refreshBaseline({ force: true })
+      const eff = engine.effectiveView()
+      return {
+        id,
+        repoKey: eff.repoKey,
+        found: eff.repoPolicy.found,
+        changed: res.changed,
+        usedFallback: res.usedFallback,
+        ...(res.error ? { error: res.error.message } : {}),
+      }
+    }))
+    return { items }
+  }
+
   /** Returns the primary (`default`) Runtime instance. */
   defaultRuntime(): Runtime {
     const rt = this.runtimes.get(DEFAULT_PROJECT_ID)
@@ -375,6 +411,8 @@ export class CommunityManager {
             snapshotId: policyEff.snapshot.snapshotId,
             activeCircuits: policyEff.activeCircuits.length,
             pendingDrafts: policyEff.pendingDraftCount,
+            repoPolicyFound: policyEff.repoPolicy.found,
+            ...(policyEff.repoPolicy.syncedAt ? { repoPolicySyncedAt: policyEff.repoPolicy.syncedAt } : {}),
           },
         } : {}),
       }

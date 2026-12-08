@@ -90,27 +90,82 @@ const EGRESS_LABELS: Record<EgressMode, string> = {
   auto: 'auto（自动外发）',
 }
 
-const SIM_ACTIONS: readonly PolicyAction[] = [
-  'issue.explain', 'issue.design', 'issue.code', 'issue.close',
-  'pull.explain', 'pull.code', 'pull.merge', 'pull.close',
-  'governance.takeover', 'governance.circuit_reset', 'governance.draft_approve', 'governance.guard_override',
+const SIM_ACTIONS: readonly { id: PolicyAction; label: string }[] = [
+  { id: 'issue.explain', label: 'Issue 解释分析 (issue.explain)' },
+  { id: 'issue.design', label: 'Issue 方案设计 (issue.design)' },
+  { id: 'issue.code', label: 'Issue 自动修复写代码 (issue.code)' },
+  { id: 'issue.close', label: '关闭 Issue (issue.close)' },
+  { id: 'pull.explain', label: 'PR 变更解释 (pull.explain)' },
+  { id: 'pull.code', label: 'PR 自动提交代码 (pull.code)' },
+  { id: 'pull.merge', label: '合入 PR (pull.merge)' },
+  { id: 'pull.close', label: '关闭 PR (pull.close)' },
+  { id: 'governance.takeover', label: '人工接管工单 (governance.takeover)' },
+  { id: 'governance.circuit_reset', label: '解除应急熔断 (governance.circuit_reset)' },
+  { id: 'governance.draft_approve', label: '审批通过外发草稿 (governance.draft_approve)' },
+  { id: 'governance.guard_override', label: '放行风控隔离单 (governance.guard_override)' },
 ]
 
 const TRIGGER_LABELS: readonly { id: ProcedureTrigger; label: string }[] = [
-  { id: 'issue.opened', label: 'issue.opened（新 Issue 提交）' },
-  { id: 'pr.opened', label: 'pr.opened（新 PR 提交）' },
-  { id: 'pr.review', label: 'pr.review（PR 评审触发）' },
-  { id: 'ci.failed', label: 'ci.failed（CI 门禁失败）' },
-  { id: 'command.mention', label: 'command.mention（@指令触发）' },
-  { id: 'schedule.stale', label: 'schedule.stale（沉寂巡检）' },
+  { id: 'issue.opened', label: '新 Issue 提交时' },
+  { id: 'pr.opened', label: '新 PR 提交时' },
+  { id: 'pr.review', label: 'PR 触发代码评审时' },
+  { id: 'ci.failed', label: 'CI 门禁构建失败时' },
+  { id: 'command.mention', label: '评论中 @ 智能体指令时' },
+  { id: 'schedule.stale', label: '定时沉寂单巡检时' },
 ]
 
+const TRIGGER_SHORT: Record<string, string> = {
+  'issue.opened': '触发：新 Issue 提交',
+  'pr.opened': '触发：新 PR 提交',
+  'pr.review': '触发：PR 评审',
+  'ci.failed': '触发：CI 失败',
+  'command.mention': '触发：@指令',
+  'schedule.stale': '触发：定时巡检',
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  owner: '社区管理者（本机）',
+  admin: '社区管理员',
+  maintainer: '仓库维护者',
+  developer: '普通开发者',
+}
+
+const SOURCE_MODE_DESC: Record<'hybrid' | 'repo-strict' | 'sa-panel', string> = {
+  hybrid: '维护者通过仓库 .community-workflow/policy.yaml 定制本仓规则，未配置项沿用社区默认；管理者统一设定全社区底线。',
+  'repo-strict': '严格只读：仅采信仓库受保护分支的 .community-workflow/policy.yaml，不接受面板覆写。',
+  'sa-panel': '兼容模式：允许管理者直接在面板中覆写当前仓库规则（适合尚未接入仓库 YAML 的过渡期）。',
+}
+
+const VERDICT_META: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'danger' }> = {
+  allow_auto: { label: '放行 · 自动执行', tone: 'success' },
+  require_draft: { label: '拦截 · 转草稿待审批', tone: 'warning' },
+  shadow_only: { label: '影子演练 · 仅记录不外发', tone: 'info' },
+  quarantine: { label: '风控拦截 · 隔离待核查', tone: 'danger' },
+  deny: { label: '拒绝执行', tone: 'danger' },
+}
+
+const GATE_LABELS: Record<string, string> = {
+  G1_INGRESS: '① 入口风控',
+  G_RBAC: '② 角色鉴权',
+  G2_PROCEDURE: '③ 规程编排',
+  G0_TOOL_GUARD: '④ 执行红线',
+  G3_EGRESS: '⑤ 外发审批',
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 const ORIGIN_META: Record<string, { label: string; tone: 'danger' | 'warning' | 'info' | 'neutral' }> = {
-  'l-sys': { label: 'L-Sys 红线', tone: 'danger' },
-  'l-org': { label: 'L-Org 社区锁定', tone: 'warning' },
-  'l-repo-yaml': { label: 'L-Repo YAML', tone: 'info' },
-  panel: { label: '面板配置', tone: 'neutral' },
-  circuit: { label: '运行态熔断', tone: 'danger' },
+  'l-sys': { label: '平台红线', tone: 'danger' },
+  'l-org': { label: '社区底线', tone: 'warning' },
+  'l-repo-yaml': { label: '仓库 YAML', tone: 'info' },
+  panel: { label: '默认/面板', tone: 'neutral' },
+  circuit: { label: '已熔断降级', tone: 'danger' },
 }
 
 const STEP_STATUS_META: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'danger' | 'neutral' }> = {
@@ -193,6 +248,7 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
   const clampedCount = clampedItems.length
   const hasClamped = clampedCount > 0 || origins.includes('l-sys') || origins.includes('l-org')
   const isStrict = effective?.sourceMode === 'repo-strict'
+  const isGitOps = effective?.sourceMode !== 'sa-panel'
   const fmt = (v: unknown) => Array.isArray(v) ? (v.length ? v.join(',') : '空') : String(v)
 
   return <div className="dt-banner dt-policy-ref" role="region" aria-label={t('policyRefPrefix')}>
@@ -203,6 +259,9 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
         </span>
         {effective && <span className="dt-tag" data-tone={isStrict ? 'warning' : 'outline'}>
           {t('policyRefModeLabel')}: {effective.sourceMode} · Rev #{effective.revision}
+        </span>}
+        {effective?.repoPolicy && <span className="dt-tag" data-tone={effective.repoPolicy.found ? 'success' : 'neutral'}>
+          {effective.repoPolicy.found ? t('policyRefRepoYamlLoaded') : t('policyRefRepoYamlMissing')}
         </span>}
         {activeProject !== 'default' && <span className="dt-tag" data-tone="info">
           {t('policyCenterScopeRepo', { project: activeProject })}
@@ -221,8 +280,8 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
           `${c.field.split('.').slice(-1)[0]}=${fmt(c.effective)}${c.clamped ? ` (${t('policyCenterFieldClamped')}, ${t('policyCenterFieldOverride')}=${fmt(c.override)})` : ''}`,
         ).join(' · ')}
       </div>}
-      {isStrict && <div className="dt-hint">{t('policyRefReadOnlyHint')}</div>}
-      {!isStrict && hasClamped && <div className="dt-hint">{t('policyRefClampedHint')}</div>}
+      {isGitOps && <div className="dt-hint">{t('policyRefReadOnlyHint')}</div>}
+      {!isGitOps && hasClamped && <div className="dt-hint">{t('policyRefClampedHint')}</div>}
     </div>
     <div className="dt-actions">
       <button
@@ -508,8 +567,20 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     try {
       const res = await call('POST policy/refresh', { body: { force: true } })
       setEffective(res.effective)
-      setCandidateYaml(res.effective.effectiveYaml)
+      setCandidateYaml(res.effective.repoPolicy?.rawYaml || res.effective.effectiveYaml)
       setNotice(res.usedFallback ? `LKG Fallback: ${res.error ?? ''}` : `${t('policyCenterRefreshed')} (${res.changedDomains.join(', ') || 'unchanged'})`)
+      await reload()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally { setBusy(false) }
+  }
+
+  const refreshAllBaselines = async () => {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const res = await call('POST policy/refresh-all')
+      const found = res.items.filter(item => item.found).length
+      setNotice(t('policyCenterRefreshAllDone', { count: res.items.length, found }))
       await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -685,6 +756,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending') ?? []
   const isStrict = effective?.sourceMode === 'repo-strict'
+  const isGitOpsMode = effective?.sourceMode !== 'sa-panel'
   const caps = new Set(effective?.access?.capabilities ?? [])
   const canEditOrg = !effective?.access || caps.has('policy.edit.org')
   const canEditRepo = !effective?.access || caps.has('policy.edit.repo')
@@ -705,6 +777,16 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   const compOf = (field: string) => effective?.fieldComparisons?.find(c => c.field === field)
   const originOf = (field: string) => compOf(field)?.origin ?? effective?.provenance?.[field] ?? 'panel'
+  const repoReadCell = (field: string, summary: string, legacyEditor: ReactNode): ReactNode => {
+    if (!isGitOpsMode) return legacyEditor
+    const fromRepoYaml = originOf(field) === 'l-repo-yaml'
+    return <div className="dt-policy-cell-eff">
+      <span>{summary}</span>
+      <span className="dt-tag" data-tone={fromRepoYaml ? 'info' : 'neutral'}>
+        {fromRepoYaml ? '仓库 YAML' : '未配置 · 回退默认'}
+      </span>
+    </div>
+  }
 
   // ============================================================================
   // Layer 2 Groups for Service Policies (4 Control Objects)
@@ -716,7 +798,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '拥有社区底线编辑、熔断复位及全部治理权限的最高角色。',
       lSys: <span className="dt-tag" data-tone="danger">Bot/非显式委派不可提权</span>,
       lOrg: <input type="text" placeholder="社区锁定管理员" value={orgLockedAdmins} disabled={orgDisabled} onChange={e => setOrgLockedAdmins(e.target.value)} style={{ width: '100%' }} />,
-      lRepo: <input type="text" placeholder="仓库管理员" value={repoAdmins} disabled={repoDisabled} onChange={e => setRepoAdmins(e.target.value)} style={{ width: '100%' }} />,
+      lRepo: repoReadCell(
+        'service.rbac.admins',
+        (effective.service.rbac?.admins ?? []).join(', ') || '(未指定)',
+        <input type="text" placeholder="仓库管理员" value={repoAdmins} disabled={repoDisabled} onChange={e => setRepoAdmins(e.target.value)} style={{ width: '100%' }} />,
+      ),
       effectiveValue: (effective.service.rbac?.admins ?? []).join(', ') || '(空)',
       origin: originOf('service.rbac.admins'),
     },
@@ -726,11 +812,15 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '有权审批草稿、触发熔断、合入他人 PR；未配置时自动从仓库花名册解析。',
       lSys: <span className="dt-tag" data-tone="danger">严禁外部 PR 作者自合入</span>,
       lOrg: <input type="text" placeholder="跨仓名册白名单" value={orgAllowedRepos} disabled={orgDisabled} onChange={e => setOrgAllowedRepos(e.target.value)} style={{ width: '100%' }} />,
-      lRepo: <div className="dt-actions">
-        <input type="text" placeholder="维护者 login" value={repoMaintainers} disabled={repoDisabled} onChange={e => setRepoMaintainers(e.target.value)} />
-        <input type="text" placeholder="MAINTAINERS" value={repoMaintFile} disabled={repoDisabled} onChange={e => setRepoMaintFile(e.target.value)} style={{ width: '110px' }} />
-        <input type="text" placeholder="OWNERS" value={repoOwnersFile} disabled={repoDisabled} onChange={e => setRepoOwnersFile(e.target.value)} style={{ width: '90px' }} />
-      </div>,
+      lRepo: repoReadCell(
+        'service.rbac.maintainers',
+        (effective.service.rbac?.maintainers ?? []).join(', ') || `${repoMaintFile} / ${repoOwnersFile}`,
+        <div className="dt-actions">
+          <input type="text" placeholder="维护者 login" value={repoMaintainers} disabled={repoDisabled} onChange={e => setRepoMaintainers(e.target.value)} />
+          <input type="text" placeholder="MAINTAINERS" value={repoMaintFile} disabled={repoDisabled} onChange={e => setRepoMaintFile(e.target.value)} style={{ width: '110px' }} />
+          <input type="text" placeholder="OWNERS" value={repoOwnersFile} disabled={repoDisabled} onChange={e => setRepoOwnersFile(e.target.value)} style={{ width: '90px' }} />
+        </div>,
+      ),
       effectiveValue: (effective.service.rbac?.maintainers ?? []).join(', ') || `文件: ${(effective.service.rbac?.ownersFiles ?? ['OWNERS']).join(', ')}`,
       origin: originOf('service.rbac.maintainers'),
     },
@@ -753,7 +843,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '新 Issue/PR 进入时先做防刷与提示词注入检查，异常单自动隔离。',
       lSys: <span className="dt-tag" data-tone="danger">仅读取受保护分支基线</span>,
       lOrg: <label><input type="checkbox" checked={orgEnforceGuard} disabled={orgDisabled} onChange={e => setOrgEnforceGuard(e.target.checked)} /> 社区强制开启</label>,
-      lRepo: <label><input type="checkbox" checked={guardEnabled} disabled={repoDisabled} onChange={e => setGuardEnabled(e.target.checked)} /> 启用入口风控</label>,
+      lRepo: repoReadCell(
+        'service.ingress.guard.enabled',
+        guardEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={guardEnabled} disabled={repoDisabled} onChange={e => setGuardEnabled(e.target.checked)} /> 启用入口风控</label>,
+      ),
       effectiveValue: effective.service.ingress?.guard?.enabled ? '开启' : '关闭',
       origin: originOf('service.ingress.guard.enabled'),
       clamped: compOf('service.ingress.guard.enabled')?.clamped,
@@ -764,7 +858,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '同一非可信用户在 10 分钟内超过此条数将触发隔离标签。',
       lSys: <span className="dt-hint">必须 ≥ 1</span>,
       lOrg: <input type="number" min={1} max={1000} placeholder="不限制" value={orgMaxBurst} disabled={orgDisabled} onChange={e => setOrgMaxBurst(e.target.value)} style={{ width: '90px' }} />,
-      lRepo: <input type="number" min={1} max={500} value={guardBurst} disabled={repoDisabled} onChange={e => setGuardBurst(e.target.value)} style={{ width: '90px' }} />,
+      lRepo: repoReadCell(
+        'service.ingress.guard.burst_limit_per_10m',
+        `${guardBurst} 条 / 10 分钟`,
+        <input type="number" min={1} max={500} value={guardBurst} disabled={repoDisabled} onChange={e => setGuardBurst(e.target.value)} style={{ width: '90px' }} />,
+      ),
       effectiveValue: `${effective.service.ingress?.guard?.burstLimitPer10m ?? 10} 条 / 10 分钟`,
       origin: originOf('service.ingress.guard.burst_limit_per_10m'),
       clamped: compOf('service.ingress.guard.burst_limit_per_10m')?.clamped,
@@ -775,9 +873,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '命中维护者/OWNERS 名册的账号免受限流隔离。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <select value={guardRoster} disabled={repoDisabled} onChange={e => setGuardRoster(e.target.value as 'none' | 'maintainers' | 'owners' | 'either')}>
-        <option value="none">none（不免检）</option><option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either（任一命中）</option>
-      </select>,
+      lRepo: repoReadCell(
+        'service.ingress.guard.trust_roster',
+        guardRoster,
+        <select value={guardRoster} disabled={repoDisabled} onChange={e => setGuardRoster(e.target.value as 'none' | 'maintainers' | 'owners' | 'either')}>
+          <option value="none">none（不免检）</option><option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either（任一命中）</option>
+        </select>,
+      ),
       effectiveValue: effective.service.ingress?.guard?.trustRoster ?? 'either',
       origin: originOf('service.ingress.guard.trust_roster'),
     },
@@ -792,7 +894,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       lOrg: <select value={orgMaxEgress} disabled={orgDisabled} onChange={e => setOrgMaxEgress(e.target.value as '' | EgressMode)}>
         <option value="">不限制</option><option value="off">off</option><option value="shadow">shadow</option><option value="draft">draft</option><option value="auto">auto</option>
       </select>,
-      lRepo: <label>单维护者配额: <input type="number" min={1} max={100} value={maxPending} disabled={repoDisabled} onChange={e => setMaxPending(e.target.value)} style={{ width: '70px' }} /></label>,
+      lRepo: repoReadCell(
+        'service.egress.attention.max_pending_per_maintainer',
+        `单维护者配额 ${maxPending}`,
+        <label>单维护者配额: <input type="number" min={1} max={100} value={maxPending} disabled={repoDisabled} onChange={e => setMaxPending(e.target.value)} style={{ width: '70px' }} /></label>,
+      ),
       effectiveValue: `上限: ${effective.orgBaseline?.lockedFloors?.maxEgressMode ?? 'auto'} · 配额 ${effective.service.egress?.attention?.maxPendingPerMaintainer ?? 5}`,
       origin: effective.orgBaseline?.lockedFloors?.maxEgressMode ? 'l-org' : 'panel',
     },
@@ -806,10 +912,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         desc: sc.desc,
         lSys: <span className="dt-hint">经 Gate ③ 统一外发</span>,
         lOrg: <span className="dt-hint">{effective.orgBaseline?.lockedFloors?.maxEgressMode ? `≤ ${effective.orgBaseline.lockedFloors.maxEgressMode}` : '不限制'}</span>,
-        lRepo: <select value={scenarios[sc.id] ?? liveMode} disabled={repoDisabled}
-          onChange={e => setScenarios(prev => ({ ...prev, [sc.id]: e.target.value as EgressMode }))}>
-          <option value="off">off（关闭）</option><option value="shadow">shadow（影子）</option><option value="draft">draft（草稿）</option><option value="auto">auto（自动）</option>
-        </select>,
+        lRepo: repoReadCell(
+          field,
+          EGRESS_LABELS[scenarios[sc.id] ?? liveMode],
+          <select value={scenarios[sc.id] ?? liveMode} disabled={repoDisabled}
+            onChange={e => setScenarios(prev => ({ ...prev, [sc.id]: e.target.value as EgressMode }))}>
+            <option value="off">off（关闭）</option><option value="shadow">shadow（影子）</option><option value="draft">draft（草稿）</option><option value="auto">auto（自动）</option>
+          </select>,
+        ),
         effectiveValue: tripped ? `${EGRESS_LABELS[tripped.cappedMode]}（已熔断）` : EGRESS_LABELS[liveMode],
         origin: tripped ? 'circuit' : originOf(field),
         clamped: Boolean(tripped) || compOf(field)?.clamped,
@@ -852,10 +962,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '通过本地语料库比对历史 Issue/PR，识别重复单并阻断下游重复分析。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <div className="dt-actions">
-        <label><input type="checkbox" checked={dedupEnabled} disabled={repoDisabled} onChange={e => setDedupEnabled(e.target.checked)} /> 开启</label>
-        <label>阈值: <input type="number" step="0.01" min={0.1} max={1} value={dedupThreshold} disabled={repoDisabled} onChange={e => setDedupThreshold(e.target.value)} style={{ width: '72px' }} /></label>
-      </div>,
+      lRepo: repoReadCell(
+        'business.dedup.enabled',
+        dedupEnabled ? `开启（阈值 ${dedupThreshold}）` : '关闭',
+        <div className="dt-actions">
+          <label><input type="checkbox" checked={dedupEnabled} disabled={repoDisabled} onChange={e => setDedupEnabled(e.target.checked)} /> 开启</label>
+          <label>阈值: <input type="number" step="0.01" min={0.1} max={1} value={dedupThreshold} disabled={repoDisabled} onChange={e => setDedupThreshold(e.target.value)} style={{ width: '72px' }} /></label>
+        </div>,
+      ),
       effectiveValue: effective.business.dedup?.enabled ? `开启（阈值 ${effective.business.dedup.similarityThreshold}）` : '关闭',
       origin: originOf('business.dedup.enabled'),
     },
@@ -865,7 +979,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '校验复现步骤、版本环境等必填信息，不完整时打标签并引导补充。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <label><input type="checkbox" checked={checkEnabled} disabled={repoDisabled} onChange={e => setCheckEnabled(e.target.checked)} /> 开启 Issue 规范检查</label>,
+      lRepo: repoReadCell(
+        'business.issue.check.enabled',
+        checkEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={checkEnabled} disabled={repoDisabled} onChange={e => setCheckEnabled(e.target.checked)} /> 开启 Issue 规范检查</label>,
+      ),
       effectiveValue: effective.business.issue?.check?.enabled ? '开启' : '关闭',
       origin: originOf('business.issue.check.enabled'),
     },
@@ -875,7 +993,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '在进入 AI 代码评审前检查 PR 是否存在合入冲突及合规描述。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <label><input type="checkbox" checked={prCheckEnabled} disabled={repoDisabled} onChange={e => setPrCheckEnabled(e.target.checked)} /> 开启 PR 预检</label>,
+      lRepo: repoReadCell(
+        'business.pr_check.enabled',
+        prCheckEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={prCheckEnabled} disabled={repoDisabled} onChange={e => setPrCheckEnabled(e.target.checked)} /> 开启 PR 预检</label>,
+      ),
       effectiveValue: effective.business.prCheck?.enabled ? '开启' : '关闭',
       origin: originOf('business.pr_check.enabled'),
     },
@@ -888,7 +1010,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '结合仓库文档与已解决历史单给出可验证的排查建议。',
       lSys: <span className="dt-hint">受 Gate ③ 外发级别约束</span>,
       lOrg: <span className="dt-hint">受社区 max_egress_mode 限制</span>,
-      lRepo: <label><input type="checkbox" checked={verifyEnabled} disabled={repoDisabled} onChange={e => setVerifyEnabled(e.target.checked)} /> 开启自动答疑</label>,
+      lRepo: repoReadCell(
+        'business.issue.auto_responder.enabled',
+        verifyEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={verifyEnabled} disabled={repoDisabled} onChange={e => setVerifyEnabled(e.target.checked)} /> 开启自动答疑</label>,
+      ),
       effectiveValue: effective.business.issue?.autoResponder?.enabled ? '开启' : '关闭',
       origin: originOf('business.issue.auto_responder.enabled'),
     },
@@ -898,10 +1024,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '判断问题是否有效/已修复/符合预期，并读取源码定位根因（仅高置信度打标）。',
       lSys: <span className="dt-tag" data-tone="danger">只读源码 · 零写凭据</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <div className="dt-actions">
-        <label><input type="checkbox" checked={verifyValidity} disabled={repoDisabled} onChange={e => setVerifyValidity(e.target.checked)} /> 有效性验证</label>
-        <label><input type="checkbox" checked={verifyAttribution} disabled={repoDisabled} onChange={e => setVerifyAttribution(e.target.checked)} /> 源码归因</label>
-      </div>,
+      lRepo: repoReadCell(
+        'business.issue.auto_responder.verify_validity',
+        `验证=${verifyValidity ? '开' : '关'} · 归因=${verifyAttribution ? '开' : '关'}`,
+        <div className="dt-actions">
+          <label><input type="checkbox" checked={verifyValidity} disabled={repoDisabled} onChange={e => setVerifyValidity(e.target.checked)} /> 有效性验证</label>
+          <label><input type="checkbox" checked={verifyAttribution} disabled={repoDisabled} onChange={e => setVerifyAttribution(e.target.checked)} /> 源码归因</label>
+        </div>,
+      ),
       effectiveValue: `验证=${effective.business.issue?.autoResponder?.verifyValidity ? '开' : '关'} · 归因=${effective.business.issue?.autoResponder?.sourceAttribution ? '开' : '关'}`,
       origin: originOf('business.issue.auto_responder.verify_validity'),
     },
@@ -914,7 +1044,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '按内容语义自动贴分类标签（bug / feature / question 等）。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <label><input type="checkbox" checked={triageEnabled} disabled={repoDisabled} onChange={e => setTriageEnabled(e.target.checked)} /> 开启智能打标</label>,
+      lRepo: repoReadCell(
+        'business.issue.triage_label.enabled',
+        triageEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={triageEnabled} disabled={repoDisabled} onChange={e => setTriageEnabled(e.target.checked)} /> 开启智能打标</label>,
+      ),
       effectiveValue: effective.business.issue?.triageLabel?.enabled ? '开启' : '关闭',
       origin: originOf('business.issue.triage_label.enabled'),
     },
@@ -924,13 +1058,17 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '根据变更文件路径自动从 OWNERS / MAINTAINERS 匹配责任人与评审人。',
       lSys: <span className="dt-hint">仅采用受保护分支名册</span>,
       lOrg: <span className="dt-hint">跨仓需在社区白名单内</span>,
-      lRepo: <div className="dt-actions">
-        <select value={wfRoster} disabled={repoDisabled} onChange={e => setWfRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
-          <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
-        </select>
-        <label><input type="checkbox" checked={wfPrByPath} disabled={repoDisabled} onChange={e => setWfPrByPath(e.target.checked)} /> 按路径</label>
-        <label><input type="checkbox" checked={wfFallbackRoot} disabled={repoDisabled} onChange={e => setWfFallbackRoot(e.target.checked)} /> 根回退</label>
-      </div>,
+      lRepo: repoReadCell(
+        'business.workflow.roster',
+        `${wfRoster}（路径=${wfPrByPath ? '开' : '关'} · 根回退=${wfFallbackRoot ? '开' : '关'}）`,
+        <div className="dt-actions">
+          <select value={wfRoster} disabled={repoDisabled} onChange={e => setWfRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
+            <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
+          </select>
+          <label><input type="checkbox" checked={wfPrByPath} disabled={repoDisabled} onChange={e => setWfPrByPath(e.target.checked)} /> 按路径</label>
+          <label><input type="checkbox" checked={wfFallbackRoot} disabled={repoDisabled} onChange={e => setWfFallbackRoot(e.target.checked)} /> 根回退</label>
+        </div>,
+      ),
       effectiveValue: `${effective.business.workflow?.roster ?? 'maintainers'}（路径=${effective.business.workflow?.prByPath ? '开' : '关'}）`,
       origin: originOf('business.workflow.roster'),
     },
@@ -943,13 +1081,17 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '新提交或更新 PR 时触发增量代码评审，限制单次最大文件数避免超载。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <div className="dt-actions">
-        <label><input type="checkbox" checked={revEnabled} disabled={repoDisabled} onChange={e => setRevEnabled(e.target.checked)} /> 开启</label>
-        <select value={revRoster} disabled={repoDisabled} onChange={e => setRevRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
-          <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
-        </select>
-        <label>上限: <input type="number" min={1} max={500} value={revMaxFiles} disabled={repoDisabled} onChange={e => setRevMaxFiles(e.target.value)} style={{ width: '70px' }} /></label>
-      </div>,
+      lRepo: repoReadCell(
+        'business.review.enabled',
+        revEnabled ? `开启（${revRoster} · ≤${revMaxFiles} 文件）` : '关闭',
+        <div className="dt-actions">
+          <label><input type="checkbox" checked={revEnabled} disabled={repoDisabled} onChange={e => setRevEnabled(e.target.checked)} /> 开启</label>
+          <select value={revRoster} disabled={repoDisabled} onChange={e => setRevRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
+            <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
+          </select>
+          <label>上限: <input type="number" min={1} max={500} value={revMaxFiles} disabled={repoDisabled} onChange={e => setRevMaxFiles(e.target.value)} style={{ width: '70px' }} /></label>
+        </div>,
+      ),
       effectiveValue: effective.business.review?.enabled ? `开启（≤${effective.business.review.maxFiles} 文件）` : '关闭',
       origin: originOf('business.review.enabled'),
     },
@@ -959,7 +1101,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: 'PR 流水线失败时自动分析日志并匹配 gate-rules-db 给出修复建议。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <label><input type="checkbox" checked={ciEnabled} disabled={repoDisabled} onChange={e => setCiEnabled(e.target.checked)} /> 开启 CI 诊断</label>,
+      lRepo: repoReadCell(
+        'business.ci_doctor.enabled',
+        ciEnabled ? '开启' : '关闭',
+        <label><input type="checkbox" checked={ciEnabled} disabled={repoDisabled} onChange={e => setCiEnabled(e.target.checked)} /> 开启 CI 诊断</label>,
+      ),
       effectiveValue: effective.business.ciDoctor?.enabled ? '开启' : '关闭',
       origin: originOf('business.ci_doctor.enabled'),
     },
@@ -969,7 +1115,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '未通过必选 CI 检查的 PR 不允许通过 @合入 指令合并。',
       lSys: <span className="dt-tag" data-tone="danger">禁止 --admin 绕过</span>,
       lOrg: <label><input type="checkbox" checked={orgRequireCi} disabled={orgDisabled} onChange={e => setOrgRequireCi(e.target.checked)} /> 社区强制 CI</label>,
-      lRepo: <label><input type="checkbox" checked={wfRequireCi} disabled={repoDisabled} onChange={e => setWfRequireCi(e.target.checked)} /> 要求 CI 通过</label>,
+      lRepo: repoReadCell(
+        'business.workflow.require_ci_for_merge',
+        wfRequireCi ? '要求 CI 通过' : '可选',
+        <label><input type="checkbox" checked={wfRequireCi} disabled={repoDisabled} onChange={e => setWfRequireCi(e.target.checked)} /> 要求 CI 通过</label>,
+      ),
       effectiveValue: effective.business.workflow?.requireCiForMerge ? '强制通过' : '可选',
       origin: originOf('business.workflow.require_ci_for_merge'),
       clamped: compOf('business.workflow.require_ci_for_merge')?.clamped,
@@ -983,11 +1133,15 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       desc: '长期无互动的开放单先贴沉寂标签提醒，再超期后自动关闭（自动跳过免清理标签）。',
       lSys: <span className="dt-hint">—</span>,
       lOrg: <span className="dt-hint">无强制</span>,
-      lRepo: <div className="dt-actions">
-        <label><input type="checkbox" checked={staleEnabled} disabled={repoDisabled} onChange={e => setStaleEnabled(e.target.checked)} /> 开启</label>
-        <label>提醒天: <input type="number" min={7} max={365} value={staleDays} disabled={repoDisabled} onChange={e => setStaleDays(e.target.value)} style={{ width: '65px' }} /></label>
-        <label>关闭天: <input type="number" min={1} max={180} value={staleCloseDays} disabled={repoDisabled} onChange={e => setStaleCloseDays(e.target.value)} style={{ width: '65px' }} /></label>
-      </div>,
+      lRepo: repoReadCell(
+        'business.stale.enabled',
+        staleEnabled ? `开启（${staleDays}d / +${staleCloseDays}d）` : '关闭',
+        <div className="dt-actions">
+          <label><input type="checkbox" checked={staleEnabled} disabled={repoDisabled} onChange={e => setStaleEnabled(e.target.checked)} /> 开启</label>
+          <label>提醒天: <input type="number" min={7} max={365} value={staleDays} disabled={repoDisabled} onChange={e => setStaleDays(e.target.value)} style={{ width: '65px' }} /></label>
+          <label>关闭天: <input type="number" min={1} max={180} value={staleCloseDays} disabled={repoDisabled} onChange={e => setStaleCloseDays(e.target.value)} style={{ width: '65px' }} /></label>
+        </div>,
+      ),
       effectiveValue: effective.business.stale?.enabled
         ? `开启（${effective.business.stale.daysBeforeStale}d 提醒 / +${effective.business.stale.daysBeforeClose}d 关闭）`
         : '关闭',
@@ -1000,33 +1154,84 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {error && <div className="dt-banner dt-danger" role="alert">{error}</div>}
     {notice && <div className="dt-banner" role="status">{notice}</div>}
 
-    {/* Compact Control Bar: Snapshot, Revision, Role, Source Mode & Gate 3 */}
+    {/* Governance Overview & Policy Mode (Executive-clear summary + 2 plain controls) */}
     {effective && <section className="dt-form dt-block">
       <div className="dt-head">
         <div className="dt-head-title">
           <h3 className="dt-block-title">{t('policyCenterSnapshot')}</h3>
-          <span className="dt-tag" data-tone="outline">{t('policyCenterRevision')} #{effective.revision}</span>
-          <span className="dt-tag" data-tone="warning">{t('policyCenterScopeCommunity', { count: Math.max(1, projects.length) })}</span>
-          <span className="dt-tag" data-tone="info">{t('policyCenterScopeRepo', { project: activeProject })}</span>
           {effective.access && <span className="dt-tag" data-tone={effective.access.owner || effective.access.role === 'admin' ? 'info' : 'neutral'}>
-            {t('policyCenterOperatorRole')}: {effective.access.role}
+            {t('policyCenterOperatorRole')}：{ROLE_LABELS[effective.access.role] ?? effective.access.role}
           </span>}
-          <span className="dt-tag" data-tone="neutral"><code>{effective.snapshot.snapshotId}</code></span>
         </div>
-        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
-          {t('policyCenterRefresh')}
-        </button>
+        <div className="dt-actions">
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
+            {t('policyCenterRefresh')}
+          </button>
+          {projects.length > 1 && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditOrg} onClick={() => void refreshAllBaselines()}>
+            {t('policyCenterRefreshAll')}
+          </button>}
+        </div>
       </div>
+
+      {/* 4-Card Executive Status Strip */}
+      <div className="dt-kpi-grid dt-kpi-grid-4">
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">当前查看仓库</div>
+          <strong>{effective.repoKey}</strong>
+          <div className="dt-hint">
+            分支 <code>{effective.snapshot.targetBranch}</code> · {t('policyCenterScopeRepo', { project: activeProject })} · {t('policyCenterScopeCommunity', { count: Math.max(1, projects.length) })}
+          </div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">仓库策略文件（维护者维护）</div>
+          <div>
+            <span className="dt-tag" data-tone={effective.repoPolicy?.found ? 'success' : 'warning'}>
+              {effective.repoPolicy?.found ? t('policyRefRepoYamlLoaded') : t('policyRefRepoYamlMissing')}
+            </span>
+          </div>
+          <div className="dt-hint">
+            <code>{effective.repoPolicy?.path ?? '.community-workflow/policy.yaml'}</code>
+            {effective.repoPolicy?.syncedAt ? ` · 同步于 ${formatShortTime(effective.repoPolicy.syncedAt)}` : ''}
+          </div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">当前策略版本</div>
+          <strong>{t('policyCenterRevision')} #{effective.revision}</strong>
+          <div className="dt-hint">
+            快照 <code>{effective.snapshot.snapshotId}</code>
+          </div>
+        </div>
+        <div className="dt-kpi-card">
+          <div className="dt-kpi-label">安全与审批状态</div>
+          <div>
+            <span className="dt-tag" data-tone={effective.activeCircuits.length > 0 || pendingDrafts.length > 0 ? 'warning' : 'success'}>
+              {effective.activeCircuits.length === 0 && pendingDrafts.length === 0
+                ? '运行正常'
+                : `熔断 ${effective.activeCircuits.length} 项 · 待审 ${pendingDrafts.length} 条`}
+            </span>
+          </div>
+          <div className="dt-hint">
+            平台红线强制保护 · 社区底线全仓生效
+          </div>
+        </div>
+      </div>
+
+      {/* 2 Plain-Language Governance Controls */}
       <dl className="dt-kv">
-        <dt>Repo</dt><dd><code>{effective.repoKey}</code> · <code>{effective.snapshot.targetBranch}@{effective.snapshot.baselineCommitSha}</code></dd>
         <dt>{t('policyCenterSourceMode')}</dt>
-        <dd className="dt-actions">
-          <select value={effective.sourceMode} disabled={busy || !canEditOrg}
-            onChange={e => void changeMode({ sourceMode: e.target.value as 'sa-panel' | 'hybrid' | 'repo-strict' })}>
-            <option value="sa-panel">sa-panel（面板主导 · 表单与 YAML 均可直接生效）</option>
-            <option value="hybrid">hybrid（仓库 policy.yaml 优先 + 面板补位）</option>
-            <option value="repo-strict">repo-strict（受保护分支严格只读）</option>
-          </select>
+        <dd>
+          <div className="dt-actions">
+            <select value={effective.sourceMode} disabled={busy || !canEditOrg}
+              onChange={e => void changeMode({ sourceMode: e.target.value as 'sa-panel' | 'hybrid' | 'repo-strict' })}>
+              <option value="hybrid">优先读取仓库 YAML（推荐）</option>
+              <option value="repo-strict">仅允许仓库 YAML（严格只读）</option>
+              <option value="sa-panel">面板兼容模式（允许面板直接覆写）</option>
+            </select>
+            <span className="dt-hint">{SOURCE_MODE_DESC[effective.sourceMode]}</span>
+          </div>
+        </dd>
+        <dt>AI 外发审批拦截</dt>
+        <dd>
           <label>
             <input type="checkbox" checked={effective.gate3Enforced} disabled={busy || !canEditOrg}
               onChange={e => void changeMode({ gate3Enforced: e.target.checked })} />{' '}
@@ -1034,6 +1239,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </label>
         </dd>
       </dl>
+
+      <div className="dt-hint">
+        生效优先级：<strong>平台红线（L-Sys，不可关闭）</strong> &gt; <strong>社区底线（L-Org，管理者设定并同步全社区 {Math.max(1, projects.length)} 个仓库）</strong> &gt; <strong>仓库策略（L-Repo，维护者通过仓库 YAML 定制）</strong>
+      </div>
+
       {effective.warnings.length > 0 && <ul className="dt-list">
         {effective.warnings.map((w, i) => <li key={i} className="dt-hint"><code>[{w.code}]</code> {w.message}</li>)}
       </ul>}
@@ -1046,6 +1256,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <h3 className="dt-block-title">{t('policyCenterMultiRepoTitle')}</h3>
           <span className="dt-tag" data-tone="warning">{t('policyCenterScopeCommunity', { count: projects.length })}</span>
         </div>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditOrg} onClick={() => void refreshAllBaselines()}>
+          {t('policyCenterRefreshAll')}
+        </button>
       </div>
       <div className="dt-policy-matrix-wrap">
         <table className="dt-policy-matrix">
@@ -1053,6 +1266,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <tr>
               <th>Repo / Project</th>
               <th>GitHub / GitCode</th>
+              <th>{t('policyCenterRepoYamlColHeader')}</th>
               <th>{t('policyCenterSourceMode')}</th>
               <th>{t('policyCenterCircuitsAndDrafts')}</th>
               <th></th>
@@ -1068,6 +1282,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                   </span>
                 </td>
                 <td><code>{p.githubRepo ?? p.gitcodeRepo ?? '—'}</code></td>
+                <td>
+                  {p.policy
+                    ? <span className="dt-tag" data-tone={p.policy.repoPolicyFound ? 'success' : 'warning'}>
+                        {p.policy.repoPolicyFound ? '已读取 YAML' : '未接入 YAML'}
+                      </span>
+                    : <span className="dt-hint">—</span>}
+                </td>
                 <td>
                   {p.policy
                     ? <span className="dt-tag" data-tone={p.policy.sourceMode === 'repo-strict' ? 'warning' : 'outline'}>
@@ -1135,13 +1356,18 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </button>
         </div>
       </div>
-      {isStrict && <div className="dt-banner">{t('policyRefReadOnlyHint')}</div>}
+      {isGitOpsMode && <div className="dt-banner dt-head">
+        <span>{t('policyCenterGitOpsBanner')}</span>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setActiveTab('yaml')}>
+          {t('policyCenterOpenYamlTemplate')} →
+        </button>
+      </div>}
 
       {(!serviceGroup || serviceGroup === 'rbac') && <div className="dt-section" data-policy-section="rbac">
         <div className="dt-head">
           <h4 className="dt-section-title">1. 权限与角色（RBAC & 花名册）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 service: {
                   rbac: {
@@ -1151,7 +1377,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                     ...(repoOwnersFile.trim() ? { owners_file: repoOwnersFile.trim() } : {}),
                   },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('source'), true)}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1164,14 +1390,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">2. 入口风控与准入（Ingress & Guard）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 service: {
                   ingress: {
                     guard: { enabled: guardEnabled, trust_roster: guardRoster, burst_limit_per_10m: Math.max(1, Number(guardBurst) || 10) },
                   },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('guard'), true)}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1184,12 +1410,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">3. 外发门禁与 9 场景自动化等级（Gate ③ Egress）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 service: {
                   egress: { scenarios, attention: { max_pending_per_maintainer: Math.max(1, Number(maxPending) || 5) } },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('eval'), true)}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1229,20 +1455,25 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           </button>
         </div>
       </div>
-      {isStrict && <div className="dt-banner">{t('policyRefReadOnlyHint')}</div>}
+      {isGitOpsMode && <div className="dt-banner dt-head">
+        <span>{t('policyCenterGitOpsBanner')}</span>
+        <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setActiveTab('yaml')}>
+          {t('policyCenterOpenYamlTemplate')} →
+        </button>
+      </div>}
 
       {(!businessGroup || businessGroup === 'stage1') && <div className="dt-section" data-policy-section={parsed.section === 'check' ? 'check' : 'dedup'}>
         <div className="dt-head">
           <h4 className="dt-section-title">阶段 1 · 准入预处理（去重 / Issue 规范 / PR 预检）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 business: {
                   dedup: { enabled: dedupEnabled, similarity_threshold: Math.min(1, Math.max(0.1, Number(dedupThreshold) || 0.78)) },
                   issue: { check: { enabled: checkEnabled } },
                   pr_check: { enabled: prCheckEnabled },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('dedup'), true)}>
               {t('settingsGroup.dedup')} →
             </button>
@@ -1258,12 +1489,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">阶段 2 · 验证与答疑（有效性验证 / 源码归因 / 自动答疑）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 business: {
                   issue: { auto_responder: { enabled: verifyEnabled, verify_validity: verifyValidity, source_attribution: verifyAttribution } },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('verify'), true)}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1276,13 +1507,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">阶段 3 · 分类与路由（智能打标 / 责任人路径分派）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 business: {
                   issue: { triage_label: { enabled: triageEnabled } },
                   workflow: { roster: wfRoster, pr_by_path: wfPrByPath, fallback_to_root: wfFallbackRoot },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('triage'), true)}>
               {t('settingsGroup.triage')} →
             </button>
@@ -1298,14 +1529,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">阶段 4 · 评审与合入（AI 评审 / CI 诊断 / 合入门禁）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 business: {
                   review: { enabled: revEnabled, roster: revRoster, max_files: Math.max(1, Number(revMaxFiles) || 50) },
                   ci_doctor: { enabled: ciEnabled },
                   workflow: { require_ci_for_merge: wfRequireCi },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('review'), true)}>
               {t('settingsGroup.review')} →
             </button>
@@ -1321,12 +1552,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">阶段 5 · 长周期治理（沉寂清理）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
+            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
               onClick={() => void saveModulePatch({
                 business: {
                   stale: { enabled: staleEnabled, days_before_stale: Math.max(7, Number(staleDays) || 60), days_before_close: Math.max(1, Number(staleCloseDays) || 14) },
                 },
-              })}>{t('policyCenterSaveModule')}</button>
+              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => navigate(settingsRoute('stale'), true)}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1342,6 +1573,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {effective && activeTab === 'decisions' && <>
       <section className="dt-form dt-block">
         <h3 className="dt-block-title">{t('policyCenterProceduresTitle')}</h3>
+        <p className="dt-hint">以下标准规程由当前生效的平台红线、社区底线与仓库策略自动编排生成，实时决定每个事件的执行步骤。</p>
         <div className="dt-section">
           {(effective.procedures ?? []).map(proc => (
             <div key={proc.id} className="dt-event">
@@ -1351,7 +1583,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                     {proc.domain === 'service' ? '服务规程' : '业务规程'}
                   </span>
                   <strong>{proc.name}</strong>
-                  <code>{proc.trigger}</code>
+                  <span className="dt-tag" data-tone="outline">{TRIGGER_SHORT[proc.trigger] ?? proc.trigger}</span>
                 </div>
                 <span className="dt-tag" data-tone={proc.enabled ? 'success' : 'neutral'}>
                   {proc.enabled ? '已启用' : '已暂停/关闭'}
@@ -1362,7 +1594,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                 {proc.steps.map(step => {
                   const st = STEP_STATUS_META[step.status] ?? { label: step.status, tone: 'neutral' as const }
                   return <div key={step.id} className="dt-policy-sop-step">
-                    <span className="dt-tag" data-tone="outline">Step {step.order}</span>
+                    <span className="dt-tag" data-tone="outline">第 {step.order} 步</span>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <strong>{step.name}</strong>
                       <div className="dt-hint">{step.description}</div>
@@ -1378,18 +1610,19 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
       <section className="dt-form dt-block">
         <h3 className="dt-block-title">{t('policyCenterDecisionSimTitle')}</h3>
+        <p className="dt-hint">输入一个模拟事件（触发人、动作、频次或命令），即时演练 5 道门禁如何判定放行、转草稿或拦截。</p>
         <div className="dt-actions">
           <select value={decTrigger} onChange={e => setDecTrigger(e.target.value as ProcedureTrigger)}>
             {TRIGGER_LABELS.map(tr => <option key={tr.id} value={tr.id}>{tr.label}</option>)}
           </select>
-          <input type="text" placeholder="触发人 login" value={decActor} onChange={e => setDecActor(e.target.value)} style={{ width: '130px' }} />
+          <input type="text" placeholder="触发人账号" value={decActor} onChange={e => setDecActor(e.target.value)} style={{ width: '130px' }} />
           <select value={decAction} onChange={e => setDecAction(e.target.value as '' | PolicyAction)}>
-            <option value="">(不校验特定动作)</option>
-            {SIM_ACTIONS.map(a => <option key={a} value={a}>{a}</option>)}
+            <option value="">不限定具体动作</option>
+            {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
           </select>
           <input type="text" placeholder="PR 作者 (可选)" value={decAuthor} onChange={e => setDecAuthor(e.target.value)} style={{ width: '120px' }} />
-          <label>10m频率: <input type="number" min={0} max={500} value={decBurst} onChange={e => setDecBurst(e.target.value)} style={{ width: '64px' }} /></label>
-          <input type="text" placeholder="模拟工具命令 (可选, 如 git push -f)" value={decToolCmd} onChange={e => setDecToolCmd(e.target.value)} style={{ width: '210px' }} />
+          <label>10分钟内提交数: <input type="number" min={0} max={500} value={decBurst} onChange={e => setDecBurst(e.target.value)} style={{ width: '64px' }} /></label>
+          <input type="text" placeholder="模拟命令 (如 git push -f)" value={decToolCmd} onChange={e => setDecToolCmd(e.target.value)} style={{ width: '190px' }} />
           <label><input type="checkbox" checked={decTakenOver} onChange={e => setDecTakenOver(e.target.checked)} /> 人工接管中</label>
           <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy} onClick={runDecisionSim}>
             {t('policyCenterRunDecision')}
@@ -1397,18 +1630,18 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         </div>
         {decResult && <div className="dt-section">
           <div className="dt-head-title">
-            <span className="dt-tag" data-tone={decResult.allowed ? (decResult.verdict === 'allow_auto' ? 'success' : 'warning') : 'danger'}>
-              {decResult.verdict}
+            <span className="dt-tag" data-tone={VERDICT_META[decResult.verdict]?.tone ?? (decResult.allowed ? 'success' : 'danger')}>
+              {VERDICT_META[decResult.verdict]?.label ?? decResult.verdict}
             </span>
-            <code>{decResult.reasonCode}</code>
             <span>{decResult.summary}</span>
+            <span className="dt-hint"><code>{decResult.reasonCode}</code></span>
           </div>
           <div className="dt-section">
             {decResult.gateChain.map((g, idx) => (
               <div key={idx} className="dt-policy-sop-step">
-                <span className="dt-tag" data-tone={g.passed ? 'success' : 'danger'}>{g.gate}</span>
-                <code>{g.reasonCode}</code>
+                <span className="dt-tag" data-tone={g.passed ? 'success' : 'danger'}>{GATE_LABELS[g.gate] ?? g.gate}</span>
                 <span>{g.summary}</span>
+                <span className="dt-hint"><code>{g.reasonCode}</code></span>
               </div>
             ))}
           </div>
@@ -1420,21 +1653,21 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-actions">
           <input type="text" placeholder="账号 login" value={simLogin} onChange={e => setSimLogin(e.target.value)} />
           <select value={simAction} onChange={e => setSimAction(e.target.value as PolicyAction)}>
-            {SIM_ACTIONS.map(a => <option key={a} value={a}>{a}</option>)}
+            {SIM_ACTIONS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
           </select>
           <input type="text" placeholder="PR/Issue 作者 (可选)" value={simAuthor} onChange={e => setSimAuthor(e.target.value)} />
           <input type="text" placeholder="变更路径,逗号分隔 (可选)" value={simPaths} onChange={e => setSimPaths(e.target.value)} />
-          <label><input type="checkbox" checked={simQuarantined} onChange={e => setSimQuarantined(e.target.checked)} /> Quarantined</label>
+          <label><input type="checkbox" checked={simQuarantined} onChange={e => setSimQuarantined(e.target.checked)} /> 已风控隔离</label>
           <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !simLogin.trim()} onClick={simulateRbac}>
             {t('policyCenterSimulate')}
           </button>
         </div>
         {simResult && <dl className="dt-kv">
-          <dt>Verdict</dt><dd><span className="dt-tag" data-tone={simResult.allowed ? 'success' : 'danger'}>{simResult.allowed ? 'ALLOW' : 'DENY'}</span></dd>
-          <dt>Role</dt><dd><code>{simResult.role}</code></dd>
-          <dt>Reason</dt><dd><code>{simResult.reasonCode}</code></dd>
-          <dt>Required</dt><dd><code>{simResult.requiredRoles.join(', ')}</code></dd>
-          <dt>Sources</dt><dd><code>{simResult.actorResolution.matchedSources.join(', ') || 'none'}</code></dd>
+          <dt>判定结果</dt><dd><span className="dt-tag" data-tone={simResult.allowed ? 'success' : 'danger'}>{simResult.allowed ? '允许执行' : '拒绝执行'}</span></dd>
+          <dt>识别角色</dt><dd><strong>{ROLE_LABELS[simResult.role] ?? simResult.role}</strong> <code>({simResult.role})</code></dd>
+          <dt>判定依据</dt><dd><code>{simResult.reasonCode}</code></dd>
+          <dt>所需最低角色</dt><dd>{simResult.requiredRoles.map(r => ROLE_LABELS[r] ?? r).join(' / ')}</dd>
+          <dt>名册命中来源</dt><dd><code>{simResult.actorResolution.matchedSources.join(', ') || '默认开发者'}</code></dd>
         </dl>}
       </section>
     </>}
@@ -1445,6 +1678,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {effective && activeTab === 'yaml' && <>
       <section className="dt-form dt-block">
         <h3 className="dt-block-title">{t('policyCenterCommunityYaml')}</h3>
+        <p className="dt-hint">由社区管理者在此直接编辑，保存后立即广播至全部 {Math.max(1, projects.length)} 个纳管仓库，约束所有仓库的上限与安全底线。</p>
         <textarea rows={10} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={communityYaml}
           onChange={e => setCommunityYaml(e.target.value)} />
         <div className="dt-actions">
@@ -1464,15 +1698,18 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={validateYaml}>
             {t('policyCenterValidateYaml')}
           </button>
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled} onClick={applyYaml}>
+          {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled} onClick={applyYaml}>
             {t('policyCenterApplyYaml')}
-          </button>
+          </button>}
+          {effective.repoPolicy?.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.repoPolicy.rawYaml!)}>
+            {t('policyCenterLoadRawRepoYaml')}
+          </button>}
           <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.effectiveYaml)}>
             {t('policyCenterExportYaml')}
           </button>
         </div>
         {validation && <div className="dt-section">
-          <span className="dt-tag" data-tone={validation.valid ? 'success' : 'danger'}>{validation.valid ? 'VALID' : 'INVALID'}</span>
+          <span className="dt-tag" data-tone={validation.valid ? 'success' : 'danger'}>{validation.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>
           {validation.errors.length > 0 && <ul className="dt-list">{validation.errors.map((e, i) => <li key={i} className="dt-error">{e}</li>)}</ul>}
           {validation.warnings.length > 0 && <ul className="dt-list">{validation.warnings.map((w, i) => <li key={i} className="dt-hint">[{w.code}] {w.message}</li>)}</ul>}
         </div>}
@@ -1484,40 +1721,49 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* ===================================================================== */}
     {effective && activeTab === 'runtime' && <section className="dt-form dt-block">
       <h3 className="dt-block-title">{t('policyCenterCircuitsAndDrafts')}</h3>
+      <p className="dt-hint">当某个 AI 自动化场景出现误判或异常时，可立即单向降级熔断（仅人工核查后可恢复），并在此集中审批待发草稿。</p>
       <div className="dt-actions">
-        <input type="text" placeholder="操作维护者账号 (用于复位/审批)" value={operatorLogin} onChange={e => setOperatorLogin(e.target.value)} />
-        <input type="text" value={tripTarget} onChange={e => setTripTarget(e.target.value)} />
-        <select value={tripMode} onChange={e => setTripMode(e.target.value as 'draft' | 'shadow' | 'off')}>
-          <option value="draft">draft</option>
-          <option value="shadow">shadow</option>
-          <option value="off">off</option>
+        <select value={tripTarget} onChange={e => setTripTarget(e.target.value)}>
+          {SCENARIO_META.map(sc => <option key={sc.id} value={`scenario:${sc.id}`}>{sc.title}</option>)}
         </select>
-        <input type="text" placeholder="紧急降级原因" value={tripReason} onChange={e => setTripReason(e.target.value)} />
+        <select value={tripMode} onChange={e => setTripMode(e.target.value as 'draft' | 'shadow' | 'off')}>
+          <option value="draft">降级为草稿（需审批后发送）</option>
+          <option value="shadow">降级为影子（仅记录不外发）</option>
+          <option value="off">完全暂停关闭</option>
+        </select>
+        <input type="text" placeholder="填写熔断原因（必填）" value={tripReason} onChange={e => setTripReason(e.target.value)} />
+        <input type="text" placeholder="操作人账号（用于恢复/审批）" value={operatorLogin} onChange={e => setOperatorLogin(e.target.value)} />
         <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canTripCircuit || !tripReason.trim()} onClick={tripCircuit}>
           {t('policyCenterTripCircuit')}
         </button>
       </div>
-      {effective.activeCircuits.length > 0 && <ul className="dt-list">
-        {effective.activeCircuits.map(c => <li key={c.targetKey} className="dt-row">
-          <code>{c.targetKey}</code> → <strong>{c.cappedMode}</strong> ({c.reason})
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResetCircuit} onClick={() => void resetCircuit(c.targetKey)}>Reset</button>
-        </li>)}
-      </ul>}
+      {effective.activeCircuits.length > 0 && <div className="dt-section">
+        <h4 className="dt-section-title">当前已触发熔断（{effective.activeCircuits.length} 项）</h4>
+        <ul className="dt-list">
+          {effective.activeCircuits.map(c => {
+            const scTitle = SCENARIO_META.find(s => `scenario:${s.id}` === c.targetKey)?.title ?? c.targetKey
+            return <li key={c.targetKey} className="dt-row">
+              <strong>{scTitle}</strong> → <span className="dt-tag" data-tone="danger">{EGRESS_LABELS[c.cappedMode]}</span>（原因：{c.reason}）
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResetCircuit} onClick={() => void resetCircuit(c.targetKey)}>人工恢复</button>
+            </li>
+          })}
+        </ul>
+      </div>}
       {pendingDrafts.length > 0 && <div className="dt-section">
-        <h4 className="dt-section-title">Pending Gate ③ Drafts ({pendingDrafts.length})</h4>
+        <h4 className="dt-section-title">待审批外发草稿（{pendingDrafts.length} 条）</h4>
         <ul className="dt-list">
           {pendingDrafts.map(d => <li key={d.draftId} className="dt-row">
-            <code>{d.draftId}</code> [{d.kind}] {d.scenarioId ?? ''}
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>Approve</button>
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>Reject</button>
+            <code>{d.draftId}</code> [{d.kind}] {SCENARIO_META.find(s => s.id === d.scenarioId)?.title ?? d.scenarioId ?? ''}
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
+            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>驳回</button>
           </li>)}
         </ul>
       </div>}
       {audit && <dl className="dt-kv">
-        <dt>LKG Snapshots</dt><dd>{audit.snapshots.length}</dd>
-        <dt>Shadow Ledger</dt><dd>{audit.shadows.length}</dd>
-        <dt>Intercept Ledger</dt><dd>{audit.intercepts.length}</dd>
-        <dt>Causal Traces</dt><dd>{audit.traces.length}</dd>
+        <dt>策略快照记录</dt><dd>{audit.snapshots.length} 条</dd>
+        <dt>影子演练记录</dt><dd>{audit.shadows.length} 条</dd>
+        <dt>安全拦截记录</dt><dd>{audit.intercepts.length} 条</dd>
+        <dt>决策审计追踪</dt><dd>{audit.traces.length} 条</dd>
       </dl>}
     </section>}
   </div>
