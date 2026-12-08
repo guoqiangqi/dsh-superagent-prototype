@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-Native 社区全流程架构与角色能力图谱</title>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #64748b;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #3b82f6;
+      --chart-2: #10b981;
+      --chart-3: #f59e0b;
+      --chart-4: #8b5cf6;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0b1120;
+        --card: #111827;
+        --border: #1f2937;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --success: #22c55e;
+        --warning: #f59e0b;
+        --error: #f87171;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --background: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #f87171;
+      color-scheme: dark;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 1360px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+    .header { padding: 18px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+    .badge { font-size: 12px; font-weight: 500; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted-foreground); }
+    .badge-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    h2 { margin: 0; font-size: 16px; font-weight: 600; }
+    h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .muted { color: var(--muted-foreground); font-size: 12px; margin: 4px 0 0; }
+
+    .toolbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .tabs { display: inline-flex; padding: 3px; border-radius: 8px; border: 1px solid var(--border); background: var(--background); gap: 2px; }
+    .tab-btn {
+      border: 0; background: transparent; color: var(--muted-foreground);
+      font-size: 12px; font-weight: 500; padding: 6px 12px; border-radius: 6px; cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--foreground); }
+    .tab-btn.active { background: var(--primary); color: var(--primary-foreground); }
+
+    .theme-btn {
+      border: 1px solid var(--border); background: var(--background); color: var(--foreground);
+      font-size: 12px; padding: 7px 10px; border-radius: 8px; cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--primary); }
+
+    .role-bar { padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .role-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+    .role-btn {
+      border: 1px solid var(--border); background: transparent; color: var(--foreground);
+      font-size: 12px; font-weight: 500; padding: 5px 10px; border-radius: 7px; cursor: pointer;
+    }
+    .role-btn:hover { border-color: var(--primary); }
+    .role-btn.active { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted-foreground); }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+
+    .flow-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
+    @media (max-width: 1120px) { .flow-layout { grid-template-columns: 1fr; } }
+
+    .board-wrap { padding: 16px; overflow-x: auto; }
+    .board { min-width: 840px; display: flex; flex-direction: column; gap: 10px; }
+    .grid-12 { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 8px; }
+    .col-2 { grid-column: span 2; }
+    .col-4 { grid-column: span 4; }
+
+    .phase-header { padding-bottom: 10px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; text-align: center; }
+    .phase-pill { padding: 6px 8px; border-radius: 6px; background: var(--background); border: 1px solid var(--border); }
+
+    .lane-row { padding: 10px 0; border-bottom: 1px solid var(--border); align-items: stretch; transition: opacity 0.2s ease; }
+    .lane-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .lane-row.dimmed { opacity: 0.28; }
+    .lane-label {
+      padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--background);
+      display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .lane-title { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    .lane-col { display: flex; flex-direction: column; gap: 8px; }
+
+    .lane-node {
+      text-align: left; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--background); color: var(--foreground); cursor: pointer; width: 100%;
+      transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+    }
+    .lane-node.full-h { height: 100%; }
+    .lane-node:hover { transform: translateY(-2px); border-color: var(--primary); }
+    .lane-node.selected { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary); }
+    .node-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; }
+    .node-sub { font-size: 12px; color: var(--muted-foreground); margin: 4px 0 0; line-height: 1.4; }
+
+    .inspector { padding: 18px; display: flex; flex-direction: column; gap: 14px; position: sticky; top: 16px; }
+    .ins-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+    .ins-box { padding: 12px; border-radius: 8px; background: var(--background); border: 1px solid var(--border); font-size: 12px; }
+    .ins-box-title { font-weight: 600; color: var(--muted-foreground); margin-bottom: 6px; }
+    .ins-box ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; }
+
+    .hidden { display: none !important; }
+    .table-wrap { overflow-x: auto; padding: 18px; }
+    table { width: 100%; border-collapse: collapse; min-width: 780px; font-size: 12px; }
+    th, td { padding: 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    thead tr { background: var(--background); }
+    tbody tr:hover { background: var(--background); }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-weight: 500; white-space: nowrap; }
+    .pill-ok { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
+    .pill-warn { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); }
+    .pill-err { background: color-mix(in srgb, var(--error) 14%, transparent); color: var(--error); }
+
+    .tools-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 1024px) { .tools-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .tools-grid { grid-template-columns: 1fr; } }
+    .tool-card { padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+    .tool-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="card header">
+      <div>
+        <div class="badges">
+          <span class="badge badge-primary">SuperAgent v2 生产架构</span>
+          <span class="badge">GitHub / GitCode / Feishu 统一引擎</span>
+          <span class="badge">离线独立可用</span>
+        </div>
+        <h1>开源社区全生命周期自动化流程与角色能力图谱</h1>
+        <p class="muted">点击任意流程节点查看核心检查工具、门禁策略与主会话同步机制；可按角色筛选聚焦职责边界。</p>
+      </div>
+      <div class="toolbar-right">
+        <div class="tabs" role="tablist">
+          <button id="tab-flow" class="tab-btn active" onclick="switchView('flow')">泳道流程图</button>
+          <button id="tab-matrix" class="tab-btn" onclick="switchView('matrix')">角色权限矩阵</button>
+          <button id="tab-tools" class="tab-btn" onclick="switchView('tools')">核心工具与门禁清单</button>
+        </div>
+        <button id="theme-toggle" class="theme-btn" onclick="toggleTheme()">切换明暗主题</button>
+      </div>
+    </header>
+
+    <section id="role-bar" class="card role-bar">
+      <div class="role-group">
+        <span style="color: var(--muted-foreground); font-weight: 500;">聚焦角色视角：</span>
+        <button data-role="all" class="role-btn active" onclick="filterRole('all')">全部角色</button>
+        <button data-role="dev" class="role-btn" onclick="filterRole('dev')">外部开发者 / 贡献者</button>
+        <button data-role="agent" class="role-btn" onclick="filterRole('agent')">SuperAgent 治理与执行引擎</button>
+        <button data-role="maintainer" class="role-btn" onclick="filterRole('maintainer')">仓库维护者 / 模块负责人</button>
+        <button data-role="admin" class="role-btn" onclick="filterRole('admin')">社区管理者 / 平台管理员</button>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="dot" style="background: var(--error)"></span>阻断门禁</span>
+        <span class="legend-item"><span class="dot" style="background: var(--warning)"></span>人工确认/预警</span>
+        <span class="legend-item"><span class="dot" style="background: var(--success)"></span>自动执行/放行</span>
+        <span class="legend-item"><span class="dot" style="background: var(--primary)"></span>主会话同步</span>
+      </div>
+    </section>
+
+    <section id="view-flow" class="flow-layout">
+      <div class="card board-wrap">
+        <div class="board">
+          <div class="grid-12 phase-header">
+            <div class="col-2" style="text-align: left; padding-left: 6px; color: var(--muted-foreground);">角色泳道 \ 阶段</div>
+            <div class="col-2 phase-pill">① 提报与准入门禁</div>
+            <div class="col-2 phase-pill">② 核验、打标与分诊</div>
+            <div class="col-2 phase-pill">③ @ 协作与自动开发</div>
+            <div class="col-2 phase-pill">④ PR 治理、评审与 CI</div>
+            <div class="col-2 phase-pill">⑤ 合入闭环与巡检</div>
+          </div>
+
+          <!-- Lane 1: Developer -->
+          <div class="grid-12 lane-row" data-lane="dev">
+            <div class="col-2 lane-label">
+              <div>
+                <div class="lane-title"><span class="dot" style="background: var(--chart-1)"></span>外部开发者 / 贡献者</div>
+                <p class="node-sub">Issue/PR 作者、旁观开发者</p>
+              </div>
+              <span class="muted">无仓库写权限</span>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-dev-submit" class="lane-node full-h" onclick="selectNode('dev-submit')">
+                <div class="node-head">提交 Issue / PR</div>
+                <p class="node-sub">若未过模板或被限流，按指引编辑正文自动重检</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-dev-verify" class="lane-node full-h" onclick="selectNode('dev-verify')">
+                <div class="node-head">查看首响与查重</div>
+                <p class="node-sub">阅读自助排查方案、补充缺失信息或移步关联主单</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-dev-mention" class="lane-node full-h" onclick="selectNode('dev-mention')">
+                <div class="node-head">受限 @ 智能体</div>
+                <p class="node-sub">作者可 explain/close/stop；越权 code 或旁观者操作被拒</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-dev-pr" class="lane-node full-h" onclick="selectNode('dev-pr')">
+                <div class="node-head">响应检查与自撤回</div>
+                <p class="node-sub">修复 pr-check/CI 报错；可 reject 自撤回，禁止自合 merge</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-dev-stale" class="lane-node full-h" onclick="selectNode('dev-stale')">
+                <div class="node-head">互动保活与信用成长</div>
+                <p class="node-sub">回复自动摘除 stale；PR 合入累积信用升级 trusted</p>
+              </button>
+            </div>
+          </div>
+
+          <!-- Lane 2: Agent -->
+          <div class="grid-12 lane-row" data-lane="agent">
+            <div class="col-2 lane-label">
+              <div>
+                <div class="lane-title"><span class="dot" style="background: var(--chart-2)"></span>SuperAgent 自动化引擎</div>
+                <p class="node-sub">7 大治理插件 + Worker + 3-Agent 评审团</p>
+              </div>
+              <span class="muted">统一结构化报告 &amp; 时间线保序</span>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-agent-guard" class="lane-node" onclick="selectNode('agent-guard')">
+                <div class="node-head"><span>intake-guard</span><span class="dot" style="background: var(--error)"></span></div>
+                <p class="node-sub">注入隔离 / 动态限流 / 反垃圾</p>
+              </button>
+              <button id="node-agent-dedup" class="lane-node" onclick="selectNode('agent-dedup')">
+                <div class="node-head"><span>intake-dedup</span><span class="dot" style="background: var(--error)"></span></div>
+                <p class="node-sub">FTS+LLM 查重自动关单/关联</p>
+              </button>
+              <button id="node-agent-issue-check" class="lane-node" onclick="selectNode('agent-issue-check')">
+                <div class="node-head"><span>issue-check</span><span class="dot" style="background: var(--warning)"></span></div>
+                <p class="node-sub">模板校验 + blockAccept 门禁</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-agent-verify" class="lane-node" onclick="selectNode('agent-verify')">
+                <div class="node-head"><span>issue-verify &amp; 首响</span><span class="dot" style="background: var(--success)"></span></div>
+                <p class="node-sub">AI 核验 + 脱敏沙箱复现</p>
+              </button>
+              <button id="node-agent-triage" class="lane-node" onclick="selectNode('agent-triage')">
+                <div class="node-head"><span>打标 &amp; 分诊指派</span><span class="dot" style="background: var(--success)"></span></div>
+                <p class="node-sub">triage-label + MAINTAINERS 路由</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-agent-dispatch" class="lane-node" onclick="selectNode('agent-dispatch')">
+                <div class="node-head"><span>WorkflowDispatch</span><span class="dot" style="background: var(--primary)"></span></div>
+                <p class="node-sub">8 类 @ 意图识别与权限鉴权</p>
+              </button>
+              <button id="node-agent-worker" class="lane-node" onclick="selectNode('agent-worker')">
+                <div class="node-head"><span>DshExecutor Worker</span><span class="dot" style="background: var(--success)"></span></div>
+                <p class="node-sub">隔离 worktree 编码/单测/提 PR + steer 追问</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-agent-pr-check" class="lane-node" onclick="selectNode('agent-pr-check')">
+                <div class="node-head"><span>pr-check 前置门禁</span><span class="dot" style="background: var(--error)"></span></div>
+                <p class="node-sub">diff 密钥扫描 / 冲突预警 / 阻断评审</p>
+              </button>
+              <button id="node-agent-review" class="lane-node" onclick="selectNode('agent-review')">
+                <div class="node-head"><span>3-Agent 代码评审</span><span class="dot" style="background: var(--success)"></span></div>
+                <p class="node-sub">正确性 / 安全 / 可维护性（去重）</p>
+              </button>
+              <button id="node-agent-ci-doctor" class="lane-node" onclick="selectNode('agent-ci-doctor')">
+                <div class="node-head"><span>ci-doctor + 规则库</span><span class="dot" style="background: var(--warning)"></span></div>
+                <p class="node-sub">440 条规则归因 / 重跑 / 唤醒自愈</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-agent-merge" class="lane-node" onclick="selectNode('agent-merge')">
+                <div class="node-head"><span>CI 门禁合入与关单</span><span class="dot" style="background: var(--success)"></span></div>
+                <p class="node-sub">校验 CI → 合入 → 关 Fixes #N → 计信用</p>
+              </button>
+              <button id="node-agent-stale" class="lane-node" onclick="selectNode('agent-stale')">
+                <div class="node-head"><span>stale-lifecycle</span><span class="dot" style="background: var(--warning)"></span></div>
+                <p class="node-sub">两阶段预警 → 互动摘标 / 到期关闭</p>
+              </button>
+            </div>
+          </div>
+
+          <!-- Lane 3: Maintainer -->
+          <div class="grid-12 lane-row" data-lane="maintainer">
+            <div class="col-2 lane-label">
+              <div>
+                <div class="lane-title"><span class="dot" style="background: var(--chart-3)"></span>仓库维护者 / 负责人</div>
+                <p class="node-sub">MAINTAINERS / Assignee</p>
+              </div>
+              <span class="muted">技术决策与合入审批</span>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-maint-override" class="lane-node full-h" onclick="selectNode('maint-override')">
+                <div class="node-head">隔离复核与豁免</div>
+                <p class="node-sub">穿透 needs-human-review 排查；加 guard/dedup-override</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-maint-triage" class="lane-node full-h" onclick="selectNode('maint-triage')">
+                <div class="node-head">认领与转派</div>
+                <p class="node-sub">确认 AI Hypothesis 有效性，可 @ 转派给 @成员</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-maint-delegate" class="lane-node full-h" onclick="selectNode('maint-delegate')">
+                <div class="node-head">委派方案 / 启动开发</div>
+                <p class="node-sub">下达 design/code、多轮追问纠偏或 @ 停止叫停</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-maint-review" class="lane-node full-h" onclick="selectNode('maint-review')">
+                <div class="node-head">审阅与排障接管</div>
+                <p class="node-sub">复核 3-Agent Review 结论；接管 eng_infra_fault CI 故障</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-maint-merge" class="lane-node full-h" onclick="selectNode('maint-merge')">
+                <div class="node-head">批准合入与豁免保活</div>
+                <p class="node-sub">执行 @ 合入/拒绝；添加 pinned/keep-open 豁免</p>
+              </button>
+            </div>
+          </div>
+
+          <!-- Lane 4: Admin -->
+          <div class="grid-12 lane-row" data-lane="admin">
+            <div class="col-2 lane-label">
+              <div>
+                <div class="lane-title"><span class="dot" style="background: var(--chart-4)"></span>社区管理者 / 平台管理员</div>
+                <p class="node-sub">policy.allowed + 控制面板</p>
+              </div>
+              <span class="muted">全局策略与可观测性</span>
+            </div>
+            <div class="col-4 lane-col">
+              <button id="node-admin-policy" class="lane-node full-h" onclick="selectNode('admin-policy')">
+                <div class="node-head"><span>Web 管理面板热配置与多仓治理</span><span class="dot" style="background: var(--primary)"></span></div>
+                <p class="node-sub">实时热更新风控限额、查重、模板、PR 门禁、CI 重跑、stale 周期与 CommunityManager 多仓独立实例</p>
+              </button>
+            </div>
+            <div class="col-2 lane-col">
+              <button id="node-admin-override" class="lane-node full-h" onclick="selectNode('admin-override')">
+                <div class="node-head">全阶段越权干预</div>
+                <p class="node-sub">无 Assignee 或协作者权限受限时可直接委派开发与合入</p>
+              </button>
+            </div>
+            <div class="col-4 lane-col">
+              <button id="node-admin-main-session" class="lane-node full-h" onclick="selectNode('admin-main-session')">
+                <div class="node-head"><span>主会话（Main Session）同步 &amp; 社区洞察大盘</span><span class="dot" style="background: var(--primary)"></span></div>
+                <p class="node-sub">统一汇聚 governance_report / workflow_relay / review_summary，查看周报、节省算力、热点冲突文件与开发者信用分布</p>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <aside class="card inspector">
+        <div class="ins-head">
+          <div>
+            <span id="ins-badge" class="badge badge-primary">SuperAgent 阻断门禁</span>
+            <h2 id="ins-title" style="margin-top: 8px;">intake-guard（准入安全风控）</h2>
+          </div>
+          <span id="ins-stage" class="muted" style="margin: 0; white-space: nowrap;">阶段 ①</span>
+        </div>
+        <p id="ins-desc" style="margin: 0; font-size: 13px; line-height: 1.6;"></p>
+        <div class="ins-box">
+          <div class="ins-box-title">关键工具与检查能力</div>
+          <ul id="ins-tools"></ul>
+        </div>
+        <div class="ins-box">
+          <div class="ins-box-title">动作产出与异常分支</div>
+          <ul id="ins-actions"></ul>
+        </div>
+        <div class="ins-box">
+          <div class="ins-box-title">权限边界 &amp; 主会话同步</div>
+          <p id="ins-sync" style="margin: 0; color: var(--muted-foreground); line-height: 1.5;"></p>
+        </div>
+      </aside>
+    </section>
+
+    <section id="view-matrix" class="card table-wrap hidden">
+      <div style="margin-bottom: 14px;">
+        <h2>角色 × 关键动作权限边界矩阵（基于 src/workflow/task.ts 与 intake-guard 实测规则）</h2>
+        <p class="muted">所有公开操作均经过身份判定、隔离状态校验与前置规范门禁，越权操作实时回写明确拒绝指引且同步主会话。</p>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>交互场景 / @ 指令</th>
+            <th>旁观外部开发者</th>
+            <th>外部作者（Author）</th>
+            <th>模块维护者（MAINTAINERS）</th>
+            <th>已指派负责人（Assignee）</th>
+            <th>平台管理员（allowed）</th>
+            <th>前置门禁与说明</th>
+          </tr>
+        </thead>
+        <tbody id="matrix-body"></tbody>
+      </table>
+    </section>
+
+    <section id="view-tools" class="tools-grid hidden"></section>
+  </div>
+
+  <script>
+    const NODES = {
+      'dev-submit': {
+        badge: '外部开发者', stage: '阶段 ①', title: '提交 Issue / PR 与模板自愈',
+        desc: '外部贡献者在 GitHub 或 GitCode 提交新 Issue/PR。若首版缺少必填字段或触发频控，可根据结构化评论指引直接编辑原文触发自动复检。',
+        tools: ['支持标准 .github/ISSUE_TEMPLATE（Bug / Requirement / Documentation / Question）', '支持编辑正文自动重检，结合 publishMarkedComment 保持评论时间线先后一致'],
+        actions: ['首版缺模板 → 打 issue-check-failed 并附可折叠模板引导', '编辑补全后 → 切换 issue-check-passed 并自动放行进入核验与分诊'],
+        sync: '外部开发者无需任何特殊仓库权限即可获得结构化反馈；正常放行事件不打扰主会话。'
+      },
+      'dev-verify': {
+        badge: '外部开发者', stage: '阶段 ②', title: '自助排查与重复单引导',
+        desc: '通过规范检查后，开发者第一时间获得查重关联提示、AI 源码级归因核验（AI Hypothesis）与自助排查参考方案。',
+        tools: ['阅读 intake-dedup 关联上下文或重复主单链接', '查看 issue-verify 源码位置定位与 auto-responder 排查步骤'],
+        actions: ['Q&A/已修复问题：可依指引自助解决并关闭 Issue', 'Confirmed 需求/缺陷：明确告知已进入维护者分诊与排期，不再误导直接关单'],
+        sync: '若认为查重误判，可重新打开并请维护者添加 dedup-override 豁免。'
+      },
+      'dev-mention': {
+        badge: '外部开发者', stage: '阶段 ③', title: '受限 @ 智能体协作',
+        desc: '在规范检查通过且未被隔离的前提下，Issue/PR 作者可通过 @ 机器人发起只读分析或停止自己名下的运行中工单。',
+        tools: ['允许动作：Issue/PR 下 explain（只读源码解答）、PR 下 design、Issue 下 close、运行中工单 stop', '受限动作：禁止外部作者发起 code 编码开发、禁止转派 assign、禁止旁观者操作他人单'],
+        actions: ['未通过 issue-check 时触发 blockAccept：提示通过后再 @ 智能体', '越权请求（如外部作者要求改代码提 PR）即时返回精准权限说明'],
+        sync: '所有被拒 @ 指令与建单均通过 workflow_relay 同步主会话留痕。'
+      },
+      'dev-pr': {
+        badge: '外部开发者', stage: '阶段 ④', title: '响应 PR 门禁、CI 诊断与自撤回',
+        desc: '提交 PR 后自动接受 pr-check、多智能体评审与 CI 诊断。外部作者可修复问题重推，或自行关闭不合规 PR，但严禁自合。',
+        tools: ['根据 pr-check 修正过短描述、移除 diff 硬编码密钥、关注并发文件冲突提醒', '根据 ci-doctor 定位编译/单测报错并重新推送'],
+        actions: ['外部 PR 作者可发送「@ 拒绝 / 关闭这条 PR」安全撤回（不关闭关联 Issue）', '尝试「@ 合入」时严格拒绝并提示外部提交者不能处理自己的 PR 合入'],
+        sync: 'PR 撤回（rejected）与越权合入拒绝（refused）均实时上报主会话。'
+      },
+      'dev-stale': {
+        badge: '外部开发者', stage: '阶段 ⑤', title: '陈旧预警互动保活与信用成长',
+        desc: '收到 stale-lifecycle 预警后，在宽限期内任意回复或提交即可自动解除陈旧标签；高质量 PR 合入后自动累积社区信用分。',
+        tools: ['stale 宽限期内回复评论 → 下次巡检自动执行 unstale 移除 stale 标签且保留其余所有标签', 'recordMergedPull 自动计入合并 PR 数，逐步由 newcomer/regular 晋升为 trusted'],
+        actions: ['trusted 贡献者享有更宽松的频控配额', '恶意注入或高频违规者降级为 restricted 并自动收紧频控与 PR 复核要求'],
+        sync: 'unstaled 事件记入 corpus pipeline_event 并同步主会话。'
+      },
+      'agent-guard': {
+        badge: 'SuperAgent 阻断门禁', stage: '阶段 ①', title: 'intake-guard（准入安全风控）',
+        desc: '流水线第一道硬防线，对所有新 Issue/PR 及评论中的 @ 指令执行开发者信用画像动态限流、反垃圾与 Prompt Injection 拦截。',
+        tools: ['开发者信用画像引擎（developer_profile）：按 newcomer / regular / trusted / restricted 动态计算小时与 10 分钟限额', 'Prompt Injection / 越权指令特征检测（中英文越权话术、窃取 Token、强行跳过评审合入等）', '隔离区评论门禁（guardComment）：静默拦截非维护者/非管理员在隔离单上的 @ 请求'],
+        actions: ['命中注入 → 打 needs-human-review 隔离、阻断下游全部 LLM 与分诊插件', '命中频控 → 发布结构化暂缓提示，复检放行后按时间线输出「已放行（复检通过）」'],
+        sync: '静默放行不刷屏；所有拦截（blocked=true）均上报 governance_report 至主会话。'
+      },
+      'agent-dedup': {
+        badge: 'SuperAgent 查重门禁', stage: '阶段 ①', title: 'intake-dedup（语料检索与语义查重）',
+        desc: '基于本地持久化 SQLite FTS5 语料库（CorpusStore）召回历史相似 Issue/PR，结合模型判别精确区分「重复单」与「关联上下文」。',
+        tools: ['CorpusStore 增量同步全仓开放/关闭 Issue 与 PR，内置 FTS5 关键词与文件路径召回', '防互关链保护（仅允许新单指向旧单，避免双向重复关闭）'],
+        actions: ['确认重复 → 打 duplicate 标签、结构化指向主单并自动关闭（可加 dedup-override 豁免）', '存在关联上下文（如 PR 实现某 Issue 或同模块演进）→ 放行并附关联链接列表'],
+        sync: '重复关闭与关联收敛记入 dedup_metric 与主会话 governance_report，统计节省下游算力。'
+      },
+      'agent-issue-check': {
+        badge: 'SuperAgent 规范门禁', stage: '阶段 ①', title: 'issue-check（模板结构化校验）',
+        desc: '读取仓库 .github/ISSUE_TEMPLATE 表单定义，对标题与正文分段校验必填项、模板匹配度及前后陈述矛盾。',
+        tools: ['模板自动解析（YAML Forms / Markdown）+ 正文分段（S1/S2...）证据核对', 'AssessmentSnapshot 增量保留已通过章节，避免二次编辑误翻车', 'blockAccept 门禁：未通过前禁止非管理员 @ 智能体建单'],
+        actions: ['未通过 → 打 issue-check-failed 并给出推荐模板折叠指引', '整改通过 → 切换 issue-check-passed；若中间有新评论则在底部追加通过评论保序'],
+        sync: '发送 issue_check_report 至主会话，支持携带给维护者的模板优化建议。'
+      },
+      'agent-verify': {
+        badge: 'SuperAgent 智能分析', stage: '阶段 ②', title: 'issue-verify & auto-responder（有效性核验与首响）',
+        desc: '结合仓库源码与文档对 Issue 进行 AI Hypothesis 有效性验证、可选脱敏沙箱复现及自助排查首响。',
+        tools: ['源码/文档检索 + 模型归因（输出 valid / needs_more_info / already_fixed / out_of_scope）', 'sandboxVerify 安全沙箱：sanitizedSandboxEnv 剥离全部凭据与非受控变量，redactSandboxOutput 脱敏且原始日志不外发公网', 'Hypothesis != Decision 红线：仅 high 置信度自动打 confirmed 标签，且按 verdict 定制下一步建议'],
+        actions: ['有效需求/缺陷 → 附源码归因与文件位置，引导进入维护者分诊排期', '常见咨询/已修复 → 给出参考文档/PR 与排查步骤'],
+        sync: '核验结论与沙箱摘要通过 governance_report 同步主会话。'
+      },
+      'agent-triage': {
+        badge: 'SuperAgent 自动分诊', stage: '阶段 ②', title: 'issue-triage-label & workflow-triage（打标与路由）',
+        desc: '自动识别 Issue 类别、优先级、模块域与新手友好标签，并基于仓库 MAINTAINERS 自动指派责任人。',
+        tools: ['issue-triage-label：自动分配 kind/*、priority/P0-P3、area/*、good-first-issue', 'MAINTAINERS 解析：支持按 PR 变更路径、Issue 标签、正文模板字段与语义分类匹配多模块负责人', 'fallback 兜底机制 + 平台协作者权限失败优雅降级提示'],
+        actions: ['指派成功 → 发布结构化分诊卡并 @ 负责人', '平台拒绝指派（缺协作者权限）→ 明确提示检查权限或由管理员介入，不静默失败'],
+        sync: 'assigned / assign_failed / unassigned 事件统一经 workflow_relay 上报主会话。'
+      },
+      'agent-dispatch': {
+        badge: 'SuperAgent 意图与鉴权', stage: '阶段 ③', title: 'WorkflowDispatch（@mention 意图路由与权限控制）',
+        desc: '解析评论区所有 @ 智能体指令，统一完成 8 类动作分类、角色权限校验、参数检查与工单派发/纠偏/中止。',
+        tools: ['readMention + 词表兜底：识别 explain / design / code / assign / close / merge / reject / stop', 'allowed() 精细权限引擎：区分 admin / MAINTAINERS / responsible assignee / author / bystander', '支持「方案设计补充要求 / 补充要求」精准识别，空 @ 与缺参给出可执行指令示例'],
+        actions: ['无权限 → 按动作与是否 PR 作者返回精准拒绝说明', '已有同类型开放工单 → 调用 engine.steer 注入追问，不重复建单', '收到 stop → 调用 engine.stopTicket 即时中止 Worker 而不关闭 Issue/PR'],
+        sync: 'opened / continued / stopped / refused / assigned / closed 全量实时同步主会话。'
+      },
+      'agent-worker': {
+        badge: 'SuperAgent 自主执行器', stage: '阶段 ③', title: 'DshExecutor Worker（隔离编码与自动提 PR）',
+        desc: '为每个授权工单分配独立 DSH Session 与隔离 git worktree，自主完成源码阅读、方案设计或编码、运行测试并提交关联 PR。',
+        tools: ['maxWorkers 并发队列管理 + 独立 worktree（agent/<task>-<number>-<id>）隔离执行', 'explain / design 强制只读约束；code 具备编辑、运行 typecheck/vitest/build 与提 PR 能力', '外部 Fork 无写权限 PR 自动降级为补丁建议，不硬推报错'],
+        actions: ['接受任务先发即时确认回执，完成后回贴结果摘要与 PR 链接（正文含 Fixes #N）', '自动将新 PR 绑定到原工单（follows），持续监听后续评审与 CI 状态'],
+        sync: '工单开启、运行状态、多轮追问与完结结果全部实时同步主会话与 Web 面板。'
+      },
+      'agent-pr-check': {
+        badge: 'SuperAgent PR 门禁', stage: '阶段 ④', title: 'pr-check（PR 前置规范、密钥扫描与冲突预警）',
+        desc: '在启动昂贵的多智能体评审之前拦截不合规或含泄露风险的外部 PR，并提前预警与其他开放 PR 的并发文件冲突。',
+        tools: ['pullFiles 新增行（+）硬编码密钥扫描（ghp_ / sk- / AKIA / PRIVATE KEY），仅报文件路径绝不回显明文', '敏感文件拦截（.env / *.pem / *.key / credentials.json）、描述长度/Issue 引用/DCO 检查', 'CorpusStore 并发开放 PR 重叠路径冲突检测（conflictWarning）'],
+        actions: ['未通过且开启 blockReviewOnFail → 打 pr-check-failed 并阻断 3-Agent Review 节省算力', '通过但存在文件冲突 → 打 pr-check-passed 并附并发冲突协作提醒'],
+        sync: '失败与冲突事件同步主会话 governance_report 并记入开发者信用统计。'
+      },
+      'agent-review': {
+        badge: 'SuperAgent 多专家评审', stage: '阶段 ④', title: 'ReviewDispatch（3-Agent 独立多视角代码评审）',
+        desc: '在隔离只读 review-worktree 中并行调度多位专家评审代理，对同一提交去重后合并发布结构化 Review 结论。',
+        tools: ['三大默认视角：Correctness（正确性与边界）、Security（安全与注入）、Maintainability（可维护性与接口稳定）', '按 auto 作用域跨 pr_bound / head_advanced 去重，杜绝同 commit 重复评审', 'maxRounds 轮次上限控制 + 续聊会话记忆历史发现（自动核销已修复项）'],
+        actions: ['合并发布单条 GitHub/GitCode Review 评论（含行级建议与三视角总结）', '达到 maxRounds 上限时自动通知 MAINTAINERS 人工接管'],
+        sync: '通过 review_summary 同步评审摘要与行级评论数至主会话。'
+      },
+      'agent-ci-doctor': {
+        badge: 'SuperAgent CI 诊断与自愈', stage: '阶段 ④', title: 'ci-doctor + @local/gate-rules-db（CI 故障归因与自愈）',
+        desc: '监听 PR Checks 失败（含首轮快速失败），拉取脱敏错误日志并匹配 440 条门禁规则库实现三路精准路由。',
+        tools: ['GithubForge.failedCheckLogs 拉取失败 Check 输出与 Actions 脱敏错误日志尾段', '@local/gate-rules-db（440 条 code / eng / env 规则，精准日志匹配优先于 job 名兜底）', '模型修复/排查建议生成 + 指纹缓存防重复刷屏'],
+        actions: ['flaky_infra（网络/Runner/镜像抖动）→ 自动触发重跑（受 maxReruns 限制）', 'code_failure（编译/单测报错）→ 若有跟随该 PR 的开放 Worker，直接 wakeWorker 唤醒自愈推送修复', 'eng_infra_fault（脚本/配置/磁盘/OOM）→ 暂缓重跑与代码自愈，转交工程维护者排查'],
+        sync: '分类结果、重跑状态与 wokeWorker 标记同步主会话 governance_report。'
+      },
+      'agent-merge': {
+        badge: 'SuperAgent 合入闭环', stage: '阶段 ⑤', title: 'CI 门禁合入、联动关单与信用升级',
+        desc: '执行授权人的合入指令，强校验 CI 状态与平台返回，优雅处理 4xx 拒绝，合入成功后联动关闭关联 Issue 并升级作者信用。',
+        tools: ['requireCiForMerge 门禁：检查 checkStatus，CI failure 或 pending 时明确拦截暂缓合入', '4xx 合入拒绝优雅回写（如分支保护、冲突、缺 workflow scope），不卡死轮询重试队列', '解析 PR 正文 Fixes/Closes/Resolves #N 自动以 completed 状态关闭关联 Issue'],
+        actions: ['合入成功 → 回复确认、自动关关联 Issue、结束对应 Worker 工单并调用 recordMergedPull 累加信用'],
+        sync: 'merge_blocked_ci / merge_failed / merged 事件完整上报主会话。'
+      },
+      'agent-stale': {
+        badge: 'SuperAgent 周期巡检', stage: '阶段 ⑤', title: 'stale-lifecycle（两阶段陈旧单治理）',
+        desc: '定时巡检开放 Issue 与 PR 活跃度，严格遵循「先预警 → 给宽限期 → 再关闭」原则，并对活单与豁免标签零误伤。',
+        tools: ['分层阈值：普通 Issue（14/21天）、PR（14/30天）、issue-check-failed 单（5/10天）', '关闭前实时调用 forge.load() 复核最新活动时间；按 warnedAt 计算宽限期避免自更新死锁', '豁免标签保护（pinned / security / keep-open）与单次 maxActionsPerRun 配额保护'],
+        actions: ['阶段 1 预警 → 打 stale 标签并发布结构化提醒', '人类互动恢复 → 自动移除 stale（保留其他全部标签）并清空 warnedAt', '宽限期满仍静默 → 发布结单说明并自动关闭'],
+        sync: 'warned / unstaled / closed 全部写入 pipeline_event 与主会话通知，支持面板一键手动 sweep。'
+      },
+      'maint-override': {
+        badge: '仓库维护者', stage: '阶段 ①', title: '隔离区安全复核与标签豁免',
+        desc: '当 intake-guard 或 intake-dedup 触发隔离/关单时，仓库维护者可穿透隔离区查明原因并决定放行或维持拦截。',
+        tools: ['在 needs-human-review 隔离单上直接 @ 智能体要求风险解释（Worker 仍免疫正文提示词注入）', '添加 guard-override 或 dedup-override 标签豁免自动化误判'],
+        actions: ['确属恶意注入 → 维持隔离、不加豁免、按社区规范处置账号', '确属安全讨论误判 → 添加 override 标签恢复自动化流程'],
+        sync: '穿透分析工单结果与豁免放行均记录在主会话中。'
+      },
+      'maint-triage': {
+        badge: '仓库维护者', stage: '阶段 ②', title: '确认核验结论与负责人转派',
+        desc: '结合 issue-verify 提供的源码归因（Hypothesis）做最终技术裁决，必要时通过 @ 指令将任务转派给其他模块负责人。',
+        tools: ['支持「@ 转派给 @用户名」动态添加 Assignee', '维护仓库 MAINTAINERS 文件中的模块路径与标签归属表'],
+        actions: ['对有效需求排期推进；对无效或超范围 Issue 执行「@ 关闭」'],
+        sync: '转派结果与关闭原因均实时回写评论区与主会话。'
+      },
+      'maint-delegate': {
+        badge: '仓库维护者', stage: '阶段 ③', title: '委派方案设计、授权编码与过程纠偏',
+        desc: '负责人与维护者是研发执行闸门：通过自然语言 @ 智能体按需启动方案设计、追问细化约束、授权编码提 PR 或中途叫停。',
+        tools: ['只读评估：「@ 给出方案」→ 审阅技术方案 → 追加「@ 补充要求：...」多轮纠偏', '授权实施：「@ 启动代码开发并提 PR」→ 触发隔离 Worker 写代码与单测', '过程控制：「@ 停止任务」随时中止运行中工单而不关闭原 Issue'],
+        actions: ['确保所有代码变更均由有权负责人显式授权，外部贡献者无法绕过'],
+        sync: '每次授权、追问与叫停均在主会话中可追溯。'
+      },
+      'maint-review': {
+        badge: '仓库维护者', stage: '阶段 ④', title: '复核多智能体评审与工程故障接管',
+        desc: '维护者无需从零通读繁琐细节，只需聚焦 3-Agent Review 提炼出的正确性、安全与可维护性意见做最终把关。',
+        tools: ['审阅 Correctness / Security / Maintainability 三视角行级与总结评审', '当 ci-doctor 识别为 eng_infra_fault（工程配置/CI 脚本/环境故障）时接管排查'],
+        actions: ['需要修改时可继续 @ 智能体在 PR 上补充修改，或要求外部作者更新提交'],
+        sync: '3-Agent Review 摘要与 CI 工程故障告警同步推送至主会话。'
+      },
+      'maint-merge': {
+        badge: '仓库维护者', stage: '阶段 ⑤', title: '最终合入决策与长期议题保活',
+        desc: '确认评审意见与 CI 门禁通过后，由负责维护者下达 @ 合入指令完成交付闭环。',
+        tools: ['发送「@ 合入」触发 CI 校验、PR 合入与关联 Issue 自动关闭', '为长期路线图/安全议题添加 pinned / security / keep-open 标签豁免陈旧清理'],
+        actions: ['无需人工逐个关闭关联 Issue，系统自动以 completed 状态闭环'],
+        sync: '合入与关单结果汇总至主会话与周报指标。'
+      },
+      'admin-policy': {
+        badge: '社区管理者', stage: '阶段 ①-②', title: 'Web 管理面板热配置与多仓隔离管理',
+        desc: '社区管理者通过内置 loopback 同源校验 Web 管理面板，零重启热调整全局策略与全部治理插件参数，并统一纳管多个社区仓库。',
+        tools: ['Policy 管理：管理员白名单（allowed）、兜底负责人（fallback）、requireCiForMerge、maintainersFile', '7 大治理插件独立开关与阈值：guard / dedup / issueCheck / autoResponder / triageLabel / prCheck / ciDoctor / stale', 'CommunityManager：按项目隔离独立 SQLite / Corpus / 配置模板，支持克隆与一键全局停启'],
+        actions: ['配置修改带版本号乐观锁（409 冲突保护）与完整 settings-history 审计历史'],
+        sync: '策略变更即时热生效（无需重启进程），并立即作用于下一条社区消息。'
+      },
+      'admin-override': {
+        badge: '社区管理者', stage: '阶段 ③', title: '全流程管理员兜底干预',
+        desc: '当仓库尚未完成协作者指派（如 MAINTAINERS 账号在测试仓缺 write 权限）或出现紧急线上问题时，管理员白名单账号拥有全阶段最高干预权。',
+        tools: ['可跳过 blockAccept 门禁、直接穿透隔离区、在无 Assignee 时发起 design / code / assign / merge / stop'],
+        actions: ['确保任何边界场景下社区自动化都不会卡死，同时所有操作留有 @actor 公开记录'],
+        sync: '所有管理员操作均记录在主会话与评论区，保证权责透明。'
+      },
+      'admin-main-session': {
+        badge: '社区管理者', stage: '阶段 ④-⑤', title: '主会话（Main Session）可观测中枢与社区洞察大盘',
+        desc: '所有高价值治理拦截、工单进展、评审摘要与异常告警统一汇聚到编排主会话与洞察接口，管理者一屏掌握社区运作健康度。',
+        tools: ['主会话消息协议：governance_report、workflow_relay、issue_check_report、review_summary（低噪设计：静默放行不刷屏）', 'communityInsights 洞察 API：聚合拦截率、查重重开率、节省下游运行数、热门冲突文件、开发者信用分布', '11 项运行时健康看板（runtime / github / gitcode / models / evals / relay 等）'],
+        actions: ['基于周报亮点与误判率数据持续微调风控限额、模板提示词与模型分工'],
+        sync: '支持通过 Feishu / Web 面板实时介入，并随时一键执行 stale sweep 或暂停服务。'
+      }
+    };
+
+    const MATRIX_ROWS = [
+      { action: 'explain（只读源码分析/解释）', bystander: { ok: false, text: '拒绝' }, author: { ok: true, text: '允许（己单）' }, maintainer: { ok: true, text: 'PR 允许 / Issue 需指派' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '全阶段允许' }, note: 'Issue 受 issue-check blockAccept 门禁约束（管理员豁免）' },
+      { action: 'design（技术方案设计 / 补充要求）', bystander: { ok: false, text: '拒绝' }, author: { ok: 'partial', text: '仅 PR 允许' }, maintainer: { ok: true, text: 'PR 允许 / Issue 需指派' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '全阶段允许' }, note: '只读不改代码；运行中可多轮追问 engine.steer' },
+      { action: 'code（自动编码、跑单测并提 PR）', bystander: { ok: false, text: '拒绝' }, author: { ok: false, text: '禁止越权' }, maintainer: { ok: true, text: 'PR 允许 / Issue 需指派' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '全阶段允许' }, note: '在隔离 git worktree 中执行，自动携带 Fixes #N' },
+      { action: 'assign（转派 / 添加负责人）', bystander: { ok: false, text: '拒绝' }, author: { ok: 'partial', text: '仅 Issue 允许' }, maintainer: { ok: true, text: '允许' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '允许' }, note: '豁免 blockAccept；缺少 @账号 时提示规范示例' },
+      { action: 'stop（实时中止运行中工单）', bystander: { ok: false, text: '拒绝' }, author: { ok: true, text: '允许（己单）' }, maintainer: { ok: true, text: '允许' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '允许' }, note: '豁免 blockAccept；仅停工单，不关闭原 Issue/PR' },
+      { action: 'close（关闭 Issue）', bystander: { ok: false, text: '拒绝' }, author: { ok: 'partial', text: '仅 Issue 允许' }, maintainer: { ok: true, text: '允许' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '允许' }, note: '豁免 blockAccept；PR 下可指定关闭关联 Issue #N' },
+      { action: 'reject（关闭 / 撤回 PR）', bystander: { ok: false, text: '拒绝' }, author: { ok: true, text: '允许自撤回' }, maintainer: { ok: true, text: '允许' }, assignee: { ok: true, text: '允许' }, admin: { ok: true, text: '允许' }, note: '仅关闭 PR，不关闭关联 Issue' },
+      { action: 'merge（合入 PR 并联动关 Issue）', bystander: { ok: false, text: '拒绝' }, author: { ok: false, text: '严禁自合' }, maintainer: { ok: 'partial', text: '需为负责 Assignee' }, assignee: { ok: true, text: '允许（非外部自合）' }, admin: { ok: true, text: '允许' }, note: '受 requireCiForMerge 强校验；4xx 拒绝优雅回写' },
+      { action: '隔离区穿透（needs-human-review）', bystander: { ok: false, text: '静默拦截' }, author: { ok: false, text: '静默拦截' }, maintainer: { ok: true, text: '允许安全穿透' }, assignee: { ok: false, text: '需维护者/管理员' }, admin: { ok: true, text: '允许安全穿透' }, note: '普通人零消耗拦截；维护者排查时 Worker 仍免疫正文注入' }
+    ];
+
+    const TOOLS_CATALOG = [
+      { phase: '准入安全', name: 'intake-guard', tag: '安全阻断', desc: '信用画像动态频控 + 反垃圾 + Prompt Injection 隔离（needs-human-review）+ 隔离区评论静默拦截。' },
+      { phase: '语义查重', name: 'intake-dedup', tag: '去重收敛', desc: 'SQLite FTS5 本地语料检索 + 模型判重；重复单自动打标关闭指向旧主单（防互关链），关联单输出上下文。' },
+      { phase: '规范门禁', name: 'issue-check', tag: '质量把关', desc: '解析 ISSUE_TEMPLATE 表单，分段核对必填项与前后矛盾，未通过时通过 blockAccept 阻断无效派单。' },
+      { phase: '核验首响', name: 'issue-verify & auto-responder', tag: 'AI Hypothesis', desc: '源码定位 + 可选脱敏沙箱复现（剥离环境变量与密钥）+ 文档知识首响，按 verdict 区分下一步指引。' },
+      { phase: '打标分诊', name: 'issue-triage-label & workflow-triage', tag: '自动路由', desc: '自动打 kind/priority/area/good-first-issue，按 MAINTAINERS 路径/标签/语义自动指派责任人。' },
+      { phase: '协同执行', name: 'WorkflowDispatch & DshExecutor', tag: '自主研发', desc: '8 类 @ 指令识别鉴权 + 隔离 worktree 编码/单测/提 PR + engine.steer 多轮追问 + stopTicket 实时中止。' },
+      { phase: 'PR 门禁', name: 'pr-check', tag: '前置拦损', desc: '检查描述长度、Issue 关联、敏感文件、代码 diff 新增行硬编码密钥与并发 PR 文件冲突，失败即阻断 Review。' },
+      { phase: '多专家评审', name: 'ReviewDispatch (3-Agent)', tag: '深度审查', desc: '在只读 review-worktree 并行运行 Correctness / Security / Maintainability 三视角评审，同提交自动去重。' },
+      { phase: 'CI 自愈', name: 'ci-doctor + @local/gate-rules-db', tag: '440 条规则', desc: '拉取脱敏 Actions 失败日志，三路归因：flaky 自动重跑 / code 报错直接 wakeWorker 自愈 / 工程故障转维护者。' },
+      { phase: '生命周期', name: 'stale-lifecycle', tag: '队列整洁', desc: '分层阈值两阶段预警→关闭；人类回复自动 unstale 摘标，豁免 pinned/security/keep-open。' },
+      { phase: '评论体验', name: 'formatGovernanceReport & publishMarkedComment', tag: '统一规范', desc: '所有检查评论统一「标题 + 表格 + 结论 + 详情 + 下一步建议」结构，并严格保持时间线因果顺序。' },
+      { phase: '管理控制面', name: 'Web 面板 & Main Session & CommunityManager', tag: '多仓可观测', desc: '热更新全部策略插件、多仓独立隔离运行、低噪汇总高价值事件至主会话与周报洞察大盘。' }
+    ];
+
+    function renderMatrix() {
+      const tbody = document.getElementById('matrix-body');
+      const pill = (item) => {
+        const cls = item.ok === true ? 'pill-ok' : item.ok === 'partial' ? 'pill-warn' : 'pill-err';
+        return `<span class="pill ${cls}">${item.text}</span>`;
+      };
+      tbody.innerHTML = MATRIX_ROWS.map(r => `
+        <tr>
+          <td style="font-weight: 500;">${r.action}</td>
+          <td>${pill(r.bystander)}</td>
+          <td>${pill(r.author)}</td>
+          <td>${pill(r.maintainer)}</td>
+          <td>${pill(r.assignee)}</td>
+          <td>${pill(r.admin)}</td>
+          <td style="color: var(--muted-foreground);">${r.note}</td>
+        </tr>
+      `).join('');
+    }
+
+    function renderTools() {
+      const container = document.getElementById('view-tools');
+      container.innerHTML = TOOLS_CATALOG.map(t => `
+        <div class="card tool-card">
+          <div class="tool-top">
+            <span class="muted" style="margin: 0; font-weight: 500;">${t.phase}</span>
+            <span class="badge" style="color: var(--primary);">${t.tag}</span>
+          </div>
+          <h3 class="mono">${t.name}</h3>
+          <p class="muted" style="margin: 0; line-height: 1.55;">${t.desc}</p>
+        </div>
+      `).join('');
+    }
+
+    function selectNode(id) {
+      const data = NODES[id];
+      if (!data) return;
+      document.querySelectorAll('.lane-node').forEach(el => el.classList.remove('selected'));
+      const active = document.getElementById('node-' + id);
+      if (active) active.classList.add('selected');
+      document.getElementById('ins-badge').textContent = data.badge;
+      document.getElementById('ins-stage').textContent = data.stage;
+      document.getElementById('ins-title').textContent = data.title;
+      document.getElementById('ins-desc').textContent = data.desc;
+      document.getElementById('ins-tools').innerHTML = data.tools.map(x => `<li>${x}</li>`).join('');
+      document.getElementById('ins-actions').innerHTML = data.actions.map(x => `<li>${x}</li>`).join('');
+      document.getElementById('ins-sync').textContent = data.sync;
+    }
+
+    function filterRole(role) {
+      document.querySelectorAll('.role-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-role') === role);
+      });
+      document.querySelectorAll('.lane-row').forEach(row => {
+        row.classList.toggle('dimmed', !(role === 'all' || row.getAttribute('data-lane') === role));
+      });
+    }
+
+    function switchView(view) {
+      ['flow', 'matrix', 'tools'].forEach(v => {
+        document.getElementById('view-' + v).classList.toggle('hidden', v !== view);
+        document.getElementById('tab-' + v).classList.toggle('active', v === view);
+      });
+      document.getElementById('role-bar').classList.toggle('hidden', view !== 'flow');
+    }
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const cur = root.getAttribute('data-theme');
+      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const isDark = cur ? cur === 'dark' : prefersDark;
+      root.setAttribute('data-theme', isDark ? 'light' : 'dark');
+    }
+
+    renderMatrix();
+    renderTools();
+    selectNode('agent-guard');
+  </script>
+</body>
+</html>
