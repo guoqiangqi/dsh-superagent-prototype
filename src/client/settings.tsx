@@ -4,7 +4,7 @@ import type { StateView } from './api.ts'
 import { DeploymentPage, type DeploymentForm } from './deployment.tsx'
 import { EvalSettings } from './eval.tsx'
 import { ExecutionSettings } from './execution.tsx'
-import { PolicyCenterPage } from './policy-center.tsx'
+import { PolicyCenterPage, PolicyInheritanceBar } from './policy-center.tsx'
 import { PromptsPage } from './prompts.tsx'
 import { usePanel } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
@@ -17,11 +17,10 @@ import { SourceSettings } from './source.tsx'
 
 const GOVERNANCE_STAGES: readonly GovernanceStageGroup[] = ['guard', 'dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale']
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution', ...GOVERNANCE_STAGES]
-const NAV_SECTIONS: readonly { label: 'settingsNavInfra' | 'settingsNavServiceRules' | 'settingsNavBusinessRules' | 'settingsNavPolicyCenter'; items: readonly SettingsGroup[] }[] = [
-  { label: 'settingsNavInfra', items: ['source', 'execution', 'prompts', 'deployment'] },
-  { label: 'settingsNavServiceRules', items: ['guard', 'eval'] },
-  { label: 'settingsNavBusinessRules', items: ['dedup', 'check', 'verify', 'triage', 'workflow', 'review', 'ci', 'stale'] },
-  { label: 'settingsNavPolicyCenter', items: ['policy-center'] },
+const NAV_SECTIONS: readonly { label: 'settingsNavCore' | 'settingsNavGovernance' | 'settingsNavSystem'; items: readonly SettingsGroup[] }[] = [
+  { label: 'settingsNavCore', items: ['source', 'eval', 'execution'] },
+  { label: 'settingsNavGovernance', items: GOVERNANCE_STAGES },
+  { label: 'settingsNavSystem', items: ['policy-center', 'prompts', 'deployment'] },
 ]
 
 export function SettingsPage({ group, query, state, deploymentForm }: {
@@ -31,13 +30,14 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
   const renderGovernance = (stage: GovernanceStageGroup, body: React.ReactNode) => (
     <SettingsProvider>
       <PipelineFlowBar activeGroup={stage} />
+      <PolicyInheritanceBar group={stage} />
       {body}
     </SettingsProvider>
   )
   const content = (() => {
     switch (group) {
-      case 'source': return <SettingsProvider><SourceSettings {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
-      case 'eval': return <SettingsProvider><EvalSettings version={query.version} /></SettingsProvider>
+      case 'source': return <SettingsProvider><PolicyInheritanceBar group="source" /><SourceSettings {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
+      case 'eval': return <SettingsProvider><PolicyInheritanceBar group="eval" /><EvalSettings version={query.version} /></SettingsProvider>
       case 'execution': return <SettingsProvider><ExecutionSettings /></SettingsProvider>
       case 'guard': return renderGovernance('guard', <GuardSettingsPage />)
       case 'dedup': return renderGovernance('dedup', <DedupSettingsPage />)
@@ -48,7 +48,7 @@ export function SettingsPage({ group, query, state, deploymentForm }: {
       case 'review': return renderGovernance('review', <ReviewSettingsPage />)
       case 'ci': return renderGovernance('ci', <CiDoctorSettingsPage />)
       case 'stale': return renderGovernance('stale', <StaleSettingsPage />)
-      case 'policy-center': return <PolicyCenterPage />
+      case 'policy-center': return <PolicyCenterPage focus={query.tab} />
       case 'prompts': return <PromptsPage />
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} />
     }

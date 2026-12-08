@@ -476,3 +476,6 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 @container (max-width: 640px) {
   .dt-mini-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+.dt-policy-ref { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; background: var(--dsw-alias-bg-module-platform); border: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-policy-ref-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dt-policy-ref-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

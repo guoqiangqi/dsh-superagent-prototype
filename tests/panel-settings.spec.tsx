@@ -128,8 +128,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '执行', '提示词', '部署', '准入风控', '评估', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '策略中心'])
-  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavInfra, zh.settingsNavServiceRules, zh.settingsNavBusinessRules, zh.settingsNavPolicyCenter])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '准入风控', '查重与归并', '规范检查', '验证与分析', '首响与打标', '分诊分流', '代码评审', 'CI 诊断与自愈', '僵尸巡检', '策略中心', '提示词', '部署'])
+  expect(all('.dt-nav-group').map(group => group.textContent)).toEqual([zh.settingsNavCore, zh.settingsNavGovernance, zh.settingsNavSystem])
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
   for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
     await click(find(tab, '[role="tab"]'))
@@ -208,21 +208,31 @@ it('renders the governance pipeline strip, sub-tabs, KPI cards, and saves comple
   expect(text()).toContain(zh.govProjectAddCard)
 })
 
-it('renders the Policy Center page with snapshot, RBAC simulator, and YAML validator', async () => {
+it('shows PolicyInheritanceBar on existing pages, deep-links into the matching Policy Center section, and runs RBAC/YAML tools', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  await click(find(zh['settingsGroup.policy-center'], '.dt-settings-link'))
-  expect(text()).toContain(zh.policyCenterSnapshot)
+  // Open existing Intake Guard page and verify it shows PolicyInheritanceBar with deep-link jump
+  await click(find(zh['settingsGroup.guard'], '.dt-settings-link'))
+  expect(text()).toContain('准入风控底线')
+  await click(find(`${zh.policyRefJump} →`, 'button'))
+  // Deep-linked directly into Policy Center highlighting the `guard` module section
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.policy-center'])
+  expect(document.querySelector('[data-policy-section="guard"]')).toBeTruthy()
+  expect(text()).toContain(zh.policyCenterTierSys)
+  expect(text()).toContain(zh.policyCenterTierOrg)
   expect(text()).toContain('snap_test')
-  expect(text()).toContain(zh.policyCenterRbacSim)
-  expect(text()).toContain(zh.policyCenterYamlWorkbench)
-  // Run RBAC simulation directly in the UI
+  // Round-trip jump back to the original feature page
+  await click(find(`${zh.policyRefBackToSetting} →`, 'button'))
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.guard'])
+  // Re-enter Policy Center and test RBAC Simulator & YAML Workbench tabs
+  await click(find(zh['settingsGroup.policy-center'], '.dt-settings-link'))
+  await click(find(zh.policyCenterTabRbac, '[role="tab"]'))
   const loginInput = document.querySelector<HTMLInputElement>('input[placeholder="账号 login"]')!
   expect(loginInput).toBeTruthy()
   await type(loginInput, 'alice')
   await click(zh.policyCenterSimulate)
   expect(text()).toContain('AUTHORIZED_MAINTAINER')
-  // Run candidate YAML validation directly in the UI
+  await click(find(zh.policyCenterTabYaml, '[role="tab"]'))
   await click(zh.policyCenterValidateYaml)
   expect(text()).toContain('VALID')
 })
