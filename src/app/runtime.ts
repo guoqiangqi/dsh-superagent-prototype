@@ -346,9 +346,12 @@ export class Runtime extends Service implements SourceHost {
           issueCheckEnabled: biz.issue.check.enabled ?? s.issueCheck.enabled,
         }
       }
-      const openTicketBindingMap = () => {
+      const openTicketBindingMap = (filterSource?: 'gitcode' | 'github') => {
         const map = new Map<string, { readonly ticketId: string; readonly stage: 'I0' | 'I1' | 'I2' | 'I3' | 'P0' | 'P1' | 'P2' | 'P3' | 'P4' }>()
         const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number } | undefined => {
+          const lower = thread.trim().toLowerCase()
+          const src: 'gitcode' | 'github' | undefined = lower.startsWith('gitcode:') ? 'gitcode' : lower.startsWith('github:') ? 'github' : undefined
+          if (filterSource && src && src !== filterSource) return undefined
           const m = /(?:^|:)(pull|pr|issue)s?:(\d+)$/i.exec(thread.trim())
           if (!m) return undefined
           const num = Number(m[2])
@@ -375,6 +378,7 @@ export class Runtime extends Service implements SourceHost {
             if (parsed) bind(parsed.kind, parsed.num)
           }
           for (const ch of t.channels ?? []) {
+            if (filterSource && (ch.source === 'gitcode' || ch.source === 'github') && ch.source !== filterSource) continue
             const parsed = parseThread(ch.thread)
             if (parsed) bind(parsed.kind, parsed.num)
             const rawNum = Number(ch.address.number ?? ch.address.pull ?? ch.address.issue)
@@ -404,7 +408,7 @@ export class Runtime extends Service implements SourceHost {
           const fallbackRaw = raw.length > 0 || sourceOverride
             ? raw
             : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
-          const bindings = openTicketBindingMap()
+          const bindings = openTicketBindingMap(sourceOverride)
           return fallbackRaw.map(item => {
             const kind = (item.pull ? 'pr' : 'issue') as 'pr' | 'issue'
             const bound = bindings.get(`${kind}:${item.number}`)

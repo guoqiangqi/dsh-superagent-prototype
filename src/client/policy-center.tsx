@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
-import { getActiveProject, setActiveProject } from './api.ts'
+import { formatProjectDisplayName, formatProjectOptionLabel, formatProjectRepos, getActiveProject, setActiveProject } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { policyCenterRoute, settingsRoute, type SettingsGroup } from './route.ts'
 import { useOptionalSettings } from './settings-kit.tsx'
@@ -1544,9 +1544,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
               {overviewProjects.map(p => {
                 const pol = p.policy
                 const isSelected = p.id === inspectedProject
+                const displayName = formatProjectDisplayName(p)
+                const reposText = formatProjectRepos(p)
                 return <tr key={p.id}>
                   <td>
-                    <strong>{p.name}</strong> <span className="dt-hint"><code>{p.githubRepo ?? p.gitcodeRepo ?? p.id}</code></span>
+                    <strong>{displayName}</strong>{reposText && displayName !== reposText && <> <span className="dt-hint"><code>{reposText}</code></span></>}
                   </td>
                   <td>
                     {pol
@@ -2036,7 +2038,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <select aria-label={t('policyCenterInspectRepoLabel')} value={inspectedProject} onChange={e => inspectRepo(e.target.value)}>
               {overviewProjects.map(p => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.githubRepo ?? p.gitcodeRepo ?? p.id})
+                  {formatProjectOptionLabel(p)}
                 </option>
               ))}
             </select>
@@ -2100,9 +2102,11 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                 const isSelected = p.id === inspectedProject
                 const repoDecisions = pol?.decisionCount ?? (isSelected ? decisionStats.total : 0)
                 const repoBlocked = pol?.blockedDecisionCount ?? (isSelected ? (decisionStats.byVerdict.deny + decisionStats.byVerdict.quarantine + decisionStats.byVerdict.hold_draft) : 0)
+                const displayName = formatProjectDisplayName(p)
+                const reposText = formatProjectRepos(p)
                 return <tr key={p.id}>
                   <td>
-                    <strong>{p.name}</strong> <span className="dt-hint"><code>{p.githubRepo ?? p.gitcodeRepo ?? p.id}</code></span>
+                    <strong>{displayName}</strong>{reposText && displayName !== reposText && <> <span className="dt-hint"><code>{reposText}</code></span></>}
                   </td>
                   <td>{pol ? <strong>{repoDecisions} 次</strong> : <span className="dt-hint">—</span>}</td>
                   <td>{pol ? <span>{repoBlocked} 次</span> : <span className="dt-hint">—</span>}</td>

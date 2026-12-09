@@ -1,7 +1,7 @@
 /** Community governance dashboard: live 9-stage pipeline strip, visual insights/ROI charts, multi-repo projects, and complete plugin settings. */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
-import { getActiveProject, setActiveProject, type Settings } from './api.ts'
+import { formatProjectDisplayName, formatProjectOptionLabel, getActiveProject, setActiveProject, type Settings } from './api.ts'
 import { Button, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
@@ -396,7 +396,7 @@ export function CommunityProjectsSection() {
             const maxIndexed = Math.max(1, ...overview.projects.map(p => p.indexedItems))
             return overview.projects.map(p => <div key={p.id} className="dt-bar-row">
               <div className="dt-bar-head">
-                <span className="dt-mono">{p.name} ({p.id})</span>
+                <span className="dt-mono">{formatProjectOptionLabel(p)}</span>
                 <span className="dt-muted dt-mono">{t('govKpiIndexed')}={p.indexedItems} · Open={p.openIssues}I/{p.openPulls}P</span>
               </div>
               <div className="dt-bar-track">
@@ -409,7 +409,7 @@ export function CommunityProjectsSection() {
       {overview.projects.map(p => <div key={p.id} className="dt-card dt-project-card" data-active={active === p.id ? 'true' : undefined}>
         <div className="dt-status-head">
           <div className="dt-mono">
-            <strong>{p.name}</strong> ({p.id}) {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
+            <strong>{formatProjectDisplayName(p)}</strong>{p.id !== 'default' && ` (${p.id})`} {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
           </div>
           <div className="dt-actions">
             <span className="dt-tag" data-tone={p.health === 'ready' ? 'success' : p.running ? 'warning' : 'neutral'}>{p.health}</span>

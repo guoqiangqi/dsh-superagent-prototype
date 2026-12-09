@@ -13,8 +13,20 @@ import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerCont
 export class SourceRegistry implements SourceScope {
   private readonly kinds = new Map<string, SourceKind>()
   private readonly health = new Map<string, HealthEntry>()
+  private readonly listeners = new Set<(kind: SourceKind) => void | (() => void)>()
   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
     private readonly registered: (kind: SourceKind) => () => void = () => () => {}) {}
+
+  /** Subscribes to future `register(kind)` calls (used by multi-repo `CommunityManager` to propagate late-loading source plugins to child runtimes). */
+  onRegister(listener: (kind: SourceKind) => void | (() => void)): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  /** Returns all currently registered `SourceKind` instances ordered by kind id. */
+  allKinds(): SourceKind[] {
+    return [...this.kinds.values()].sort((a, b) => a.kind.localeCompare(b.kind))
+  }
 
   /** Registers a SourceKind, claims its health entries on HealthBoard (rejecting `sync:` prefixes owned by Settings), and returns an unregister disposer. */
   register<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void {
@@ -29,9 +41,22 @@ export class SourceRegistry implements SourceScope {
       catch { release(); throw refused(name) }
     }
     for (const [name, entry] of entries) this.health.set(name, entry)
-    this.kinds.set(kind.kind, kind as unknown as SourceKind)
-    const unregistered = this.registered(kind as unknown as SourceKind)
-    return () => { this.kinds.delete(kind.kind); release(); unregistered() }
+    const typedKind = kind as unknown as SourceKind
+    this.kinds.set(kind.kind, typedKind)
+    const unregistered = this.registered(typedKind)
+    const listenerDisposers: (() => void)[] = []
+    for (const listener of [...this.listeners]) {
+      try {
+        const dispose = listener(typedKind)
+        if (typeof dispose === 'function') listenerDisposers.push(dispose)
+      } catch { /* isolate listener failure from primary source registration */ }
+    }
+    return () => {
+      for (const dispose of listenerDisposers.splice(0).reverse()) {
+        try { dispose() } catch { /* ignore listener cleanup error */ }
+      }
+      this.kinds.delete(kind.kind); release(); unregistered()
+    }
   }
   /**
    * Returns the active health entries for `names`. A Source context writes through the entries it received when built,

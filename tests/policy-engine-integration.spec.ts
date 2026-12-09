@@ -2310,4 +2310,146 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('propagates late-registered SourceKinds from default to child runtimes, auto-unarchives archived sessions, and formats project labels without Default Project', async () => {
+    const { SourceRegistry } = await import('../src/sources/registry.ts')
+    const { Sessions } = await import('../src/app/sessions.ts')
+    const { formatProjectDisplayName, formatProjectOptionLabel } = await import('../src/client/api.ts')
+    const { z } = await import('zod')
+
+    // 1. UI project label formatting: never shows `Default Project (default)` when real repos are bound
+    const dualDefault = {
+      id: 'default',
+      name: 'Default Project',
+      githubRepo: 'SunMao666/dsh-superagent-prototype',
+      gitcodeRepo: 'sunmao666/dsh-deepseek-prototype',
+    }
+    expect(formatProjectDisplayName(dualDefault)).toBe('SunMao666/dsh-superagent-prototype · sunmao666/dsh-deepseek-prototype')
+    expect(formatProjectOptionLabel(dualDefault)).toBe('SunMao666/dsh-superagent-prototype · sunmao666/dsh-deepseek-prototype')
+    expect(formatProjectOptionLabel(dualDefault)).not.toContain('Default Project')
+    expect(formatProjectOptionLabel(dualDefault)).not.toContain('(default)')
+    expect(formatProjectOptionLabel({ id: 'ops-math', name: 'CANN ops-math', gitcodeRepo: 'sunmao666/ops-math' })).toBe('CANN ops-math · sunmao666/ops-math')
+
+    // 2. Late SourceKind registration on `default` MUST attach to already-booted child runtimes & launch `watch()`
+    const rootDir = createTempDir()
+    dirs.push(rootDir)
+    const ctx = new Context()
+    const machine: Machine = {
+      stateDir: rootDir,
+      promptMaxChars: { get: () => 100_000 },
+      admissionContextMaxPages: { get: () => 10 },
+      admissionContextTimeoutMs: { get: () => 15_000 },
+    }
+    const registries = new Map<string, InstanceType<typeof SourceRegistry>>()
+    const watchedByDir: string[] = []
+    const abortedByDir: string[] = []
+
+    const manager = new CommunityManager(ctx, machine, () => {}, {
+      runtimeFactory: (_c, m) => {
+        const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
+        const sources = new SourceRegistry(() => store.settings())
+        registries.set(m.stateDir, sources)
+        const stopped = new AbortController()
+        return {
+          store,
+          sources,
+          ready: Promise.resolve(),
+          lifetime: stopped.signal,
+          health: { runtime: { state: 'ready', detail: 'ok' } },
+          configured: () => true,
+          context: () => ({ stateDir: m.stateDir } as never),
+          httpHost: () => ({ ready: Promise.resolve(), store, executor: { activeCount: () => 0 } }),
+          stop: async () => { stopped.abort(); store.close() },
+        } as never
+      },
+    })
+    await manager.ready
+    await manager.createProject({ id: 'ops-math', name: 'ops-math', gitcodeRepository: 'sunmao666/ops-math' })
+
+    const defaultSources = registries.get(rootDir)!
+    const childDir = join(rootDir, 'projects', 'ops-math')
+    const childSources = registries.get(childDir)!
+    expect(childSources.kind('gitcode')).toBeUndefined()
+
+    // Simulate dsh-superagent-gitcode mounting AFTER CommunityManager.bootAll() completed
+    let resolveWatchStarted!: () => void
+    const watchStarted = new Promise<void>(r => { resolveWatchStarted = r })
+    const unregister = defaultSources.register({
+      kind: 'gitcode',
+      title: { zh: 'GitCode', en: 'GitCode' },
+      health: ['gitcode'],
+      schema: z.object({ repository: z.string().default('') }),
+      watch: (sourceCtx: unknown, signal: AbortSignal) => new Promise<void>(resolve => {
+        const dirTag = (sourceCtx as unknown as { stateDir: string }).stateDir
+        watchedByDir.push(dirTag)
+        resolveWatchStarted()
+        signal.addEventListener('abort', () => {
+          abortedByDir.push(dirTag)
+          resolve()
+        }, { once: true })
+      }),
+    } as never)
+
+    await watchStarted
+    expect(childSources.kind('gitcode')).toBeDefined()
+    expect(watchedByDir).toContain(childDir)
+
+    await manager.stop()
+    expect(abortedByDir).toContain(childDir)
+    unregister()
+
+    // 3. Sessions.ensure() automatically unarchives an archived master session so DSH ArchivedSessionGate does not block turns
+    const unarchived: string[] = []
+    const archivedList = ['orchestrator-archived-test']
+    const fakeAgent = {
+      id: 'orchestrator-archived-test',
+      status: 'idle',
+      session: { header: { id: 'orchestrator-archived-test' }, snapshotEvents: () => [] },
+      ctx: {
+        systemPrompt: { section: () => () => {} },
+        inject: () => Object.assign(Promise.resolve(), { dispose: async () => {} }),
+        tools: { register: () => () => {}, restrict: () => () => {}, guard: () => () => {} },
+      },
+    }
+    const fakeSessCtx = {
+      logger: { warn: () => {} },
+      workspaceRegistry: {
+        get archivedSessionIds() { return archivedList },
+        unarchiveSession: async (sid: string) => {
+          unarchived.push(sid)
+          const idx = archivedList.indexOf(sid)
+          if (idx >= 0) archivedList.splice(idx, 1)
+        },
+      },
+      sessionController: {
+        resolveAgent: async () => ({ agent: fakeAgent }),
+        rename: async () => {},
+        modelCatalog: async () => ({ providers: [], default: undefined }),
+      },
+      permissionPresets: { set: () => {} },
+      agents: { get: () => undefined },
+      on: () => () => {},
+      inject: () => ({ dispose: () => {} }),
+    }
+    const sessDir = createTempDir()
+    dirs.push(sessDir)
+    const sessStore = new Store(join(sessDir, 'orchestrator.sqlite'))
+    const sessions = new Sessions({
+      context: fakeSessCtx as never,
+      store: sessStore,
+      prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => ({ revision: 1, config: { skills: {} } }), compose: () => '', skills: () => [] } as never,
+      effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false } as never,
+      health: { set: () => {} } as never,
+      masterId: 'orchestrator-archived-test',
+      lifetime: new AbortController().signal,
+      closing: () => false,
+      environment: () => [],
+      tools: () => [],
+    })
+    await sessions.ensure('orchestrator-archived-test', sessDir, 'dsh-superagent orchestrator', 'orchestrator')
+    expect(unarchived).toEqual(['orchestrator-archived-test'])
+    expect(archivedList).toEqual([])
+    sessions.dispose()
+    sessStore.close()
+  })
 })

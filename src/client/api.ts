@@ -45,6 +45,50 @@ export function setActiveProject(id: string): void {
   } catch { /* ignore storage errors in restricted environments */ }
 }
 
+export interface ProjectLabelLike {
+  readonly id: string
+  readonly name: string
+  readonly githubRepo?: string | null
+  readonly gitcodeRepo?: string | null
+}
+
+/** Joins all bound GitHub / GitCode repositories for a project without duplicating identical slugs. */
+export function formatProjectRepos(p: Pick<ProjectLabelLike, 'githubRepo' | 'gitcodeRepo'>): string {
+  const repos: string[] = []
+  const seen = new Set<string>()
+  for (const raw of [p.githubRepo, p.gitcodeRepo]) {
+    const clean = raw?.trim()
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    repos.push(clean)
+  }
+  return repos.join(' · ')
+}
+
+/**
+ * Formats a human-facing project title, avoiding the legacy `"Default Project"` label whenever
+ * real GitHub/GitCode repositories are bound to the primary (`default`) runtime.
+ */
+export function formatProjectDisplayName(p: ProjectLabelLike): string {
+  const repos = formatProjectRepos(p)
+  const rawName = p.name.trim()
+  if (p.id === 'default' && (!rawName || /^default project$/i.test(rawName)) && repos) {
+    return repos
+  }
+  return rawName || repos || p.id
+}
+
+/** Formats a `<select>` option label showing real repository names without exposing `(default)`. */
+export function formatProjectOptionLabel(p: ProjectLabelLike): string {
+  const display = formatProjectDisplayName(p)
+  const repos = formatProjectRepos(p)
+  if (!repos) return p.id === 'default' ? display : `${display} (${p.id})`
+  if (display === repos) return repos
+  return `${display} · ${repos}`
+}
+
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, projectOverride?: string): Promise<T> {
   let response: Response

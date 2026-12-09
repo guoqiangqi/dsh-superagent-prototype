@@ -1,6 +1,6 @@
 /** Root panel shell: header with global search and glossary, top-level navigation tabs, and active route view. */
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { getActiveProject, setActiveProject, type SearchView } from './api.ts'
+import { formatProjectOptionLabel, getActiveProject, setActiveProject, type SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
 import { EvalStatus } from './eval.tsx'
@@ -121,7 +121,7 @@ function ProjectSwitcher() {
     }}
   >
     {selectable.map(p => <option key={p.id} value={p.id}>
-      {p.name} ({p.id}){p.githubRepo ? ` · ${p.githubRepo}` : p.gitcodeRepo ? ` · ${p.gitcodeRepo}` : ''}
+      {formatProjectOptionLabel(p)}
     </option>)}
   </select>
 }

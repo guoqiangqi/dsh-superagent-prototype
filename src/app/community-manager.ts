@@ -7,6 +7,7 @@ import { z } from 'zod'
 import type { Machine } from '../deployment.ts'
 import { KV } from '../kv.ts'
 import { sourceContext } from '../sources/host.ts'
+import type { SourceKind } from '../sources/kind.ts'
 import type { HttpHost } from './http.ts'
 import type { PolicyEffectiveView } from './policy-engine-bridge.ts'
 import { Runtime } from './runtime.ts'
@@ -106,7 +107,8 @@ export class CommunityManager {
   private communityPolicyYaml = ''
   private projects: CommunityProject[] = []
   private readonly runtimes = new Map<string, Runtime>()
-  private readonly sourceLoops = new Map<string, { controller: AbortController; tasks: Promise<void>[] }>()
+  private readonly sourceLoops = new Map<string, Map<string, { controller: AbortController; task: Promise<void>; unregister?: () => void }>>()
+  private primarySourceUnsub?: () => void
   private spawnSeq = 0
   private opChain: Promise<unknown> = Promise.resolve()
   readonly ready: Promise<void>
@@ -189,17 +191,21 @@ export class CommunityManager {
       ? this.restartDefault
       : () => { void this.restartProject(project.id) }
     const primary = this.runtimes.get(DEFAULT_PROJECT_ID)
-    const registeredKinds: NonNullable<ReturnType<Runtime['sources']['kind']>>[] = []
+    const listKinds = (src: Runtime['sources'] | undefined): SourceKind[] => {
+      if (!src) return []
+      if (typeof src.allKinds === 'function') return src.allKinds()
+      return src.declarations()
+        .map(decl => src.kind(decl.kind))
+        .filter((kind): kind is SourceKind => Boolean(kind))
+    }
 
     const beforeInit = (rt: Runtime) => {
       if (project.id === DEFAULT_PROJECT_ID || !primary) return
       // Register all installed SourceKinds synchronously BEFORE Runtime.initialize() runs setup.run().
-      for (const decl of primary.sources.declarations()) {
-        const kind = primary.sources.kind(decl.kind)
-        if (kind && !rt.sources.kind(decl.kind)) {
+      for (const kind of listKinds(primary.sources)) {
+        if (!rt.sources.kind(kind.kind)) {
           try {
             rt.sources.register(kind)
-            registeredKinds.push(kind)
           } catch { /* ignore duplicate registration */ }
         }
       }
@@ -292,29 +298,95 @@ export class CommunityManager {
       })
     this.runtimes.set(project.id, runtime)
 
-    // Launch independent source polling loops for non-default child runtimes (default is polled by the top-level Cordis plugins).
-    if (project.id !== DEFAULT_PROJECT_ID && registeredKinds.length) {
-      const controller = new AbortController()
-      const tasks: Promise<void>[] = []
-      for (const kind of registeredKinds) {
-        if (!kind.watch) continue
-        const ctx = sourceContext(runtime, kind)
-        const task = kind.watch(ctx, controller.signal).catch(error => {
-          this.ctx.logger.warn('dsh-superagent project %s source %s loop failed: %s', project.id, kind.kind, String(error))
-        })
-        tasks.push(task)
+    if (project.id === DEFAULT_PROJECT_ID) {
+      // Cordis source plugins (e.g. dsh-superagent-github / dsh-superagent-gitcode) mount AFTER the
+      // orchestrator service becomes ready. Propagate every late-registered SourceKind to all running
+      // child runtimes so multi-repo projects immediately start independent polling loops after restart.
+      this.primarySourceUnsub?.()
+      this.primarySourceUnsub = typeof runtime.sources?.onRegister === 'function'
+        ? runtime.sources.onRegister(kind => {
+            const cleanups: (() => void)[] = []
+            for (const [childId, childRt] of this.runtimes.entries()) {
+              if (childId === DEFAULT_PROJECT_ID) continue
+              cleanups.push(this.attachSourceKindToChild(childId, childRt, kind))
+            }
+            return () => {
+              for (const dispose of cleanups.splice(0).reverse()) {
+                try { dispose() } catch { /* ignore cleanup error */ }
+              }
+            }
+          })
+        : undefined
+    } else if (primary) {
+      // Launch independent source polling loops for already-installed SourceKinds on non-default child runtimes.
+      for (const kind of listKinds(primary.sources)) {
+        this.attachSourceKindToChild(project.id, runtime, kind)
       }
-      if (tasks.length) this.sourceLoops.set(project.id, { controller, tasks })
     }
     return runtime
   }
 
+  private attachSourceKindToChild(projectId: string, runtime: Runtime, kind: SourceKind): () => void {
+    if (projectId === DEFAULT_PROJECT_ID) return () => {}
+    let unregister: (() => void) | undefined
+    if (!runtime.sources.kind(kind.kind)) {
+      try {
+        unregister = runtime.sources.register(kind)
+      } catch {
+        /* already registered */
+      }
+    }
+    let loops = this.sourceLoops.get(projectId)
+    if (!loops) {
+      loops = new Map()
+      this.sourceLoops.set(projectId, loops)
+    }
+    if (loops.has(kind.kind)) {
+      return () => {
+        try { unregister?.() } catch { /* ignore */ }
+      }
+    }
+    const controller = new AbortController()
+    const task = kind.watch
+      ? runtime.ready.then(async () => {
+          if (controller.signal.aborted || runtime.lifetime.aborted) return
+          if (this.runtimes.get(projectId) !== runtime) return
+          const ctx = sourceContext(runtime, kind)
+          await kind.watch!(ctx, controller.signal)
+        }).catch(error => {
+          if (!controller.signal.aborted && !runtime.lifetime.aborted) {
+            this.ctx.logger.warn('dsh-superagent project %s source %s loop failed: %s', projectId, kind.kind, String(error))
+          }
+        })
+      : Promise.resolve()
+    const entry = { controller, task, ...(unregister ? { unregister } : {}) }
+    loops.set(kind.kind, entry)
+    return () => {
+      const currentLoops = this.sourceLoops.get(projectId)
+      if (currentLoops?.get(kind.kind) === entry) {
+        currentLoops.delete(kind.kind)
+        if (currentLoops.size === 0) this.sourceLoops.delete(projectId)
+      }
+      controller.abort()
+      try { unregister?.() } catch { /* ignore */ }
+    }
+  }
+
   private async stopProjectRuntime(id: string): Promise<void> {
-    const loop = this.sourceLoops.get(id)
-    if (loop) {
+    if (id === DEFAULT_PROJECT_ID) {
+      this.primarySourceUnsub?.()
+      this.primarySourceUnsub = undefined
+    }
+    const loops = this.sourceLoops.get(id)
+    if (loops) {
       this.sourceLoops.delete(id)
-      loop.controller.abort()
-      await Promise.allSettled(loop.tasks)
+      const tasks: Promise<void>[] = []
+      for (const entry of loops.values()) {
+        entry.controller.abort()
+        tasks.push(entry.task)
+        try { entry.unregister?.() } catch { /* ignore */ }
+      }
+      await Promise.allSettled(tasks)
     }
     const rt = this.runtimes.get(id)
     if (rt) {
@@ -721,6 +793,8 @@ export class CommunityManager {
 
   /** Gracefully stops all managed repository runtimes and their source polling loops. */
   async stop(): Promise<void> {
+    this.primarySourceUnsub?.()
+    this.primarySourceUnsub = undefined
     const ids = [...new Set([...this.sourceLoops.keys(), ...this.runtimes.keys()])]
     await Promise.allSettled(ids.map(id => this.stopProjectRuntime(id)))
   }

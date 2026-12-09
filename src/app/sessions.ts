@@ -160,6 +160,22 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     }))
   }
+  /**
+   * DSH's `ArchivedSessionGate` rejects every `agent/pre-step` on an archived session with `turn/end: blocked`.
+   * If a managed orchestrator or worker session was archived in DSH UI, restore it automatically before waking it
+   * so governance relays and live event updates keep flowing.
+   */
+  private async unarchiveIfNeeded(id: string): Promise<void> {
+    const registry = this.ctx.workspaceRegistry
+    if (!registry || typeof registry.unarchiveSession !== 'function' || !Array.isArray(registry.archivedSessionIds)) return
+    if (!registry.archivedSessionIds.includes(id as SessionId)) return
+    try {
+      await registry.unarchiveSession(id as SessionId)
+      this.ctx.logger.warn('dsh-superagent unarchived managed session %s so relays and turns are not blocked', id)
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not unarchive managed session %s: %s', id, String(error))
+    }
+  }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
@@ -172,6 +188,7 @@ export class Sessions {
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
+    await this.unarchiveIfNeeded(id)
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
@@ -188,6 +205,7 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
+    await this.unarchiveIfNeeded(sessionId)
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
