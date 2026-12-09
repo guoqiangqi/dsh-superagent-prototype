@@ -165,6 +165,9 @@ export class CommunityDispatch {
           trustedLogins: config.trustedLogins,
         }, pull, Date.now(), false)
         this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
+        if (cached.result.quarantine || (item.labels ?? []).some(l => sameName(l.name, config.quarantineLabel))) {
+          await forge.setLabels(number, '', config.quarantineLabel, this.signal, pull).catch(() => {})
+        }
         await this.updateExisting(
           forge, number, pull, GUARD_MARKER,
           formatGovernanceReport({

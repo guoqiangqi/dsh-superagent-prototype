@@ -92,7 +92,7 @@ export class WorkflowDispatch {
       this.progress(number, 'refused', { reason: 'check', actor, trigger: trigger.id, said }, source)
       return
     }
-    const assigned = exemptFromCheck ? [] : pull ? await this.assign(number, true, source) : await this.assignIssue(number, source)
+    const assigned = exemptFromCheck ? [] : pull ? await this.assign(number, true, source, true) : await this.assignIssue(number, source)
     const forge = this.forges.require(source)
     const loaded = await forge.load(number, pull)
     const people = loaded.assignees ?? []
@@ -105,23 +105,15 @@ export class WorkflowDispatch {
     const isAuthor = sameName(actor, item.user.login)
     const authorSelfServiceActions = new Set(['issue.close', 'issue.assign', 'issue.stop', 'pull.reject', 'pull.stop'])
     const engineBlocked = this.policyEngine
-      ? (() => {
-          const auth = this.policyEngine.authorizeAction({
-            actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : names.some(n => sameName(n, actor)) ? 'maintainer' : 'contributor' },
-            action: policyAction,
-            authorLogin: item.user.login,
-            mandateStrength: 'explicit',
-          }, {
-            repoKey: forge.repository,
-            targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
-          })
-          if (auth.allowed) return false
-          if (auth.reasonCode.startsWith('L_SYS_') || auth.reasonCode === 'BLOCKED_AUTHOR_DENIED' || auth.reasonCode === 'QUARANTINED_ITEM_NON_MAINTAINER_BLOCKED') {
-            return true
-          }
-          // Honor Policy Center RBAC permission restrictions unless this is an author self-service action on their own item.
-          return !(isAuthor && authorSelfServiceActions.has(policyAction))
-        })()
+      ? !this.policyEngine.authorizeAction({
+          actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : names.some(n => sameName(n, actor)) ? 'maintainer' : 'contributor' },
+          action: policyAction,
+          authorLogin: item.user.login,
+          mandateStrength: 'explicit',
+        }, {
+          repoKey: forge.repository,
+          targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
+        }).allowed
       : false
     if (engineBlocked || !allowed(action, place, actor, item.user.login, assignees, names, admin)) {
       await this.reply(number, this.refusal(action, assignees, place, sameName(actor, item.user.login)), undefined, said, source, pull)
@@ -153,12 +145,13 @@ export class WorkflowDispatch {
     if (action === 'stop') { await runScoped(() => this.stopTickets(forge, number, pull, said, actor, trigger.id)); return }
     await runScoped(() => this.delegate(forge, trigger, action, item))
   }
-  private async assign(number: number, pull: boolean, source = 'github'): Promise<string[]> {
+  private async assign(number: number, pull: boolean, source = 'github', skipIfPrCheckFailed = false): Promise<string[]> {
     const key = this.ownerKey(number, pull, source)
     const saved = this.store.get(key)
     const forge = this.forges.require(source)
     const item = await forge.load(number, pull)
     if (item.state && item.state !== 'open') return []
+    if (skipIfPrCheckFailed && pull && (item.labels ?? []).some(l => sameName(l.name, this.settings().prCheck.failedLabel))) return []
     const sha = item.head?.sha
     const account = this.account(forge)
     if (saved?.login && (!pull || saved.sha === sha)) return []
