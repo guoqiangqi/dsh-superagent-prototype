@@ -859,7 +859,17 @@ export class CommunityDispatch {
         const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
         if (triggered) nextReruns = priorReruns + 1
       }
-      this.corpus.setPluginCache(forge.source, forge.repository, 'ci-doctor', 'pull', number, fingerprint, { headSha, reruns: nextReruns })
+      this.corpus.setPluginCache(forge.source, forge.repository, 'ci-doctor', 'pull', number, fingerprint, {
+        headSha,
+        reruns: nextReruns,
+        kind: diagnosis.kind,
+        jobName: effectiveJobName ?? 'ci-gate',
+        gateRuleId: diagnosis.gateHit ? `${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}` : 'SA-CI-DOCTOR',
+        summary: diagnosis.summary,
+        errorSignals: diagnosis.errorSignals.slice(0, 8),
+        suggestedFix: llmAdvice || diagnosis.gateHit?.description || diagnosis.summary,
+        updatedAt: new Date().toISOString(),
+      })
       const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
       await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
 

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Production watchdog for dsh-superagent + optional MCP Gateway.
+# Safe for cron (e.g. `*/5 * * * * /path/to/scripts/dsh-superagent-watchdog`):
+# - Honors intentional stops via `--respect-stop`;
+# - Auto-recovers crashed/missing dsh-superagent process;
+# - Verifies local MCP Gateway /gateway/api/health when COMMUNITY_MCP_PORT is enabled in profile mcp.env.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROFILE="${DSH_SUPERAGENT_PROFILE:-superagent}"
+MCP_ENV_FILE="${HOME}/.dsh/profiles/${PROFILE}/mcp.env"
+
+"${SCRIPT_DIR}/dsh-superagent" start --profile "${PROFILE}" --respect-stop >/dev/null
+
+if [[ -f "${MCP_ENV_FILE}" ]]; then
+  MCP_PORT="$(grep -E '^COMMUNITY_MCP_PORT=' "${MCP_ENV_FILE}" | tail -n 1 | cut -d= -f2 | tr -d '[:space:]\"'\''')"
+  if [[ -n "${MCP_PORT}" ]]; then
+    curl -fsS --max-time 5 "http://127.0.0.1:${MCP_PORT}/gateway/api/health" >/dev/null
+  fi
+fi

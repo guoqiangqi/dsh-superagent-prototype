@@ -188,6 +188,21 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_policy_card_states_repo ON policy_card_states(repo_key, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_audit_receipts (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_audit_receipts_repo ON policy_audit_receipts(repo_key, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_takeover_generations (
+        ticket_id TEXT PRIMARY KEY,
+        generation INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
     `)
   }
 
@@ -556,5 +571,49 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       }
     }
     return out
+  }
+
+  saveAuditReceipt(repoKey: string, receipt: Readonly<Record<string, unknown>>): void {
+    const receiptId = typeof receipt.receiptId === 'string' && receipt.receiptId.trim()
+      ? receipt.receiptId.trim()
+      : `rcpt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    const createdAt = typeof receipt.createdAt === 'string' ? receipt.createdAt : new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO policy_audit_receipts (receipt_id, repo_key, created_at, payload)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(receipt_id) DO UPDATE SET
+        repo_key = excluded.repo_key,
+        created_at = excluded.created_at,
+        payload = excluded.payload
+    `).run(receiptId, repoKey, createdAt, JSON.stringify(receipt))
+    this.trimTable('policy_audit_receipts', 500)
+  }
+
+  listAuditReceipts<T = Record<string, unknown>>(repoKey?: string | readonly string[], limit = 200): readonly T[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
+    const sql = limit >= 0
+      ? `SELECT payload FROM policy_audit_receipts ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT payload FROM policy_audit_receipts ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as T))
+  }
+
+  getTakeoverGeneration(ticketId: string): number {
+    const row = this.db.prepare('SELECT generation FROM policy_takeover_generations WHERE ticket_id = ?').get(ticketId) as { generation?: number } | undefined
+    return typeof row?.generation === 'number' && row.generation >= 1 ? row.generation : 1
+  }
+
+  incrementTakeoverGeneration(ticketId: string): number {
+    const next = this.getTakeoverGeneration(ticketId) + 1
+    this.db.prepare(`
+      INSERT INTO policy_takeover_generations (ticket_id, generation, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(ticket_id) DO UPDATE SET
+        generation = excluded.generation,
+        updated_at = excluded.updated_at
+    `).run(ticketId, next, new Date().toISOString())
+    return next
   }
 }

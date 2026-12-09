@@ -1851,8 +1851,13 @@ export class PolicyEngineBridge {
     })
     this.stateStore.saveTakeoverSession(record)
     this.activeTakeoverTickets.delete(ticketId)
+    this.stateStore.incrementTakeoverGeneration(ticketId)
     this.notifyTakeover(ticketId, record)
     return record
+  }
+
+  getTakeoverGeneration(ticketId: string): number {
+    return this.stateStore.getTakeoverGeneration(ticketId)
   }
 
   isTicketTakenOver(ticketId: string): boolean {
@@ -1901,6 +1906,14 @@ export class PolicyEngineBridge {
 
   listCardStates(): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>> {
     return this.stateStore.listCardStates(this.activeRepoKeys())
+  }
+
+  saveAuditReceipt(receipt: Readonly<Record<string, unknown>>): void {
+    this.stateStore.saveAuditReceipt(this.currentRepoKey(), receipt)
+  }
+
+  listAuditReceipts<T = Record<string, unknown>>(limit = 200): readonly T[] {
+    return this.stateStore.listAuditReceipts<T>(this.activeRepoKeys(), limit)
   }
 
   auditView(limit = 30): PolicyAuditView {

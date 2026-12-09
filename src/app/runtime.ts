@@ -110,6 +110,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly mountHttp: boolean
   private readonly inFlight = new Set<Promise<unknown>>()
   private readonly itemCache = new Map<string, { item: ForgeItem; at: number }>()
+  private readonly mcpTarget: Record<string, unknown>
   private mcpGateway?: { close(): void; closeAsync?: () => Promise<void> }
   private mcpGatewayMount?: Promise<void>
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
@@ -124,6 +125,8 @@ export class Runtime extends Service implements SourceHost {
       beforeInit?: (runtime: Runtime) => void
       initialCommunityYaml?: string
       isChildRuntime?: boolean
+      resolveProjectMcpTarget?: (selector: string) => Record<string, unknown> | undefined
+      listProjectMcpSummary?: () => readonly { readonly id: string; readonly repository: string }[]
     } = {},
   ) {
     super(ctx, (options.serviceName ?? 'orchestrator') as 'orchestrator')
@@ -294,53 +297,81 @@ export class Runtime extends Service implements SourceHost {
             }
           }
         } })
+      const getActiveSource = (): 'gitcode' | 'github' => {
+        const s = store.settings()
+        const gcEnabled = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string' && s.sources.gitcode.config.repository.trim().length > 0
+        const ghEnabled = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string' && s.sources.github.config.repository.trim().length > 0
+        if (s.executor.defaultForge === 'github' && ghEnabled) return 'github'
+        if (s.executor.defaultForge === 'gitcode' && gcEnabled) return 'gitcode'
+        if (gcEnabled) return 'gitcode'
+        if (ghEnabled) return 'github'
+        return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
+      }
+      const getActiveRepo = (): string => {
+        const s = store.settings()
+        const pref = getActiveSource()
+        const prefRepo = s.sources[pref]?.enabled !== false ? s.sources[pref]?.config?.repository : undefined
+        if (typeof prefRepo === 'string' && prefRepo.trim()) return prefRepo.trim()
+        const other = pref === 'gitcode' ? 'github' : 'gitcode'
+        const otherRepo = s.sources[other]?.enabled !== false ? s.sources[other]?.config?.repository : undefined
+        if (typeof otherRepo === 'string' && otherRepo.trim()) return otherRepo.trim()
+        return setup.configured()
+          ? (setup.deployment.gitcode?.repository ?? setup.deployment.githubRepository ?? setup.deployment.repository)
+          : 'default/repo'
+      }
+      const getActiveForge = () => {
+        const pref = getActiveSource()
+        return forges.get(pref) ?? forges.get(pref === 'gitcode' ? 'github' : 'gitcode')
+      }
+      const getGitcodeApiBase = () => {
+        const cfg = store.settings().sources.gitcode?.config
+        const host = typeof cfg?.host === 'string' && cfg.host.trim()
+          ? cfg.host.trim()
+          : (setup.configured() ? setup.deployment.gitcode?.host : undefined)
+        const apiBase = typeof cfg?.apiBase === 'string' && cfg.apiBase.trim() ? cfg.apiBase.trim() : undefined
+        return (host || apiBase) ? gitcodeApiBase(host, apiBase) : undefined
+      }
+      const listCorpusItems = () => {
+        const repo = getActiveRepo()
+        const primarySource = getActiveSource()
+        const raw = corpus.listOpen(primarySource, repo, undefined, 200)
+        const fallbackRaw = raw.length > 0 ? raw : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
+        return fallbackRaw.map(item => ({
+          kind: (item.pull ? 'pr' : 'issue') as 'pr' | 'issue',
+          number: item.number,
+          title: item.title,
+          body: item.body,
+          state: item.state,
+          author: item.author,
+          labels: item.labels,
+          assignees: [] as readonly string[],
+          changedPaths: item.changedPaths ?? [],
+          stage: (item.pull ? 'P0' : 'I0') as 'P0' | 'I0',
+          updatedAt: item.updatedAt ?? new Date().toISOString(),
+        }))
+      }
+      const getCiDiagnosis = (prNumber: number) => {
+        const repo = getActiveRepo()
+        const primarySource = getActiveSource()
+        const primary = corpus.getPluginCache<Record<string, unknown>>(primarySource, repo, 'ci-doctor', 'pull', prNumber)
+        if (primary?.result) return primary.result
+        const otherSource = primarySource === 'gitcode' ? 'github' : 'gitcode'
+        const otherRepoRaw = store.settings().sources[otherSource]?.config?.repository
+        const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
+        return corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'ci-doctor', 'pull', prNumber)?.result
+      }
+      this.mcpTarget = {
+        runtime: this,
+        policyEngine,
+        getForge: getActiveForge,
+        getRepository: getActiveRepo,
+        getPrimarySource: getActiveSource,
+        getGitcodeApiBase,
+        listCorpusItems,
+        getCiDiagnosis,
+      }
       if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
         const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })
-        const getActiveSource = (): 'gitcode' | 'github' => {
-          const s = store.settings()
-          const gcEnabled = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string' && s.sources.gitcode.config.repository.trim().length > 0
-          const ghEnabled = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string' && s.sources.github.config.repository.trim().length > 0
-          if (s.executor.defaultForge === 'github' && ghEnabled) return 'github'
-          if (s.executor.defaultForge === 'gitcode' && gcEnabled) return 'gitcode'
-          if (gcEnabled) return 'gitcode'
-          if (ghEnabled) return 'github'
-          return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
-        }
-        const getActiveRepo = (): string => {
-          const s = store.settings()
-          const pref = getActiveSource()
-          const prefRepo = s.sources[pref]?.enabled !== false ? s.sources[pref]?.config?.repository : undefined
-          if (typeof prefRepo === 'string' && prefRepo.trim()) return prefRepo.trim()
-          const other = pref === 'gitcode' ? 'github' : 'gitcode'
-          const otherRepo = s.sources[other]?.enabled !== false ? s.sources[other]?.config?.repository : undefined
-          if (typeof otherRepo === 'string' && otherRepo.trim()) return otherRepo.trim()
-          return setup.configured()
-            ? (setup.deployment.gitcode?.repository ?? setup.deployment.githubRepository ?? setup.deployment.repository)
-            : 'default/repo'
-        }
-        const getActiveForge = () => {
-          const pref = getActiveSource()
-          return forges.get(pref) ?? forges.get(pref === 'gitcode' ? 'github' : 'gitcode')
-        }
-        const listCorpusItems = () => {
-          const repo = getActiveRepo()
-          const primarySource = getActiveSource()
-          const raw = corpus.listOpen(primarySource, repo, undefined, 200)
-          const fallbackRaw = raw.length > 0 ? raw : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
-          return fallbackRaw.map(item => ({
-            kind: (item.pull ? 'pr' : 'issue') as 'pr' | 'issue',
-            number: item.number,
-            title: item.title,
-            body: item.body,
-            state: item.state,
-            author: item.author,
-            labels: item.labels,
-            assignees: [] as readonly string[],
-            changedPaths: item.changedPaths ?? [],
-            stage: (item.pull ? 'P0' : 'I0') as 'P0' | 'I0',
-            updatedAt: item.updatedAt ?? new Date().toISOString(),
-          }))
-        }
         const resolveMcpModuleUrl = (): string | undefined => {
           const explicit = process.env.COMMUNITY_MCP_MODULE_PATH?.trim()
           if (explicit && existsSync(explicit)) return pathToFileURL(resolve(explicit)).href
@@ -374,19 +405,10 @@ export class Runtime extends Service implements SourceHost {
               return
             }
             const mounted = this.mcpGateway = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
-              runtime: this,
-              policyEngine,
-              getForge: getActiveForge,
-              getRepository: getActiveRepo,
-              getGitcodeApiBase: () => {
-                const cfg = store.settings().sources.gitcode?.config
-                const host = typeof cfg?.host === 'string' && cfg.host.trim()
-                  ? cfg.host.trim()
-                  : (setup.configured() ? setup.deployment.gitcode?.host : undefined)
-                const apiBase = typeof cfg?.apiBase === 'string' && cfg.apiBase.trim() ? cfg.apiBase.trim() : undefined
-                return (host || apiBase) ? gitcodeApiBase(host, apiBase) : undefined
-              },
-              listCorpusItems,
+              ...this.mcpTarget,
+              allowGithubAuth: true,
+              ...(options.resolveProjectMcpTarget ? { resolveProjectTarget: options.resolveProjectMcpTarget } : {}),
+              ...(options.listProjectMcpSummary ? { listProjectTargets: options.listProjectMcpSummary } : {}),
               disposers: this.disposers,
               lifetime: this.lifetime,
               onError: (err: Error) => {
@@ -663,6 +685,8 @@ export class Runtime extends Service implements SourceHost {
     this.community.startStaleTimer()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  /** Exposes this repo Runtime's optional MCP mount target so CommunityManager can route multi-repo MCP requests on one port. */
+  mcpMountTarget(): Record<string, unknown> { return this.mcpTarget }
   /** Exposes this repo Runtime's HTTP host interface so a multi-repo CommunityManager can route requests to it. */
   httpHost(): HttpHost {
     const runtime = this

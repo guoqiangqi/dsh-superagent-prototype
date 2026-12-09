@@ -205,6 +205,29 @@ export class CommunityManager {
       }
     }
 
+    const resolveProjectMcpTarget = (selector: string): Record<string, unknown> | undefined => {
+      const key = selector.trim().toLowerCase()
+      if (!key) return undefined
+      const direct = this.runtimes.get(selector.trim()) ?? this.runtimes.get(key)
+      if (direct) return direct.mcpMountTarget()
+      for (const [id, rt] of this.runtimes.entries()) {
+        if (id.toLowerCase() === key) return rt.mcpMountTarget()
+        const s = rt.store.settings()
+        const gh = typeof s.sources.github?.config?.repository === 'string' ? s.sources.github.config.repository.trim().toLowerCase() : ''
+        const gc = typeof s.sources.gitcode?.config?.repository === 'string' ? s.sources.gitcode.config.repository.trim().toLowerCase() : ''
+        if ((gh && gh === key) || (gc && gc === key)) return rt.mcpMountTarget()
+      }
+      return undefined
+    }
+    const listProjectMcpSummary = (): readonly { readonly id: string; readonly repository: string }[] => {
+      const out: { id: string; repository: string }[] = []
+      for (const [id, rt] of this.runtimes.entries()) {
+        const target = rt.mcpMountTarget() as { getRepository?: () => string }
+        out.push({ id, repository: target.getRepository?.() || 'default/repo' })
+      }
+      return out
+    }
+
     const extraPolicyOpts = {
       ...(this.communityPolicyYaml.trim() ? { initialCommunityYaml: this.communityPolicyYaml } : {}),
       ...(project.id !== DEFAULT_PROJECT_ID ? { isChildRuntime: true } : {}),
@@ -214,6 +237,7 @@ export class CommunityManager {
       : new Runtime(runtimeCtx, machine, restart, {
         mountHttp: false,
         ...extraPolicyOpts,
+        ...(project.id === DEFAULT_PROJECT_ID ? { resolveProjectMcpTarget, listProjectMcpSummary } : {}),
         ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}:${++this.spawnSeq}`, beforeInit } : {}),
       })
     this.runtimes.set(project.id, runtime)

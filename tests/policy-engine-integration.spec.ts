@@ -2205,6 +2205,16 @@ locked_floors:
       goalTicketId: 'TKT-101',
     })
     bridge1.setCardState('CARD-TICKET-TKT-101', 'Confirmed_Decision')
+    bridge1.saveAuditReceipt({
+      receiptId: 'RCPT-PERSIST-1',
+      actionKind: 'review_draft',
+      actorLogin: 'maint-alice',
+      createdAt: new Date().toISOString(),
+      summary: 'Approved draft #101',
+    })
+    bridge1.startTakeover('TKT-101', 'maint-alice', 'Takeover #1')
+    bridge1.resumeTakeover('TKT-101', 'maint-alice', 'Resume #1')
+    expect(bridge1.getTakeoverGeneration('TKT-101')).toBe(2)
     bridge1.dispose()
 
     // Reopen fresh bridge on the same SQLite store
@@ -2214,6 +2224,10 @@ locked_floors:
     expect(decisions[0]!.decisionId).toBe('DEC-PERSIST-1')
     expect(decisions[0]!.primaryNumber).toBe(101)
     expect(bridge2.listCardStates()['CARD-TICKET-TKT-101']).toBe('Confirmed_Decision')
+    const receipts = bridge2.listAuditReceipts<{ receiptId: string }>()
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]!.receiptId).toBe('RCPT-PERSIST-1')
+    expect(bridge2.getTakeoverGeneration('TKT-101')).toBe(2)
     bridge2.dispose()
     store.close()
   })
