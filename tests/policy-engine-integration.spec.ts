@@ -2452,4 +2452,64 @@ locked_floors:
     sessions.dispose()
     sessStore.close()
   })
+
+  it('runs auto-responder first response for all issue types (e.g. Bug Report without question/help keywords)', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      issueCheck: { enabled: false },
+      autoResponder: { enabled: true, scanDocs: true, verifyValidity: false, sourceAttribution: false },
+    }))
+    const fakeForge = makeFakeForge({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      load: async () => ({
+        number: 26,
+        title: '[Bug Report|缺陷反馈]: 算子 matmul 在昇腾 NPU 上推理异常',
+        body: 'Ascend 910B BF16 输出 NaN，状态码 EZ9999。',
+        state: 'open',
+        user: { login: 'stephen3zero' },
+        assignees: [],
+        labels: [{ name: 'kind/bug' }, { name: 'issue-check-passed' }],
+      }),
+      readFile: async (p: string) => p === 'README.md' ? '# MatMul Operator Troubleshooting\nCheck BF16 precision flags.' : undefined,
+    })
+    const forges = new ForgeRegistry({ gitcode: () => fakeForge })
+    const fakeCtx = {
+      get: (name: string) => name === 'superagentAutoResponder'
+        ? {
+            synthesize: async () => JSON.stringify({
+              answerable: true,
+              confidence: 'high',
+              summary: '已根据仓库 README 给出 MatMul BF16 排查建议。',
+              steps: ['核对精度配置', '补充最小复现脚本'],
+              refNumbers: [],
+            }),
+          }
+        : undefined,
+      llm: {
+        catalog: () => ({ default: { provider: 'mock', model: 'mock-1' } }),
+        complete: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+      },
+      sessionController: { modelCatalog: async () => ({ default: { provider: 'mock', model: 'mock-1' }, providers: [] }) },
+    }
+    const community = new CommunityDispatch(
+      fakeCtx as never,
+      () => ({} as Commands),
+      corpus,
+      () => store.settings(),
+      new AbortController().signal,
+      () => {},
+      undefined,
+      forges,
+      () => false,
+    )
+    await community.autoRespondIssue(26, 'gitcode')
+    expect(fakeForge.postedComments).toHaveLength(1)
+    expect(fakeForge.postedComments[0]!.body).toContain('已根据仓库 README 给出 MatMul BF16 排查建议')
+    corpus.close()
+    store.close()
+  })
 })

@@ -19,7 +19,7 @@ import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { governanceRelay } from './notices.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
-  AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, isAutoRespondCandidate, parseAutoResponse,
+  AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment, parseAutoResponse,
   type AutoResponder,
 } from '../plugins/auto-responder/plugin.ts'
 import {
@@ -542,7 +542,6 @@ export class CommunityDispatch {
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
     const config = this.settings().autoResponder
-    if (!verification && !isAutoRespondCandidate(current)) return
     if (this.policyEngine) {
       const dec = this.policyEngine.decide(
         { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' },
