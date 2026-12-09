@@ -38,7 +38,7 @@ export interface MainToolsHost {
   /** Adds the second-confirmation sentence only while automatic implementation waits for one. */
   developmentAsk?(text: string, triggerId?: string): Promise<string>
   /** Asks the review plugins to comment on a pull request. Auto-review being off does not skip it. */
-  reviewRequest?(number: number, source?: string): void
+  reviewRequest?(number: number, source?: string, replyContext?: { readonly actor?: string; readonly said?: string }): void
   /** Merges one pull request because an allowed person asked. It does not enable auto-merge. */
   mergePull?(number: number, actor: string, source?: string): Promise<{ merged: true; sha?: string } | { refused: string }>
   /** True when the actor is an admin via Policy Engine RBAC (multi-host consistent across GitHub & GitCode). */
@@ -192,7 +192,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (!trigger || !isAllowed || !mentionedPull(trigger, args.number)) {
           return { refused: 'A review starts only when an allowed person @mentions this account on that pull request, or names it in the mention.' }
         }
-        host.reviewRequest?.(args.number, trigger.source === 'gitcode' ? 'gitcode' : 'github')
+        host.reviewRequest?.(args.number, trigger.source === 'gitcode' ? 'gitcode' : 'github', {
+          actor: trigger.actor.id,
+          said: trigger.text.replace(/\s+/g, ' ').trim().slice(0, 180),
+        })
         return { number: args.number, started: true }
       },
     }),

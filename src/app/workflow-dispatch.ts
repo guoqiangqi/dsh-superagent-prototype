@@ -39,7 +39,8 @@ export class WorkflowDispatch {
     forges?: ForgeRegistry,
     private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>,
     private readonly onPullMerged?: (source: 'github' | 'gitcode', number: number, author: string) => void,
-    private readonly policyEngine?: PolicyEngineBridge) {
+    private readonly policyEngine?: PolicyEngineBridge,
+    private readonly onReviewRequest?: (number: number, source: string, replyContext?: { readonly actor?: string; readonly said?: string }) => void) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -80,11 +81,40 @@ export class WorkflowDispatch {
     const source = trigger.source === 'gitcode' ? 'gitcode' : 'github'
     const place = trigger.meta.isPr === true ? 'pull' : 'issue'
     const pull = place === 'pull'
-    const action = await this.actionOf(trigger.text, place)
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
     const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true })
     const admin = Boolean(allowedSender(this.settings(), { source, id: actor })) || rbacRole?.role === 'admin'
+    // Route explicit PR re-review mentions (e.g. `@agent 再次review`, `@agent 重新评审`) straight to ReviewDispatch.request
+    // so unchanged PR commits receive a clear explanation instead of opening an unrelated `explain` worker ticket.
+    const spokenForReview = trigger.text.replace(/\[?@[A-Za-z0-9_-]+\]?(?:\([^)]+\))?/g, '').trim()
+    const isExplicitPrReviewAsk = pull
+      && Boolean(this.onReviewRequest)
+      && /^(?:请|麻烦|帮忙|帮我)?\s*(?:再次|重新|再|继续)?\s*(?:review|re-?review|评审|代码评审|code\s*review)(?:\s*(?:一下|一遍|下|这条\s*pr|本\s*pr))?[。！!？?]*$/i.test(spokenForReview)
+    if (isExplicitPrReviewAsk) {
+      const forge = this.forges.require(source)
+      const loaded = await forge.load(number, true)
+      const names = await this.ownerNames(forge)
+      if (rbacRole?.isMaintainer && !names.some(n => sameName(n, actor))) names.push(actor)
+      const assignees = (loaded.assignees ?? []).map(person => person.login)
+      const isAuthor = sameName(actor, loaded.user.login)
+      const isMaintainer = names.some(n => sameName(n, actor))
+      const isAssignee = assignees.some(person => sameName(person, actor))
+      if (!admin && !isMaintainer && !isAssignee && !isAuthor) {
+        await this.reply(number, '只有 PR 创建者、负责人、仓库维护者或管理员可以触发再次评审。', undefined, said, source, true)
+        this.progress(number, 'refused', { reason: 'permission', action: 'review', actor, trigger: trigger.id, said }, source)
+        return
+      }
+      if (this.policyEngine) {
+        await this.policyEngine.withExplicitMandate(actor, { targetNumber: number, isPull: true }, async () => {
+          this.onReviewRequest!(number, source, { actor, said })
+        })
+      } else {
+        this.onReviewRequest!(number, source, { actor, said })
+      }
+      return
+    }
+    const action = await this.actionOf(trigger.text, place)
     if (!action) {
       // Under PolicyEngine RBAC, silently ignore unclear chitchat mentions from unauthorized users (no public spam);
       // reply with usage guidance to admins/maintainers (and preserve legacy standalone behavior when no PolicyEngine is attached).

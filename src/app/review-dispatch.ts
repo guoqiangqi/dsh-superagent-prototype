@@ -24,6 +24,11 @@ import { appliedReview } from '../plugins/review/settings.ts'
 import { clientOf } from '../plugins/gitcode-watch/gitcode-channel.ts'
 import type { Store } from './store.ts'
 
+export interface ReviewRequestContext {
+  readonly actor?: string
+  readonly said?: string
+}
+
 /**
  * Loads a pull request through `ForgeRegistry` and asks `superagentReview` to comment on it.
  * GitHub and GitCode share one identical review pipeline: round cap, ownership coverage, resumed Claude Code sessions,
@@ -56,10 +61,10 @@ export class ReviewDispatch {
     this.start(number, when, false, source)
   }
   /** Starts a review because an allowed person @mentioned the account. Auto-review being off does not skip it. */
-  request(number: number, source = 'github'): void {
-    this.start(number, 'requested', true, source)
+  request(number: number, source = 'github', replyContext?: ReviewRequestContext): void {
+    this.start(number, 'requested', true, source, replyContext)
   }
-  private start(number: number, when: ReviewCause, force: boolean, source = 'github'): void {
+  private start(number: number, when: ReviewCause, force: boolean, source = 'github', replyContext?: ReviewRequestContext): void {
     const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
     if (!review) return
     const saved = this.settings().review
@@ -67,7 +72,7 @@ export class ReviewDispatch {
     const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
     const asked = force ? { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) } : plan
-    const running = this.run(review, number, when, asked, saved.maxRounds, source)
+    const running = this.run(review, number, when, asked, saved.maxRounds, source, replyContext)
     void running.catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`review of ${source} #${number} failed: ${message}`)
@@ -75,15 +80,38 @@ export class ReviewDispatch {
       this.report(number, '', when, [{ agentId: '*', status: 'failed', reason: message }], source)
     })
   }
-  private async run(review: ReviewRegistry, number: number, when: ReviewCause, plan: ReviewPlan, maxRounds: number, source: string): Promise<void> {
+  private async replyRequestNotice(forge: Forge, number: number, message: string, replyContext?: ReviewRequestContext): Promise<void> {
+    const quotedLine = replyContext?.said?.trim() ? `> ${replyContext.said.replace(/\s+/g, ' ').trim().slice(0, 180)}\n\n` : ''
+    const body = `This is by an automated agent, not a human.\n\n${quotedLine}${message}\n\n<!-- dsh-superagent-delegation -->`
+    await forge.comment(number, body, true, this.signal).catch(err =>
+      this.log(`review request reply on ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+  }
+  private async run(review: ReviewRegistry, number: number, when: ReviewCause, plan: ReviewPlan, maxRounds: number, source: string, replyContext?: ReviewRequestContext): Promise<void> {
     const forge = this.forges.get(source)
     if (!forge) return
     const pull = await forge.loadOpenPull(number, this.signal)
     if (!pull) return
+    const shortSha = pull.head.slice(0, 7)
     const using = await this.inherit(plan)
     const scope = when === 'requested' ? 'requested' : 'auto'
     const token = `${source}:${scope}:${pull.number}:${pull.head}:${review.stamp(using)}:${maxRounds}`
-    if (this.done.has(token) || this.inflight.has(token)) return
+    if (this.inflight.has(token)) {
+      if (when === 'requested') {
+        await this.replyRequestNotice(forge, number, `当前 PR 最新提交（\`${shortSha}\`）正在代码评审中，请稍候查看评审结果。`, replyContext)
+      }
+      return
+    }
+    if (this.done.has(token)) {
+      if (when === 'requested') {
+        await this.replyRequestNotice(
+          forge,
+          number,
+          `当前 PR 最新提交（\`${shortSha}\`）已完成代码评审，自上次评审以来暂无新的提交变更，因此未重复执行评审。如需再次评审，请推送新的 commit 后再 @ 智能体，或直接查看上方已发布的评审意见。`,
+          replyContext,
+        )
+      }
+      return
+    }
     if (when !== 'requested' && this.policyDecide) {
       const dec = this.policyDecide(
         { trigger: 'pr.review', actorLogin: pull.author || 'external', scenarioId: 'pr_incremental_review' },
@@ -125,6 +153,30 @@ export class ReviewDispatch {
       const failed = outcomes.some(outcome => outcome.status === 'failed')
       if (!combined || failed) this.report(number, pull.head, when, outcomes, source)
       if (combined) this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
+      if (when === 'requested' && !combined && !failed) {
+        if (capped) {
+          await this.replyRequestNotice(
+            forge,
+            number,
+            `当前 PR 自动评审已达到轮次上限（${maxRounds} 轮），未再重复评审，请由仓库维护者决定合入或关闭。`,
+            replyContext,
+          )
+        } else if (outcomes.length > 0 && outcomes.every(item => item.status === 'skipped' && item.reason === 'already-posted')) {
+          await this.replyRequestNotice(
+            forge,
+            number,
+            `当前 PR 最新提交（\`${shortSha}\`）已完成代码评审，自上次评审以来暂无新的提交变更，因此未重复执行评审。如需再次评审，请推送新的 commit 后再 @ 智能体，或直接查看上方已发布的评审意见。`,
+            replyContext,
+          )
+        } else if (outcomes.length === 0 || outcomes.every(item => item.status === 'skipped')) {
+          await this.replyRequestNotice(
+            forge,
+            number,
+            `当前 PR 最新提交（\`${shortSha}\`）无可新增评审的变更内容，未重复生成评审意见。如需再次评审，请推送新的 commit 后再 @ 智能体。`,
+            replyContext,
+          )
+        }
+      }
     } finally { this.inflight.delete(token) }
   }
   /** A reviewer left on the DSH default uses the deployment's current default model, falling back to eval/executor role models. */

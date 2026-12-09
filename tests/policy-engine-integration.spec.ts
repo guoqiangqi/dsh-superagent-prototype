@@ -2759,4 +2759,116 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('routes explicit PR re-review mentions to ReviewDispatch and replies with explanation when PR commit head is unchanged', async () => {
+    const { ReviewDispatch } = await import('../src/app/review-dispatch.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'sa-pe-rereview-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const postedComments: Array<{ num: number; body: string; pull?: boolean }> = []
+    const fakeForge = {
+      source: 'gitcode' as const,
+      hostLabel: 'GitCode' as const,
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      login: 'sunmao666',
+      load: async () => ({
+        number: 10,
+        title: 'docs: test PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'stephen3zero' },
+        labels: [],
+        assignees: [],
+        pullRequest: true,
+      }),
+      comments: async () => [],
+      changedPaths: async () => ['docs/a.md'],
+      maintainers: async () => '',
+      comment: async (num: number, body: string, pull?: boolean) => { postedComments.push({ num, body, pull }) },
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      loadOpenPull: async () => ({ number: 10, head: '970a4e408aa6b5014fd89a6cbb3c068e88d130e1', base: 'main', title: 'docs: test PR', body: 'body', author: 'stephen3zero' }),
+      pullFiles: async () => [{ filename: 'docs/a.md', status: 'added', patch: '+hello' }],
+      reviewHistory: async () => ({ markers: ['<!-- dsh-superagent-review:correctness:970a4e408aa6b5014fd89a6cbb3c068e88d130e1 -->'], history: '', discussion: [] }),
+      publishReview: async () => 0,
+      prepareReviewWorktree: async () => '',
+    }
+    const forges = new ForgeRegistry({ gitcode: () => fakeForge as never })
+    const fakeReviewRegistry = {
+      installed: () => [{ id: 'correctness', name: 'Correctness', enabled: true }],
+      stamp: () => 'stamp-1',
+      schedule: async () => [{ agentId: 'correctness', status: 'skipped', reason: 'already-posted' }],
+    }
+    const fakeCtx = { get: (name: string) => name === 'superagentReview' ? fakeReviewRegistry : undefined } as never
+    const reviews = new ReviewDispatch(
+      fakeCtx,
+      () => ({} as Commands),
+      new AbortController().signal,
+      () => {},
+      () => store.settings(),
+      store,
+      undefined,
+      undefined,
+      forges,
+    )
+
+    const reviewRequests: Array<{ number: number; source: string; said?: string }> = []
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => { throw new Error('must not open explain ticket for explicit PR re-review') }, steer: () => {} } as never,
+      () => 'sunmao666',
+      () => {},
+      undefined,
+      undefined,
+      async () => 'explain',
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      undefined,
+      (num, src, ctx) => {
+        reviewRequests.push({ number: num, source: src, said: ctx?.said })
+        reviews.request(num, src, ctx)
+      },
+    )
+
+    await workflow.mention({
+      id: 'tr-rereview-10',
+      source: 'gitcode',
+      threads: [{ source: 'gitcode', id: 'pull:10' }],
+      actor: { source: 'gitcode', id: 'stephen3zero' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '[@sunmao666](https://gitcode.com/sunmao666) 再次review',
+      meta: { number: 10, isPr: true },
+    })
+
+    // Allow async fire-and-forget ReviewDispatch.run to settle
+    await new Promise(resolve => setTimeout(resolve, 60))
+
+    expect(reviewRequests).toHaveLength(1)
+    expect(reviewRequests[0]!.number).toBe(10)
+    expect(postedComments.length).toBeGreaterThanOrEqual(1)
+    const replyBody = postedComments.at(-1)!.body
+    expect(replyBody).toContain('970a4e4')
+    expect(replyBody).toContain('已完成代码评审')
+    expect(replyBody).toContain('暂无新的提交变更')
+
+    // Second identical explicit re-review request hits `done.has(token)` and STILL replies cleanly!
+    const countAfterFirst = postedComments.length
+    reviews.request(10, 'gitcode', { actor: 'stephen3zero', said: '@sunmao666 再次review' })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(postedComments.length).toBe(countAfterFirst + 1)
+    expect(postedComments.at(-1)!.body).toContain('970a4e4')
+
+    store.close()
+  })
 })

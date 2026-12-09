@@ -676,7 +676,9 @@ export class Runtime extends Service implements SourceHost {
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : []
         }, (source, number, author) => {
           community.recordMergedPull(source, number, author)
-        }, policyEngine)
+        }, policyEngine, (number, source, replyContext) => {
+          reviews.request(number, source, replyContext)
+        })
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -772,7 +774,7 @@ export class Runtime extends Service implements SourceHost {
         get gitcode() { return runtime.context({ kind: 'gitcode', health: ['gitcode'] }) },
         refuseAccept: triggerId => confirmation.refuseAccept(triggerId),
         developmentAsk: (text, triggerId) => confirmation.developmentAsk(text, triggerId),
-        reviewRequest: (number, source) => { reviews.request(number, source) },
+        reviewRequest: (number, source, replyContext) => { reviews.request(number, source, replyContext) },
         mergePull: (number, actor, source) => policyEngine.withExplicitMandate(
           actor,
           { targetNumber: number, isPull: true },
