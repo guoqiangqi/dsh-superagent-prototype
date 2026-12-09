@@ -315,7 +315,10 @@ export class PolicyEngineBridge {
         },
         ownersCandidatePaths: ['OWNERS', 'MAINTAINERS'],
       },
-    }, options.ctx as unknown as Parameters<typeof createCordisPolicyEngineService>[1])
+    // Only bind the singleton Cordis `policyEngine` service on the primary `default` runtime;
+    // child project runtimes under `CommunityManager` share the parent Cordis fiber (`ctx.extend()`)
+    // and maintain their own isolated `PolicyEngineBridge` without colliding on `ctx.provide('policyEngine')`.
+    }, options.isChildRuntime ? undefined : (options.ctx as unknown as Parameters<typeof createCordisPolicyEngineService>[1]))
 
     this.service.onPolicyChanged((ev) => {
       this.updateHealth(`Snapshot ${ev.nextSnapshotId.slice(0, 14)} (${this.sourceMode})`)
