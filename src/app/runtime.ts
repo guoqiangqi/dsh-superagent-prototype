@@ -126,7 +126,7 @@ export class Runtime extends Service implements SourceHost {
       initialCommunityYaml?: string
       isChildRuntime?: boolean
       resolveProjectMcpTarget?: (selector: string) => Record<string, unknown> | undefined
-      listProjectMcpSummary?: () => readonly { readonly id: string; readonly repository: string }[]
+      listProjectMcpSummary?: () => readonly { readonly id: string; readonly repository: string; readonly platform?: 'gitcode' | 'github' }[]
     } = {},
   ) {
     super(ctx, (options.serviceName ?? 'orchestrator') as 'orchestrator')
