@@ -1694,7 +1694,7 @@ export class PolicyEngineBridge {
     readonly editedBody?: string
     readonly override?: DraftDecisionOverride
     readonly cascadeSiblings?: boolean
-  }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly error?: string }> {
+  }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string }> {
     const auth = this.authorizeAction({
       actor: { login: input.operatorLogin, isHuman: true },
       action: 'governance.draft_approve',
@@ -1753,6 +1753,7 @@ export class PolicyEngineBridge {
     let deliveredAddLabels: readonly string[] | undefined
     let deliveredRemoveLabels: readonly string[] | undefined
     let deliveredOp = op ?? existing.kind
+    let deliveryNote: string | undefined
 
     if (input.decision === 'approved' && !skipPublicWrite) {
       const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body
@@ -1880,19 +1881,12 @@ export class PolicyEngineBridge {
                 if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
               }
             }
-            const assignMarker = `<!-- dsh-superagent-confirm:assign-${isPull ? 'pr' : 'issue'}-${targetNumber} -->`
-            const note = assignedFallback
-              ? `${assignMarker}\n> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${fallbackLogin}（原推荐 @${targetLogin} 在当前仓库暂无平台 Assignee 权限，经 @${fallbackLogin} 确认已改派）`
-              : `${assignMarker}\n> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${targetLogin}（因平台仓库成员权限限制无法直接写入 Assignee 字段，经 @${fallbackLogin || 'maintainer'} 确认改以评论通知）`
-            const priorComments = await forge.comments(targetNumber!, isPull).catch(() => [])
-            const existingAssign = priorComments.find(c =>
-              typeof c.text === 'string' && (c.text.includes(assignMarker) || c.text.includes('### 负责人指派确认') || c.text.includes('### PR 评审指派确认')),
-            )
-            if (!existingAssign) {
-              await forge.comment(targetNumber!, note, isPull)
-            } else if (existingAssign.text.includes(assignMarker) && existingAssign.text.trim() !== note.trim()) {
-              await forge.updateComment(existingAssign.id, note, isPull)
-            }
+            // Keep platform privilege fallback diagnostics strictly internal (server log + private maintainer receipt),
+            // never posting operational error explanations as public repository comments.
+            deliveryNote = assignedFallback
+              ? `原推荐 @${targetLogin} 缺少仓库 Assignee 权限，已自动改派当前维护者 @${fallbackLogin}（未发多余评论）。`
+              : `已记录指派对象 @${targetLogin}（因平台仓库成员权限限制未能写入 Assignee 字段，已记入内部审计日志，未在仓库公开发帖）。`
+            this.log(`draft ${existing.draftId} addAssignee #${targetNumber} (${targetLogin}) fallback: ${deliveryNote}`)
           }
         } else if (op === 'closeIssue') {
           const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
@@ -1976,6 +1970,7 @@ export class PolicyEngineBridge {
       draft: updated,
       ...(cascadedDraftIds.length > 0 ? { cascadedDraftIds } : {}),
       ...(unblocksGate ? { unblockedGate: true } : {}),
+      ...(deliveryNote ? { deliveryNote } : {}),
     }
   }
 

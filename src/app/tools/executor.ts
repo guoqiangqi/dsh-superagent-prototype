@@ -84,7 +84,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
-        summary: z.string().min(1),
+        summary: z.string().min(1).describe('For delegated tickets (when state is ready/blocked/failed/dropped), this summary is posted publicly to the issue/PR thread: write concisely in the same language as the user request (e.g. Chinese for Chinese threads), and never include internal trigger IDs, HTML disclosure tag checks, or internal system logs.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe('The ticket\'s pull request on its own host: its source pull request, or one that account opened from a branch whose last path segment is DSH_SUPERAGENT_NAME.'),
