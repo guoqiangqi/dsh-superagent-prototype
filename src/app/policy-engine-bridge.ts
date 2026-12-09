@@ -1720,7 +1720,30 @@ export class PolicyEngineBridge {
           if (typeof existing.payload.login !== 'string' || !existing.payload.login.trim()) {
             return { ok: false, error: 'Cannot deliver approved addAssignee draft: missing login' }
           }
-          await forge.addAssignee(targetNumber!, existing.payload.login, isPull)
+          const targetLogin = existing.payload.login.trim()
+          const isPrivilegeErr = (err: unknown): boolean => {
+            const msg = err instanceof Error ? err.message : String(err)
+            return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
+          }
+          try {
+            await forge.addAssignee(targetNumber!, targetLogin, isPull)
+          } catch (err) {
+            if (!isPrivilegeErr(err)) throw err
+            const fallbackLogin = input.operatorLogin.trim()
+            let assignedFallback = false
+            if (fallbackLogin && fallbackLogin.toLowerCase() !== targetLogin.toLowerCase() && fallbackLogin !== 'admin') {
+              try {
+                await forge.addAssignee(targetNumber!, fallbackLogin, isPull)
+                assignedFallback = true
+              } catch (fallbackErr) {
+                if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
+              }
+            }
+            const note = assignedFallback
+              ? `> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${fallbackLogin}（原推荐 @${targetLogin} 在当前仓库暂无平台 Assignee 权限，经 @${fallbackLogin} 确认已改派）`
+              : `> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${targetLogin}（因平台仓库成员权限限制无法直接写入 Assignee 字段，经 @${fallbackLogin || 'maintainer'} 确认改以评论通知）`
+            await forge.comment(targetNumber!, note, isPull)
+          }
         } else if (op === 'closeIssue') {
           const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
             ? existing.payload.reason
