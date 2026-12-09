@@ -285,21 +285,31 @@ export class Runtime extends Service implements SourceHost {
         } })
       if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
         const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })
+        const getActiveSource = (): 'gitcode' | 'github' => {
+          const s = store.settings()
+          const gcEnabled = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string' && s.sources.gitcode.config.repository.trim().length > 0
+          const ghEnabled = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string' && s.sources.github.config.repository.trim().length > 0
+          if (s.executor.defaultForge === 'github' && ghEnabled) return 'github'
+          if (s.executor.defaultForge === 'gitcode' && gcEnabled) return 'gitcode'
+          if (gcEnabled) return 'gitcode'
+          if (ghEnabled) return 'github'
+          return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
+        }
         const getActiveRepo = (): string => {
-          const gc = store.settings().sources.gitcode?.config?.repository
-          if (typeof gc === 'string' && gc.trim()) return gc.trim()
-          const gh = store.settings().sources.github?.config?.repository
-          if (typeof gh === 'string' && gh.trim()) return gh.trim()
+          const s = store.settings()
+          const pref = getActiveSource()
+          const prefRepo = s.sources[pref]?.enabled !== false ? s.sources[pref]?.config?.repository : undefined
+          if (typeof prefRepo === 'string' && prefRepo.trim()) return prefRepo.trim()
+          const other = pref === 'gitcode' ? 'github' : 'gitcode'
+          const otherRepo = s.sources[other]?.enabled !== false ? s.sources[other]?.config?.repository : undefined
+          if (typeof otherRepo === 'string' && otherRepo.trim()) return otherRepo.trim()
           return setup.configured()
             ? (setup.deployment.gitcode?.repository ?? setup.deployment.githubRepository ?? setup.deployment.repository)
             : 'default/repo'
         }
-        const getActiveSource = (): 'gitcode' | 'github' => {
-          const gc = store.settings().sources.gitcode?.config?.repository
-          if (typeof gc === 'string' && gc.trim()) return 'gitcode'
-          const gh = store.settings().sources.github?.config?.repository
-          if (typeof gh === 'string' && gh.trim()) return 'github'
-          return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
+        const getActiveForge = () => {
+          const pref = getActiveSource()
+          return forges.get(pref) ?? forges.get(pref === 'gitcode' ? 'github' : 'gitcode')
         }
         const listCorpusItems = () => {
           const repo = getActiveRepo()
@@ -353,7 +363,7 @@ export class Runtime extends Service implements SourceHost {
             const mounted = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
               runtime: this,
               policyEngine,
-              getForge: () => forges.get('gitcode') ?? forges.get('github'),
+              getForge: getActiveForge,
               getRepository: getActiveRepo,
               getGitcodeApiBase: () => {
                 const cfg = store.settings().sources.gitcode?.config

@@ -967,7 +967,8 @@ export class PolicyEngineBridge {
   wrapForge(forge: Forge): Forge {
     this.rawForgeBySource.set(forge.source, forge)
     const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits) {
+    const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers) {
       return forge
     }
     const cached = this.gatedForgeCache.get(forge)
@@ -979,8 +980,8 @@ export class PolicyEngineBridge {
       getCompiledPolicy: () => {
         const compiled = this.getCompiled()
         if (this.gate3Enforced || this.sourceMode === 'repo-strict') return compiled
-        // In observe mode with active circuit breakers, enforce ONLY tripped scenarios at Gate ③;
-        // un-tripped scenarios pass through as 'auto' so unrelated plugins continue normal operation.
+        // In observe mode with active circuit breakers or human takeovers, enforce ONLY tripped scenarios
+        // and takeover freezes at Gate ③; un-tripped scenarios pass through as 'auto' so unrelated plugins continue normally.
         const circuits = this.service.getCircuitBreaker().snapshot()
         const scenarios = { ...compiled.service.egress.scenarios }
         for (const key of Object.keys(scenarios) as ScenarioId[]) {

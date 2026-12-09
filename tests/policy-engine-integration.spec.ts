@@ -1983,6 +1983,18 @@ locked_floors:
     expect(rawForge.postedComments.at(-1)?.body).toContain('Edited by maintainer')
     expect((gated as unknown as { draftQueue: unknown[] }).draftQueue).toHaveLength(0)
 
+    // 4. Observe mode (`gate3Enforced: false`, NO active circuits) MUST STILL hard-block writes on actively taken-over tickets!
+    bridge.setGate3Enforced(false)
+    bridge.startTakeover('TKT-OPEN-42', 'maint-alice', 'Observe-mode emergency takeover')
+    const observeWrapped = bridge.wrapForge(rawForge)
+    const countBeforeObserveTakeover = rawForge.postedComments.length
+    await observeWrapped.comment(42, 'Blocked in observe mode by takeover\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(countBeforeObserveTakeover)
+    // Unrelated Issue #99 continues normally in observe mode!
+    await observeWrapped.comment(99, 'Unrelated Issue 99 passes in observe mode\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(countBeforeObserveTakeover + 1)
+    bridge.resumeTakeover('TKT-OPEN-42', 'maint-alice', 'Observe-mode takeover released')
+
     bridge.dispose()
     store.close()
   })
