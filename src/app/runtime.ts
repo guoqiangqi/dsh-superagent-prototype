@@ -110,6 +110,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly mountHttp: boolean
   private readonly inFlight = new Set<Promise<unknown>>()
   private readonly itemCache = new Map<string, { item: ForgeItem; at: number }>()
+  private mcpGateway?: { close(): void; closeAsync?: () => Promise<void> }
+  private mcpGatewayMount?: Promise<void>
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(
@@ -134,7 +136,7 @@ export class Runtime extends Service implements SourceHost {
     this.releaseLock = async () => { release() }
     let opened: Store | undefined
     let openedCorpus: CorpusStore | undefined
-    let openedMcpGateway: { close(): void } | undefined
+    let openedMcpGateway: { close(): void; closeAsync?: () => Promise<void> } | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
@@ -215,9 +217,18 @@ export class Runtime extends Service implements SourceHost {
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges,
         () => [...policyEngine.serviceRules().rbac.admins, ...policyEngine.serviceRules().rbac.maintainers])
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(),
+        isTakenOver: ticketId => policyEngine.isTicketTakenOver(ticketId),
+        environment, sourceLink: link,
         confirmIssue: ticket => confirmation.hold(ticket),
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      this.disposers.push(policyEngine.onTakeover((ticketId, session) => {
+        if (session.phase === 'handed_over') {
+          this.executor.pauseForTakeover(ticketId, session.reason ?? `Human takeover by ${session.operatorLogin}`)
+        } else if (session.phase === 'resumed') {
+          this.executor.resumeFromTakeover(ticketId)
+        }
+      }))
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         readRepositoryPath: async (trigger, path, kind, signal) => {
@@ -352,7 +363,7 @@ export class Runtime extends Service implements SourceHost {
           mcpHealth.set({ state: 'error', detail: msg })
         } else {
           // Lazy dynamic import: zero compile/bundle coupling when MCP is unused, and full fault isolation if mount fails.
-          void import(/* @vite-ignore */ mcpModuleUrl).then((mod: { mountSaRuntimeMcpGateway?: (opts: Record<string, unknown>) => { close(): void; bindHost: string; port: number; server?: { once(ev: string, fn: () => void): void; address(): unknown } } }) => {
+          this.mcpGatewayMount = import(/* @vite-ignore */ mcpModuleUrl).then(async (mod: { mountSaRuntimeMcpGateway?: (opts: Record<string, unknown>) => { close(): void; closeAsync?: () => Promise<void>; bindHost: string; port: number; server?: { once(ev: string, fn: () => void): void; address(): unknown } } }) => {
             if (this.lifetime.aborted || this.closing()) return
             if (typeof mod?.mountSaRuntimeMcpGateway !== 'function') {
               const msg = 'mcp-gateway module does not export mountSaRuntimeMcpGateway'
@@ -360,7 +371,7 @@ export class Runtime extends Service implements SourceHost {
               mcpHealth.set({ state: 'error', detail: msg })
               return
             }
-            const mounted = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
+            const mounted = this.mcpGateway = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
               runtime: this,
               policyEngine,
               getForge: getActiveForge,
@@ -381,6 +392,11 @@ export class Runtime extends Service implements SourceHost {
                 mcpHealth.set({ state: 'error', detail: err.message })
               },
             })
+            if (this.lifetime.aborted || this.closing()) {
+              if (mounted.closeAsync) await mounted.closeAsync().catch(() => {})
+              else try { mounted.close() } catch { /* ignore */ }
+              return
+            }
             if (mounted.server && typeof mounted.server.once === 'function') {
               mounted.server.once('listening', () => {
                 const addr = mounted.server?.address()
@@ -416,12 +432,15 @@ export class Runtime extends Service implements SourceHost {
         )
         if (!openTickets.length) return false
         const text = JSON.stringify(payload)
+        let woken = false
         for (const ticket of openTickets) {
+          if (policyEngine.isTicketTakenOver(ticket.id)) continue
           const reqId = `ci-doctor:${source}:${number}:${headSha}:${ticket.id}`
           void sessions.prompt(workerSessionId(ticket.id), reqId, text, 'steer').catch(err =>
             log(`ci-doctor worker wake ${ticket.id} failed: ${err instanceof Error ? err.message : String(err)}`))
+          woken = true
         }
-        return true
+        return woken
       }
       const community: CommunityDispatch = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
         () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine)
@@ -667,6 +686,11 @@ export class Runtime extends Service implements SourceHost {
       this.executor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
+      // Await optional MCP gateway server teardown (and keep-alive socket release) before returning so
+      // in-process restarts (`ctx.fiber.restart()`) never hit EADDRINUSE on the same COMMUNITY_MCP_PORT.
+      if (this.mcpGatewayMount) await this.mcpGatewayMount.catch(() => {})
+      if (this.mcpGateway?.closeAsync) await this.mcpGateway.closeAsync().catch(() => {})
+      else try { this.mcpGateway?.close() } catch { /* ignore */ }
       await this.ctx.sessionPersistence.flush()
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.

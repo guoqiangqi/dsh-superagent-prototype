@@ -8,6 +8,9 @@ import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
 import { SqlitePolicyStateStore } from '../src/app/policy-state-store.ts'
 import { registerCommunityHttp, registerHttp, type HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
+import { Effects } from '../src/app/effects.ts'
+import { DshExecutor } from '../src/executor/dsh.ts'
+import { HealthBoard } from '../src/infra/health.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
 import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
@@ -1995,6 +1998,189 @@ locked_floors:
     expect(rawForge.postedComments).toHaveLength(countBeforeObserveTakeover + 1)
     bridge.resumeTakeover('TKT-OPEN-42', 'maint-alice', 'Observe-mode takeover released')
 
+    bridge.dispose()
+    store.close()
+  })
+
+  it('delivers approved drafts via raw unwrapped forge immediately after cold restart without silent re-hold', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      executor: { defaultForge: 'gitcode' },
+      policy: { sources: { gitcode: { allowed: [{ id: 'maint-alice' }] } } },
+    }))
+
+    // 1. Before restart: hold a draft in SQLite under `draft` mode on GitCode
+    const rawForge1 = makeFakeForge({ source: 'gitcode', hostLabel: 'GitCode', repository: 'cann/ops-nn' })
+    let bridge1Ref: PolicyEngineBridge | undefined
+    const forges1 = new ForgeRegistry({ gitcode: () => bridge1Ref ? bridge1Ref.wrapForge(rawForge1) : rawForge1 })
+    const bridge1 = bridge1Ref = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      getForges: () => forges1,
+      initialGate3Enforced: true,
+    })
+    bridge1.applyPatchAndSyncSettings({
+      service: {
+        rbac: { maintainers: ['maint-alice'] },
+        egress: { scenarios: { issue_missing_info: 'draft' } },
+      },
+    }, 'maint-alice')
+    const gated1 = forges1.get('gitcode')!
+    await gated1.comment(77, 'Missing repro steps\n<!-- dsh-superagent-issue-check -->', false)
+    const heldDrafts = bridge1.listDrafts('pending')
+    expect(heldDrafts).toHaveLength(1)
+    expect(rawForge1.postedComments).toHaveLength(0)
+    // Simulate process restart by disposing bridge1 (new bridge starts with empty `rawForgeBySource`)
+    bridge1.dispose()
+
+    // 2. Cold restart: brand-new bridge whose `getForges().get('gitcode')` wraps rawForge2 with PolicyGatedForge
+    const rawForge2 = makeFakeForge({ source: 'gitcode', hostLabel: 'GitCode', repository: 'cann/ops-nn' })
+    let bridge2Ref: PolicyEngineBridge | undefined
+    const forges2 = new ForgeRegistry({ gitcode: () => bridge2Ref ? bridge2Ref.wrapForge(rawForge2) : rawForge2 })
+    const bridge2 = bridge2Ref = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      getForges: () => forges2,
+      initialGate3Enforced: true,
+    })
+    // Immediately approve the persisted draft BEFORE any other forge call populates `rawForgeBySource`!
+    const res = await bridge2.resolveDraft({
+      draftId: heldDrafts[0]!.draftId,
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+    })
+    expect(res.ok).toBe(true)
+    expect(rawForge2.postedComments).toHaveLength(1)
+    expect(rawForge2.postedComments[0]!.number).toBe(77)
+    expect(rawForge2.postedComments[0]!.body).toContain('Missing repro steps')
+    // Must NOT have silently re-held a duplicate pending draft!
+    expect(bridge2.listDrafts('pending')).toHaveLength(0)
+
+    bridge2.dispose()
+    store.close()
+  })
+
+  it('interrupts running DSH worker turns on startTakeover and holds/resumes deliveries cleanly across takeover lifecycle', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      policy: { sources: { github: { allowed: [{ id: 'maint-alice' }] } } },
+    }))
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'acme/repo',
+      initialGate3Enforced: true,
+    })
+
+    const ticketId = 'TKT-RUN-88'
+    store.tickets.save({
+      id: ticketId,
+      title: 'Fix flaky kernel test',
+      decisionId: 'dec-88',
+      mandate: {
+        actor: { source: 'github', id: 'maint-alice' },
+        strength: 'explicit',
+        basis: { via: 'addressed', addressed: 'mention', source: 'github', scope: {} },
+        policyVersion: 'v1',
+        scope: 'github:pr:88',
+      },
+      channels: [{ source: 'github', thread: 'github:pr:88', address: { number: '88', pr: '1' } }],
+      assignments: [{ id: 'asgn-88', state: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString() }],
+      inputs: [{ id: 'inp-88', kind: 'text', text: 'New follow-up while taken over', at: new Date().toISOString() }],
+      undelivered: ['inp-88'],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      origin: { triggerId: 'tr-88', triggerIds: ['tr-88'] },
+    })
+
+    const cancelSpy = vi.fn()
+    const promptSpy = vi.fn(async () => {})
+    const deliveredSpy = vi.fn((tid: string, _aid: string, ids: readonly string[]) => {
+      const cur = store.tickets.get(tid)
+      if (!cur) return
+      store.tickets.save({ ...cur, undelivered: cur.undelivered.filter(id => !ids.includes(id)) })
+    })
+    const mockAgent = {
+      id: `worker-${ticketId}`,
+      status: 'running',
+      cancel: cancelSpy,
+      whenIdle: async () => {},
+    }
+    const mockCtx = {
+      agents: new Map([[`worker-${ticketId}`, mockAgent]]),
+      get: () => undefined,
+    }
+    const board = new HealthBoard()
+    const effects = new Effects(store, board)
+    const ac = new AbortController()
+    const executor = new DshExecutor({
+      context: mockCtx as unknown as Context,
+      engine: {
+        assignmentStarted: vi.fn(),
+        inputsDelivered: deliveredSpy,
+        inputsRead: vi.fn(),
+        turnEnded: vi.fn(),
+        deliveryFailed: vi.fn(),
+        report: vi.fn() as never,
+        assignmentInterrupted: vi.fn(),
+      },
+      store,
+      effects,
+      health: board.claim('worker'),
+      machine: { stateDir: dir },
+      lifetime: ac.signal,
+      sessions: {
+        ensure: vi.fn(async () => mockAgent as never),
+        prompt: promptSpy,
+        promptedId: (id: string) => id as never,
+        relay: vi.fn(),
+        holds: vi.fn(async () => true),
+      },
+      closing: () => false,
+      paused: () => false,
+      isTakenOver: id => bridge.isTicketTakenOver(id),
+      environment: () => [],
+      sourceLink: async () => ({}),
+      repliedTo: () => undefined,
+    })
+
+    const events: string[] = []
+    const unsub = bridge.onTakeover((tid, rec) => {
+      events.push(`${tid}:${rec.phase}`)
+      if (rec.phase === 'handed_over') executor.pauseForTakeover(tid, rec.reason ?? 'takeover')
+      else if (rec.phase === 'resumed') executor.resumeFromTakeover(tid)
+    })
+
+    effects.start()
+    // 1. Start takeover: immediately cancels the running worker agent turn with keepInbox=true
+    bridge.startTakeover(ticketId, 'maint-alice', 'Maintainer taking over PR #88')
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    expect(cancelSpy).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+    expect(events).toEqual([`${ticketId}:handed_over`])
+    // Ticket remains open (reversible takeover, not permanently ended)
+    expect(store.tickets.get(ticketId)?.ended).toBeUndefined()
+
+    // 2. While taken over, queued input delivery MUST be held (promptSpy NOT called)
+    executor.deliver(store.tickets.get(ticketId)!, store.tickets.get(ticketId)!.assignments[0]!)
+    await effects.idle('delivery')
+    expect(promptSpy).not.toHaveBeenCalled()
+    expect(deliveredSpy).not.toHaveBeenCalled()
+
+    // 3. Resume takeover: listener calls resumeFromTakeover -> deferred undelivered input is now delivered!
+    mockAgent.status = 'idle'
+    bridge.resumeTakeover(ticketId, 'maint-alice', 'Handed back to SA')
+    await effects.idle('delivery')
+    expect(events).toEqual([`${ticketId}:handed_over`, `${ticketId}:resumed`])
+    expect(promptSpy).toHaveBeenCalledTimes(1)
+    expect(deliveredSpy).toHaveBeenCalledWith(ticketId, 'asgn-88', ['inp-88'])
+
+    unsub()
+    ac.abort()
+    await effects.drain()
+    executor.dispose()
     bridge.dispose()
     store.close()
   })

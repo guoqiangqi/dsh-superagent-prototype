@@ -238,6 +238,7 @@ export class PolicyEngineBridge {
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
   /** O(1) fast-path cache of active takeover ticket IDs so non-takeover Gate ③ writes pay zero SQLite overhead. */
   private readonly activeTakeoverTickets = new Set<string>()
+  private readonly takeoverListeners = new Set<(ticketId: string, record: TakeoverSessionRecord) => void>()
 
   constructor(options: PolicyEngineBridgeOptions) {
     this.ctx = options.ctx
@@ -1650,10 +1651,18 @@ export class PolicyEngineBridge {
     if (existing.status !== 'pending') return { ok: false, error: `Draft already ${existing.status}` }
 
     if (input.decision === 'approved') {
-      const source = (existing.payload.source === 'gitcode' ? 'gitcode' : 'github') as ForgeSource
-      // Execute human-approved draft on the underlying raw forge (after RBAC `governance.draft_approve` check)
-      // so the proactive scenario marker inside the body does not re-hold the already-approved draft.
-      const forge = this.rawForgeBySource.get(source) ?? this.getForges?.()?.get(source) ?? this.primaryForge()
+      const explicitSource = existing.payload.source === 'gitcode' || existing.payload.source === 'github'
+        ? (existing.payload.source as ForgeSource)
+        : undefined
+      // Materialize the target forge first so cold restarts populate `rawForgeBySource` via `wrapForge()`,
+      // then execute the human-approved draft directly on the unwrapped raw forge (after RBAC `governance.draft_approve`)
+      // so the proactive scenario marker inside the body cannot re-hold the already-approved draft.
+      const warmed = explicitSource
+        ? (this.getForges?.()?.get(explicitSource) ?? this.primaryForge())
+        : this.primaryForge()
+      const forge = (explicitSource ? this.rawForgeBySource.get(explicitSource) : undefined)
+        ?? (warmed ? this.rawForgeBySource.get(warmed.source) : undefined)
+        ?? warmed
       const op = typeof existing.payload.op === 'string' ? existing.payload.op : undefined
       const rawTarget = existing.payload.targetNumber ?? existing.payload.number
       const targetNumber = typeof rawTarget === 'number'
@@ -1718,16 +1727,21 @@ export class PolicyEngineBridge {
     }
 
     const updated = this.stateStore.updateDraftStatus(input.draftId, input.decision, input.operatorLogin)
-    this.pruneResolvedDraftFromCaches(existing.actionId)
+    this.pruneResolvedDraftFromCaches(existing.actionId, input.draftId)
     return { ok: true, draft: updated }
   }
 
-  private pruneResolvedDraftFromCaches(actionId: string): void {
+  private pruneResolvedDraftFromCaches(actionId: string, draftId?: string): void {
     for (const rawForge of this.rawForgeBySource.values()) {
       const gated = this.gatedForgeCache.get(rawForge)
       if (!gated || !Array.isArray(gated.draftQueue)) continue
       for (let i = gated.draftQueue.length - 1; i >= 0; i -= 1) {
-        if (gated.draftQueue[i]?.actionId === actionId) {
+        const entry = gated.draftQueue[i]
+        if (!entry) continue
+        const entryDraftId = typeof entry.payload?.__draftId === 'string' ? entry.payload.__draftId : undefined
+        if (draftId && entryDraftId) {
+          if (entryDraftId === draftId) gated.draftQueue.splice(i, 1)
+        } else if (entry.actionId === actionId || (draftId && entry.actionId === draftId)) {
           gated.draftQueue.splice(i, 1)
         }
       }
@@ -1785,6 +1799,20 @@ export class PolicyEngineBridge {
   }
 
   // Two-phase Human Takeover & Write Lease persistence
+  /** Subscribes to human takeover start/resume transitions (used by Runtime to interrupt/resume DSH worker turns). */
+  onTakeover(listener: (ticketId: string, record: TakeoverSessionRecord) => void): () => void {
+    this.takeoverListeners.add(listener)
+    return () => { this.takeoverListeners.delete(listener) }
+  }
+
+  private notifyTakeover(ticketId: string, record: TakeoverSessionRecord): void {
+    for (const listener of this.takeoverListeners) {
+      try { listener(ticketId, record) } catch (err) {
+        this.log(`policy-engine: takeover listener error for ${ticketId}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
+
   startTakeover(ticketId: string, operatorLogin: string, reason?: string): TakeoverSessionRecord {
     const nowIso = new Date().toISOString()
     const record: TakeoverSessionRecord = Object.freeze({
@@ -1804,6 +1832,7 @@ export class PolicyEngineBridge {
         this.stateStore.revokeWriteLease(lease.leaseId)
       }
     }
+    this.notifyTakeover(ticketId, record)
     return record
   }
 
@@ -1821,6 +1850,7 @@ export class PolicyEngineBridge {
     })
     this.stateStore.saveTakeoverSession(record)
     this.activeTakeoverTickets.delete(ticketId)
+    this.notifyTakeover(ticketId, record)
     return record
   }
 

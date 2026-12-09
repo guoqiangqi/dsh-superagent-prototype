@@ -76,6 +76,8 @@ export interface ExecutorHost {
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
+  /** Optional check for whether a ticket is currently frozen under human takeover (holds launch/delivery/retries). */
+  isTakenOver?(ticketId: string): boolean
   /** Execution environment variables for `ticket`, passed to its workspace prepare command. */
   environment(ticket: Ticket): Variable[]
   /**
@@ -292,8 +294,9 @@ export class DshExecutor implements Executor {
   }
   /** Enqueues a `delivery` effect to steer pending inputs into `ticket`'s running worker session. */
   deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
-  /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
+  /** Launches a queued assignment unless its ticket ended, is under human takeover, or a newer assignment replaced it meanwhile. */
   private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
+    if (this.host.isTakenOver?.(ticketId)) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
@@ -316,8 +319,10 @@ export class DshExecutor implements Executor {
    * stops immediately if the ticket ended or another assignment took over.
    */
   private async deliverQueued(ticketId: string): Promise<void> {
+    if (this.host.isTakenOver?.(ticketId)) return
     // A stop of the worker's background work ends with a cancel, which would drop what is delivered meanwhile.
     await this.stopped(ticketId)
+    if (this.host.isTakenOver?.(ticketId)) return
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
@@ -404,6 +409,35 @@ export class DshExecutor implements Executor {
       this.stopWork(ticket.id, reason)
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
+  }
+  /**
+   * Immediately interrupts a ticket's running worker turn, shell jobs, and subagents when a human takes over the ticket,
+   * while keeping the ticket open and preserving its inbox so a later `resumeFromTakeover` can cleanly hand control back.
+   */
+  pauseForTakeover(ticketId: string, reason: string): void {
+    this.settling.get(ticketId)?.abort()
+    const sessionId = workerSessionId(ticketId)
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    if (agent) {
+      if (agent.status !== 'idle') cancelled.add(agent)
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+    }
+    this.stopWork(ticketId, reason, true)
+    this.left.get(ticketId)?.collect.abort()
+    this.left.delete(ticketId)
+  }
+  /** Re-enqueues any deferred pending launch or undelivered inputs once human takeover ends. */
+  resumeFromTakeover(ticketId: string): void {
+    if (this.host.closing() || this.host.isTakenOver?.(ticketId)) return
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket)) return
+    const running = runningAssignment(ticket)
+    if (running) {
+      if (ticket.undelivered.length > 0) this.deliver(ticket, running)
+      return
+    }
+    const latest = latestAssignment(ticket)
+    if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
@@ -586,7 +620,7 @@ export class DshExecutor implements Executor {
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
       }
-      else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
+      else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !this.host.isTakenOver?.(ticket.id)) this.start(ticket, latest)
     }
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
@@ -612,6 +646,7 @@ export class DshExecutor implements Executor {
     this.resuming.add(assignmentId)
     const go = () => {
       if (this.host.closing()) return
+      if (this.host.isTakenOver?.(ticketId)) { this.resuming.delete(assignmentId); return }
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
       // Wait while processing is paused or no wake slot is free.
