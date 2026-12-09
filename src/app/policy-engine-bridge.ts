@@ -1880,10 +1880,19 @@ export class PolicyEngineBridge {
                 if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
               }
             }
+            const assignMarker = `<!-- dsh-superagent-confirm:assign-${isPull ? 'pr' : 'issue'}-${targetNumber} -->`
             const note = assignedFallback
-              ? `> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${fallbackLogin}（原推荐 @${targetLogin} 在当前仓库暂无平台 Assignee 权限，经 @${fallbackLogin} 确认已改派）`
-              : `> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${targetLogin}（因平台仓库成员权限限制无法直接写入 Assignee 字段，经 @${fallbackLogin || 'maintainer'} 确认改以评论通知）`
-            await forge.comment(targetNumber!, note, isPull)
+              ? `${assignMarker}\n> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${fallbackLogin}（原推荐 @${targetLogin} 在当前仓库暂无平台 Assignee 权限，经 @${fallbackLogin} 确认已改派）`
+              : `${assignMarker}\n> This is by an automated agent, not a human.\n\n### 负责人指派确认\n- **指派对象**：@${targetLogin}（因平台仓库成员权限限制无法直接写入 Assignee 字段，经 @${fallbackLogin || 'maintainer'} 确认改以评论通知）`
+            const priorComments = await forge.comments(targetNumber!, isPull).catch(() => [])
+            const existingAssign = priorComments.find(c =>
+              typeof c.text === 'string' && (c.text.includes(assignMarker) || c.text.includes('### 负责人指派确认') || c.text.includes('### PR 评审指派确认')),
+            )
+            if (!existingAssign) {
+              await forge.comment(targetNumber!, note, isPull)
+            } else if (existingAssign.text.includes(assignMarker) && existingAssign.text.trim() !== note.trim()) {
+              await forge.updateComment(existingAssign.id, note, isPull)
+            }
           }
         } else if (op === 'closeIssue') {
           const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
