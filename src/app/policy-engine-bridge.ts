@@ -1792,6 +1792,12 @@ export class PolicyEngineBridge {
       return true
     }
     if (typeof targetNumber === 'number' && targetNumber > 0) {
+      // Community-native target-keyed takeover (`community:issue:<N>` / `community:pr:<N>`)
+      // freezes Gate ③ writes on that Issue/PR even when no internal SA worker ticket exists.
+      const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
+      if (this.activeTakeoverTickets.has(targetKey) && this.stateStore.isTicketTakenOver(targetKey)) {
+        return true
+      }
       for (const ticket of this.store.tickets.open()) {
         if (ticket.ended) continue
         if (!this.activeTakeoverTickets.has(ticket.id)) continue
@@ -1864,7 +1870,24 @@ export class PolicyEngineBridge {
   }
 
   isTicketTakenOver(ticketId: string): boolean {
-    return this.stateStore.isTicketTakenOver(ticketId)
+    if (this.stateStore.isTicketTakenOver(ticketId)) return true
+    if (this.activeTakeoverTickets.size === 0 || ticketId.startsWith('community:')) return false
+    const ticket = this.store.tickets.get(ticketId)
+    if (!ticket) return false
+    for (const activeKey of this.activeTakeoverTickets) {
+      const m = /^community:(issue|pr):(\d+)$/i.exec(activeKey)
+      if (!m) continue
+      const num = Number(m[2])
+      const isPull = m[1]!.toLowerCase() === 'pr'
+      if (this.ticketMatchesTarget(ticket, num, isPull) && this.stateStore.isTicketTakenOver(activeKey)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  listActiveTakeoverTicketIds(): readonly string[] {
+    return [...this.activeTakeoverTickets]
   }
 
   acquireWriteLease(input: {

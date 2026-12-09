@@ -2248,4 +2248,66 @@ locked_floors:
     store2.close()
     store1.close()
   })
+
+  it('enforces community target-keyed takeover (community:issue:N / community:pr:N) at Gate ③ without SA worker tickets and blocks bound SA tickets', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      policy: { sources: { github: { allowed: [{ id: 'maint-alice' }] } } },
+    }))
+    const fakeForge = makeFakeForge({ source: 'github', repository: 'cann/ops-math' })
+    const forges = new ForgeRegistry({ github: () => fakeForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-math',
+      getForges: () => forges,
+    })
+
+    // Take over Issue #55 with ZERO internal SA worker tickets
+    bridge.startTakeover('community:issue:55', 'maint-alice', 'Maintainer handling Issue #55 directly')
+    expect(bridge.listActiveTakeoverTicketIds()).toContain('community:issue:55')
+
+    const gated = bridge.wrapForge(fakeForge)
+    // Automated write on Issue #55 MUST be blocked at Gate ③
+    await gated.comment(55, '<!-- dsh-superagent-issue-check -->\n> Automated\n\n### AI Hypothesis\nBlocked on Issue #55', false)
+    expect(fakeForge.postedComments).toHaveLength(0)
+
+    // Unrelated PR #55 (same number, different kind) MUST NOT be blocked
+    await gated.comment(55, '<!-- dsh-superagent-ci-doctor -->\n> Automated\n\n### AI Hypothesis\nAllowed on PR #55', true)
+    expect(fakeForge.postedComments).toHaveLength(1)
+    expect(fakeForge.postedComments[0]!.pull).toBe(true)
+
+    // A later-created SA worker ticket bound to Issue #55 is also recognized as taken over!
+    const createdTicketId = 'tkt-late-55'
+    store.tickets.save({
+      id: createdTicketId,
+      title: 'Fix Issue #55',
+      decisionId: 'dec-55',
+      mandate: {
+        actor: { source: 'github', id: 'maint-alice' },
+        strength: 'explicit',
+        basis: { via: 'addressed', addressed: 'mention', source: 'github', scope: {} },
+        policyVersion: 'v1',
+        scope: 'github:issue:55',
+      },
+      channels: [{ source: 'github', thread: 'github:issue:55', address: { number: '55', pr: '0' } }],
+      assignments: [],
+      inputs: [],
+      undelivered: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      origin: { triggerId: 'tr-55', triggerIds: ['tr-55'] },
+    })
+    expect(bridge.isTicketTakenOver(createdTicketId)).toBe(true)
+
+    // Resuming community:issue:55 restores both Gate ③ writes and ticket execution
+    bridge.resumeTakeover('community:issue:55', 'maint-alice', 'Done')
+    expect(bridge.isTicketTakenOver(createdTicketId)).toBe(false)
+    await gated.comment(55, '<!-- dsh-superagent-issue-check -->\n> Automated\n\n### AI Hypothesis\nResumed on Issue #55', false)
+    expect(fakeForge.postedComments).toHaveLength(2)
+
+    bridge.dispose()
+    store.close()
+  })
 })
