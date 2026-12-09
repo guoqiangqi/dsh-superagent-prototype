@@ -110,7 +110,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly mountHttp: boolean
   private readonly inFlight = new Set<Promise<unknown>>()
   private readonly itemCache = new Map<string, { item: ForgeItem; at: number }>()
-  private readonly mcpTarget: Record<string, unknown>
+  private readonly buildMcpTarget: (sourceOverride?: 'gitcode' | 'github') => Record<string, unknown>
   private mcpGateway?: { close(): void; closeAsync?: () => Promise<void> }
   private mcpGatewayMount?: Promise<void>
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
@@ -297,7 +297,8 @@ export class Runtime extends Service implements SourceHost {
             }
           }
         } })
-      const getActiveSource = (): 'gitcode' | 'github' => {
+      const getActiveSource = (sourceOverride?: 'gitcode' | 'github'): 'gitcode' | 'github' => {
+        if (sourceOverride) return sourceOverride
         const s = store.settings()
         const gcEnabled = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string' && s.sources.gitcode.config.repository.trim().length > 0
         const ghEnabled = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string' && s.sources.github.config.repository.trim().length > 0
@@ -307,21 +308,22 @@ export class Runtime extends Service implements SourceHost {
         if (ghEnabled) return 'github'
         return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
       }
-      const getActiveRepo = (): string => {
+      const getActiveRepo = (sourceOverride?: 'gitcode' | 'github'): string => {
         const s = store.settings()
-        const pref = getActiveSource()
+        const pref = getActiveSource(sourceOverride)
         const prefRepo = s.sources[pref]?.enabled !== false ? s.sources[pref]?.config?.repository : undefined
         if (typeof prefRepo === 'string' && prefRepo.trim()) return prefRepo.trim()
+        if (sourceOverride) {
+          return sourceOverride === 'gitcode'
+            ? (setup.configured() ? (setup.deployment.gitcode?.repository ?? 'default/repo') : 'default/repo')
+            : (setup.configured() ? (setup.deployment.githubRepository ?? setup.deployment.repository) : 'default/repo')
+        }
         const other = pref === 'gitcode' ? 'github' : 'gitcode'
         const otherRepo = s.sources[other]?.enabled !== false ? s.sources[other]?.config?.repository : undefined
         if (typeof otherRepo === 'string' && otherRepo.trim()) return otherRepo.trim()
         return setup.configured()
           ? (setup.deployment.gitcode?.repository ?? setup.deployment.githubRepository ?? setup.deployment.repository)
           : 'default/repo'
-      }
-      const getActiveForge = () => {
-        const pref = getActiveSource()
-        return forges.get(pref) ?? forges.get(pref === 'gitcode' ? 'github' : 'gitcode')
       }
       const getGitcodeApiBase = () => {
         const cfg = store.settings().sources.gitcode?.config
@@ -331,45 +333,112 @@ export class Runtime extends Service implements SourceHost {
         const apiBase = typeof cfg?.apiBase === 'string' && cfg.apiBase.trim() ? cfg.apiBase.trim() : undefined
         return (host || apiBase) ? gitcodeApiBase(host, apiBase) : undefined
       }
-      const listCorpusItems = () => {
-        const repo = getActiveRepo()
-        const primarySource = getActiveSource()
-        const raw = corpus.listOpen(primarySource, repo, undefined, 200)
-        const fallbackRaw = raw.length > 0 ? raw : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
-        return fallbackRaw.map(item => ({
-          kind: (item.pull ? 'pr' : 'issue') as 'pr' | 'issue',
-          number: item.number,
-          title: item.title,
-          body: item.body,
-          state: item.state,
-          author: item.author,
-          labels: item.labels,
-          assignees: [] as readonly string[],
-          changedPaths: item.changedPaths ?? [],
-          stage: (item.pull ? 'P0' : 'I0') as 'P0' | 'I0',
-          updatedAt: item.updatedAt ?? new Date().toISOString(),
-        }))
+      const getPrecheckRules = () => {
+        const s = store.settings()
+        const biz = policyEngine.businessRules()
+        return {
+          requireLinkedIssue: biz.prCheck.requireLinkedIssue ?? s.prCheck.requireIssueRef,
+          minDescriptionChars: s.prCheck.minDescriptionLength,
+          blockSecretsAndSensitiveFiles: s.prCheck.blockSecrets,
+          conflictWarningEnabled: biz.prCheck.conflictWarning ?? s.prCheck.conflictWarning,
+          requireDco: s.prCheck.requireDco,
+          maxChangedFiles: s.prCheck.maxChangedFiles,
+          issueCheckEnabled: biz.issue.check.enabled ?? s.issueCheck.enabled,
+        }
       }
-      const getCiDiagnosis = (prNumber: number) => {
-        const repo = getActiveRepo()
-        const primarySource = getActiveSource()
-        const primary = corpus.getPluginCache<Record<string, unknown>>(primarySource, repo, 'ci-doctor', 'pull', prNumber)
-        if (primary?.result) return primary.result
-        const otherSource = primarySource === 'gitcode' ? 'github' : 'gitcode'
-        const otherRepoRaw = store.settings().sources[otherSource]?.config?.repository
-        const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
-        return corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'ci-doctor', 'pull', prNumber)?.result
+      const openTicketBindingMap = () => {
+        const map = new Map<string, { readonly ticketId: string; readonly stage: 'I0' | 'I1' | 'I2' | 'I3' | 'P0' | 'P1' | 'P2' | 'P3' | 'P4' }>()
+        const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number } | undefined => {
+          const m = /(?:^|:)(pull|pr|issue)s?:(\d+)$/i.exec(thread.trim())
+          if (!m) return undefined
+          const num = Number(m[2])
+          return Number.isInteger(num) && num > 0
+            ? { kind: m[1]!.toLowerCase().startsWith('issue') ? 'issue' : 'pr', num }
+            : undefined
+        }
+        for (const t of store.tickets.open()) {
+          if (t.ended) continue
+          const bind = (kind: 'issue' | 'pr', num: number) => {
+            const keyStr = `${kind}:${num}`
+            if (map.has(keyStr)) return
+            const isPull = kind === 'pr'
+            const stage = t.delivery
+              ? (isPull ? 'P4' : 'I3')
+              : (t.attention || t.assignments.length > 0)
+                ? (isPull ? 'P3' : 'I2')
+                : (isPull ? 'P1' : 'I1')
+            map.set(keyStr, { ticketId: t.id, stage })
+          }
+          for (const f of t.follows ?? []) {
+            if (f.closed) continue
+            const parsed = parseThread(f.thread)
+            if (parsed) bind(parsed.kind, parsed.num)
+          }
+          for (const ch of t.channels ?? []) {
+            const parsed = parseThread(ch.thread)
+            if (parsed) bind(parsed.kind, parsed.num)
+            const rawNum = Number(ch.address.number ?? ch.address.pull ?? ch.address.issue)
+            if (Number.isInteger(rawNum) && rawNum > 0) {
+              const addrIsPr = ch.address.pr === '1' || ch.address.pr === 'true' || ch.address.pull === '1' || ch.address.kind === 'pr' || ch.address.kind === 'pull'
+              bind(addrIsPr ? 'pr' : 'issue', rawNum)
+            }
+          }
+        }
+        return map
       }
-      this.mcpTarget = {
+      this.buildMcpTarget = (sourceOverride?: 'gitcode' | 'github') => ({
         runtime: this,
         policyEngine,
-        getForge: getActiveForge,
-        getRepository: getActiveRepo,
-        getPrimarySource: getActiveSource,
+        getForge: () => {
+          const pref = getActiveSource(sourceOverride)
+          return sourceOverride ? forges.get(pref) : (forges.get(pref) ?? forges.get(pref === 'gitcode' ? 'github' : 'gitcode'))
+        },
+        getRepository: () => getActiveRepo(sourceOverride),
+        getPrimarySource: () => getActiveSource(sourceOverride),
         getGitcodeApiBase,
-        listCorpusItems,
-        getCiDiagnosis,
-      }
+        getPrecheckRules,
+        listCorpusItems: () => {
+          const repo = getActiveRepo(sourceOverride)
+          const primarySource = getActiveSource(sourceOverride)
+          const raw = corpus.listOpen(primarySource, repo, undefined, 200)
+          const fallbackRaw = raw.length > 0 || sourceOverride
+            ? raw
+            : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
+          const bindings = openTicketBindingMap()
+          return fallbackRaw.map(item => {
+            const kind = (item.pull ? 'pr' : 'issue') as 'pr' | 'issue'
+            const bound = bindings.get(`${kind}:${item.number}`)
+            const needsAttn = item.labels.includes('needs-human-review')
+              || item.labels.includes('issue-check-failed')
+              || item.labels.includes('pr-check-failed')
+            const stage = bound?.stage ?? (needsAttn ? (item.pull ? 'P0' : 'I0') : (item.pull ? 'P1' : 'I1'))
+            return {
+              kind,
+              number: item.number,
+              title: item.title,
+              body: item.body,
+              state: item.state,
+              author: item.author,
+              labels: item.labels,
+              assignees: [] as readonly string[],
+              changedPaths: item.changedPaths ?? [],
+              stage,
+              ...(bound ? { goalTicketId: bound.ticketId } : {}),
+              updatedAt: item.updatedAt ?? new Date().toISOString(),
+            }
+          })
+        },
+        getCiDiagnosis: (prNumber: number) => {
+          const repo = getActiveRepo(sourceOverride)
+          const primarySource = getActiveSource(sourceOverride)
+          const primary = corpus.getPluginCache<Record<string, unknown>>(primarySource, repo, 'ci-doctor', 'pull', prNumber)
+          if (primary?.result || sourceOverride) return primary?.result
+          const otherSource = primarySource === 'gitcode' ? 'github' : 'gitcode'
+          const otherRepoRaw = store.settings().sources[otherSource]?.config?.repository
+          const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
+          return corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'ci-doctor', 'pull', prNumber)?.result
+        },
+      })
       if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
         const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })
         const resolveMcpModuleUrl = (): string | undefined => {
@@ -405,7 +474,7 @@ export class Runtime extends Service implements SourceHost {
               return
             }
             const mounted = this.mcpGateway = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
-              ...this.mcpTarget,
+              ...this.buildMcpTarget(),
               allowGithubAuth: true,
               ...(options.resolveProjectMcpTarget ? { resolveProjectTarget: options.resolveProjectMcpTarget } : {}),
               ...(options.listProjectMcpSummary ? { listProjectTargets: options.listProjectMcpSummary } : {}),
@@ -685,8 +754,8 @@ export class Runtime extends Service implements SourceHost {
     this.community.startStaleTimer()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
-  /** Exposes this repo Runtime's optional MCP mount target so CommunityManager can route multi-repo MCP requests on one port. */
-  mcpMountTarget(): Record<string, unknown> { return this.mcpTarget }
+  /** Exposes this repo Runtime's optional MCP mount target so CommunityManager can route multi-repo & dual-host MCP requests on one port. */
+  mcpMountTarget(sourceOverride?: 'gitcode' | 'github'): Record<string, unknown> { return this.buildMcpTarget(sourceOverride) }
   /** Exposes this repo Runtime's HTTP host interface so a multi-repo CommunityManager can route requests to it. */
   httpHost(): HttpHost {
     const runtime = this

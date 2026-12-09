@@ -208,22 +208,49 @@ export class CommunityManager {
     const resolveProjectMcpTarget = (selector: string): Record<string, unknown> | undefined => {
       const key = selector.trim().toLowerCase()
       if (!key) return undefined
+      // Explicit source suffix (e.g. `default:gitcode` / `default:github`)
+      const colonIdx = key.lastIndexOf(':')
+      if (colonIdx > 0) {
+        const projPart = key.slice(0, colonIdx)
+        const srcPart = key.slice(colonIdx + 1)
+        if (srcPart === 'gitcode' || srcPart === 'github') {
+          const rt = this.runtimes.get(projPart)
+          if (rt) return rt.mcpMountTarget(srcPart)
+        }
+      }
       const direct = this.runtimes.get(selector.trim()) ?? this.runtimes.get(key)
       if (direct) return direct.mcpMountTarget()
       for (const [id, rt] of this.runtimes.entries()) {
         if (id.toLowerCase() === key) return rt.mcpMountTarget()
         const s = rt.store.settings()
-        const gh = typeof s.sources.github?.config?.repository === 'string' ? s.sources.github.config.repository.trim().toLowerCase() : ''
-        const gc = typeof s.sources.gitcode?.config?.repository === 'string' ? s.sources.gitcode.config.repository.trim().toLowerCase() : ''
-        if ((gh && gh === key) || (gc && gc === key)) return rt.mcpMountTarget()
+        const gh = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string'
+          ? s.sources.github.config.repository.trim().toLowerCase()
+          : ''
+        const gc = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string'
+          ? s.sources.gitcode.config.repository.trim().toLowerCase()
+          : ''
+        if (gh && gh === key) return rt.mcpMountTarget('github')
+        if (gc && gc === key) return rt.mcpMountTarget('gitcode')
       }
       return undefined
     }
     const listProjectMcpSummary = (): readonly { readonly id: string; readonly repository: string }[] => {
       const out: { id: string; repository: string }[] = []
       for (const [id, rt] of this.runtimes.entries()) {
-        const target = rt.mcpMountTarget() as { getRepository?: () => string }
-        out.push({ id, repository: target.getRepository?.() || 'default/repo' })
+        const s = rt.store.settings()
+        const gh = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string'
+          ? s.sources.github.config.repository.trim()
+          : ''
+        const gc = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string'
+          ? s.sources.gitcode.config.repository.trim()
+          : ''
+        if (gh && gc && gh.toLowerCase() !== gc.toLowerCase()) {
+          out.push({ id: `${id}:github`, repository: gh })
+          out.push({ id: `${id}:gitcode`, repository: gc })
+        } else {
+          const target = rt.mcpMountTarget() as { getRepository?: () => string }
+          out.push({ id, repository: target.getRepository?.() || gh || gc || 'default/repo' })
+        }
       }
       return out
     }
