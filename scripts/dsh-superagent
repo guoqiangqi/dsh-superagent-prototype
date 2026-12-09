@@ -25,6 +25,43 @@ ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / '.artifacts'
 CONTROL = ARTIFACTS / 'control'
 KEEP_LOGS = 20
+# Strict non-secret allowlist of optional MCP gateway routing env vars forwarded into the tmux server pane
+# (loaded from `~/.dsh/profiles/<profile>/mcp.env` if present, overridden by the caller's environment).
+# Tokens and credentials are intentionally excluded so secrets never appear in process arguments.
+ALLOWED_MCP_ENV_KEYS = (
+    'COMMUNITY_MCP_PORT',
+    'COMMUNITY_MCP_HOST',
+    'COMMUNITY_MCP_ALLOWED_HOSTS',
+    'COMMUNITY_MCP_ALLOWED_ORIGINS',
+    'COMMUNITY_MCP_MODULE_PATH',
+    'COMMUNITY_MCP_DEMO',
+    'GITCODE_API_BASE',
+)
+
+
+def load_mcp_env(profile):
+    """Load non-secret MCP gateway routing variables from the profile's optional `mcp.env` and caller env."""
+    values = {}
+    env_file = Path.home() / '.dsh' / 'profiles' / profile / 'mcp.env'
+    if env_file.is_file():
+        for raw in env_file.read_text(encoding='utf-8').splitlines():
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('export '):
+                line = line[len('export '):].strip()
+            if '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key in ALLOWED_MCP_ENV_KEYS and val:
+                values[key] = val
+    for key in ALLOWED_MCP_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None and val.strip():
+            values[key] = val.strip()
+    return values
 
 
 def control(profile):
@@ -174,7 +211,9 @@ def start(args):
         log.touch()
         prune_logs(args.profile)
         # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
-        command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
+        mcp_env = load_mcp_env(args.profile)
+        env_prefix = (['env', *[f'{k}={v}' for k, v in sorted(mcp_env.items())]] if mcp_env else [])
+        command = ('umask 077; exec ' + shlex.join([*env_prefix, dsh, '--profile', args.profile, '--no-open'])
                    + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
         # Reuse an existing tmux session without disturbing other windows.
         target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]

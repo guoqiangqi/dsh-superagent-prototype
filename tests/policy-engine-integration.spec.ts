@@ -2184,4 +2184,37 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('persists confirmed collaboration decisions and resolved card states in SQLite across bridge restarts', () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      policy: { sources: { github: { allowed: [{ id: 'maint-alice' }] } } },
+    }))
+    const bridge1 = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn' })
+    bridge1.saveConfirmedDecision({
+      decisionId: 'DEC-PERSIST-1',
+      revision: 1,
+      kind: 'root_cause_dedup',
+      summary: 'Issue #102 duplicates #101',
+      primaryNumber: 101,
+      relatedNumbers: [102],
+      confirmedBy: 'maint-alice',
+      confirmedAt: new Date().toISOString(),
+      goalTicketId: 'TKT-101',
+    })
+    bridge1.setCardState('CARD-TICKET-TKT-101', 'Confirmed_Decision')
+    bridge1.dispose()
+
+    // Reopen fresh bridge on the same SQLite store
+    const bridge2 = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn' })
+    const decisions = bridge2.listConfirmedDecisions()
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]!.decisionId).toBe('DEC-PERSIST-1')
+    expect(decisions[0]!.primaryNumber).toBe(101)
+    expect(bridge2.listCardStates()['CARD-TICKET-TKT-101']).toBe('Confirmed_Decision')
+    bridge2.dispose()
+    store.close()
+  })
 })

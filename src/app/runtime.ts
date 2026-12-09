@@ -348,8 +348,10 @@ export class Runtime extends Service implements SourceHost {
           const candidates = [
             resolve(here, '../../../packages/mcp-gateway/src/index.ts'),
             resolve(here, '../../packages/mcp-gateway/src/index.ts'),
+            resolve(here, '../../community-agentic-workflows/packages/mcp-gateway/src/index.ts'),
             resolve(process.cwd(), 'packages/mcp-gateway/src/index.ts'),
             resolve(process.cwd(), '../packages/mcp-gateway/src/index.ts'),
+            resolve(process.cwd(), '../community-agentic-workflows/packages/mcp-gateway/src/index.ts'),
           ]
           for (const candidate of candidates) {
             if (existsSync(candidate)) return pathToFileURL(candidate).href

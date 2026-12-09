@@ -72,6 +72,7 @@ import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import {
   SqlitePolicyStateStore,
+  type PersistedConfirmedDecisionRecord,
   type PersistedDecisionRecord,
   type PolicyDecisionStats,
 } from './policy-state-store.ts'
@@ -1883,6 +1884,23 @@ export class PolicyEngineBridge {
 
   revokeWriteLease(leaseId: string): void {
     this.stateStore.revokeWriteLease(leaseId)
+  }
+
+  /** Persists a maintainer-confirmed collaboration decision (dedup/PR selection/etc.) into SQLite across restarts. */
+  saveConfirmedDecision(record: PersistedConfirmedDecisionRecord): void {
+    this.stateStore.saveConfirmedDecision(this.currentRepoKey(), record)
+  }
+
+  listConfirmedDecisions(limit = 200): readonly PersistedConfirmedDecisionRecord[] {
+    return this.stateStore.listConfirmedDecisions(this.activeRepoKeys(), limit)
+  }
+
+  setCardState(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human'): void {
+    this.stateStore.saveCardState(cardId, this.currentRepoKey(), status)
+  }
+
+  listCardStates(): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>> {
+    return this.stateStore.listCardStates(this.activeRepoKeys())
   }
 
   auditView(limit = 30): PolicyAuditView {

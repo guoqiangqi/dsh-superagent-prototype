@@ -61,6 +61,19 @@ export interface PolicyDecisionStats {
   readonly lastDecisionAt?: string
 }
 
+/** Durable maintainer-confirmed collaboration decision persisted across SA restarts. */
+export interface PersistedConfirmedDecisionRecord {
+  readonly decisionId: string
+  readonly revision: number
+  readonly kind: 'root_cause_dedup' | 'competing_pr_selection' | 'triage_assignment' | 'flood_quarantine'
+  readonly summary: string
+  readonly primaryNumber: number
+  readonly relatedNumbers: readonly number[]
+  readonly confirmedBy: string
+  readonly confirmedAt: string
+  readonly goalTicketId?: string
+}
+
 /** Durable SQLite-backed implementation of `PolicyStateStore` with bounded retention per table. */
 export class SqlitePolicyStateStore implements PolicyStateStore {
   private readonly bounds: Required<PolicyStateStoreBounds> & { readonly maxDecisions: number }
@@ -158,6 +171,23 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         payload TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_policy_decisions_repo ON policy_decisions(repo_key, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_confirmed_decisions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        decision_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_confirmed_decisions_repo ON policy_confirmed_decisions(repo_key, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_card_states (
+        card_id TEXT PRIMARY KEY,
+        repo_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_card_states_repo ON policy_card_states(repo_key, updated_at DESC);
     `)
   }
 
@@ -476,5 +506,55 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       byBlockingGate,
       ...(rows[0]?.recorded_at ? { lastDecisionAt: rows[0].recorded_at } : {}),
     }
+  }
+
+  saveConfirmedDecision(repoKey: string, record: PersistedConfirmedDecisionRecord): void {
+    this.db.prepare(`
+      INSERT INTO policy_confirmed_decisions (decision_id, repo_key, confirmed_at, payload)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(decision_id) DO UPDATE SET
+        repo_key = excluded.repo_key,
+        confirmed_at = excluded.confirmed_at,
+        payload = excluded.payload
+    `).run(record.decisionId, repoKey, record.confirmedAt, JSON.stringify(record))
+    this.trimTable('policy_confirmed_decisions', 500)
+  }
+
+  listConfirmedDecisions(repoKey?: string | readonly string[], limit = 200): readonly PersistedConfirmedDecisionRecord[] {
+    const filter = this.repoWhere(repoKey)
+    const params: (string | number)[] = [...filter.params]
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
+    const sql = limit >= 0
+      ? `SELECT payload FROM policy_confirmed_decisions ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT payload FROM policy_confirmed_decisions ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as PersistedConfirmedDecisionRecord))
+  }
+
+  saveCardState(cardId: string, repoKey: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human', updatedAt: string = new Date().toISOString()): void {
+    this.db.prepare(`
+      INSERT INTO policy_card_states (card_id, repo_key, status, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(card_id) DO UPDATE SET
+        repo_key = excluded.repo_key,
+        status = excluded.status,
+        updated_at = excluded.updated_at
+    `).run(cardId, repoKey, status, updatedAt)
+    this.db.prepare(
+      'DELETE FROM policy_card_states WHERE card_id NOT IN (SELECT card_id FROM policy_card_states ORDER BY updated_at DESC LIMIT 1000)',
+    ).run()
+  }
+
+  listCardStates(repoKey?: string | readonly string[]): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>> {
+    const filter = this.repoWhere(repoKey)
+    const where = filter.clause ? `WHERE ${filter.clause}` : ''
+    const rows = this.db.prepare(`SELECT card_id, status FROM policy_card_states ${where}`).all(...filter.params) as Array<{ card_id: string; status: string }>
+    const out: Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'> = {}
+    for (const row of rows) {
+      if (row.status === 'Confirmed_Decision' || row.status === 'Taken_Over_By_Human') {
+        out[row.card_id] = row.status
+      }
+    }
+    return out
   }
 }
