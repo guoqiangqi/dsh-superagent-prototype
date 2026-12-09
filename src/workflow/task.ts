@@ -34,6 +34,7 @@ export interface TaskContext {
 }
 
 const CODE = new RegExp(`代码开发|${IMPLEMENT_START.source}|开始改|按讨论\\s*(?:开始)?\\s*(?:改|开发|写)|写代码|改代码|start development|\\bimplement\\b`, 'i')
+const DESIGN_HOW = /(?:怎么|如何|怎样).{0,6}(?:实现|设计|改造|落地)|方案设计|出个方案|设计方案|做个方案|给出方案/
 const DESIGN = /方案设计|出个方案|设计方案|做个方案|方案|设计/
 const EXPLAIN = /解释|分析/
 
@@ -171,12 +172,34 @@ function covers(prefix: string, file: string): boolean {
   return file === root || file.startsWith(`${root}/`)
 }
 
+/**
+ * Parses the last meaningful line of an LLM mention classification response.
+ * Distinguishes an explicit semantic `'none'` from an empty/truncated/unreadable response (`undefined`),
+ * while tolerating common markdown wrappers (backticks, bold, quotes, `Action:` / `Intent:` prefixes).
+ */
+export function parseMentionReading(answer: string): MentionAction | 'none' | undefined {
+  const lines = answer.split(/[\r\n]/).map(line => line.trim()).filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
+      .replace(/^[-*•>\s]+/, '')
+      .replace(/^(?:action|intent|result|label|分类|结果|动作)\s*[:：]\s*/i, '')
+      .replace(/^[`"'*_\s]+|[`"'*_。.!！\s]+$/gu, '')
+      .toLowerCase()
+    if (!cleaned) continue
+    if (cleaned === 'none') return 'none'
+    if (cleaned === 'explain' || cleaned === 'design' || cleaned === 'code' || cleaned === 'close' || cleaned === 'merge' || cleaned === 'reject' || cleaned === 'assign' || cleaned === 'stop') {
+      return cleaned
+    }
+    // Only inspect the final non-empty line so explanation prose above does not override an unreadable tail.
+    return undefined
+  }
+  return undefined
+}
+
 /** The last line of a mention reading: one action, or undefined for none or an unreadable line. */
 export function parseMentionAction(answer: string): MentionAction | undefined {
-  const last = answer.split(/[\r\n]/).map(line => line.trim().replace(/[。.!！]+$/u, '')).filter(Boolean).at(-1) ?? ''
-  const word = last.toLowerCase()
-  if (word === 'explain' || word === 'design' || word === 'code' || word === 'close' || word === 'merge' || word === 'reject' || word === 'assign' || word === 'stop') return word
-  return undefined
+  const parsed = parseMentionReading(answer)
+  return parsed && parsed !== 'none' ? parsed : undefined
 }
 
 /** The action a mention asks for, or undefined when the text is only the mention. Used when no model is configured. */
@@ -196,6 +219,7 @@ export function classify(text: string, place: 'issue' | 'pull'): MentionAction |
   if (place === 'pull' && (/合入|合并/.test(spoken) || /merge/i.test(spoken))) return 'merge'
   if (/(?:增加|添加|加上|指定).{0,12}负责人|(?:转派|改派|分配给|交给)|(?:add|assign|reassign)\b[^.\n]{0,40}\b(?:assignee|to\s+@)/i.test(spoken)) return 'assign'
   if (CODE.test(spoken)) return 'code'
+  if (DESIGN_HOW.test(spoken)) return 'design'
   if (EXPLAIN.test(spoken)) return 'explain'
   if (DESIGN.test(spoken)) return 'design'
   return 'explain'

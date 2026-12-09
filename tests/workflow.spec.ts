@@ -13,7 +13,8 @@ import { CliError, type Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
-import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseMentionAction, parseModules, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
+import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseMentionAction, parseMentionReading, parseModules, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
+import { readMention } from '../src/app/intent.ts'
 
 const modules = parseModules(`
 - guoqiangqi
@@ -65,7 +66,54 @@ it('classifies a mention and leaves a bare mention undecided', () => {
   expect(parseMentionAction('explain.')).toBe('explain')
   expect(parseMentionAction('assign')).toBe('assign')
   expect(classify('@SunMao666 增加一个负责人 sunmao666', 'pull')).toBe('assign')
+  expect(classify('@SunMao666 请帮我分析一下这个需求应该怎么实现', 'issue')).toBe('design')
+  expect(classify('@SunMao666 拒绝关闭这条 PR', 'pull')).toBe('reject')
+  expect(parseMentionReading('Action: `design`')).toBe('design')
+  expect(parseMentionReading('**reject**')).toBe('reject')
+  expect(parseMentionReading('none')).toBe('none')
+  expect(parseMentionReading('')).toBeUndefined()
   expect(namedAssignees('@SunMao666 增加一个负责人 sunmao666', 'SunMao666')).toEqual(['sunmao666'])
+})
+
+it('throws on truncated/empty reasoning-model output in readMention instead of falsely returning none', async () => {
+  const truncatedLlm = {
+    async prepareCall(opts: { maxTokens: number }) {
+      expect(opts.maxTokens).toBeGreaterThanOrEqual(2048)
+      return {
+        config: opts,
+        async *stream() {
+          yield { type: 'finish', reason: { kind: 'length' } }
+        },
+      }
+    },
+  }
+  await expect(readMention(truncatedLlm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'pull', '@SunMao666 拒绝关闭这条 PR')).rejects.toThrow(/empty or unreadable/i)
+
+  const semanticDesignLlm = {
+    async prepareCall(opts: { maxTokens: number }) {
+      return {
+        config: opts,
+        async *stream() {
+          yield { type: 'text-delta', text: '**design**' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  await expect(readMention(semanticDesignLlm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'issue', '@SunMao666 请帮我分析一下这个需求应该怎么实现')).resolves.toBe('design')
+
+  const semanticNoneLlm = {
+    async prepareCall(opts: { maxTokens: number }) {
+      return {
+        config: opts,
+        async *stream() {
+          yield { type: 'text-delta', text: 'none' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  await expect(readMention(semanticNoneLlm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'issue', '@SunMao666 谢谢')).resolves.toBeUndefined()
 })
 
 it('lets the author explain or close, and only an assignee design, change code, merge or reject', () => {

@@ -271,8 +271,7 @@ export class DedupDispatch {
     const sameRelatedHint = decision.verdict === 'related'
       && prior?.verdict === 'related'
       && relatedTargets.length > 0
-      && relatedTargets.length === priorRelated.length
-      && relatedTargets.every((num, idx) => num === priorRelated[idx])
+      && relatedTargets.every(num => priorRelated.includes(num))
     if (decision.comment && !sameRelatedHint) {
       const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
       await this.publishComment(forge, number, pull, comments, decision.comment)

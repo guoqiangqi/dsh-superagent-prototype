@@ -267,12 +267,13 @@ export class CommunityDispatch {
     login: string
     text: string
   }): Promise<GuardDecision> {
-    const config = this.settings().guard
+    const config = this.effectiveGuardConfig()
     if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     const forge = this.forges.get(input.source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     try {
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
+        || Boolean(this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true }).isMaintainer)
       const inTrusted = config.trustedLogins.some(t => sameName(t, input.login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, input.login)
       const isMaintainer = listedAllowed || inTrusted || inRoster
@@ -1042,7 +1043,7 @@ export class CommunityDispatch {
   async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
     if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
     if (this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer) return true
-    if (this.settings().guard.trustedLogins.some(t => sameName(t, login))) return true
+    if (this.effectiveGuardConfig().trustedLogins.some(t => sameName(t, login))) return true
     return this.isRosterMaintainer(forge, login)
   }
 

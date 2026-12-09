@@ -34,7 +34,7 @@ it('sends the prepared model config, including defaults, into the review call', 
 
 it('reads a maintainer reply as yes only when the model ends with yes', async () => {
   const llm = { prepareCall: async (config: Record<string, unknown>) => {
-    expect(config).toMatchObject({ maxTokens: 256 })
+    expect(config).toMatchObject({ maxTokens: 2048 })
     return { config, stream: async function* () {
       yield { type: 'text-delta', text: 'no' }
     } }
