@@ -186,6 +186,16 @@ export interface PolicyEngineBridgeOptions {
   readonly initialCommunityYaml?: string
   /** True for non-default child runtimes under `CommunityManager` so process-level shared guards are not duplicated. */
   readonly isChildRuntime?: boolean
+  /** Optional write-through hook invoked after an approved draft successfully mutates the platform (e.g. to refresh corpus labels/state immediately). */
+  readonly onDraftDelivered?: (event: {
+    readonly source: ForgeSource
+    readonly repo: string
+    readonly targetNumber?: number
+    readonly isPull: boolean
+    readonly op: string
+    readonly addLabels?: readonly string[]
+    readonly removeLabels?: readonly string[]
+  }) => void
 }
 
 const EVAL_CIRCUIT_WINDOW = 10
@@ -223,6 +233,7 @@ export class PolicyEngineBridge {
   private readonly store: Store
   private readonly getRepository: () => string
   private readonly getForges?: () => ForgeRegistry | undefined
+  private readonly onDraftDelivered?: PolicyEngineBridgeOptions['onDraftDelivered']
   private readonly health?: HealthEntry
   private readonly log: (message: string) => void
   private readonly scopeStorage = new AsyncLocalStorage<{ readonly scope: EgressExecutionScope; readonly authorSelfService?: boolean }>()
@@ -246,6 +257,7 @@ export class PolicyEngineBridge {
     this.store = options.store
     this.getRepository = options.getRepository
     this.getForges = options.getForges
+    this.onDraftDelivered = options.onDraftDelivered
     this.health = options.health
     this.log = options.log ?? (() => {})
     this.stateStore = new SqlitePolicyStateStore(options.store.db)
@@ -1727,6 +1739,23 @@ export class PolicyEngineBridge {
         }
       } catch (err) {
         return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }
+      }
+      if (this.onDraftDelivered && forge) {
+        const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
+          ? raw.split(',').map(s => s.trim()).filter(Boolean)
+          : []
+        try {
+          this.onDraftDelivered({
+            source: forge.source,
+            repo: forge.repository,
+            ...(targetNumber !== undefined ? { targetNumber } : {}),
+            isPull,
+            op: op ?? existing.kind,
+            ...(op === 'setLabels' || (!op && existing.kind === 'set_labels')
+              ? { addLabels: splitLabels(existing.payload.add), removeLabels: splitLabels(existing.payload.remove) }
+              : {}),
+          })
+        } catch { /* never fail draft approval because of write-through cache refresh */ }
       }
     }
 

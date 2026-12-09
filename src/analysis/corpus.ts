@@ -476,6 +476,47 @@ export class CorpusStore {
     this.upsert(source, repo, [{ ...item, changedPaths: [...paths] }])
   }
 
+  /**
+   * Immediately patches an existing corpus item's `labels` and/or `state` (write-through cache update
+   * after approved draft delivery or governance mutations so contributor/maintainer views never lag behind).
+   */
+  patchItemMeta(
+    source: string,
+    repo: string,
+    pull: boolean,
+    number: number,
+    patch: {
+      readonly addLabels?: readonly string[]
+      readonly removeLabels?: readonly string[]
+      readonly state?: 'open' | 'closed' | 'merged'
+    },
+  ): boolean {
+    if (this.closed || !number || number <= 0) return false
+    const kind = pull ? 'pull' : 'issue'
+    const row = this.db.prepare(
+      'SELECT rowid, number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
+    ).get(source, repo, kind, number) as StoredRow | undefined
+    if (!row) return false
+    const item = rowToItem(row)
+    const removeSet = new Set((patch.removeLabels ?? []).map(l => l.trim().toLowerCase()).filter(Boolean))
+    const nextLabels = item.labels.filter(l => !removeSet.has(l.trim().toLowerCase()))
+    const existingLower = new Set(nextLabels.map(l => l.trim().toLowerCase()))
+    for (const rawAdd of patch.addLabels ?? []) {
+      const clean = rawAdd.trim()
+      if (clean && !existingLower.has(clean.toLowerCase())) {
+        existingLower.add(clean.toLowerCase())
+        nextLabels.push(clean)
+      }
+    }
+    this.upsert(source, repo, [{
+      ...item,
+      labels: nextLabels,
+      state: patch.state ?? item.state,
+      updatedAt: new Date().toISOString(),
+    }])
+    return true
+  }
+
   /** Returns open PR numbers in this repo that do not yet have `changedPaths` cached. */
   pullsMissingPaths(source: string, repo: string, limit = 5): number[] {
     if (this.closed) return []

@@ -180,6 +180,19 @@ export class Runtime extends Service implements SourceHost {
           return (typeof gh === 'string' && gh.trim()) ? gh.trim() : (typeof gc === 'string' && gc.trim()) ? gc.trim() : 'default/repo'
         },
         getForges: () => forgesRef,
+        onDraftDelivered: (ev) => {
+          if (!ev.targetNumber) return
+          if (ev.op === 'setLabels' || ev.op === 'set_labels') {
+            corpus.patchItemMeta(ev.source, ev.repo, ev.isPull, ev.targetNumber, {
+              addLabels: ev.addLabels,
+              removeLabels: ev.removeLabels,
+            })
+          } else if (ev.op === 'closeIssue' || ev.op === 'closePull') {
+            corpus.patchItemMeta(ev.source, ev.repo, ev.isPull, ev.targetNumber, { state: 'closed' })
+          } else if (ev.op === 'merge') {
+            corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, { state: 'merged' })
+          }
+        },
         health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
         log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
         ...(options.initialCommunityYaml ? { initialCommunityYaml: options.initialCommunityYaml } : {}),
