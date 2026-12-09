@@ -142,11 +142,20 @@ export class WorkflowDispatch {
     const assignees = (item.assignees ?? []).map(person => person.login)
     const policyAction = (action === 'reject' ? 'pull.reject' : `${place}.${action}`) as Parameters<PolicyEngineBridge['authorizeAction']>[0]['action']
     const isAuthor = sameName(actor, item.user.login)
+    const isAssignee = assignees.some(a => sameName(a, actor))
     const isMaintainer = names.some(n => sameName(n, actor))
     const authorSelfServiceActions = new Set(['issue.close', 'issue.assign', 'issue.stop', 'pull.reject', 'pull.stop'])
+    const assigneeFollowupActions = new Set(['issue.explain', 'issue.design', 'issue.code', 'issue.stop', 'pull.explain', 'pull.design', 'pull.code', 'pull.stop'])
     const selfMergeBlocked = place === 'pull' && action === 'merge' && isAuthor && !isMaintainer && !admin
     let permitted: boolean
     if (this.policyEngine) {
+      const compiled = this.policyEngine.getCompiled()
+      const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+      const nowIso = new Date().toISOString()
+      const isObservationCandidate = !admin && !isMaintainer && compiled.admission.candidateCommitters.some(c =>
+        (strictCase ? c.gitcodeId === actor : c.gitcodeId.toLowerCase() === actor.toLowerCase())
+        && Date.parse(c.expiresAt) > Date.parse(nowIso),
+      )
       const rbacRes = this.policyEngine.authorizeAction({
         actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : isMaintainer ? 'maintainer' : 'contributor' },
         action: policyAction,
@@ -157,9 +166,17 @@ export class WorkflowDispatch {
         targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
       })
       // When PolicyEngine RBAC is active, honor its configured role matrix (`service.rbac.permissions`)
-      // while preserving author self-service & assignee rights and blocking non-maintainer PR self-merge.
+      // while enforcing candidate_committer read-only limits, preserving author self-service & assigned-owner follow-up rights,
+      // and blocking non-maintainer PR self-merge.
       const nativeAllowed = allowed(action, place, actor, item.user.login, assignees, names, admin)
-      permitted = !selfMergeBlocked && (rbacRes.allowed || (isAuthor && authorSelfServiceActions.has(policyAction) && nativeAllowed))
+      const candidateWriteBlocked = isObservationCandidate && !isAuthor && ['merge', 'close', 'reject', 'assign', 'code'].includes(action)
+      permitted = !selfMergeBlocked
+        && !candidateWriteBlocked
+        && (
+          rbacRes.allowed
+          || (isAuthor && authorSelfServiceActions.has(policyAction) && nativeAllowed)
+          || (isAssignee && assigneeFollowupActions.has(policyAction) && nativeAllowed)
+        )
     } else {
       permitted = allowed(action, place, actor, item.user.login, assignees, names, admin)
     }

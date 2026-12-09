@@ -3089,4 +3089,66 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('supersedes stale pending drafts on same target+scenario+op and persists appeals & notification acks in SQLite', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const rawForge = makeFakeForge({ source: 'gitcode', repository: 'sunmao666/dsh-deepseek-prototype' })
+    const forges = new ForgeRegistry({ gitcode: () => rawForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        egress: {
+          scenarios: {
+            issue_missing_info: 'draft',
+          },
+        },
+      },
+    }, 'admin')
+
+    const gated = bridge.wrapForge(rawForge)
+    // Round 1: initial failed check comment + label queued
+    await gated.comment(26, '### 提交内容检查：未通过\n<!-- dsh-superagent-issue-check -->', false)
+    await gated.setLabels(26, 'issue-check-failed', '', undefined, false)
+    expect(bridge.listDrafts('pending').length).toBe(2)
+
+    // Round 2: author edited Issue #26 -> re-check produces a new passed comment + label
+    // Old pending comment draft & old pending setLabels draft MUST be superseded automatically!
+    await gated.comment(26, '### 提交内容检查：通过\n<!-- dsh-superagent-issue-check -->', false)
+    await gated.setLabels(26, 'issue-check-passed', 'issue-check-failed', undefined, false)
+    const pendingNow = bridge.listDrafts('pending')
+    expect(pendingNow.length).toBe(2)
+    expect(pendingNow.some(d => String(d.payload.body ?? '').includes('通过'))).toBe(true)
+    expect(pendingNow.some(d => String(d.payload.body ?? '').includes('未通过'))).toBe(false)
+    expect(pendingNow.some(d => d.payload.add === 'issue-check-passed')).toBe(true)
+    const superseded = bridge.listDrafts('rejected').filter(d => d.resolvedBy === 'system:superseded')
+    expect(superseded.length).toBe(2)
+
+    // Appeals & cross-device notification acks persist cleanly in SQLite
+    bridge.saveAppeal({
+      appealId: 'APPEAL-ISSUE-26-1',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      kind: 'issue',
+      number: 26,
+      appealType: 'guard_override',
+      authorLogin: 'zhangyujia77',
+      reason: '属于合法技术缺陷报告，请求放行',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    })
+    expect(bridge.listAppeals('pending').length).toBe(1)
+    bridge.ackNotifications('east_yang', ['assigned:issue:26:east_yang', 'appeal:APPEAL-ISSUE-26-1'])
+    expect(bridge.listAckedNotificationIds('east_yang')).toContain('assigned:issue:26:east_yang')
+    expect(bridge.listAckedNotificationIds('east_yang')).toContain('appeal:APPEAL-ISSUE-26-1')
+
+    bridge.dispose()
+    store.close()
+  })
 })

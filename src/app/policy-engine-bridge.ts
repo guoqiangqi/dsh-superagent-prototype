@@ -319,6 +319,7 @@ export class PolicyEngineBridge {
     for (const tid of this.stateStore.listActiveTakeoverTicketIds()) {
       this.activeTakeoverTickets.add(tid)
     }
+    this.deduplicatePendingDrafts()
 
     this.revision = options.store.get(KV.policyEngine.revision) ?? 1
     // Default to GitOps-first `hybrid` mode: repo `.community-workflow/policy.yaml` maintained by repo maintainers
@@ -1139,6 +1140,28 @@ export class PolicyEngineBridge {
           const coercedTarget = typeof rawTarget === 'number'
             ? rawTarget
             : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
+          const newOp = typeof last?.payload?.op === 'string' ? last.payload.op : undefined
+          // Supersede any stale pending draft for the exact same target + scenario + op/kind
+          // (e.g., contributor edited Issue to fix check or pushed a new PR commit for re-review).
+          if (coercedTarget !== undefined && last?.scenarioId) {
+            const stalePending = this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 200 })
+            for (const old of stalePending) {
+              const oldTarget = typeof old.payload?.targetNumber === 'number' ? old.payload.targetNumber : undefined
+              const oldPull = Boolean(old.payload?.isPull)
+              const oldSource = typeof old.payload?.source === 'string' ? old.payload.source : undefined
+              const oldOp = typeof old.payload?.op === 'string' ? old.payload.op : undefined
+              if (
+                oldTarget === coercedTarget
+                && oldPull === Boolean(last.isPull)
+                && old.scenarioId === last.scenarioId
+                && (!oldSource || oldSource === forge.source)
+                && ((newOp && oldOp) ? oldOp === newOp : old.kind === kind)
+              ) {
+                this.stateStore.updateDraftStatus(old.draftId, 'rejected', 'system:superseded')
+                this.pruneResolvedDraftFromCaches(old.actionId, old.draftId)
+              }
+            }
+          }
           const draftId = `draft_${id}_${last?.actionId ?? '0'}`
           this.stateStore.enqueueDraft({
             draftId,
@@ -2205,6 +2228,33 @@ export class PolicyEngineBridge {
     return { closedDraftIds, releasedTakeoverKeys }
   }
 
+  /**
+   * Startup idempotent sweep: when multiple legacy `pending` drafts exist for the exact same
+   * `(repoKey, source, targetNumber, isPull, scenarioId, op/kind)`, keep only the newest one
+   * and mark older duplicates as `rejected (system:superseded)`.
+   */
+  private deduplicatePendingDrafts(): void {
+    const pending = this.stateStore.listDrafts({ status: 'pending', limit: 300 })
+    const seen = new Set<string>()
+    let superseded = 0
+    for (const d of pending) {
+      const targetNum = typeof d.payload?.targetNumber === 'number' ? d.payload.targetNumber : undefined
+      if (targetNum === undefined || !d.scenarioId) continue
+      const src = typeof d.payload?.source === 'string' ? d.payload.source : ''
+      const op = typeof d.payload?.op === 'string' ? d.payload.op : d.kind
+      const key = `${d.repoKey}:${src}:${d.payload?.isPull ? 'pr' : 'issue'}:${targetNum}:${d.scenarioId}:${op}`
+      if (seen.has(key)) {
+        this.stateStore.updateDraftStatus(d.draftId, 'rejected', 'system:superseded')
+        superseded += 1
+      } else {
+        seen.add(key)
+      }
+    }
+    if (superseded > 0) {
+      this.log(`policy-engine: deduplicated ${superseded} legacy duplicate pending draft(s) on startup`)
+    }
+  }
+
   private pruneResolvedDraftFromCaches(actionId: string, draftId?: string): void {
     for (const rawForge of this.rawForgeBySource.values()) {
       const gated = this.gatedForgeCache.get(rawForge)
@@ -2410,6 +2460,22 @@ export class PolicyEngineBridge {
 
   listAuditReceipts<T = Record<string, unknown>>(limit = 200): readonly T[] {
     return this.stateStore.listAuditReceipts<T>(this.activeRepoKeys(), limit)
+  }
+
+  saveAppeal(appeal: Readonly<Record<string, unknown>>): void {
+    this.stateStore.saveAppeal(this.currentRepoKey(), appeal)
+  }
+
+  listAppeals<T = Record<string, unknown>>(status?: string, limit = 100): readonly T[] {
+    return this.stateStore.listAppeals<T>(this.activeRepoKeys(), status, limit)
+  }
+
+  ackNotifications(actorLogin: string, notificationIds: readonly string[]): void {
+    this.stateStore.ackNotifications(this.currentRepoKey(), actorLogin, notificationIds)
+  }
+
+  listAckedNotificationIds(actorLogin: string): readonly string[] {
+    return this.stateStore.listAckedNotificationIds(this.activeRepoKeys(), actorLogin)
   }
 
   auditView(limit = 30): PolicyAuditView {

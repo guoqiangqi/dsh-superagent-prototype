@@ -203,6 +203,25 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         generation INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS policy_appeals (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        appeal_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_appeals_repo_status ON policy_appeals(repo_key, status, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_notification_acks (
+        repo_key TEXT NOT NULL,
+        actor_login TEXT NOT NULL,
+        notification_id TEXT NOT NULL,
+        acked_at TEXT NOT NULL,
+        PRIMARY KEY (repo_key, actor_login, notification_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_notification_acks_lookup ON policy_notification_acks(repo_key, actor_login, acked_at DESC);
     `)
   }
 
@@ -615,5 +634,77 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         updated_at = excluded.updated_at
     `).run(ticketId, next, new Date().toISOString())
     return next
+  }
+
+  saveAppeal(repoKey: string, appeal: Readonly<Record<string, unknown>>): void {
+    const appealId = typeof appeal.appealId === 'string' && appeal.appealId.trim()
+      ? appeal.appealId.trim()
+      : `appeal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    const status = typeof appeal.status === 'string' ? appeal.status : 'pending'
+    const createdAt = typeof appeal.createdAt === 'string' ? appeal.createdAt : new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO policy_appeals (appeal_id, repo_key, status, created_at, payload)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(appeal_id) DO UPDATE SET
+        repo_key = excluded.repo_key,
+        status = excluded.status,
+        payload = excluded.payload
+    `).run(appealId, repoKey, status, createdAt, JSON.stringify(appeal))
+    this.trimTable('policy_appeals', 300)
+  }
+
+  listAppeals<T = Record<string, unknown>>(repoKey?: string | readonly string[], status?: string, limit = 100): readonly T[] {
+    const filter = this.repoWhere(repoKey)
+    const clauses: string[] = []
+    const params: (string | number)[] = [...filter.params]
+    if (filter.clause) clauses.push(filter.clause)
+    if (status) {
+      clauses.push('status = ?')
+      params.push(status)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const sql = limit >= 0
+      ? `SELECT payload FROM policy_appeals ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT payload FROM policy_appeals ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as T))
+  }
+
+  ackNotifications(repoKey: string, actorLogin: string, notificationIds: readonly string[], ackedAt: string = new Date().toISOString()): void {
+    const normActor = actorLogin.trim().toLowerCase()
+    if (!normActor || notificationIds.length === 0) return
+    const stmt = this.db.prepare(`
+      INSERT INTO policy_notification_acks (repo_key, actor_login, notification_id, acked_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(repo_key, actor_login, notification_id) DO UPDATE SET acked_at = excluded.acked_at
+    `)
+    for (const rawId of notificationIds) {
+      const id = rawId.trim()
+      if (id) stmt.run(repoKey, normActor, id, ackedAt)
+    }
+    this.db.prepare(`
+      DELETE FROM policy_notification_acks
+      WHERE repo_key = ? AND actor_login = ? AND notification_id NOT IN (
+        SELECT notification_id FROM policy_notification_acks
+        WHERE repo_key = ? AND actor_login = ?
+        ORDER BY acked_at DESC LIMIT 400
+      )
+    `).run(repoKey, normActor, repoKey, normActor)
+  }
+
+  listAckedNotificationIds(repoKey: string | readonly string[], actorLogin: string): readonly string[] {
+    const normActor = actorLogin.trim().toLowerCase()
+    if (!normActor) return []
+    const filter = this.repoWhere(repoKey)
+    const clauses = ['actor_login = ?']
+    const params: (string | number)[] = [normActor]
+    if (filter.clause) {
+      clauses.push(filter.clause)
+      params.push(...filter.params)
+    }
+    const rows = this.db.prepare(
+      `SELECT DISTINCT notification_id FROM policy_notification_acks WHERE ${clauses.join(' AND ')} ORDER BY acked_at DESC LIMIT 400`,
+    ).all(...params) as Array<{ notification_id: string }>
+    return Object.freeze(rows.map(r => r.notification_id))
   }
 }
