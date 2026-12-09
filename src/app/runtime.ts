@@ -33,7 +33,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { enrichRelayWithRepository, eventNotice, followupNotice, type RepositoryIdentity } from './notices.ts'
+import { draftReviewRelay, enrichRelayWithRepository, eventNotice, followupNotice, takeoverRelay, type RepositoryIdentity } from './notices.ts'
 import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
@@ -195,6 +195,24 @@ export class Runtime extends Service implements SourceHost {
           }
         },
         onDraftResolved: (ev) => {
+          // Always relay real maintainer review state transitions to the main Session so it reflects
+          // `待评审 -> 已审批执行 / 改判放行 / 跳过外发 / 否决` and exact executed actions!
+          const reviewRelay = draftReviewRelay({
+            source: ev.source,
+            repository: ev.repo,
+            place: ev.isPull ? 'pull' : 'issue',
+            ...(ev.targetNumber !== undefined ? { number: ev.targetNumber } : {}),
+            draftId: ev.draftId,
+            ...(ev.scenarioId ? { scenarioId: ev.scenarioId } : {}),
+            decision: ev.decision,
+            ...(ev.outcome ? { outcome: ev.outcome } : {}),
+            operatorLogin: ev.operatorLogin,
+            executedAction: ev.executedAction,
+            unblocksGate: ev.unblocksGate,
+            skipPublicWrite: ev.skipPublicWrite,
+            cascadedCount: ev.cascadedCount,
+          })
+          this.sessions?.relay(reviewRelay.id, reviewRelay.text)
           if (!ev.targetNumber || !ev.unblocksGate) return
           const kind = ev.isPull ? 'pull' : 'issue'
           this.itemCache.delete(`${ev.source}:${kind}:${ev.targetNumber}`)
@@ -272,6 +290,12 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         resolveRepository,
+        resolveEgressState: (query) => policyEngine.latestEgressForRelay({
+          source: query.source,
+          place: query.place,
+          number: query.number,
+          ...(query.scenarioId ? { scenarioId: query.scenarioId as Parameters<PolicyEngineBridge['latestEgressForRelay']>[0]['scenarioId'] } : {}),
+        }),
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -315,6 +339,16 @@ export class Runtime extends Service implements SourceHost {
         } else if (session.phase === 'resumed') {
           this.executor.resumeFromTakeover(ticketId)
         }
+        const repoInfo = resolveRepository()
+        const tkRelay = takeoverRelay({
+          ...(repoInfo?.source ? { source: repoInfo.source } : {}),
+          ...(repoInfo?.repository ? { repository: repoInfo.repository } : {}),
+          ticketId,
+          phase: session.phase,
+          operatorLogin: session.operatorLogin,
+          ...(session.reason ? { reason: session.reason } : {}),
+        })
+        sessions.relay(tkRelay.id, tkRelay.text)
       }))
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),

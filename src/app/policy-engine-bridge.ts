@@ -218,8 +218,19 @@ export interface DraftDecisionOverride {
   readonly skipPublicWrite?: boolean
 }
 
-/** Emitted by `PolicyEngineBridge.resolveDraft()` after a draft is finalized so Runtime can unblock gates and auto-resume downstream stages. */
+/** Real Gate ③ egress delivery state observed for a governance action, used to keep main-session summaries accurate. */
+export interface RelayEgressState {
+  readonly deliveryState: 'executed' | 'pending_review_draft' | 'shadow_only' | 'intercepted'
+  readonly scenarioId?: ScenarioId
+  readonly draftId?: string
+  readonly actionKind?: string
+  readonly routedMaintainers?: readonly string[]
+  readonly reason?: string
+}
+
+/** Emitted by `PolicyEngineBridge.resolveDraft()` after a draft is finalized so Runtime can unblock gates, auto-resume, and relay real state changes. */
 export interface DraftResolutionEvent {
+  readonly draftId: string
   readonly source: ForgeSource
   readonly repo: string
   readonly targetNumber?: number
@@ -228,7 +239,11 @@ export interface DraftResolutionEvent {
   readonly decision: 'approved' | 'rejected'
   readonly outcome?: string
   readonly unblocksGate: boolean
+  readonly skipPublicWrite: boolean
+  readonly cascadedCount: number
   readonly op: string
+  readonly executedAction: string
+  readonly deliveryNote?: string
   readonly addLabels?: readonly string[]
   readonly removeLabels?: readonly string[]
   readonly operatorLogin: string
@@ -288,6 +303,8 @@ export class PolicyEngineBridge {
   /** O(1) fast-path cache of active takeover ticket IDs so non-takeover Gate ③ writes pay zero SQLite overhead. */
   private readonly activeTakeoverTickets = new Set<string>()
   private readonly takeoverListeners = new Set<(ticketId: string, record: TakeoverSessionRecord) => void>()
+  /** Short-lived map of recent Gate ③ egress verdicts keyed by `${source}:${place}:${number}:${scenario}` and `${source}:${place}:${number}`. */
+  private readonly recentEgress = new Map<string, RelayEgressState & { readonly at: number }>()
 
   constructor(options: PolicyEngineBridgeOptions) {
     this.ctx = options.ctx
@@ -1086,6 +1103,20 @@ export class PolicyEngineBridge {
         const nowIso = new Date().toISOString()
         const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
         this.stateStore.appendTrace({ id: `tr_${id}`, repoKey, trace: decision.trace, recordedAt: nowIso })
+        const nowMs = Date.now()
+        const recordRecentEgress = (state: RelayEgressState, targetNum?: number, isPullFlag?: boolean): void => {
+          if (!targetNum) return
+          const place = isPullFlag ? 'pull' : 'issue'
+          const entry = { ...state, at: nowMs }
+          if (state.scenarioId) {
+            this.recentEgress.set(`${forge.source}:${place}:${targetNum}:${state.scenarioId}`, entry)
+          }
+          this.recentEgress.set(`${forge.source}:${place}:${targetNum}`, entry)
+          if (this.recentEgress.size > 400) {
+            const oldest = this.recentEgress.keys().next().value
+            if (oldest !== undefined) this.recentEgress.delete(oldest)
+          }
+        }
         if (decision.verdict === 'record_shadow') {
           const last = gated.shadowLedger.at(-1)
           this.stateStore.appendShadow({
@@ -1097,14 +1128,20 @@ export class PolicyEngineBridge {
             trace: decision.trace,
             recordedAt: nowIso,
           })
+          recordRecentEgress({
+            deliveryState: 'shadow_only',
+            ...(last?.scenarioId ? { scenarioId: last.scenarioId } : {}),
+            actionKind: kind,
+          }, last?.targetNumber, last?.isPull)
         } else if (decision.verdict === 'hold_draft') {
           const last = gated.draftQueue.at(-1)
           const rawTarget = last?.targetNumber ?? last?.payload?.number
           const coercedTarget = typeof rawTarget === 'number'
             ? rawTarget
             : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
+          const draftId = `draft_${id}_${last?.actionId ?? '0'}`
           this.stateStore.enqueueDraft({
-            draftId: `draft_${id}_${last?.actionId ?? '0'}`,
+            draftId,
             repoKey,
             actionId: last?.actionId ?? id,
             kind,
@@ -1120,6 +1157,13 @@ export class PolicyEngineBridge {
             status: 'pending',
             createdAt: nowIso,
           })
+          recordRecentEgress({
+            deliveryState: 'pending_review_draft',
+            draftId,
+            ...(last?.scenarioId ? { scenarioId: last.scenarioId } : {}),
+            actionKind: kind,
+            routedMaintainers: decision.routedMaintainers,
+          }, coercedTarget, last?.isPull)
         } else if (decision.verdict === 'intercept_recheck') {
           const last = gated.interceptLedger.at(-1)
           this.stateStore.appendIntercept({
@@ -1131,6 +1175,11 @@ export class PolicyEngineBridge {
             trace: decision.trace,
             recordedAt: nowIso,
           })
+          recordRecentEgress({
+            deliveryState: 'intercepted',
+            actionKind: kind,
+            ...(decision.interceptReason ? { reason: decision.interceptReason } : {}),
+          }, last?.targetNumber, last?.isPull)
         }
         const mappedVerdict = decision.verdict === 'send_auto'
           ? 'allow_auto'
@@ -1687,6 +1736,64 @@ export class PolicyEngineBridge {
     return this.stateStore.listDrafts({ repoKey: this.activeRepoKeys(), status, limit })
   }
 
+  /**
+   * Returns the real Gate ③ delivery/review state for a governance relay when Gate ③ enforcement
+   * (or an active circuit/takeover) is active, so main-session summaries truthfully report
+   * `pending_review_draft` / `shadow_only` / `intercepted` vs `executed`.
+   */
+  latestEgressForRelay(input: {
+    readonly source: string
+    readonly place: 'issue' | 'pull'
+    readonly number: number
+    readonly scenarioId?: ScenarioId
+  }): RelayEgressState | undefined {
+    const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
+    const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers) {
+      return undefined
+    }
+    const nowMs = Date.now()
+    const scopedKey = input.scenarioId ? `${input.source}:${input.place}:${input.number}:${input.scenarioId}` : undefined
+    const exactHit = scopedKey ? this.recentEgress.get(scopedKey) : undefined
+    if (exactHit && nowMs - exactHit.at < 120_000) {
+      const { at: _at, ...rest } = exactHit
+      void _at
+      return rest
+    }
+    // Fallback to durable SQLite pending drafts for this exact target & scenario
+    const pending = this.listDrafts('pending', 100).find(d => {
+      const rawTarget = d.payload.targetNumber ?? d.payload.number
+      const num = typeof rawTarget === 'number' ? rawTarget : Number(rawTarget)
+      const pullFlag = Boolean(d.payload.isPull ?? d.payload.pull)
+      const dSource = typeof d.payload.source === 'string' ? d.payload.source : undefined
+      if (num !== input.number || pullFlag !== (input.place === 'pull')) return false
+      if (dSource && dSource !== input.source) return false
+      if (input.scenarioId && d.scenarioId && d.scenarioId !== input.scenarioId) return false
+      return true
+    })
+    if (pending) {
+      return {
+        deliveryState: 'pending_review_draft',
+        draftId: pending.draftId,
+        ...(pending.scenarioId ? { scenarioId: pending.scenarioId } : {}),
+        actionKind: pending.kind,
+        routedMaintainers: pending.routedMaintainers,
+      }
+    }
+    const fallbackHit = this.recentEgress.get(`${input.source}:${input.place}:${input.number}`)
+    if (fallbackHit && nowMs - fallbackHit.at < 15_000 && (!input.scenarioId || !fallbackHit.scenarioId || fallbackHit.scenarioId === input.scenarioId)) {
+      const { at: _at, ...rest } = fallbackHit
+      void _at
+      return rest
+    }
+    if (input.scenarioId) {
+      const mode = this.serviceRules().egress.scenarios[input.scenarioId]
+      if (mode === 'shadow') return { deliveryState: 'shadow_only', scenarioId: input.scenarioId }
+      if (mode === 'auto') return { deliveryState: 'executed', scenarioId: input.scenarioId }
+    }
+    return undefined
+  }
+
   async resolveDraft(input: {
     readonly draftId: string
     readonly decision: 'approved' | 'rejected'
@@ -1944,11 +2051,49 @@ export class PolicyEngineBridge {
       || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
     )
     const unblocksGate = isFlipUnblock || isRejectedBlockingDraft
+    const formatExecutedAction = (): string => {
+      if (input.decision === 'rejected') return '已否决草稿（未向仓库写入动作）'
+      if (skipPublicWrite) return '仅记录评审结论（跳过平台外发，未向仓库写入动作）'
+      if (deliveryNote) return deliveryNote
+      const targetLabel = `${isPull ? 'PR' : 'Issue'} #${targetNumber ?? '?'}`
+      if (isFlipUnblock) {
+        const lblDesc = [
+          deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
+          deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
+        ].filter(Boolean).join(' ')
+        return `已改判放行 ${targetLabel}${lblDesc ? `（标签 ${lblDesc}）` : ''}${input.editedBody?.trim() ? '并发布说明评论' : ''}`
+      }
+      if (deliveredOp === 'publishReview') return `已向 ${targetLabel} 发布代码评审意见`
+      if (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') {
+        const who = (input.override?.assigneeLogin ?? String(existing.payload.login ?? '')).trim()
+        return `已将 ${targetLabel} 指派给 @${who || 'maintainer'}`
+      }
+      if (deliveredOp === 'setLabels' || existing.kind === 'set_labels') {
+        const lblDesc = [
+          deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
+          deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
+        ].filter(Boolean).join(' ')
+        return `已更新 ${targetLabel} 标签${lblDesc ? ` (${lblDesc})` : ''}`
+      }
+      if (deliveredOp === 'closeIssue' || deliveredOp === 'closePull') return `已关闭 ${targetLabel}`
+      if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
+      const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
+        ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
+        : ''
+      return `已向 ${targetLabel} 发布确认后的评论${lblSuffix}`
+    }
     if (this.onDraftResolved && (forge || explicitSource)) {
       const resolvedSource = forge?.source ?? explicitSource!
       const resolvedRepo = forge?.repository || existing.repoKey
+      // Clear stale recentEgress entry so subsequent relays reflect fresh state.
+      if (targetNumber !== undefined) {
+        const place = isPull ? 'pull' : 'issue'
+        if (existing.scenarioId) this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}:${existing.scenarioId}`)
+        this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}`)
+      }
       try {
         this.onDraftResolved({
+          draftId: existing.draftId,
           source: resolvedSource,
           repo: resolvedRepo,
           ...(targetNumber !== undefined ? { targetNumber } : {}),
@@ -1957,7 +2102,11 @@ export class PolicyEngineBridge {
           decision: input.decision,
           ...(outcome ? { outcome } : {}),
           unblocksGate,
+          skipPublicWrite,
+          cascadedCount: cascadedDraftIds.length,
           op: deliveredOp,
+          executedAction: formatExecutedAction(),
+          ...(deliveryNote ? { deliveryNote } : {}),
           ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
           ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
           operatorLogin: input.operatorLogin,

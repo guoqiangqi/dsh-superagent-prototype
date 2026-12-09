@@ -2871,4 +2871,139 @@ locked_floors:
 
     store.close()
   })
+
+  it('enriches main-session relays with real Gate 3 review/delivery states and formats accurate draft-review & takeover state transitions', async () => {
+    const { enrichRelayWithEgressState, workflowRelay, dedupRelay, draftReviewRelay, takeoverRelay } = await import('../src/app/notices.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'sa-pe-relay-egress-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const fakeForge = {
+      source: 'gitcode' as const,
+      hostLabel: 'GitCode' as const,
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      login: 'sunmao666',
+      load: async () => ({ number: 10, title: 't', body: 'b', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], pullRequest: true }),
+      comments: async () => [],
+      changedPaths: async () => [],
+      maintainers: async () => '',
+      comment: async () => {},
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 1,
+      prepareReviewWorktree: async () => '',
+    }
+    let forgesRef: ForgeRegistry | undefined
+    const resolvedActions: string[] = []
+    const bridge: PolicyEngineBridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forgesRef,
+      onDraftResolved: (ev) => { resolvedActions.push(ev.executedAction) },
+    })
+    const forges: ForgeRegistry = forgesRef = new ForgeRegistry({ gitcode: () => bridge.wrapForge(fakeForge as never) })
+    bridge.setSourceMode('hybrid')
+    bridge.setGate3Enforced(true)
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: { admins: ['guoqiangqi'], maintainers: ['stephen3zero-maintainer'] },
+        egress: { scenarios: { reviewer_recommendation: 'draft', issue_root_cause_dedup: 'draft' } },
+      },
+    }, 'guoqiangqi')
+
+    const gated = forges.get('gitcode')!
+    await gated.addAssignee(10, 'guoqiangqi', true)
+
+    const workflowPayload = JSON.parse(enrichRelayWithEgressState(
+      workflowRelay(10, 'assigned', { place: 'pull', login: 'guoqiangqi' }, 'gitcode').text,
+      q => bridge.latestEgressForRelay({
+        source: q.source,
+        place: q.place,
+        number: q.number,
+        ...(q.scenarioId ? { scenarioId: q.scenarioId as never } : {}),
+      }),
+    ))
+    expect(workflowPayload.egress_state).toBe('pending_review_draft')
+    expect(workflowPayload.executed_on_platform).toBe(false)
+    expect(workflowPayload.review_status).toContain('待维护者评审')
+    expect(workflowPayload.note).toContain('尚未在仓库执行')
+    expect(workflowPayload.note).not.toContain('the responsible person was assigned')
+
+    // Proactive `closeIssue` without explicit human mandate is intercepted by Gate 3 redline (`intercepted`),
+    // so `dedup_report` must truthfully flip `closed: true` -> `closed: false` and `egress_state: 'intercepted'`!
+    await gated.closeIssue(26, 'not_planned')
+    const dedupIntercepted = JSON.parse(enrichRelayWithEgressState(
+      dedupRelay({ source: 'gitcode', number: 26, pull: false, verdict: 'duplicate', blocked: true, closed: true, target: 12 }).text,
+      q => bridge.latestEgressForRelay({
+        source: q.source,
+        place: q.place,
+        number: q.number,
+        ...(q.scenarioId ? { scenarioId: q.scenarioId as never } : {}),
+      }),
+    ))
+    expect(dedupIntercepted.egress_state).toBe('intercepted')
+    expect(dedupIntercepted.closed).toBe(false)
+    expect(dedupIntercepted.executed_on_platform).toBe(false)
+
+    // Proactive dedup comment in `draft` mode is held as `pending_review_draft`!
+    await gated.comment(27, '### 关联上下文提示\n<!-- dsh-superagent-dedup -->', false)
+    const dedupDraft = JSON.parse(enrichRelayWithEgressState(
+      dedupRelay({ source: 'gitcode', number: 27, pull: false, verdict: 'related', blocked: false, closed: false, related: [12] }).text,
+      q => bridge.latestEgressForRelay({
+        source: q.source,
+        place: q.place,
+        number: q.number,
+        ...(q.scenarioId ? { scenarioId: q.scenarioId as never } : {}),
+      }),
+    ))
+    expect(dedupDraft.egress_state).toBe('pending_review_draft')
+    expect(dedupDraft.executed_on_platform).toBe(false)
+
+    const draft = bridge.listDrafts('pending').find(d => d.kind === 'assign_reviewer')!
+    const res = await bridge.resolveDraft({
+      draftId: draft.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+    })
+    expect(res.ok).toBe(true)
+    expect(resolvedActions.at(-1)).toContain('已将 PR #10 指派给 @guoqiangqi')
+
+    const reviewReport = JSON.parse(draftReviewRelay({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      place: 'pull',
+      number: 10,
+      draftId: draft.draftId,
+      scenarioId: 'reviewer_recommendation',
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      executedAction: resolvedActions.at(-1)!,
+      unblocksGate: false,
+      skipPublicWrite: false,
+      cascadedCount: 0,
+    }).text)
+    expect(reviewReport.kind).toBe('draft_review_report')
+    expect(reviewReport.review_status).toBe('维护者已评审通过并执行')
+    expect(reviewReport.executed_on_platform).toBe(true)
+
+    const tkReport = JSON.parse(takeoverRelay({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      ticketId: 'pr#10',
+      phase: 'handed_over',
+      operatorLogin: 'stephen3zero-maintainer',
+    }).text)
+    expect(tkReport.kind).toBe('takeover_report')
+    expect(tkReport.review_status).toBe('人工接管冻结中')
+
+    bridge.dispose()
+    store.close()
+  })
 })

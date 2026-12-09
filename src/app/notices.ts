@@ -368,3 +368,207 @@ export function enrichNoticeWithRepository(
     repository,
   }
 }
+
+/** Query passed from `Sessions.relay` to `PolicyEngineBridge` to look up real Gate ③ delivery/review status. */
+export interface RelayEgressQuery {
+  readonly source: string
+  readonly place: 'issue' | 'pull'
+  readonly number: number
+  readonly scenarioId?: string
+}
+
+/** Real Gate ③ delivery/review state attached to main-session relays so session summaries never misreport held drafts as executed. */
+export interface RelayEgressStatus {
+  readonly deliveryState: 'executed' | 'pending_review_draft' | 'shadow_only' | 'intercepted'
+  readonly scenarioId?: string
+  readonly draftId?: string
+  readonly actionKind?: string
+  readonly routedMaintainers?: readonly string[]
+  readonly reason?: string
+}
+
+function inferRelayEgressQuery(obj: Record<string, unknown>): RelayEgressQuery | undefined {
+  const kind = typeof obj.kind === 'string' ? obj.kind : undefined
+  const num = typeof obj.number === 'number' ? obj.number : undefined
+  if (!kind || !num) return undefined
+  const source = typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : 'github'
+  const place: 'issue' | 'pull' = obj.place === 'pull'
+    || kind === 'review_report'
+    || kind === 'review_summary'
+    ? 'pull'
+    : 'issue'
+  let scenarioId: string | undefined
+  if (kind === 'issue_check_report') scenarioId = 'issue_missing_info'
+  else if (kind === 'dedup_report') scenarioId = 'issue_root_cause_dedup'
+  else if (kind === 'review_report' || kind === 'review_summary') scenarioId = 'pr_incremental_review'
+  else if (kind === 'workflow_report') {
+    const ev = typeof obj.event === 'string' ? obj.event : ''
+    if (ev === 'assigned' || ev === 'unassigned' || ev === 'assign_failed') scenarioId = 'reviewer_recommendation'
+    else return undefined
+  } else if (kind === 'governance_report') {
+    const plugin = typeof obj.plugin === 'string' ? obj.plugin : ''
+    if (plugin === 'auto-responder' || plugin === 'issue-verify' || plugin === 'issue-triage-label') scenarioId = 'issue_auto_response'
+    else if (plugin === 'intake-guard' || plugin === 'pr-check') scenarioId = 'intake_coarse_screening'
+    else if (plugin === 'ci-doctor') scenarioId = 'pr_ci_diagnosis'
+    else if (plugin === 'stale-lifecycle') scenarioId = 'stale_lifecycle'
+    else return undefined
+  } else {
+    return undefined
+  }
+  return { source, place, number: num, scenarioId }
+}
+
+/**
+ * Enriches governance/workflow/review relays with the REAL Gate ③ delivery & maintainer-review status
+ * (`pending_review_draft` / `shadow_only` / `intercepted` / `executed`), replacing misleading
+ * "already posted / assigned / closed" notes whenever the action was actually held or shadowed.
+ */
+export function enrichRelayWithEgressState(
+  text: string,
+  resolveEgress: (query: RelayEgressQuery) => RelayEgressStatus | undefined,
+): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return text
+  const obj = parsed as Record<string, unknown>
+  const query = inferRelayEgressQuery(obj)
+  if (!query) return text
+  const status = resolveEgress(query)
+  if (!status) return text
+
+  const repo = typeof obj.repository === 'string' && obj.repository.trim() ? obj.repository.trim() : undefined
+  const repoTag = repo ? `[${query.source} · ${repo}] ` : ''
+  const targetLabel = `${query.place === 'pull' ? 'PR' : 'Issue'} #${query.number}`
+
+  if (status.deliveryState === 'pending_review_draft') {
+    const who = status.routedMaintainers?.length ? `@${status.routedMaintainers.join(', @')}` : '仓库维护者'
+    const next: Record<string, unknown> = {
+      ...obj,
+      ...(obj.kind === 'dedup_report' && obj.closed === true ? { closed: false, proposed_close: true } : {}),
+      egress_state: 'pending_review_draft',
+      review_status: '待维护者评审 (draft)',
+      executed_on_platform: false,
+      ...(status.draftId ? { draft_id: status.draftId } : {}),
+      ...(status.actionKind ? { action_kind: status.actionKind } : {}),
+      ...(status.routedMaintainers?.length ? { routed_maintainers: status.routedMaintainers } : {}),
+      note: `${repoTag}[状态：待维护者评审 (draft) · 尚未在仓库执行] ${targetLabel} 的拟执行动作已由出口策略闸门暂存为待审草稿${status.draftId ? ` (${status.draftId})` : ''}，等待 ${who} 在侧边栏/策略中心评审确认；平台当前零发帖、零改标、未关单。请在主会话中准确表述为「已生成待审草稿，等待维护者评审（尚未执行）」，切勿写成已发布、已指派或已关闭。Do not post another comment or start work because of it.`,
+    }
+    return JSON.stringify(next)
+  }
+
+  if (status.deliveryState === 'shadow_only') {
+    const next: Record<string, unknown> = {
+      ...obj,
+      ...(obj.kind === 'dedup_report' && obj.closed === true ? { closed: false, proposed_close: true } : {}),
+      egress_state: 'shadow_only',
+      review_status: '影子演练 (shadow · 仅记录未执行)',
+      executed_on_platform: false,
+      ...(status.actionKind ? { action_kind: status.actionKind } : {}),
+      note: `${repoTag}[状态：影子演练 (shadow) · 仅记录未在仓库执行] ${targetLabel} 的动作仅写入影子审计记录，平台当前零变更。请在主会话中明确标注「影子演练仅记录，未在仓库执行」。Do not post another comment or start work because of it.`,
+    }
+    return JSON.stringify(next)
+  }
+
+  if (status.deliveryState === 'intercepted') {
+    const next: Record<string, unknown> = {
+      ...obj,
+      ...(obj.kind === 'dedup_report' && obj.closed === true ? { closed: false } : {}),
+      egress_state: 'intercepted',
+      review_status: '策略闸门已拦截 (未执行)',
+      executed_on_platform: false,
+      ...(status.reason ? { intercept_reason: status.reason } : {}),
+      note: `${repoTag}[状态：策略闸门已拦截 · 未执行] ${targetLabel} 的平台写动作已被拦截${status.reason ? `（原因：${status.reason}）` : ''}。请在主会话中准确标注「已拦截未执行」。Do not post another comment or start work because of it.`,
+    }
+    return JSON.stringify(next)
+  }
+
+  return JSON.stringify({
+    ...obj,
+    egress_state: 'executed',
+    review_status: '已直接执行 (auto)',
+    executed_on_platform: true,
+  })
+}
+
+/** Relays a real maintainer review state transition (approved / overridden / skipped / rejected) to the main Session. */
+export function draftReviewRelay(input: {
+  readonly source: string
+  readonly repository: string
+  readonly place: 'issue' | 'pull'
+  readonly number?: number
+  readonly draftId: string
+  readonly scenarioId?: string
+  readonly decision: 'approved' | 'rejected'
+  readonly outcome?: string
+  readonly operatorLogin: string
+  readonly executedAction: string
+  readonly unblocksGate: boolean
+  readonly skipPublicWrite: boolean
+  readonly cascadedCount: number
+}): Relay {
+  const id = key('draft-review', input.source, input.draftId, input.decision, input.outcome ?? '')
+  const reviewStatus = input.decision === 'rejected'
+    ? '维护者已否决草稿'
+    : input.skipPublicWrite
+      ? '维护者已评审（跳过平台外发）'
+      : input.unblocksGate
+        ? '维护者改判放行并续跑'
+        : '维护者已评审通过并执行'
+  const target = input.number ? `${input.place === 'pull' ? 'PR' : 'Issue'} #${input.number}` : input.draftId
+  const cascadeText = input.cascadedCount > 0 ? `（联动结单 ${input.cascadedCount} 条配套草稿）` : ''
+  const resumeText = input.unblocksGate ? '，已解除门禁阻塞并自动续跑后续流程' : ''
+  return {
+    id,
+    text: JSON.stringify({
+      kind: 'draft_review_report',
+      source: input.source,
+      repository: input.repository,
+      place: input.place,
+      ...(input.number !== undefined ? { number: input.number } : {}),
+      draft_id: input.draftId,
+      ...(input.scenarioId ? { scenario: input.scenarioId } : {}),
+      decision: input.decision,
+      ...(input.outcome ? { final_outcome: input.outcome } : {}),
+      operator: input.operatorLogin,
+      review_status: reviewStatus,
+      executed_action: input.executedAction,
+      executed_on_platform: input.decision === 'approved' && !input.skipPublicWrite,
+      unblocked_gate: input.unblocksGate,
+      cascaded_count: input.cascadedCount,
+      note: `Write one concise session status-transition line with [${input.source} · ${input.repository}] ${target}: @${input.operatorLogin} 完成评审（${reviewStatus}），真实动作：${input.executedAction}${cascadeText}${resumeText}。Do not post a comment or start work because of it.`,
+    }),
+  }
+}
+
+/** Relays a real human takeover freeze / resume state change to the main Session. */
+export function takeoverRelay(input: {
+  readonly source?: string
+  readonly repository?: string
+  readonly ticketId: string
+  readonly phase: string
+  readonly operatorLogin: string
+  readonly reason?: string
+}): Relay {
+  const id = key('takeover', input.ticketId, input.phase, input.operatorLogin, input.reason ?? '')
+  const frozen = input.phase === 'handed_over' || input.phase === 'taking_over'
+  const statusLabel = frozen ? '人工接管冻结中' : '已解除人工接管，恢复自动推进'
+  const repoPrefix = input.repository ? `[${input.source ? `${input.source} · ` : ''}${input.repository}] ` : ''
+  return {
+    id,
+    text: JSON.stringify({
+      kind: 'takeover_report',
+      ...(input.source ? { source: input.source } : {}),
+      ...(input.repository ? { repository: input.repository } : {}),
+      ticket_id: input.ticketId,
+      phase: input.phase,
+      operator: input.operatorLogin,
+      review_status: statusLabel,
+      ...(input.reason ? { reason: input.reason } : {}),
+      note: `Write one concise session line for ${repoPrefix}${input.ticketId}: @${input.operatorLogin} 触发「${statusLabel}」${input.reason ? `（${input.reason}）` : ''}。Do not post a comment or start work because of it.`,
+    }),
+  }
+}

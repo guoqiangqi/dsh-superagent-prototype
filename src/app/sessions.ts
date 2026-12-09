@@ -19,7 +19,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { mergeRefusal } from '../plugins/review/confirm.ts'
-import { enrichRelayWithRepository, type RepositoryIdentity } from './notices.ts'
+import { enrichRelayWithEgressState, enrichRelayWithRepository, type RelayEgressQuery, type RelayEgressStatus, type RepositoryIdentity } from './notices.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Minimal Policy Engine port consumed by `Sessions` for P0 monotonic tool guards and P2 session presets. */
@@ -51,6 +51,8 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Optional resolver returning forge source and `owner/repo` so multi-repo main-session relays and notices carry repository identity. */
   resolveRepository?(source?: string): RepositoryIdentity | undefined
+  /** Optional resolver returning real Gate ③ delivery/review state (`pending_review_draft` / `shadow_only` / `intercepted` / `executed`) for main-session relays. */
+  resolveEgressState?(query: RelayEgressQuery): RelayEgressStatus | undefined
 }
 
 /**
@@ -217,7 +219,8 @@ export class Sessions {
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void {
-    const payload = this.host.resolveRepository ? enrichRelayWithRepository(text, s => this.host.resolveRepository?.(s)) : text
+    const withRepo = this.host.resolveRepository ? enrichRelayWithRepository(text, s => this.host.resolveRepository?.(s)) : text
+    const payload = this.host.resolveEgressState ? enrichRelayWithEgressState(withRepo, q => this.host.resolveEgressState?.(q)) : withRepo
     this.host.effects.enqueue('relay', requestId, { text: payload })
   }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
