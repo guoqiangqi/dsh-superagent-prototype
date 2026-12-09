@@ -2620,4 +2620,42 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('enriches multi-repo main-session relays and notices with source, repository, and session summary guidance', async () => {
+    const { enrichRelayWithRepository, enrichNoticeWithRepository, workflowRelay, governanceRelay, issueCheckRelay } = await import('../src/app/notices.ts')
+
+    const resolver = (source?: string) => {
+      if (source === 'gitcode') return { source: 'gitcode', repository: 'sunmao666/dsh-deepseek-prototype' }
+      return { source: 'github', repository: 'SunMao666/dsh-superagent-prototype' }
+    }
+
+    const gcWorkflow = JSON.parse(enrichRelayWithRepository(
+      workflowRelay(26, 'opened', { actor: 'stephen3zero', task: 'design' }, 'gitcode').text,
+      resolver,
+    ))
+    expect(gcWorkflow.source).toBe('gitcode')
+    expect(gcWorkflow.repository).toBe('sunmao666/dsh-deepseek-prototype')
+    expect(gcWorkflow.note).toContain('[gitcode · sunmao666/dsh-deepseek-prototype]')
+
+    const ghGov = JSON.parse(enrichRelayWithRepository(
+      governanceRelay({ source: 'github', plugin: 'auto-responder', place: 'issue', number: 11, outcome: 'replied' }).text,
+      resolver,
+    ))
+    expect(ghGov.source).toBe('github')
+    expect(ghGov.repository).toBe('SunMao666/dsh-superagent-prototype')
+    expect(ghGov.note).toContain('[github · SunMao666/dsh-superagent-prototype]')
+
+    const gcCheck = JSON.parse(enrichRelayWithRepository(
+      issueCheckRelay(26, 'passed', true, undefined, undefined, 'gitcode').text,
+      resolver,
+    ))
+    expect(gcCheck.repository).toBe('sunmao666/dsh-deepseek-prototype')
+
+    const notice = enrichNoticeWithRepository({ thread_unrelated: { ticket_id: 't1', thread: 'gitcode:26' }, thread: 'gitcode:26' }, resolver)
+    expect(notice.source).toBe('gitcode')
+    expect(notice.repository).toBe('sunmao666/dsh-deepseek-prototype')
+
+    // Non-JSON text passes through untouched
+    expect(enrichRelayWithRepository('plain text relay', resolver)).toBe('plain text relay')
+  })
 })

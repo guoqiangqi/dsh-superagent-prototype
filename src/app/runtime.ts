@@ -33,7 +33,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { eventNotice, followupNotice } from './notices.ts'
+import { enrichRelayWithRepository, eventNotice, followupNotice, type RepositoryIdentity } from './notices.ts'
 import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
@@ -198,9 +198,32 @@ export class Runtime extends Service implements SourceHost {
         ...(options.initialCommunityYaml ? { initialCommunityYaml: options.initialCommunityYaml } : {}),
         ...(options.isChildRuntime ? { isChildRuntime: true } : {}),
       })
+      const resolveRepository = (sourceHint?: string): RepositoryIdentity | undefined => {
+        const s = store.settings()
+        const ghCfg = s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string'
+          ? s.sources.github.config.repository.trim() : ''
+        const gcCfg = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string'
+          ? s.sources.gitcode.config.repository.trim() : ''
+        const ghRepo = (setup.configured() ? (setup.deployment.githubRepository ?? (setup.deployment.github ? setup.deployment.repository : undefined)) : undefined) || ghCfg
+        const gcRepo = (setup.configured() ? setup.deployment.gitcode?.repository : undefined) || gcCfg
+        const multiRepo = Boolean(options.isChildRuntime || (ghRepo && gcRepo) || process.env.COMMUNITY_MCP_PORT)
+        if (sourceHint === 'gitcode') {
+          return gcRepo ? { source: 'gitcode', repository: gcRepo, multiRepo } : undefined
+        }
+        if (sourceHint === 'github') {
+          return ghRepo ? { source: 'github', repository: ghRepo, multiRepo } : undefined
+        }
+        if (s.executor.defaultForge === 'gitcode' && gcRepo) return { source: 'gitcode', repository: gcRepo, multiRepo }
+        if (s.executor.defaultForge === 'github' && ghRepo) return { source: 'github', repository: ghRepo, multiRepo }
+        if (gcRepo && !ghRepo) return { source: 'gitcode', repository: gcRepo, multiRepo }
+        if (ghRepo) return { source: 'github', repository: ghRepo, multiRepo }
+        if (gcRepo) return { source: 'gitcode', repository: gcRepo, multiRepo }
+        return undefined
+      }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, policyEngine, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
+        resolveRepository,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -264,7 +287,7 @@ export class Runtime extends Service implements SourceHost {
           }
           return readRepositoryPath(commands.withSignal(signal), path, kind)
         },
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(masterId, id, enrichRelayWithRepository(text, resolveRepository), 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => {
@@ -746,6 +769,23 @@ export class Runtime extends Service implements SourceHost {
     return s.dedup.enabled || s.autoResponder.enabled || s.triageLabel.enabled
       || (s.prCheck.enabled && s.prCheck.conflictWarning) || s.stale.enabled
   }
+  private masterSessionTitle(): string {
+    const repos: string[] = []
+    const s = this.store.settings()
+    const ghRepo = (this.setup.configured()
+      ? (this.setup.deployment.githubRepository ?? (this.setup.deployment.github ? this.setup.deployment.repository : undefined))
+      : undefined)
+      ?? (s.sources.github?.enabled !== false && typeof s.sources.github?.config?.repository === 'string'
+        ? s.sources.github.config.repository.trim()
+        : undefined)
+    const gcRepo = (this.setup.configured() ? this.setup.deployment.gitcode?.repository : undefined)
+      ?? (s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string'
+        ? s.sources.gitcode.config.repository.trim()
+        : undefined)
+    if (ghRepo) repos.push(ghRepo)
+    if (gcRepo && !repos.includes(gcRepo)) repos.push(gcRepo)
+    return repos.length > 0 ? `dsh-superagent · ${repos.join(' + ')}` : 'dsh-superagent orchestrator'
+  }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     if (this.mountHttp) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
@@ -755,7 +795,7 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    await this.sessions.ensure(this.masterId, this.machine.stateDir, this.masterSessionTitle(), 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // Load repository OWNERS/MAINTAINERS and optional `.community-workflow/policy.yaml` from the live repo baseline.
     void this.policyEngine.refreshBaseline({ force: true }).catch(err =>

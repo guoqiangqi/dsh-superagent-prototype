@@ -2249,7 +2249,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                         <td><span className="dt-tag" data-tone={src.tone}>{src.label}</span></td>
                         <td>
                           <strong>{TRIGGER_SHORT[rec.trigger] ?? rec.trigger}</strong>
-                          <div className="dt-hint">@{rec.actorLogin}{rec.effectiveRole ? ` (${ROLE_LABELS[rec.effectiveRole] ?? rec.effectiveRole})` : ''}</div>
+                          <div className="dt-hint">
+                            @{rec.actorLogin}{rec.effectiveRole ? ` (${ROLE_LABELS[rec.effectiveRole] ?? rec.effectiveRole})` : ''}
+                            {rec.repoKey ? <> · <code>{rec.repoKey}</code></> : null}
+                          </div>
                         </td>
                         <td><span className="dt-tag" data-tone={v.tone}>{v.label}</span></td>
                         <td>
@@ -2305,11 +2308,16 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         {pendingDrafts.length > 0 && <div className="dt-section">
           <h4 className="dt-section-title">待审批外发草稿（{pendingDrafts.length} 条）</h4>
           <ul className="dt-list">
-            {pendingDrafts.map(d => <li key={d.draftId} className="dt-row">
-              <code>{d.draftId}</code> [{d.kind}] {SCENARIO_META.find(s => s.id === d.scenarioId)?.title ?? d.scenarioId ?? ''}
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>驳回</button>
-            </li>)}
+            {pendingDrafts.map(d => {
+              const targetNum = typeof d.payload?.targetNumber === 'number'
+                ? `${d.payload?.isPull ? 'PR ' : ''}#${d.payload.targetNumber}`
+                : ''
+              return <li key={d.draftId} className="dt-row">
+                <code>{d.draftId}</code> {d.repoKey ? <span className="dt-tag" data-tone="neutral">{d.repoKey}</span> : null} {targetNum ? <span className="dt-tag" data-tone="info">{targetNum}</span> : null} [{d.kind}] {SCENARIO_META.find(s => s.id === d.scenarioId)?.title ?? d.scenarioId ?? ''}
+                <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
+                <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'rejected')}>驳回</button>
+              </li>
+            })}
           </ul>
         </div>}
         {audit && <dl className="dt-kv">

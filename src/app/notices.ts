@@ -264,3 +264,107 @@ export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' |
   if (report.state === 'progress' && !report.answers) return undefined
   return resultRelay(ticket, report.state, report.summary, report.answers, posted)
 }
+
+/** Resolved forge source and `owner/repo` identity for multi-repo event tagging. */
+export interface RepositoryIdentity {
+  readonly source?: string
+  readonly repository?: string
+  /** When true (multi-repo or dual-host deployment), also tag internal `follow_up` and `worker_*` relays. */
+  readonly multiRepo?: boolean
+}
+
+const REPO_EVENT_RELAY_KINDS = new Set([
+  'workflow_report',
+  'issue_check_report',
+  'governance_report',
+  'dedup_report',
+  'review_report',
+  'review_summary',
+  'implement_hold',
+])
+
+function inferSourceFromPayload(obj: Record<string, unknown>): string | undefined {
+  const ticket = obj.ticket && typeof obj.ticket === 'object' ? obj.ticket as { channels?: Array<{ source?: unknown }> } : undefined
+  const ticketSource = ticket?.channels?.find(ch => typeof ch?.source === 'string' && ch.source.trim())?.source
+  if (typeof ticketSource === 'string' && ticketSource.trim()) return ticketSource.trim()
+  const channel = obj.channel && typeof obj.channel === 'object' ? obj.channel as { source?: unknown } : undefined
+  if (typeof channel?.source === 'string' && channel.source.trim()) return channel.source.trim()
+  const trigger = obj.trigger && typeof obj.trigger === 'object' ? obj.trigger as { source?: unknown } : undefined
+  if (typeof trigger?.source === 'string' && trigger.source.trim()) return trigger.source.trim()
+  const candidate = obj.candidate && typeof obj.candidate === 'object'
+    ? obj.candidate as { trigger?: { source?: unknown }; source?: unknown }
+    : undefined
+  if (typeof candidate?.source === 'string' && candidate.source.trim()) return candidate.source.trim()
+  if (typeof candidate?.trigger?.source === 'string' && candidate.trigger.source.trim()) return candidate.trigger.source.trim()
+  const thread = typeof obj.thread === 'string' ? obj.thread.trim().toLowerCase() : ''
+  if (thread.startsWith('gitcode:')) return 'gitcode'
+  if (thread.startsWith('github:')) return 'github'
+  const url = typeof obj.url === 'string' ? obj.url.toLowerCase() : ''
+  if (url.includes('gitcode.com')) return 'gitcode'
+  if (url.includes('github.com')) return 'github'
+  return undefined
+}
+
+/**
+ * Enriches a JSON relay payload with explicit `source` and `repository` metadata when known,
+ * and appends a concise instruction to `note` so multi-repo main-session summaries always
+ * state which repository an event belongs to. Non-JSON text is returned unchanged.
+ */
+export function enrichRelayWithRepository(
+  text: string,
+  resolveRepository: (source?: string) => RepositoryIdentity | undefined,
+): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return text
+  const obj = parsed as Record<string, unknown>
+  const explicitSource = typeof obj.source === 'string' && obj.source.trim()
+    ? obj.source.trim()
+    : inferSourceFromPayload(obj)
+  const resolved = resolveRepository(explicitSource)
+  const kind = typeof obj.kind === 'string' ? obj.kind : undefined
+  const isRepoEvent = (kind !== undefined && REPO_EVENT_RELAY_KINDS.has(kind)) || 'candidate' in obj
+  if (!isRepoEvent && !resolved?.multiRepo) return text
+  const source = explicitSource ?? resolved?.source
+  const repository = (typeof obj.repository === 'string' && obj.repository.trim() ? obj.repository.trim() : undefined)
+    ?? resolved?.repository
+  if (!repository) return text
+
+  const tag = source ? `[${source} · ${repository}]` : `[${repository}]`
+  const guidance = `Always include ${tag} when summarizing this event in the session so multi-repo events stay unambiguous.`
+  const existingNote = typeof obj.note === 'string' ? obj.note.trim() : ''
+  const note = existingNote
+    ? (existingNote.includes(repository) ? existingNote : `${existingNote} ${guidance}`)
+    : guidance
+
+  return JSON.stringify({
+    ...obj,
+    ...(source ? { source } : {}),
+    repository,
+    note,
+  })
+}
+
+/** Enriches a structured main-session notice payload with `source` and `repository` when resolvable. */
+export function enrichNoticeWithRepository(
+  value: Record<string, unknown>,
+  resolveRepository: (source?: string) => RepositoryIdentity | undefined,
+): Record<string, unknown> {
+  const explicitSource = typeof value.source === 'string' && value.source.trim()
+    ? value.source.trim()
+    : inferSourceFromPayload(value)
+  const resolved = resolveRepository(explicitSource)
+  const source = explicitSource ?? resolved?.source
+  const repository = (typeof value.repository === 'string' && value.repository.trim() ? value.repository.trim() : undefined)
+    ?? resolved?.repository
+  if (!repository) return value
+  return {
+    ...value,
+    ...(source ? { source } : {}),
+    repository,
+  }
+}
