@@ -10,6 +10,7 @@ export interface CorpusItem {
   state: 'open' | 'closed' | 'merged'
   author: string
   labels: string[]
+  assignees?: string[]
   changedPaths?: string[]
   updatedAt?: string
   url?: string

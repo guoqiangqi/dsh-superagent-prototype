@@ -288,6 +288,7 @@ export class GithubForge implements Forge {
       state: z.string().default('open'),
       user: z.object({ login: z.string() }).nullable().optional(),
       labels: z.array(z.object({ name: z.string() })).optional().default([]),
+      assignees: z.array(z.object({ login: z.string() })).nullish(),
       pull_request: z.object({ merged_at: z.string().nullable().optional() }).nullable().optional(),
       updated_at: z.string().optional(),
       html_url: z.string().optional(),
@@ -301,17 +302,21 @@ export class GithubForge implements Forge {
       ...(options.since ? { since: options.since } : {}),
     })
     const rows = await this.call(signal).api(z.array(Row), `issues?${params.toString()}`)
-    const items = rows.map(row => ({
-      number: row.number,
-      pull: Boolean(row.pull_request),
-      title: row.title,
-      body: row.body ?? '',
-      state: row.pull_request?.merged_at ? 'merged' as const : row.state === 'open' ? 'open' as const : 'closed' as const,
-      author: row.user?.login ?? '',
-      labels: row.labels.map(label => label.name),
-      ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
-      ...(row.html_url ? { url: row.html_url } : {}),
-    }))
+    const items = rows.map(row => {
+      const assignees = (row.assignees ?? []).map(a => a.login).filter(Boolean)
+      return {
+        number: row.number,
+        pull: Boolean(row.pull_request),
+        title: row.title,
+        body: row.body ?? '',
+        state: row.pull_request?.merged_at ? 'merged' as const : row.state === 'open' ? 'open' as const : 'closed' as const,
+        author: row.user?.login ?? '',
+        labels: row.labels.map(label => label.name),
+        ...(assignees.length ? { assignees } : {}),
+        ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
+        ...(row.html_url ? { url: row.html_url } : {}),
+      }
+    })
     return { items, hasMore: rows.length >= perPage }
   }
   async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {

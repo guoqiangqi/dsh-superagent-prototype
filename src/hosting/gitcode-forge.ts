@@ -262,6 +262,7 @@ export class GitcodeForge implements Forge {
         state,
         author: raw.user?.login ?? '',
         labels: (raw.labels ?? []).flatMap(label => typeof label === 'string' ? [label] : label.name ? [label.name] : []),
+        ...(people(raw).length ? { assignees: people(raw).map(p => p.login).filter(Boolean) } : {}),
         ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }
