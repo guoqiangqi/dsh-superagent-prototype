@@ -60,7 +60,7 @@ import { resolveAnalysisModel } from '../analysis/judge.ts'
 import { CommunityDispatch } from './community-dispatch.ts'
 import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
-import { PolicyEngineBridge } from './policy-engine-bridge.ts'
+import { PolicyEngineBridge, type DraftResolutionEvent } from './policy-engine-bridge.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
 import { classifyModules, judgeIntent, readMention } from './intent.ts'
 import { classify } from '../workflow/task.ts'
@@ -170,6 +170,7 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const rosterCache = new ExternalFileCache(180_000)
       let forgesRef: ForgeRegistry | undefined
+      let resumeAfterDraftUnblock: ((ev: DraftResolutionEvent) => void) | undefined
       const policyEngine = this.policyEngine = new PolicyEngineBridge({
         ctx,
         store,
@@ -192,6 +193,53 @@ export class Runtime extends Service implements SourceHost {
           } else if (ev.op === 'merge') {
             corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, { state: 'merged' })
           }
+        },
+        onDraftResolved: (ev) => {
+          if (!ev.targetNumber || !ev.unblocksGate) return
+          const kind = ev.isPull ? 'pull' : 'issue'
+          this.itemCache.delete(`${ev.source}:${kind}:${ev.targetNumber}`)
+          // Flip blocked plugin/store gate state to allowed/passed so maintainer's final decision immediately unblocks the flow.
+          if (ev.scenarioId === 'intake_coarse_screening') {
+            const guardCache = corpus.getPluginCache<{ outcome: string; blocked: boolean; quarantine: boolean; reason: string }>(ev.source, ev.repo, 'intake-guard', kind, ev.targetNumber)
+            if (guardCache?.result.blocked) {
+              corpus.setPluginCache(ev.source, ev.repo, 'intake-guard', kind, ev.targetNumber, guardCache.fingerprint, {
+                outcome: 'allow', blocked: false, quarantine: false, reason: `maintainer-resolved:${ev.operatorLogin}`,
+              })
+            }
+            if (ev.isPull) {
+              const prCache = corpus.getPluginCache<{ passed: boolean; blocked: boolean; failures: string[]; warnings: string[]; conflicts: unknown[] }>(ev.source, ev.repo, 'pr-check', 'pull', ev.targetNumber)
+              if (prCache && (!prCache.result.passed || prCache.result.blocked)) {
+                corpus.setPluginCache(ev.source, ev.repo, 'pr-check', 'pull', ev.targetNumber, prCache.fingerprint, {
+                  passed: true, blocked: false, failures: [], warnings: [], conflicts: [],
+                })
+              }
+              corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, { removeLabels: ['pr-check-failed', 'needs-human-review'] })
+            } else {
+              corpus.patchItemMeta(ev.source, ev.repo, false, ev.targetNumber, { removeLabels: ['needs-human-review'] })
+            }
+          } else if (ev.scenarioId === 'issue_root_cause_dedup') {
+            const dedupKey = ev.source === 'gitcode'
+              ? KV.gitcode.dedup(`${kind}:${ev.targetNumber}`)
+              : KV.dedup.result(`${kind}:${ev.targetNumber}`)
+            const priorDedup = store.get(dedupKey)
+            if (priorDedup) {
+              store.set(dedupKey, { ...priorDedup, verdict: 'accept', blocked: false, closed: false })
+            }
+            corpus.patchItemMeta(ev.source, ev.repo, ev.isPull, ev.targetNumber, { state: 'open', removeLabels: ['duplicate'] })
+          } else if (ev.scenarioId === 'issue_missing_info' && !ev.isPull) {
+            const checkKey = ev.source === 'gitcode'
+              ? KV.gitcode.check(String(ev.targetNumber))
+              : KV.issueCheck.result(String(ev.targetNumber))
+            const priorCheck = store.get(checkKey)
+            if (priorCheck && !priorCheck.passed) {
+              store.set(checkKey, { ...priorCheck, passed: true, status: 'passed' })
+            }
+            corpus.patchItemMeta(ev.source, ev.repo, false, ev.targetNumber, {
+              addLabels: ['issue-check-passed'],
+              removeLabels: ['issue-check-failed'],
+            })
+          }
+          resumeAfterDraftUnblock?.(ev)
         },
         health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
         log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
@@ -699,6 +747,26 @@ export class Runtime extends Service implements SourceHost {
         },
         noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
         askMerge: (number, source) => confirmation.askMerge(number, source) }
+      resumeAfterDraftUnblock = (ev) => {
+        if (this.paused() || !ev.targetNumber) return
+        const num = ev.targetNumber
+        const src = ev.source
+        track((async () => {
+          try {
+            if (ev.isPull) {
+              await this.sourceDeps.triagePull?.(num, src)
+              this.sourceDeps.reviewPull?.(num, 'pr_bound', src)
+            } else if (ev.scenarioId === 'issue_missing_info') {
+              await this.sourceDeps.triageIssue?.(num, src)
+            } else {
+              await this.sourceDeps.checkIssue?.(num, src)
+              await this.sourceDeps.triageIssue?.(num, src)
+            }
+          } catch (err) {
+            log(`auto-resume after draft unblock ${src} #${num} failed: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        })())
+      }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         get gitcode() { return runtime.context({ kind: 'gitcode', health: ['gitcode'] }) },

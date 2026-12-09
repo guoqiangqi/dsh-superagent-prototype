@@ -2658,4 +2658,105 @@ locked_floors:
     // Non-JSON text passes through untouched
     expect(enrichRelayWithRepository('plain text relay', resolver)).toBe('plain text relay')
   })
+
+  it('supports maintainer final-decision overrides (flip gate to pass, edit assignee, skip publish) with sibling cascade and unblock event', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-pe-final-decision-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const labelCalls: Array<{ num: number; add: string; remove: string }> = []
+    const assigneeCalls: Array<{ num: number; login: string }> = []
+    const commentCalls: Array<{ num: number; body: string }> = []
+    const resolvedEvents: Array<{ scenarioId?: string; outcome?: string; unblocksGate: boolean }> = []
+    const fakeForge = {
+      source: 'gitcode' as const,
+      hostLabel: 'GitCode' as const,
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      login: 'sunmao666',
+      load: async () => ({ number: 26, title: 't', body: 'b', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], pullRequest: false }),
+      comments: async () => [],
+      changedPaths: async () => [],
+      maintainers: async () => '',
+      comment: async (num: number, body: string) => { commentCalls.push({ num, body }) },
+      updateComment: async () => {},
+      addAssignee: async (num: number, login: string) => { assigneeCalls.push({ num, login }) },
+      setLabels: async (num: number, add: string, remove: string) => { labelCalls.push({ num, add, remove }) },
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 1,
+      prepareReviewWorktree: async () => '',
+    }
+    let forgesRef: ForgeRegistry | undefined
+    const bridge: PolicyEngineBridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forgesRef,
+      onDraftResolved: (ev) => {
+        resolvedEvents.push({ scenarioId: ev.scenarioId, outcome: ev.outcome, unblocksGate: ev.unblocksGate })
+      },
+    })
+    const forges: ForgeRegistry = forgesRef = new ForgeRegistry({ gitcode: () => bridge.wrapForge(fakeForge as never) })
+    bridge.setSourceMode('hybrid')
+    bridge.setGate3Enforced(true)
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: { admins: ['guoqiangqi'], maintainers: ['stephen3zero-maintainer'] },
+        egress: { scenarios: { issue_missing_info: 'draft', reviewer_recommendation: 'draft' } },
+      },
+    }, 'guoqiangqi')
+
+    const gated = forges.get('gitcode')!
+    // Trigger sibling `setLabels` + `comment` drafts for failed issue-check on Issue #26
+    await gated.setLabels(26, 'issue-check-failed', 'issue-check-passed')
+    await gated.comment(26, '### 提交内容检查：未通过\n<!-- dsh-superagent-issue-check -->', false)
+    const pendingBefore = bridge.listDrafts('pending')
+    expect(pendingBefore.length).toBe(2)
+
+    // Maintainer disagrees with AI fail and flips final conclusion to `pass_and_continue`
+    const commentDraft = pendingBefore.find(d => d.kind === 'post_comment')!
+    const flipped = await bridge.resolveDraft({
+      draftId: commentDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      override: { outcome: 'pass_and_continue' },
+    })
+    expect(flipped.ok).toBe(true)
+    expect(flipped.unblockedGate).toBe(true)
+    expect(flipped.cascadedDraftIds?.length).toBe(1)
+    expect(bridge.listDrafts('pending')).toHaveLength(0)
+    expect(labelCalls.at(-1)).toEqual({ num: 26, add: 'issue-check-passed', remove: 'issue-check-failed' })
+    expect(resolvedEvents.at(-1)).toEqual({ scenarioId: 'issue_missing_info', outcome: 'pass_and_continue', unblocksGate: true })
+
+    // Trigger assign_reviewer draft and let maintainer override assignee login
+    await gated.addAssignee(26, 'guoqiangqi', false)
+    const assignDraft = bridge.listDrafts('pending').find(d => d.kind === 'assign_reviewer')!
+    const assigned = await bridge.resolveDraft({
+      draftId: assignDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      override: { outcome: 'publish', assigneeLogin: 'stephen3zero-maintainer' },
+    })
+    expect(assigned.ok).toBe(true)
+    expect(assigneeCalls.at(-1)).toEqual({ num: 26, login: 'stephen3zero-maintainer' })
+
+    // Trigger comment draft and let maintainer choose `skip_publish` (zero public write)
+    const beforeComments = commentCalls.length
+    await gated.comment(26, '### 维护者分诊与指派\n<!-- dsh-superagent-triage -->', false)
+    const skipDraft = bridge.listDrafts('pending')[0]!
+    const skipped = await bridge.resolveDraft({
+      draftId: skipDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      override: { outcome: 'skip_publish', skipPublicWrite: true },
+    })
+    expect(skipped.ok).toBe(true)
+    expect(commentCalls.length).toBe(beforeComments)
+
+    bridge.dispose()
+    store.close()
+  })
 })
