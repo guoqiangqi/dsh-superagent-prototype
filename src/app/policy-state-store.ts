@@ -284,6 +284,13 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     return phase === 'taking_over' || phase === 'handed_over'
   }
 
+  listActiveTakeoverTicketIds(): readonly string[] {
+    const rows = this.db.prepare(
+      "SELECT ticket_id FROM policy_takeovers WHERE phase IN ('taking_over', 'handed_over')",
+    ).all()
+    return Object.freeze(rows.map(r => String(r.ticket_id)))
+  }
+
   // ==========================================================================
   // Bounded Draft Queue
   // ==========================================================================

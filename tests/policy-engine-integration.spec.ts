@@ -1881,4 +1881,109 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('freezes unbound Gate ③ writes by (targetNumber, isPull) only for active open taken-over tickets, and supports editedBody + draftQueue pruning in resolveDraft', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      policy: { sources: { github: { allowed: [{ id: 'maint-alice' }] } } },
+    }))
+    const rawForge = makeFakeForge()
+    const forges = new ForgeRegistry({ github: () => rawForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'acme/repo',
+      getForges: () => forges,
+      initialGate3Enforced: true,
+    })
+
+    // Configure scenario to `auto` so comments would normally go through Gate ③
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: { maintainers: ['maint-alice'] },
+        egress: { scenarios: { issue_auto_response: 'auto', issue_missing_info: 'draft' } },
+      },
+    }, 'maint-alice')
+
+    // Seed an active open Ticket bound to Issue #42 AND an ended (stopped) Ticket bound to Issue #43
+    const baseMandate = {
+      actor: { source: 'github', id: 'maint-alice' },
+      strength: 'explicit' as const,
+      basis: { via: 'addressed' as const, addressed: 'mention' as const, source: 'github', scope: {} },
+      policyVersion: 'v1',
+      scope: 'github:issue:42',
+    }
+    store.tickets.save({
+      id: 'TKT-OPEN-42',
+      title: 'Fix issue 42',
+      decisionId: 'dec-42',
+      mandate: baseMandate,
+      channels: [{ source: 'github', thread: 'github:issue:42', address: { number: '42', pr: '0' } }],
+      assignments: [],
+      inputs: [],
+      undelivered: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      origin: { triggerId: 'tr-42', triggerIds: ['tr-42'] },
+    })
+    store.tickets.save({
+      id: 'TKT-ENDED-43',
+      title: 'Stopped issue 43',
+      decisionId: 'dec-43',
+      mandate: baseMandate,
+      channels: [{ source: 'github', thread: 'github:issue:43', address: { number: '43', pr: '0' } }],
+      ended: { at: new Date().toISOString(), by: 'human', outcome: 'stopped' },
+      assignments: [],
+      inputs: [],
+      undelivered: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      origin: { triggerId: 'tr-43', triggerIds: ['tr-43'] },
+    })
+
+    const gated = bridge.wrapForge(rawForge)
+
+    // 1. O(1) fast-path: with no active takeover, unbound proactive comment on Issue #42 succeeds
+    await gated.comment(42, 'Before takeover\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(1)
+
+    // 2. Start takeover on open Ticket TKT-OPEN-42 AND ended Ticket TKT-ENDED-43
+    bridge.startTakeover('TKT-OPEN-42', 'maint-alice', 'Manual takeover')
+    bridge.startTakeover('TKT-ENDED-43', 'maint-alice', 'Stopped via panel')
+
+    // Unbound proactive plugin write targeting Issue #42 MUST be intercepted by Gate ③!
+    await gated.comment(42, 'Should be blocked on Issue #42\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(1)
+
+    // Same-numbered PR #42 (different kind!) MUST NOT be cross-frozen
+    await gated.comment(42, 'PR #42 allowed\n<!-- dsh-superagent-auto-responder -->', true)
+    expect(rawForge.postedComments).toHaveLength(2)
+
+    // Ended/stopped Ticket #43 MUST NOT permanently freeze Issue #43 for future plugins
+    await gated.comment(43, 'Issue #43 allowed after ticket ended\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(3)
+
+    // Resume takeover on TKT-OPEN-42 -> Issue #42 unfreezes immediately
+    bridge.resumeTakeover('TKT-OPEN-42', 'maint-alice', 'Resumed')
+    await gated.comment(42, 'After resume\n<!-- dsh-superagent-auto-responder -->', false)
+    expect(rawForge.postedComments).toHaveLength(4)
+
+    // 3. Draft hold -> resolveDraft with `editedBody` sends edited text AND prunes in-memory `draftQueue`
+    await gated.comment(50, 'Original draft\n<!-- dsh-superagent-issue-check -->', false)
+    const pendingDrafts = bridge.listDrafts('pending')
+    expect(pendingDrafts).toHaveLength(1)
+    const res = await bridge.resolveDraft({
+      draftId: pendingDrafts[0]!.draftId,
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+      editedBody: 'Edited by maintainer\n<!-- dsh-superagent-confirm:edited-50 -->',
+    })
+    expect(res.ok).toBe(true)
+    expect(rawForge.postedComments.at(-1)?.body).toContain('Edited by maintainer')
+    expect((gated as unknown as { draftQueue: unknown[] }).draftQueue).toHaveLength(0)
+
+    bridge.dispose()
+    store.close()
+  })
 })

@@ -236,6 +236,8 @@ export class PolicyEngineBridge {
   private lastRepoSyncError?: string
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
+  /** O(1) fast-path cache of active takeover ticket IDs so non-takeover Gate ③ writes pay zero SQLite overhead. */
+  private readonly activeTakeoverTickets = new Set<string>()
 
   constructor(options: PolicyEngineBridgeOptions) {
     this.ctx = options.ctx
@@ -245,6 +247,9 @@ export class PolicyEngineBridge {
     this.health = options.health
     this.log = options.log ?? (() => {})
     this.stateStore = new SqlitePolicyStateStore(options.store.db)
+    for (const tid of this.stateStore.listActiveTakeoverTicketIds()) {
+      this.activeTakeoverTickets.add(tid)
+    }
 
     this.revision = options.store.get(KV.policyEngine.revision) ?? 1
     // Default to GitOps-first `hybrid` mode: repo `.community-workflow/policy.yaml` maintained by repo maintainers
@@ -1013,7 +1018,8 @@ export class PolicyEngineBridge {
           freshnessTtlMs: 0,
         }
       },
-      isTicketFrozenOrTakenOver: (ticketId) => ticketId ? this.stateStore.isTicketTakenOver(ticketId) : false,
+      isTicketFrozenOrTakenOver: (ticketId, targetNumber, isPull) =>
+        this.isTicketOrTargetTakenOver(ticketId, targetNumber, isPull),
       isWriteLeaseValid: (leaseId) => {
         const lease = this.stateStore.getWriteLease(leaseId)
         if (!lease || lease.revoked) return false
@@ -1629,6 +1635,7 @@ export class PolicyEngineBridge {
     readonly draftId: string
     readonly decision: 'approved' | 'rejected'
     readonly operatorLogin: string
+    readonly editedBody?: string
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly error?: string }> {
     const auth = this.authorizeAction({
       actor: { login: input.operatorLogin, isHuman: true },
@@ -1652,6 +1659,7 @@ export class PolicyEngineBridge {
         ? rawTarget
         : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
       const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
+      const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body
       if (!forge) {
         return { ok: false, error: 'Cannot deliver approved draft: missing forge' }
       }
@@ -1661,10 +1669,10 @@ export class PolicyEngineBridge {
       try {
         if (op === 'updateComment') {
           const commentId = existing.payload.commentId
-          if ((typeof commentId !== 'number' && typeof commentId !== 'string') || typeof existing.payload.body !== 'string') {
+          if ((typeof commentId !== 'number' && typeof commentId !== 'string') || typeof effectiveBody !== 'string') {
             return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
           }
-          await forge.updateComment(commentId, existing.payload.body, isPull)
+          await forge.updateComment(commentId, effectiveBody, isPull)
         } else if (op === 'publishReview') {
           const headSha = existing.payload.headSha
           const post = existing.payload.post as Parameters<Forge['publishReview']>[2] | undefined
@@ -1674,10 +1682,10 @@ export class PolicyEngineBridge {
           const files = await forge.pullFiles(targetNumber!)
           await forge.publishReview(targetNumber!, headSha, post, files)
         } else if (op === 'comment' || (!op && existing.kind === 'post_comment')) {
-          if (typeof existing.payload.body !== 'string') {
+          if (typeof effectiveBody !== 'string') {
             return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
           }
-          await forge.comment(targetNumber!, existing.payload.body, isPull)
+          await forge.comment(targetNumber!, effectiveBody, isPull)
         } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
           const add = typeof existing.payload.add === 'string' ? existing.payload.add : ''
           const remove = typeof existing.payload.remove === 'string' ? existing.payload.remove : ''
@@ -1709,7 +1717,70 @@ export class PolicyEngineBridge {
     }
 
     const updated = this.stateStore.updateDraftStatus(input.draftId, input.decision, input.operatorLogin)
+    this.pruneResolvedDraftFromCaches(existing.actionId)
     return { ok: true, draft: updated }
+  }
+
+  private pruneResolvedDraftFromCaches(actionId: string): void {
+    for (const rawForge of this.rawForgeBySource.values()) {
+      const gated = this.gatedForgeCache.get(rawForge)
+      if (!gated || !Array.isArray(gated.draftQueue)) continue
+      for (let i = gated.draftQueue.length - 1; i >= 0; i -= 1) {
+        if (gated.draftQueue[i]?.actionId === actionId) {
+          gated.draftQueue.splice(i, 1)
+        }
+      }
+    }
+  }
+
+  private ticketMatchesTarget(
+    ticket: {
+      readonly follows?: readonly { readonly thread: string; readonly closed?: unknown }[]
+      readonly channels?: readonly { readonly thread: string; readonly address: Readonly<Record<string, string>> }[]
+    },
+    targetNumber: number,
+    isPull: boolean,
+  ): boolean {
+    const expectedKind = isPull ? 'pr' : 'issue'
+    const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number } | undefined => {
+      const m = /(?:^|:)(pull|pr|issue)s?:(\d+)$/i.exec(thread.trim())
+      if (!m) return undefined
+      const num = Number(m[2])
+      if (!Number.isInteger(num) || num <= 0) return undefined
+      return { kind: m[1]!.toLowerCase().startsWith('issue') ? 'issue' : 'pr', num }
+    }
+    for (const f of ticket.follows ?? []) {
+      if (f.closed) continue
+      const parsed = parseThread(f.thread)
+      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) return true
+    }
+    for (const ch of ticket.channels ?? []) {
+      const parsed = parseThread(ch.thread)
+      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) return true
+      const addr = ch.address
+      const rawNum = Number(addr.number ?? addr.pull ?? addr.issue)
+      if (!Number.isInteger(rawNum) || rawNum !== targetNumber) continue
+      const addrIsPr = addr.pr === '1' || addr.pr === 'true' || addr.pull === '1' || addr.pull === 'true' || addr.kind === 'pr' || addr.kind === 'pull'
+      const addrIsIssue = addr.pr === '0' || addr.pr === 'false' || addr.kind === 'issue' || (addr.issue !== undefined && addr.pr === undefined)
+      if ((isPull && addrIsPr) || (!isPull && addrIsIssue)) return true
+    }
+    return false
+  }
+
+  private isTicketOrTargetTakenOver(ticketId?: string, targetNumber?: number, isPull?: boolean): boolean {
+    if (this.activeTakeoverTickets.size === 0) return false
+    if (ticketId && this.activeTakeoverTickets.has(ticketId) && this.stateStore.isTicketTakenOver(ticketId)) {
+      return true
+    }
+    if (typeof targetNumber === 'number' && targetNumber > 0) {
+      for (const ticket of this.store.tickets.open()) {
+        if (ticket.ended) continue
+        if (!this.activeTakeoverTickets.has(ticket.id)) continue
+        if (!this.ticketMatchesTarget(ticket, targetNumber, Boolean(isPull))) continue
+        if (this.stateStore.isTicketTakenOver(ticket.id)) return true
+      }
+    }
+    return false
   }
 
   // Two-phase Human Takeover & Write Lease persistence
@@ -1725,6 +1796,7 @@ export class PolicyEngineBridge {
       ...(reason ? { reason } : {}),
     })
     this.stateStore.saveTakeoverSession(record)
+    this.activeTakeoverTickets.add(ticketId)
     // Revoke any active write leases bound to this ticket
     for (const lease of this.stateStore.listActiveWriteLeases(this.currentRepoKey())) {
       if (lease.ticketId === ticketId) {
@@ -1747,6 +1819,7 @@ export class PolicyEngineBridge {
       ...(reason ? { reason } : {}),
     })
     this.stateStore.saveTakeoverSession(record)
+    this.activeTakeoverTickets.delete(ticketId)
     return record
   }
 

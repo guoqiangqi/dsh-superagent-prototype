@@ -10,8 +10,9 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
@@ -36,6 +37,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
+import { gitcodeApiBase } from '../hosting/gitcode-api.ts'
 import { ExternalFileCache } from '../hosting/roster.ts'
 import { pullEndNotices } from '../plugins/github-watch/github-pull.ts'
 import { readRepositoryPath } from '../plugins/github-watch/github-read.ts'
@@ -132,6 +134,7 @@ export class Runtime extends Service implements SourceHost {
     this.releaseLock = async () => { release() }
     let opened: Store | undefined
     let openedCorpus: CorpusStore | undefined
+    let openedMcpGateway: { close(): void } | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
@@ -280,6 +283,108 @@ export class Runtime extends Service implements SourceHost {
             }
           }
         } })
+      if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
+        const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })
+        const getActiveRepo = (): string => {
+          const gc = store.settings().sources.gitcode?.config?.repository
+          if (typeof gc === 'string' && gc.trim()) return gc.trim()
+          const gh = store.settings().sources.github?.config?.repository
+          if (typeof gh === 'string' && gh.trim()) return gh.trim()
+          return setup.configured()
+            ? (setup.deployment.gitcode?.repository ?? setup.deployment.githubRepository ?? setup.deployment.repository)
+            : 'default/repo'
+        }
+        const getActiveSource = (): 'gitcode' | 'github' => {
+          const gc = store.settings().sources.gitcode?.config?.repository
+          if (typeof gc === 'string' && gc.trim()) return 'gitcode'
+          const gh = store.settings().sources.github?.config?.repository
+          if (typeof gh === 'string' && gh.trim()) return 'github'
+          return setup.configured() && setup.deployment.gitcode ? 'gitcode' : 'github'
+        }
+        const listCorpusItems = () => {
+          const repo = getActiveRepo()
+          const primarySource = getActiveSource()
+          const raw = corpus.listOpen(primarySource, repo, undefined, 200)
+          const fallbackRaw = raw.length > 0 ? raw : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
+          return fallbackRaw.map(item => ({
+            kind: (item.pull ? 'pr' : 'issue') as 'pr' | 'issue',
+            number: item.number,
+            title: item.title,
+            body: item.body,
+            state: item.state,
+            author: item.author,
+            labels: item.labels,
+            assignees: [] as readonly string[],
+            changedPaths: item.changedPaths ?? [],
+            stage: (item.pull ? 'P0' : 'I0') as 'P0' | 'I0',
+            updatedAt: item.updatedAt ?? new Date().toISOString(),
+          }))
+        }
+        const resolveMcpModuleUrl = (): string | undefined => {
+          const explicit = process.env.COMMUNITY_MCP_MODULE_PATH?.trim()
+          if (explicit && existsSync(explicit)) return pathToFileURL(resolve(explicit)).href
+          const here = dirname(fileURLToPath(import.meta.url))
+          const candidates = [
+            resolve(here, '../../../packages/mcp-gateway/src/index.ts'),
+            resolve(here, '../../packages/mcp-gateway/src/index.ts'),
+            resolve(process.cwd(), 'packages/mcp-gateway/src/index.ts'),
+            resolve(process.cwd(), '../packages/mcp-gateway/src/index.ts'),
+          ]
+          for (const candidate of candidates) {
+            if (existsSync(candidate)) return pathToFileURL(candidate).href
+          }
+          return undefined
+        }
+        const mcpModuleUrl = resolveMcpModuleUrl()
+        if (!mcpModuleUrl) {
+          const msg = 'mcp-gateway module not found; skipping optional MCP gateway mount'
+          ctx.logger.warn('dsh-superagent: %s', msg)
+          mcpHealth.set({ state: 'error', detail: msg })
+        } else {
+          // Lazy dynamic import: zero compile/bundle coupling when MCP is unused, and full fault isolation if mount fails.
+          void import(/* @vite-ignore */ mcpModuleUrl).then((mod: { mountSaRuntimeMcpGateway?: (opts: Record<string, unknown>) => { close(): void; bindHost: string; port: number; server?: { once(ev: string, fn: () => void): void; address(): unknown } } }) => {
+            if (this.lifetime.aborted || this.closing()) return
+            if (typeof mod?.mountSaRuntimeMcpGateway !== 'function') {
+              const msg = 'mcp-gateway module does not export mountSaRuntimeMcpGateway'
+              ctx.logger.warn('dsh-superagent: %s', msg)
+              mcpHealth.set({ state: 'error', detail: msg })
+              return
+            }
+            const mounted = openedMcpGateway = mod.mountSaRuntimeMcpGateway({
+              runtime: this,
+              policyEngine,
+              getForge: () => forges.get('gitcode') ?? forges.get('github'),
+              getRepository: getActiveRepo,
+              getGitcodeApiBase: () => {
+                const cfg = store.settings().sources.gitcode?.config
+                const host = typeof cfg?.host === 'string' ? cfg.host : (setup.configured() ? setup.deployment.gitcode?.host : undefined)
+                const apiBase = typeof cfg?.apiBase === 'string' ? cfg.apiBase : undefined
+                return gitcodeApiBase(host, apiBase)
+              },
+              listCorpusItems,
+              disposers: this.disposers,
+              lifetime: this.lifetime,
+              onError: (err: Error) => {
+                ctx.logger.warn('dsh-superagent: optional mcp-gateway server error (SA unaffected): %s', err.message)
+                mcpHealth.set({ state: 'error', detail: err.message })
+              },
+            })
+            if (mounted.server && typeof mounted.server.once === 'function') {
+              mounted.server.once('listening', () => {
+                const addr = mounted.server?.address()
+                const boundPort = addr && typeof addr === 'object' && 'port' in addr ? Number((addr as { port: number }).port) : mounted.port
+                mcpHealth.set({ state: 'ready', detail: `Listening on ${mounted.bindHost}:${boundPort}` })
+              })
+            } else {
+              mcpHealth.set({ state: 'ready', detail: `Listening on ${mounted.bindHost}:${mounted.port}` })
+            }
+          }).catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            ctx.logger.warn('dsh-superagent: optional mcp-gateway failed to start (SA unaffected): %s', msg)
+            mcpHealth.set({ state: 'error', detail: msg })
+          })
+        }
+      }
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
@@ -453,6 +558,7 @@ export class Runtime extends Service implements SourceHost {
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
+      try { openedMcpGateway?.close() } catch { /* ignore */ }
       try { openedCorpus?.close() } catch { /* ignore */ }
       try { opened?.close() } finally { release() }
       throw error
