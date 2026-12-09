@@ -367,9 +367,11 @@ export class Runtime extends Service implements SourceHost {
               getRepository: getActiveRepo,
               getGitcodeApiBase: () => {
                 const cfg = store.settings().sources.gitcode?.config
-                const host = typeof cfg?.host === 'string' ? cfg.host : (setup.configured() ? setup.deployment.gitcode?.host : undefined)
-                const apiBase = typeof cfg?.apiBase === 'string' ? cfg.apiBase : undefined
-                return gitcodeApiBase(host, apiBase)
+                const host = typeof cfg?.host === 'string' && cfg.host.trim()
+                  ? cfg.host.trim()
+                  : (setup.configured() ? setup.deployment.gitcode?.host : undefined)
+                const apiBase = typeof cfg?.apiBase === 'string' && cfg.apiBase.trim() ? cfg.apiBase.trim() : undefined
+                return (host || apiBase) ? gitcodeApiBase(host, apiBase) : undefined
               },
               listCorpusItems,
               disposers: this.disposers,
