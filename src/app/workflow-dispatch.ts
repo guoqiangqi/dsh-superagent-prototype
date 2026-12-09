@@ -85,7 +85,15 @@ export class WorkflowDispatch {
     const said = this.said(trigger.text)
     const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true })
     const admin = Boolean(allowedSender(this.settings(), { source, id: actor })) || rbacRole?.role === 'admin'
-    if (!action) { await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`、`停止任务`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull); this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source); return }
+    if (!action) {
+      // Under PolicyEngine RBAC, silently ignore unclear chitchat mentions from unauthorized users (no public spam);
+      // reply with usage guidance to admins/maintainers (and preserve legacy standalone behavior when no PolicyEngine is attached).
+      if (!this.policyEngine || admin || rbacRole?.isMaintainer) {
+        await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`、`停止任务`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull)
+      }
+      this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source)
+      return
+    }
     const exemptFromCheck = admin || action === 'close' || action === 'reject' || action === 'assign' || action === 'stop'
     if (place === 'issue' && !exemptFromCheck && checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
       await this.reply(number, '规范检查还没通过，通过之后再 @ 智能体。', undefined, said, source, false)
@@ -103,20 +111,29 @@ export class WorkflowDispatch {
     const assignees = (item.assignees ?? []).map(person => person.login)
     const policyAction = (action === 'reject' ? 'pull.reject' : `${place}.${action}`) as Parameters<PolicyEngineBridge['authorizeAction']>[0]['action']
     const isAuthor = sameName(actor, item.user.login)
+    const isMaintainer = names.some(n => sameName(n, actor))
     const authorSelfServiceActions = new Set(['issue.close', 'issue.assign', 'issue.stop', 'pull.reject', 'pull.stop'])
-    const engineBlocked = this.policyEngine
-      ? !this.policyEngine.authorizeAction({
-          actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : names.some(n => sameName(n, actor)) ? 'maintainer' : 'contributor' },
-          action: policyAction,
-          authorLogin: item.user.login,
-          mandateStrength: 'explicit',
-        }, {
-          repoKey: forge.repository,
-          targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
-        }).allowed
-      : false
-    if (engineBlocked || !allowed(action, place, actor, item.user.login, assignees, names, admin)) {
-      await this.reply(number, this.refusal(action, assignees, place, sameName(actor, item.user.login)), undefined, said, source, pull)
+    const selfMergeBlocked = place === 'pull' && action === 'merge' && isAuthor && !isMaintainer && !admin
+    let permitted: boolean
+    if (this.policyEngine) {
+      const rbacRes = this.policyEngine.authorizeAction({
+        actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : isMaintainer ? 'maintainer' : 'contributor' },
+        action: policyAction,
+        authorLogin: item.user.login,
+        mandateStrength: 'explicit',
+      }, {
+        repoKey: forge.repository,
+        targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
+      })
+      // When PolicyEngine RBAC is active, honor its configured role matrix (`service.rbac.permissions`)
+      // while preserving author self-service & assignee rights and blocking non-maintainer PR self-merge.
+      const nativeAllowed = allowed(action, place, actor, item.user.login, assignees, names, admin)
+      permitted = !selfMergeBlocked && (rbacRes.allowed || (isAuthor && authorSelfServiceActions.has(policyAction) && nativeAllowed))
+    } else {
+      permitted = allowed(action, place, actor, item.user.login, assignees, names, admin)
+    }
+    if (!permitted) {
+      await this.reply(number, this.refusal(action, assignees, place, isAuthor), undefined, said, source, pull)
       this.progress(number, 'refused', { reason: 'permission', action, actor, trigger: trigger.id, said }, source)
       return
     }
@@ -434,7 +451,12 @@ export class WorkflowDispatch {
       return `只有创建者、仓库维护者或 ${who} 可以 @ 智能体做这件事。`
     }
     if (action === 'code' && place === 'pull') return `只有 ${who}、仓库维护者或管理员可以建立代码开发工单。`
-    if (action === 'code' || action === 'design') return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
+    if (action === 'code' || action === 'design') {
+      if (this.policyEngine) {
+        return `只有仓库维护者、管理员或 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单（可在策略中心 RBAC 权限矩阵中调整角色授权）。`
+      }
+      return `只有 ${who} 可以建立${action === 'code' ? '代码开发' : '方案'}工单。`
+    }
     if (action === 'reject') return `只有 PR 作者、仓库维护者、${who} 或管理员可以 @ 智能体关闭（拒绝）这条 PR。`
     return `只有 ${who} 或管理员可以 @ 智能体合入 PR${selfMergeNote}。`
   }

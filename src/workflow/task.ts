@@ -241,8 +241,8 @@ export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: s
   const responsible = assignee && (!isAuthor || isMaintainer)
   if (place === 'issue') {
     if (action === 'close' || action === 'assign' || action === 'stop') return isAuthor || assignee || isMaintainer
-    if (action === 'explain') return isAuthor || assignee
-    if (action === 'design' || action === 'code') return assignee
+    if (action === 'explain') return isAuthor || assignee || isMaintainer
+    if (action === 'design' || action === 'code') return assignee || isMaintainer
     return false
   }
   if (place === 'pull') {

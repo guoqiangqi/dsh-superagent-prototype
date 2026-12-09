@@ -2512,4 +2512,112 @@ locked_floors:
     corpus.close()
     store.close()
   })
+
+  it('honors PolicyEngine RBAC for issue.design (maintainer & permitted developer), silences unauthorized unclear mentions, and formats accurate refusal messages', async () => {
+    const { WorkflowDispatch } = await import('../src/app/workflow-dispatch.ts')
+    const { allowed } = await import('../src/workflow/task.ts')
+
+    // 1. Maintainer (even when not the assigned assignee) is allowed to design/code/explain on issues
+    expect(allowed('design', 'issue', 'maint-2', 'author-1', ['assignee-1'], ['maint-2'])).toBe(true)
+    expect(allowed('code', 'issue', 'maint-2', 'author-1', ['assignee-1'], ['maint-2'])).toBe(true)
+    expect(allowed('explain', 'issue', 'maint-2', 'author-1', ['assignee-1'], ['maint-2'])).toBe(true)
+
+    // 2. Under PolicyEngineBridge:
+    //    - unclear mention from unauthorized contributor is silently ignored (0 replies)
+    //    - `issue.design` allowed by RBAC for `developer` & `maintainer` opens a design ticket instead of refusing with "只有 @assignee"
+    //    - `issue.code` refused for `developer` mentions maintainers/admins/assignee accurately
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({ issueCheck: { enabled: false } }))
+    const fakeForge = makeFakeForge({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      load: async () => ({
+        number: 26,
+        title: '[Bug Report]: test',
+        body: 'details',
+        state: 'open',
+        user: { login: 'stephen3zero' },
+        assignees: [{ login: 'guoqiangqi' }],
+        labels: [{ name: 'issue-check-passed' }],
+      }),
+    })
+    const forges = new ForgeRegistry({ gitcode: () => fakeForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forges,
+    })
+    const started: string[] = []
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      {
+        openTask: (_trigger: unknown, spec: { title: string }) => {
+          started.push(spec.title)
+          return `tkt-${started.length}`
+        },
+        stopTicket: () => {},
+      } as never,
+      () => 'sunmao666',
+      () => {},
+      undefined,
+      undefined,
+      async (text) => text.includes('设计方案') ? 'design' : text.includes('开始开发') ? 'code' : undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+
+    // Unclear chitchat from non-maintainer/non-admin -> silently ignored (0 comments posted)
+    await workflow.mention({
+      id: 'tr-chitchat',
+      source: 'gitcode',
+      threads: [{ source: 'gitcode', id: 'issue:26' }],
+      actor: { source: 'gitcode', id: 'stephen3zero-contributor' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@sunmao666 哈喽你是谁',
+      meta: { number: 26, isPr: false },
+    })
+    expect(fakeForge.postedComments).toHaveLength(0)
+
+    // `issue.design` is permitted for `developer` in default RBAC -> opens design ticket!
+    await workflow.mention({
+      id: 'tr-design',
+      source: 'gitcode',
+      threads: [{ source: 'gitcode', id: 'issue:26' }],
+      actor: { source: 'gitcode', id: 'stephen3zero-contributor' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@sunmao666 帮我设计方案',
+      meta: { number: 26, isPr: false },
+    })
+    expect(started.some(t => t.startsWith('design #26'))).toBe(true)
+
+    // `issue.code` is restricted to maintainer/admin -> refused with accurate message mentioning maintainers/admins/assignee
+    await workflow.mention({
+      id: 'tr-code-refused',
+      source: 'gitcode',
+      threads: [{ source: 'gitcode', id: 'issue:26' }],
+      actor: { source: 'gitcode', id: 'stephen3zero-contributor' },
+      human: true,
+      addressed: 'mention',
+      at: new Date().toISOString(),
+      text: '@sunmao666 开始开发',
+      meta: { number: 26, isPr: false },
+    })
+    const refusalComment = fakeForge.postedComments.find(c => c.body.includes('代码开发工单'))
+    expect(refusalComment?.body).toContain('仓库维护者')
+    expect(refusalComment?.body).toContain('@guoqiangqi')
+
+    bridge.dispose()
+    store.close()
+  })
 })
