@@ -2043,6 +2043,24 @@ export class PolicyEngineBridge {
         cascadedDraftIds.push(sib.draftId)
       }
     }
+    if (
+      input.decision === 'approved'
+      && !skipPublicWrite
+      && targetNumber !== undefined
+      && (deliveredOp === 'closeIssue' || deliveredOp === 'closePull' || deliveredOp === 'merge')
+    ) {
+      const reconciled = this.reconcileClosedTarget({
+        ...(forge?.source ? { source: forge.source } : explicitSource ? { source: explicitSource } : {}),
+        repo: forge?.repository || existing.repoKey,
+        targetNumber,
+        isPull,
+        state: deliveredOp === 'merge' ? 'merged' : 'closed',
+        operatorLogin: input.operatorLogin,
+      })
+      for (const closedId of reconciled.closedDraftIds) {
+        if (!cascadedDraftIds.includes(closedId)) cascadedDraftIds.push(closedId)
+      }
+    }
 
     // Determine whether this resolution unblocks a blocking gate so Runtime can immediately advance downstream stages.
     const isRejectedBlockingDraft = input.decision === 'rejected' && (
@@ -2121,6 +2139,70 @@ export class PolicyEngineBridge {
       ...(unblocksGate ? { unblockedGate: true } : {}),
       ...(deliveryNote ? { deliveryNote } : {}),
     }
+  }
+
+  /**
+   * Auto-closes stale pending drafts and releases active human takeovers for a target Issue/PR
+   * that has been closed or merged (either externally on GitCode/GitHub or via SA/MCP commands).
+   * Idempotent: returns empty arrays when nothing pending/frozen remains for the target.
+   */
+  reconcileClosedTarget(input: {
+    readonly source?: ForgeSource
+    readonly repo?: string
+    readonly targetNumber: number
+    readonly isPull: boolean
+    readonly state: 'closed' | 'merged'
+    readonly operatorLogin?: string
+  }): { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] } {
+    if (!Number.isInteger(input.targetNumber) || input.targetNumber <= 0) {
+      return { closedDraftIds: [], releasedTakeoverKeys: [] }
+    }
+    const actor = input.operatorLogin?.trim() || `system:target-${input.state}`
+    const expectedRepo = input.repo?.trim().toLowerCase()
+    const closedDraftIds: string[] = []
+    const pendingDrafts = this.listDrafts('pending', 200)
+    for (const d of pendingDrafts) {
+      const dNum = typeof d.payload?.targetNumber === 'number' ? d.payload.targetNumber : undefined
+      const dPull = Boolean(d.payload?.isPull)
+      if (dNum !== input.targetNumber || dPull !== input.isPull) continue
+      const dSrc = d.payload?.source === 'gitcode' || d.payload?.source === 'github' ? d.payload.source : undefined
+      if (input.source && dSrc && dSrc !== input.source) continue
+      const dRepo = d.repoKey?.trim().toLowerCase()
+      if (expectedRepo && expectedRepo !== 'default/repo' && dRepo && dRepo !== 'default/repo' && dRepo !== expectedRepo) continue
+      this.stateStore.updateDraftStatus(d.draftId, 'rejected', actor)
+      this.pruneResolvedDraftFromCaches(d.actionId, d.draftId)
+      closedDraftIds.push(d.draftId)
+    }
+
+    const releasedTakeoverKeys: string[] = []
+    const kind = input.isPull ? 'pr' : 'issue'
+    const reason = `目标 ${input.isPull ? 'PR' : 'Issue'} #${input.targetNumber} 已${input.state === 'merged' ? '合入' : '关闭'}，自动解除人工接管冻结`
+    const targetKey = `community:${kind}:${input.targetNumber}`
+    if (this.activeTakeoverTickets.has(targetKey) || this.stateStore.isTicketTakenOver(targetKey)) {
+      this.resumeTakeover(targetKey, actor, reason)
+      releasedTakeoverKeys.push(targetKey)
+    }
+    for (const ticket of this.store.tickets.open()) {
+      if (ticket.ended) continue
+      if (!this.ticketMatchesTarget(ticket, input.targetNumber, input.isPull)) continue
+      if (this.activeTakeoverTickets.has(ticket.id) || this.stateStore.isTicketTakenOver(ticket.id)) {
+        this.resumeTakeover(ticket.id, actor, reason)
+        releasedTakeoverKeys.push(ticket.id)
+      }
+    }
+
+    const place = input.isPull ? 'pull' : 'issue'
+    const prefixes = input.source ? [`${input.source}:${place}:${input.targetNumber}`] : [`gitcode:${place}:${input.targetNumber}`, `github:${place}:${input.targetNumber}`]
+    for (const key of [...this.recentEgress.keys()]) {
+      if (prefixes.some(p => key === p || key.startsWith(`${p}:`))) {
+        this.recentEgress.delete(key)
+      }
+    }
+
+    if (closedDraftIds.length > 0 || releasedTakeoverKeys.length > 0) {
+      this.log(`reconcileClosedTarget ${kind}#${input.targetNumber} (${input.state}): auto-closed ${closedDraftIds.length} pending draft(s), released ${releasedTakeoverKeys.length} takeover(s)`)
+    }
+    return { closedDraftIds, releasedTakeoverKeys }
   }
 
   private pruneResolvedDraftFromCaches(actionId: string, draftId?: string): void {

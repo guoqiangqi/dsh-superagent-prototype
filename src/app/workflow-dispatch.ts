@@ -40,7 +40,8 @@ export class WorkflowDispatch {
     private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>,
     private readonly onPullMerged?: (source: 'github' | 'gitcode', number: number, author: string) => void,
     private readonly policyEngine?: PolicyEngineBridge,
-    private readonly onReviewRequest?: (number: number, source: string, replyContext?: { readonly actor?: string; readonly said?: string }) => void) {
+    private readonly onReviewRequest?: (number: number, source: string, replyContext?: { readonly actor?: string; readonly said?: string }) => void,
+    private readonly onTargetClosed?: (source: 'github' | 'gitcode', repo: string, number: number, pull: boolean, state: 'closed' | 'merged', actor: string) => void) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       ...(gitcode ? { gitcode } : {}),
@@ -182,6 +183,10 @@ export class WorkflowDispatch {
     if (action === 'reject') {
       await runScoped(async () => {
         await forge.closePull(number)
+        const egressState = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'pull', number })?.deliveryState
+        if (!egressState || egressState === 'executed') {
+          this.onTargetClosed?.(forge.source, forge.repository, number, true, 'closed', actor)
+        }
         await this.reply(number, `已按 @${actor} 的要求关闭这条 PR。关联的 issue 不关闭。`, undefined, said, source, true)
         this.progress(number, 'rejected', { actor, trigger: trigger.id, said }, source)
       })
@@ -378,7 +383,13 @@ export class WorkflowDispatch {
       this.progress(number, 'refused', { reason: 'missing', actor, trigger, said }, forge.source)
       return
     }
-    for (const target of targets) await forge.closeIssue(target, 'not_planned')
+    for (const target of targets) {
+      await forge.closeIssue(target, 'not_planned')
+      const egressState = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'issue', number: target })?.deliveryState
+      if (!egressState || egressState === 'executed') {
+        this.onTargetClosed?.(forge.source, forge.repository, target, false, 'closed', actor)
+      }
+    }
     await this.reply(number, `已关闭 issue ${targets.map(item => `#${item}`).join('、')}。`, undefined, said, forge.source, place === 'pull')
     this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
   }
@@ -422,11 +433,13 @@ export class WorkflowDispatch {
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
     if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said, ...(parsed.message ? { reason: parsed.message.slice(0, 200) } : {}) }, forge.source); return }
     if (author) this.onPullMerged?.(forge.source, number, author)
+    this.onTargetClosed?.(forge.source, forge.repository, number, true, 'merged', actor)
     const closed: number[] = []
     for (const issue of this.linked(body)) {
       try {
         await forge.closeIssue(issue, 'completed')
         closed.push(issue)
+        this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', actor)
       } catch (error) {
         this.log(`close linked issue #${issue} after merging #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
       }

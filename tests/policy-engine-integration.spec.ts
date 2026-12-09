@@ -3006,4 +3006,87 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('auto-closes stale pending drafts and releases active takeovers when target Issue/PR closes or merges', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    const rawForge = makeFakeForge({ source: 'gitcode', repository: 'sunmao666/dsh-deepseek-prototype' })
+    const forges = new ForgeRegistry({ gitcode: () => rawForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        egress: {
+          scenarios: {
+            reviewer_recommendation: 'draft',
+            pr_incremental_review: 'draft',
+          },
+        },
+      },
+    }, 'admin')
+
+    const gated = bridge.wrapForge(rawForge)
+    // Queue drafts on PR #10 and PR #11, and freeze PR #10 under human takeover
+    await gated.addAssignee(10, 'guoqiangqi', true)
+    await gated.comment(10, '### PR 评审建议\n<!-- dsh-superagent-review:abc -->', true)
+    await gated.addAssignee(11, 'guoqiangqi', true)
+    bridge.startTakeover('community:pr:10', 'stephen3zero-maintainer', 'manual review')
+    expect(bridge.listDrafts('pending').length).toBe(3)
+    expect(bridge.isTicketTakenOver('community:pr:10')).toBe(true)
+
+    // Seed corpus item for PR #10 and patch title/labels/state
+    corpus.upsert('gitcode', 'sunmao666/dsh-deepseek-prototype', [{
+      number: 10,
+      pull: true,
+      title: 'Old PR Title',
+      body: 'body',
+      state: 'open',
+      author: 'alice',
+      labels: ['needs-human-review', 'pr-check-failed'],
+    }])
+    expect(corpus.patchItemMeta('gitcode', 'sunmao666/dsh-deepseek-prototype', true, 10, {
+      title: 'Updated PR Title',
+      replaceLabels: ['passed'],
+    })).toBe(true)
+    const updatedItem = corpus.listOpen('gitcode', 'sunmao666/dsh-deepseek-prototype').find(i => i.number === 10)
+    expect(updatedItem?.title).toBe('Updated PR Title')
+    expect(updatedItem?.labels).toEqual(['passed'])
+
+    // Reconcile PR #10 as merged -> closes ONLY PR #10's 2 pending drafts & releases takeover, leaving PR #11 untouched
+    const rec = bridge.reconcileClosedTarget({
+      source: 'gitcode',
+      repo: 'sunmao666/dsh-deepseek-prototype',
+      targetNumber: 10,
+      isPull: true,
+      state: 'merged',
+    })
+    expect(rec.closedDraftIds.length).toBe(2)
+    expect(rec.releasedTakeoverKeys).toContain('community:pr:10')
+    expect(bridge.isTicketTakenOver('community:pr:10')).toBe(false)
+    const remainingPending = bridge.listDrafts('pending')
+    expect(remainingPending.length).toBe(1)
+    expect(remainingPending[0]?.payload.targetNumber).toBe(11)
+
+    // Idempotent second call does nothing
+    const rec2 = bridge.reconcileClosedTarget({
+      source: 'gitcode',
+      repo: 'sunmao666/dsh-deepseek-prototype',
+      targetNumber: 10,
+      isPull: true,
+      state: 'merged',
+    })
+    expect(rec2.closedDraftIds).toEqual([])
+    expect(rec2.releasedTakeoverKeys).toEqual([])
+
+    corpus.close()
+    bridge.dispose()
+    store.close()
+  })
 })

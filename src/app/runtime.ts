@@ -508,6 +508,48 @@ export class Runtime extends Service implements SourceHost {
         }
         return map
       }
+      const reconcileTargetClosed = (
+        source: 'gitcode' | 'github',
+        repo: string,
+        number: number,
+        isPull: boolean,
+        state: 'closed' | 'merged',
+        actor?: string,
+      ): { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] } => {
+        corpus.patchItemMeta(source, repo, isPull, number, { state })
+        this.itemCache.delete(`${source}:${isPull ? 'pull' : 'issue'}:${number}`)
+        const res = policyEngine.reconcileClosedTarget({
+          source,
+          repo,
+          targetNumber: number,
+          isPull,
+          state,
+          ...(actor ? { operatorLogin: actor } : {}),
+        })
+        if (res.closedDraftIds.length > 0 || res.releasedTakeoverKeys.length > 0) {
+          const verb = state === 'merged' ? '已合入' : '已关闭'
+          const targetLabel = `${isPull ? 'PR' : 'Issue'} #${number}`
+          const parts: string[] = []
+          if (res.closedDraftIds.length > 0) parts.push(`自动结单 ${res.closedDraftIds.length} 条滞留待审草稿`)
+          if (res.releasedTakeoverKeys.length > 0) parts.push(`自动解除 ${res.releasedTakeoverKeys.length} 项人工接管冻结`)
+          const relay = draftReviewRelay({
+            source,
+            repository: repo,
+            place: isPull ? 'pull' : 'issue',
+            number,
+            draftId: res.closedDraftIds[0] ?? `target-${state}-${number}`,
+            decision: 'rejected',
+            outcome: `target_${state}`,
+            operatorLogin: actor || `system:target-${state}`,
+            executedAction: `${targetLabel} ${verb}，${parts.join('、')}`,
+            unblocksGate: false,
+            skipPublicWrite: true,
+            cascadedCount: Math.max(0, res.closedDraftIds.length - 1),
+          })
+          this.sessions?.relay(relay.id, relay.text)
+        }
+        return res
+      }
       this.buildMcpTarget = (sourceOverride?: 'gitcode' | 'github') => ({
         runtime: this,
         policyEngine,
@@ -519,6 +561,43 @@ export class Runtime extends Service implements SourceHost {
         getPrimarySource: () => getActiveSource(sourceOverride),
         getGitcodeApiBase,
         getPrecheckRules,
+        syncObservedItemState: (item: {
+          readonly kind: 'issue' | 'pr'
+          readonly number: number
+          readonly state?: 'open' | 'closed' | 'merged'
+          readonly title?: string
+          readonly labels?: readonly string[]
+          readonly author?: string
+          readonly body?: string
+          readonly changedPaths?: readonly string[]
+          readonly updatedAt?: string
+        }) => {
+          const repo = getActiveRepo(sourceOverride)
+          const primarySource = getActiveSource(sourceOverride)
+          const isPull = item.kind === 'pr'
+          const patched = corpus.patchItemMeta(primarySource, repo, isPull, item.number, {
+            ...(item.state ? { state: item.state } : {}),
+            ...(item.title ? { title: item.title } : {}),
+            ...(item.labels ? { replaceLabels: item.labels } : {}),
+          })
+          if (!patched && item.title && item.state) {
+            corpus.upsert(primarySource, repo, [{
+              number: item.number,
+              pull: isPull,
+              title: item.title,
+              body: item.body ?? '',
+              state: item.state,
+              author: item.author ?? '',
+              labels: [...(item.labels ?? [])],
+              ...(item.changedPaths?.length ? { changedPaths: [...item.changedPaths] } : {}),
+              updatedAt: item.updatedAt ?? new Date().toISOString(),
+            }])
+          }
+          if (item.state === 'closed' || item.state === 'merged') {
+            return reconcileTargetClosed(primarySource, repo, item.number, isPull, item.state)
+          }
+          return { closedDraftIds: [], releasedTakeoverKeys: [] }
+        },
         listCorpusItems: () => {
           const repo = getActiveRepo(sourceOverride)
           const primarySource = getActiveSource(sourceOverride)
@@ -638,7 +717,11 @@ export class Runtime extends Service implements SourceHost {
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
         (forge, login) => community.isTrustedMaintainer(forge, login),
-        (req, opts) => policyEngine.decide(req, opts))
+        (req, opts) => policyEngine.decide(req, opts),
+        (forge, item) => {
+          const closedState = item.state === 'merged' ? 'merged' : 'closed'
+          reconcileTargetClosed(forge.source, forge.repository, item.number, Boolean(item.pull), closedState)
+        })
       const wakeWorker = (source: 'github' | 'gitcode', number: number, headSha: string, payload: Record<string, unknown>): boolean => {
         const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, true), `gitcode:${number}`] : [`github:${number}`]
         const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
@@ -712,6 +795,8 @@ export class Runtime extends Service implements SourceHost {
           community.recordMergedPull(source, number, author)
         }, policyEngine, (number, source, replyContext) => {
           reviews.request(number, source, replyContext)
+        }, (source, repo, number, pull, state, actor) => {
+          reconcileTargetClosed(source, repo, number, pull, state, actor)
         })
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },

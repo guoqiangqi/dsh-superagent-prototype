@@ -477,8 +477,8 @@ export class CorpusStore {
   }
 
   /**
-   * Immediately patches an existing corpus item's `labels` and/or `state` (write-through cache update
-   * after approved draft delivery or governance mutations so contributor/maintainer views never lag behind).
+   * Immediately patches an existing corpus item's `labels`, `title`, and/or `state` (write-through cache update
+   * after approved draft delivery, live platform refreshes, or governance mutations so contributor/maintainer views never lag behind).
    */
   patchItemMeta(
     source: string,
@@ -488,6 +488,8 @@ export class CorpusStore {
     patch: {
       readonly addLabels?: readonly string[]
       readonly removeLabels?: readonly string[]
+      readonly replaceLabels?: readonly string[]
+      readonly title?: string
       readonly state?: 'open' | 'closed' | 'merged'
     },
   ): boolean {
@@ -498,20 +500,32 @@ export class CorpusStore {
     ).get(source, repo, kind, number) as StoredRow | undefined
     if (!row) return false
     const item = rowToItem(row)
-    const removeSet = new Set((patch.removeLabels ?? []).map(l => l.trim().toLowerCase()).filter(Boolean))
-    const nextLabels = item.labels.filter(l => !removeSet.has(l.trim().toLowerCase()))
-    const existingLower = new Set(nextLabels.map(l => l.trim().toLowerCase()))
-    for (const rawAdd of patch.addLabels ?? []) {
-      const clean = rawAdd.trim()
-      if (clean && !existingLower.has(clean.toLowerCase())) {
-        existingLower.add(clean.toLowerCase())
-        nextLabels.push(clean)
+    let nextLabels: string[]
+    if (patch.replaceLabels !== undefined) {
+      nextLabels = [...new Set(patch.replaceLabels.map(l => l.trim()).filter(Boolean))]
+    } else {
+      const removeSet = new Set((patch.removeLabels ?? []).map(l => l.trim().toLowerCase()).filter(Boolean))
+      nextLabels = item.labels.filter(l => !removeSet.has(l.trim().toLowerCase()))
+      const existingLower = new Set(nextLabels.map(l => l.trim().toLowerCase()))
+      for (const rawAdd of patch.addLabels ?? []) {
+        const clean = rawAdd.trim()
+        if (clean && !existingLower.has(clean.toLowerCase())) {
+          existingLower.add(clean.toLowerCase())
+          nextLabels.push(clean)
+        }
       }
+    }
+    const nextTitle = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : item.title
+    const nextState = patch.state ?? item.state
+    const sameLabels = nextLabels.length === item.labels.length && nextLabels.every((l, idx) => l === item.labels[idx])
+    if (nextState === item.state && nextTitle === item.title && sameLabels) {
+      return false
     }
     this.upsert(source, repo, [{
       ...item,
+      title: nextTitle,
       labels: nextLabels,
-      state: patch.state ?? item.state,
+      state: nextState,
       updatedAt: new Date().toISOString(),
     }])
     return true

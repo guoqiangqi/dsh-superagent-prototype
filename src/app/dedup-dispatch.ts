@@ -53,11 +53,12 @@ export class DedupDispatch {
     onMergedPull?: (forge: Forge, item: CorpusItem) => void,
     private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
     private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
+    onClosedItem?: (forge: Forge, item: CorpusItem) => void,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
     this.corpus = corpus ?? new CorpusStore(':memory:')
-    this.sync = new CorpusSync(this.corpus, log, onMergedPull)
+    this.sync = new CorpusSync(this.corpus, log, onMergedPull, onClosedItem)
   }
 
   /** Evaluates Issue or PR `number` on `source`. Fails open (`blocked: false`) when disabled or on transient error. */

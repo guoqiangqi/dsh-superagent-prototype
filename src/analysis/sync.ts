@@ -40,13 +40,16 @@ export class CorpusSync {
     private readonly store: CorpusStore,
     private readonly log: (message: string) => void = () => {},
     private readonly onMergedPull?: (forge: Forge, item: CorpusItem) => void,
+    private readonly onClosedItem?: (forge: Forge, item: CorpusItem) => void,
   ) {}
 
-  private notifyMerged(forge: Forge, items: readonly CorpusItem[]): void {
-    if (!this.onMergedPull) return
+  private notifyStateTransitions(forge: Forge, items: readonly CorpusItem[]): void {
     for (const item of items) {
-      if (item.pull && item.state === 'merged' && item.author) {
+      if (this.onMergedPull && item.pull && item.state === 'merged' && item.author) {
         this.onMergedPull(forge, item)
+      }
+      if (this.onClosedItem && (item.state === 'closed' || item.state === 'merged')) {
+        this.onClosedItem(forge, item)
       }
     }
   }
@@ -58,7 +61,9 @@ export class CorpusSync {
       ...item,
       ...(cleanedPaths ? { changedPaths: cleanedPaths } : {}),
     }])
-    this.notifyMerged(forge, [item])
+    if (this.onMergedPull && item.pull && item.state === 'merged' && item.author) {
+      this.onMergedPull(forge, item)
+    }
   }
 
   /**
@@ -100,7 +105,7 @@ export class CorpusSync {
       if (!forge.listRecent) return true
       const items = await forge.listRecent(maxItems, signal)
       this.store.upsert(source, repo, items)
-      this.notifyMerged(forge, items)
+      this.notifyStateTransitions(forge, items)
       this.store.prune(source, repo, maxItems)
       this.store.setSyncState(source, repo, {
         watermark: newestTimestamp(items, state.watermark) ?? now,
@@ -115,7 +120,7 @@ export class CorpusSync {
       // Cold start: pull the most recently updated page first so dedup has immediate context.
       const page1 = await forge.listPage({ page: 1, perPage: Math.min(PAGE_SIZE, maxItems), sort: 'updated', direction: 'desc' }, signal)
       this.store.upsert(source, repo, page1.items)
-      this.notifyMerged(forge, page1.items)
+      this.notifyStateTransitions(forge, page1.items)
       watermark = newestTimestamp(page1.items, null) ?? now
       const done = !page1.hasMore || this.store.count(source, repo) >= maxItems
       this.store.setSyncState(source, repo, {
@@ -130,7 +135,7 @@ export class CorpusSync {
         const batch = await forge.listPage({ page, perPage: PAGE_SIZE, since: watermark, sort: 'updated', direction: 'asc' }, signal)
         if (!batch.items.length) break
         this.store.upsert(source, repo, batch.items)
-        this.notifyMerged(forge, batch.items)
+        this.notifyStateTransitions(forge, batch.items)
         watermark = newestTimestamp(batch.items, watermark) ?? watermark
         if (!batch.hasMore) break
       }
@@ -146,7 +151,7 @@ export class CorpusSync {
         const batch = await forge.listPage({ page, perPage: PAGE_SIZE, sort: 'updated', direction: 'desc' }, signal)
         if (!batch.items.length) { done = true; break }
         this.store.upsert(source, repo, batch.items)
-        this.notifyMerged(forge, batch.items)
+        this.notifyStateTransitions(forge, batch.items)
         page += 1
         if (!batch.hasMore || this.store.count(source, repo) >= maxItems) done = true
       }
