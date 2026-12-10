@@ -1506,7 +1506,6 @@ export class CommunityMcpGatewayService {
       const matchedItem = indexedAll.find(i => i.kind === (isPull ? 'pr' : 'issue') && i.number === num)
       const author = card.heldDraft?.structuredReview?.target.author || matchedItem?.author
       const includeTriage = isPull
-        || card.category === 'competing_pr_selection'
         || card.heldDraft?.scenarioId === 'reviewer_recommendation'
       try {
         const enriched = await this.host.enrichDecisionCardProfiles({

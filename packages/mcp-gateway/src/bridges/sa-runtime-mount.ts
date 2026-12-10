@@ -2235,7 +2235,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         ])].filter(Boolean)
         const policyCommitters = [...new Set([
           ...(compiled.admission.sigRoster?.committers ?? []),
-          ...[...compiled.admission.ownersMap.values()].flatMap(e => [...(e.approvers ?? []), ...(e.reviewers ?? []), ...(e.owners ?? [])]),
+          ...[...compiled.admission.ownersMap.values()].flatMap(owners => owners),
         ])].filter(c => c && !policyMaintainers.some(m => m.toLowerCase() === c.toLowerCase()))
 
         const isMaintainerInPolicy = policyMaintainers.some(m => m.toLowerCase() === lowerAuthor)
@@ -2338,7 +2338,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         ])].filter(Boolean)
         const committers = [...new Set([
           ...(compiled.admission.sigRoster?.committers ?? []),
-          ...[...compiled.admission.ownersMap.values()].flatMap(e => [...(e.approvers ?? []), ...(e.reviewers ?? []), ...(e.owners ?? [])]),
+          ...[...compiled.admission.ownersMap.values()].flatMap(owners => owners),
         ])].filter(c => c && !maintainers.some(m => m.toLowerCase() === c.toLowerCase()))
         const hasRoster = maintainers.length > 0 || committers.length > 0
         const shouldRunTriage = Boolean(input.includeTriage) && !cannTriageAdvisory && hasRoster && (input.kind === 'issue' || Boolean(author))
@@ -2351,9 +2351,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
               const openIssuesAssigned = indexedAll.filter(i => i.kind === 'issue' && i.state === 'open' && i.assignees.some(a => a.toLowerCase() === lower)).length
               const openPrsReviewing = indexedAll.filter(i => i.kind === 'pr' && i.state === 'open' && i.assignees.some(a => a.toLowerCase() === lower)).length
               const ownedPaths: string[] = []
-              for (const [dir, entry] of compiled.admission.ownersMap.entries()) {
-                const list = [...(entry.approvers ?? []), ...(entry.reviewers ?? []), ...(entry.owners ?? [])]
-                if (list.some(o => o.toLowerCase() === lower)) {
+              for (const [dir, owners] of compiled.admission.ownersMap.entries()) {
+                if (owners.some(o => o.toLowerCase() === lower)) {
                   ownedPaths.push(dir ? `${dir.replace(/\/+$/, '')}/**` : '**')
                 }
               }
