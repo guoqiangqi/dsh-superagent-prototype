@@ -462,13 +462,23 @@ export class Runtime extends Service implements SourceHost {
         const s = store.settings()
         const biz = policyEngine.businessRules()
         return {
+          prCheckEnabled: biz.prCheck.enabled ?? s.prCheck.enabled,
           requireLinkedIssue: biz.prCheck.requireLinkedIssue ?? s.prCheck.requireIssueRef,
           minDescriptionChars: s.prCheck.minDescriptionLength,
           blockSecretsAndSensitiveFiles: s.prCheck.blockSecrets,
           conflictWarningEnabled: biz.prCheck.conflictWarning ?? s.prCheck.conflictWarning,
           requireDco: s.prCheck.requireDco,
           maxChangedFiles: s.prCheck.maxChangedFiles,
+          blockReviewOnFail: s.prCheck.blockReviewOnFail,
+          prCheckPassedLabel: s.prCheck.passedLabel,
+          prCheckFailedLabel: s.prCheck.failedLabel,
           issueCheckEnabled: biz.issue.check.enabled ?? s.issueCheck.enabled,
+          issueCheckBlockAccept: s.issueCheck.blockAccept,
+          issueCheckPassedLabel: s.issueCheck.passedLabel,
+          issueCheckFailedLabel: s.issueCheck.failedLabel,
+          issueVerifyEnabled: biz.issue.autoResponder.verifyValidity ?? s.autoResponder.verifyValidity,
+          sourceAttributionEnabled: biz.issue.autoResponder.sourceAttribution ?? s.autoResponder.sourceAttribution,
+          sandboxVerifyEnabled: s.autoResponder.sandboxVerify,
         }
       }
       const openTicketBindingMap = (filterSource?: 'gitcode' | 'github') => {
