@@ -137,6 +137,37 @@ describe('policy-center-utils', () => {
     expect(preview.bodyPreview).toBe('请修正空指针边界检查。')
   })
 
+  it('expands hand-written non-empty inline flow mappings into valid block YAML without losing keys', () => {
+    const inlineYaml = [
+      'version: 2',
+      'kind: CommunityPolicy',
+      'community_name: inline-community',
+      'locked_floors: { max_egress_mode: draft, custom_floor_flag: keep_me }',
+      'defaults:',
+      '  service:',
+      '    egress:',
+      '      scenarios: { pr_incremental_review: draft, custom_unmodeled_key: shadow }',
+      '',
+    ].join('\n')
+
+    const form = {
+      ...baseForm,
+      communityName: 'inline-community',
+      maxEgressMode: 'draft' as const,
+      enforceRequireCiForMerge: true,
+      defScenarios: { ...baseForm.defScenarios, pr_incremental_review: 'auto' as const, issue_auto_response: 'draft' as const },
+    }
+
+    const merged = mergeCommunityYamlFromForm(inlineYaml, form)
+    const parsed = parseYaml(merged) as any
+    expect(parsed.locked_floors.max_egress_mode).toBe('draft')
+    expect(parsed.locked_floors.custom_floor_flag).toBe('keep_me')
+    expect(parsed.locked_floors.require_ci_for_merge).toBe(true)
+    expect(parsed.defaults.service.egress.scenarios.pr_incremental_review).toBe('auto')
+    expect(parsed.defaults.service.egress.scenarios.issue_auto_response).toBe('draft')
+    expect(parsed.defaults.service.egress.scenarios.custom_unmodeled_key).toBe('shadow')
+  })
+
   it('keeps browser client bundle free of non-platform external requires (no require("yaml"))', () => {
     const src = readFileSync(join(process.cwd(), 'src/client/policy-center-utils.ts'), 'utf8')
     expect(src).not.toMatch(/from\s+['"]yaml['"]/)

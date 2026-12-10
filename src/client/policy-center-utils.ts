@@ -116,8 +116,59 @@ function blockEndIndex(lines: readonly string[], startIdx: number, parentIndent:
   return end
 }
 
+function parseSimpleInlineFlowMapping(inner: string): Array<[string, string]> | undefined {
+  const trimmed = inner.trim()
+  if (!trimmed) return []
+  const entries: Array<[string, string]> = []
+  let depth = 0
+  let quote: '"' | "'" | null = null
+  let start = 0
+  const parts: string[] = []
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!
+    if (quote) {
+      if (ch === '\\' && quote === '"') { i++; continue }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue }
+    if (ch === '{' || ch === '[') { depth++; continue }
+    if (ch === '}' || ch === ']') { depth--; continue }
+    if (ch === ',' && depth === 0) {
+      parts.push(trimmed.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (quote || depth !== 0) return undefined
+  parts.push(trimmed.slice(start))
+  for (const part of parts) {
+    const seg = part.trim()
+    if (!seg) continue
+    const colon = seg.indexOf(':')
+    if (colon <= 0) return undefined
+    const k = seg.slice(0, colon).trim().replace(/^['"]|['"]$/g, '')
+    const v = seg.slice(colon + 1).trim()
+    if (!k) return undefined
+    entries.push([k, v])
+  }
+  return entries
+}
+
+function expandInlineFlowMappingIfNeeded(lines: string[], keyIdx: number, indent: number): boolean {
+  const keyLine = lines[keyIdx]!
+  const m = /^(\s*(?:[a-zA-Z0-9_-]+|"[^"]+"|'[^']+')\s*):\s*\{([^}]*)\}\s*(#.*)?$/.exec(keyLine)
+  if (!m) return false
+  const parsed = parseSimpleInlineFlowMapping(m[2] ?? '')
+  if (!parsed) return false
+  const header = m[3] ? `${m[1]}: ${m[3]}` : `${m[1]}:`
+  const childPad = ' '.repeat(indent + 2)
+  const expanded = [header, ...parsed.map(([k, v]) => `${childPad}${k}: ${v}`)]
+  lines.splice(keyIdx, 1, ...expanded)
+  return true
+}
+
 function findPathRange(
-  lines: readonly string[],
+  lines: string[],
   path: readonly string[],
 ): { readonly keyIdx: number; readonly endIdx: number; readonly indent: number } | undefined {
   let rangeStart = 0
@@ -135,6 +186,12 @@ function findPathRange(
       }
     }
     if (foundIdx === -1) return undefined
+    if (segIdx < path.length - 1) {
+      const prevLen = lines.length
+      if (expandInlineFlowMappingIfNeeded(lines, foundIdx, expectedIndent)) {
+        rangeEnd += lines.length - prevLen
+      }
+    }
     const nextEnd = blockEndIndex(lines, foundIdx, expectedIndent)
     if (segIdx === path.length - 1) {
       return { keyIdx: foundIdx, endIdx: nextEnd, indent: expectedIndent }
@@ -165,10 +222,10 @@ function ensureParentBlock(
   }
   const existing = findPathRange(lines, parentPath)
   if (existing) {
-    // Strip inline empty `{}` if present (e.g. `defaults: {}` -> `defaults:`)
-    const keyLine = lines[existing.keyIdx]!
-    if (/:\s*\{\s*\}\s*(?:#.*)?$/.test(keyLine)) {
-      lines[existing.keyIdx] = keyLine.replace(/:\s*\{\s*\}\s*(#.*)?$/, (_, c) => (c ? `: ${c}` : ':'))
+    // Expand inline flow mapping if present (e.g. `defaults: {}` or `scenarios: { a: draft }`)
+    if (expandInlineFlowMappingIfNeeded(lines, existing.keyIdx, existing.indent)) {
+      const updatedEnd = blockEndIndex(lines, existing.keyIdx, existing.indent)
+      return { insertIdx: updatedEnd, childIndent: existing.indent + 2 }
     }
     let childIndent = existing.indent + 2
     for (let i = existing.keyIdx + 1; i < existing.endIdx; i++) {
@@ -223,7 +280,7 @@ function deleteYamlPath(lines: string[], path: readonly string[]): void {
   lines.splice(existing.keyIdx, existing.endIdx - existing.keyIdx)
 }
 
-function getYamlStringList(lines: readonly string[], path: readonly string[]): string[] {
+function getYamlStringList(lines: string[], path: readonly string[]): string[] {
   const existing = findPathRange(lines, path)
   if (!existing) return []
   const keyLine = lines[existing.keyIdx]!
@@ -245,7 +302,7 @@ function getYamlStringList(lines: readonly string[], path: readonly string[]): s
   return out
 }
 
-function isMappingBlockEmpty(lines: readonly string[], path: readonly string[]): boolean {
+function isMappingBlockEmpty(lines: string[], path: readonly string[]): boolean {
   const existing = findPathRange(lines, path)
   if (!existing) return false
   for (let i = existing.keyIdx + 1; i < existing.endIdx; i++) {
