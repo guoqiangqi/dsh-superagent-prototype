@@ -1,0 +1,117 @@
+# ============================================================================
+# community-policy.yaml — Community-Level Policy Baseline (L-Org · v2)
+# Inheritance: L-Sys (Red-line, code-locked) > L-Org (This file) > L-Repo
+# ============================================================================
+version: 2
+kind: CommunityPolicy
+community_name: open-ai-community
+metadata:
+  description: Community-wide governance baseline, external roster whitelist, and monotonic safety floors.
+  maintainer_sig: sig-community-infra
+
+# Whitelisted governance repositories allowed for cross-repo roster loading (prevents SSRF)
+allowed_roster_repos:
+  - cann/community
+
+default_roster:
+  repo: cann/community
+  branch: master
+  sigs_dir: CANN/sigs
+  org_info_path: CANN/org-info.yaml
+  strict_case_gitcode_id: true
+
+# Monotonic floors: single repositories can tighten these, never loosen or disable them.
+locked_floors:
+  floor_plugins:
+    - intake-guard
+  max_egress_mode: auto
+  max_burst_limit_per_10m: 15
+  require_ci_for_merge: true
+  enforce_guard_enabled: true
+  locked_admins:
+    - community-admin
+
+# Community defaults inherited by repositories without explicit overrides
+defaults:
+  service:
+    rbac:
+      owners_files:
+        - OWNERS
+        - MAINTAINERS
+      trusted_bots:
+        - cann-robot
+      strict_case_id: true
+    ingress:
+      eval_mode: observe
+      eval_timeout_ms: 120000
+      guard:
+        enabled: true
+        trust_roster: either
+        burst_limit_per_10m: 10
+        quarantine_label: needs-human-review
+    egress:
+      scenarios:
+        issue_missing_info: shadow
+        issue_root_cause_dedup: shadow
+        issue_auto_response: shadow
+        pr_competing_selection: shadow
+        pr_ci_diagnosis: shadow
+        pr_incremental_review: shadow
+        reviewer_recommendation: shadow
+        intake_coarse_screening: shadow
+        stale_lifecycle: shadow
+      attention:
+        max_pending_per_maintainer: 5
+        batch_digest_minutes: 30
+      require_human_approval_for_high_risk: true
+  business:
+    workflow:
+      roster: maintainers
+      pr_by_path: true
+      fallback_to_root: true
+      require_ci_for_merge: true
+      max_auto_reviewers: 2
+    review:
+      enabled: true
+      roster: owners
+      auto_review_on_open: true
+      incremental_review: true
+      max_files: 50
+    dedup:
+      enabled: true
+      similarity_threshold: 0.78
+      lookback_days: 90
+      max_candidates: 5
+    issue:
+      check:
+        enabled: true
+        missing_info_label: needs-more-info
+        auto_comment: true
+      auto_responder:
+        enabled: true
+        verify_validity: false
+        source_attribution: true
+      triage_label:
+        enabled: true
+        roster: maintainers
+        auto_assign: true
+    pr_check:
+      enabled: true
+      conflict_warning: true
+      require_linked_issue: false
+      max_diff_lines: 2000
+      roster: owners
+    ci_doctor:
+      enabled: true
+      auto_diagnose_failures: true
+      max_log_lines: 500
+    stale:
+      enabled: false
+      days_before_stale: 60
+      days_before_close: 14
+      stale_label: stale
+      exempt_labels:
+        - pinned
+        - security
+        - keep-open
+      close_pr: false

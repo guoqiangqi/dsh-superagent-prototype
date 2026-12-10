@@ -1,0 +1,3646 @@
+/**
+ * Role-Adaptive Community MCP Collaboration Core Service (`CommunityMcpGatewayService`).
+ *
+ * Powers both the standard MCP JSON-RPC tools/resources and the Sidebar Webview HTTP API
+ * with a single deterministic, policy-governed business core.
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import {
+  compilePolicy,
+  DEFAULT_L_ORG_BASELINE,
+  diffPolicySnapshots,
+  evaluateIngress,
+  L_SYS_INVARIANTS,
+  matchesAnyGlob,
+  matchesTargetBranch,
+  resolveEffectiveEgressMode,
+  resolveOwnersForFile,
+  PolicyV2Schema,
+  RepoPolicySchema,
+  SCENARIO_IDS,
+  type CompiledPolicy,
+  type DraftHeldEntry,
+  type EgressReviewDecision,
+  type GoalMandateDraft,
+  type LOrgBaseline,
+  type PolicyTraceMeta,
+  type ScenarioId,
+  type SigRosterBundle,
+} from '../../../policy-engine/src/index.ts'
+import { GatewayAuthError, GitcodeIdentityResolver } from '../auth/gitcode-identity.ts'
+import {
+  detectSubmissionCollisions,
+  formatCommunityTargetRef,
+  parseCommunityTargetRef,
+  type McpGatewayHost,
+} from '../bridges/sa-runtime-host.ts'
+import type {
+  ContributorAppealRecord,
+  ContributorWorkItemStatus,
+  DraftDecisionOverrideInput,
+  MaintainerInboxCard,
+  MaintainerInboxView,
+  OutboundGovernanceReceipt,
+  PolicyHierarchyInspectionView,
+  PrecheckFinding,
+  PrecheckSubmissionInput,
+  PrecheckSubmissionResult,
+  PublicRepoPrecheckContract,
+  ResolvedCommunityIdentity,
+  RoleNotificationFeed,
+  RoleNotificationItem,
+  StructuredDraftReview,
+  ValidateRepoPolicyDraftResult,
+} from '../types.ts'
+import {
+  detectPublicDesensitizationViolation,
+  isValidGovernanceMarkerId,
+  redactDiagnosticText,
+  renderConfirmedPublicComment,
+  scanTextForSecrets,
+} from './desensitize.ts'
+
+const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)\.env(?:\.|$)/i,
+  /\.(?:pem|key|p12|pfx)$/i,
+  /(?:^|\/)id_(?:rsa|ed25519)$/i,
+]
+
+export const ALLOWED_CARD_DECISION_ACTIONS = [
+  'confirm_dedup_decision',
+  'keep_independent_decision',
+  'confirm_pr_selection',
+  'assign_with_co_reviewer',
+  'batch_quarantine_confirm',
+  'grant_guard_override',
+] as const
+
+export type CardDecisionAction = (typeof ALLOWED_CARD_DECISION_ACTIONS)[number]
+const ALLOWED_CARD_DECISION_SET: ReadonlySet<string> = new Set<string>(ALLOWED_CARD_DECISION_ACTIONS)
+
+function matchesLogin(a: string, b: string, strictCase: boolean): boolean {
+  return strictCase
+    ? a.trim() === b.trim()
+    : a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
+const shortFingerprint = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 12)
+// Shared by service instances in this process; SA's executor also claims its persisted draft.
+const inFlightDraftActions = new Map<string, { operator: string; startedAt: string }>()
+
+export class GatewayDomainError extends Error {
+  readonly statusCode: 400 | 403 | 404 | 409
+  readonly code: string
+  readonly details?: Record<string, unknown>
+
+  constructor(statusCode: 400 | 403 | 404 | 409, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.name = 'GatewayDomainError'
+    this.statusCode = statusCode
+    this.code = code
+    this.details = details
+  }
+}
+
+export class CommunityMcpGatewayService {
+  private readonly host: McpGatewayHost
+  private readonly auth: GitcodeIdentityResolver
+  private readonly startedAtMs = Date.now()
+  private readonly conflictStates = new Map<number, { active: boolean; epoch: number }>()
+  private quotaState = { active: false, epoch: 0 }
+
+  constructor(params: {
+    readonly host: McpGatewayHost
+    readonly auth: GitcodeIdentityResolver
+  }) {
+    this.host = params.host
+    this.auth = params.auth
+  }
+
+  listDemoPersonas() {
+    return this.auth.listDemoPersonas()
+  }
+
+  /** Non-sensitive operational health & runtime observability snapshot for `/gateway/api/health`. */
+  getHealthSnapshot(): {
+    readonly repository: string
+    readonly targetBranch: string
+    readonly demoPersonasEnabled: boolean
+    readonly policySnapshotId: string
+    readonly pendingDrafts: number
+    readonly confirmedDecisions: number
+    readonly openIssues: number
+    readonly openPulls: number
+    readonly uptimeSec: number
+  } {
+    const compiled = this.host.hub.currentPolicy()
+    const indexed = this.host.listIndexedItems()
+    return {
+      repository: this.host.repository,
+      targetBranch: this.host.targetBranch,
+      demoPersonasEnabled: this.auth.listDemoPersonas().length > 0,
+      policySnapshotId: compiled.snapshot.snapshotId,
+      pendingDrafts: this.host.gatedForge.draftQueue.length,
+      confirmedDecisions: this.host.listConfirmedDecisions().length,
+      openIssues: indexed.filter(i => i.state === 'open' && i.kind === 'issue').length,
+      openPulls: indexed.filter(i => i.state === 'open' && i.kind === 'pr').length,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000)),
+    }
+  }
+
+  async authenticate(token: string | undefined): Promise<ResolvedCommunityIdentity> {
+    const explicitRoot = this.host.getPolicyCompileContext?.().explicitLocalRootOwners
+    return this.auth.resolveIdentity(token, this.host.hub.currentPolicy(), explicitRoot)
+  }
+
+  // ==========================================================================
+  // 1. Contributor Pre-Submit Contract, Precheck, Collision Avoidance & Status
+  // ==========================================================================
+
+  private isCannDomainRepository(compiled: CompiledPolicy): boolean {
+    if (/\b(?:cann|ascend|ops-nn|npu)\b/i.test(this.host.repository)) return true
+    if (compiled.admission.sigRoster?.sourceRepo.toLowerCase().includes('cann')) return true
+    if (compiled.verification.rules.some(r => r.requiredHardwareLabels.length > 0)) return true
+    return false
+  }
+
+  private resolveEffectivePrRules(compiled: CompiledPolicy): {
+    readonly prCheckEnabled: boolean
+    readonly requireLinkedIssue: boolean
+    readonly minDescriptionChars: number
+    readonly blockSecretsAndSensitiveFiles: boolean
+    readonly conflictWarningEnabled: boolean
+    readonly requireDco: boolean
+    readonly maxChangedFiles: number
+    readonly blockReviewOnFail: boolean
+    readonly issueCheckEnabled: boolean
+    readonly issueCheckBlockAccept: boolean
+    readonly issueVerifyEnabled: boolean
+    readonly sourceAttributionEnabled: boolean
+    readonly sandboxVerifyEnabled: boolean
+    readonly hasLiveHostRules: boolean
+  } {
+    const legacy = compiled.orchestration.plugins['pr-check']?.config ?? {}
+    const hostRules = this.host.getPrecheckRules?.()
+    return {
+      prCheckEnabled: hostRules?.prCheckEnabled ?? (compiled.orchestration.plugins['pr-check']?.enabled ?? true),
+      requireLinkedIssue: hostRules?.requireLinkedIssue ?? Boolean(legacy.require_linked_issue ?? false),
+      minDescriptionChars: hostRules?.minDescriptionChars ?? (typeof legacy.min_description_chars === 'number' ? legacy.min_description_chars : 24),
+      blockSecretsAndSensitiveFiles: hostRules?.blockSecretsAndSensitiveFiles ?? true,
+      conflictWarningEnabled: hostRules?.conflictWarningEnabled ?? Boolean(legacy.conflict_warning ?? true),
+      requireDco: hostRules?.requireDco ?? Boolean(legacy.require_dco ?? false),
+      maxChangedFiles: hostRules?.maxChangedFiles ?? (typeof legacy.max_changed_files === 'number' ? legacy.max_changed_files : 30),
+      blockReviewOnFail: hostRules?.blockReviewOnFail ?? true,
+      issueCheckEnabled: hostRules?.issueCheckEnabled ?? (compiled.orchestration.plugins['issue-check']?.enabled ?? true),
+      issueCheckBlockAccept: hostRules?.issueCheckBlockAccept ?? true,
+      issueVerifyEnabled: hostRules?.issueVerifyEnabled ?? false,
+      sourceAttributionEnabled: hostRules?.sourceAttributionEnabled ?? false,
+      sandboxVerifyEnabled: hostRules?.sandboxVerifyEnabled ?? false,
+      hasLiveHostRules: Boolean(hostRules),
+    }
+  }
+
+  async getPrecheckContract(token: string | undefined): Promise<{
+    readonly viewer: ResolvedCommunityIdentity
+    readonly contract: PublicRepoPrecheckContract
+  }> {
+    const viewer = await this.authenticate(token)
+    const compiled = this.host.hub.currentPolicy()
+    const prRules = this.resolveEffectivePrRules(compiled)
+    const isCannRepo = this.isCannDomainRepository(compiled)
+    const issueTemplates = (await this.host.loadRepoIssueTemplates?.().catch(() => [])) ?? []
+    const templateSections = [...new Set(issueTemplates.flatMap(t => t.requiredFields))].slice(0, 8)
+
+    return {
+      viewer,
+      contract: {
+        repository: this.host.repository,
+        targetBranch: this.host.targetBranch,
+        snapshot: compiled.snapshot,
+        issueRequiredSections: templateSections.length > 0
+          ? templateSections
+          : isCannRepo
+            ? [
+                'CANN / 运行环境与硬件型号（如 Ascend 910B / npu:A2）',
+                '最小复现步骤、输入 Shape/Dtype 或报错错误码',
+                '预期行为与实际异常输出对比',
+              ]
+            : [
+                '问题背景、复现步骤或功能诉求说明',
+                '运行环境 / 版本信息或关键报错日志（如适用）',
+                '预期行为与实际结果对比',
+              ],
+        ...(issueTemplates.length > 0 ? { issueTemplates } : {}),
+        prRequirements: {
+          requireLinkedIssue: prRules.requireLinkedIssue,
+          minDescriptionChars: prRules.minDescriptionChars,
+          blockSecretsAndSensitiveFiles: prRules.blockSecretsAndSensitiveFiles,
+          conflictWarningEnabled: prRules.conflictWarningEnabled,
+          requireDco: prRules.requireDco,
+          maxChangedFiles: prRules.maxChangedFiles,
+        },
+        remotePluginAlignment: {
+          source: prRules.hasLiveHostRules ? 'sa_live_plugins' : 'compiled_policy_fallback',
+          issueCheckEnabled: prRules.issueCheckEnabled,
+          issueCheckBlockAccept: prRules.issueCheckBlockAccept,
+          prCheckEnabled: prRules.prCheckEnabled,
+          prCheckBlockReviewOnFail: prRules.blockReviewOnFail,
+          issueVerifyEnabled: prRules.issueVerifyEnabled,
+          sourceAttributionEnabled: prRules.sourceAttributionEnabled,
+          sandboxVerifyEnabled: prRules.sandboxVerifyEnabled,
+        },
+        mountedSkillsAndSpecs: compiled.orchestration.skillsAndSpecs,
+        verificationRules: compiled.verification.rules,
+        docOnlyExemptGlobs: compiled.verification.docOnlyExemptGlobs,
+      },
+    }
+  }
+
+  async precheckSubmission(
+    token: string | undefined,
+    input: PrecheckSubmissionInput,
+  ): Promise<PrecheckSubmissionResult> {
+    await this.authenticate(token)
+    await this.host.syncLiveStates?.()
+    const compiled = this.host.hub.currentPolicy()
+    const findings: PrecheckFinding[] = []
+    const title = (input.title ?? '').trim()
+    const body = (input.body ?? '').trim()
+    // Strip HTML template comments exactly like SA `pr-check/check.ts` so unfilled comments never fool length checks
+    const cleanBody = body.replace(/<!--[\s\S]*?-->/g, '').trim()
+    const combinedText = `${title}\n${cleanBody}`
+    const targetBranch = (input.targetBranch ?? this.host.targetBranch).trim() || this.host.targetBranch
+    const changedPaths = (input.changedPaths ?? []).map(p => p.trim()).filter(Boolean)
+    const prRules = this.resolveEffectivePrRules(compiled)
+
+    if (title.length < 8) {
+      findings.push({
+        severity: 'blocking',
+        code: 'TITLE_TOO_SHORT',
+        message: '标题过短，难以定位涉及模块或问题现象。',
+        remediation: '请在标题中写明算子/组件名与核心现象（不少于 8 个字符）。',
+      })
+    }
+
+    // Always pre-screen Issue & PR title/body for accidentally pasted credentials (zero raw echo!)
+    findings.push(...scanTextForSecrets(`${title}\n${body}`, 'BODY_SECRET'))
+
+    if (input.kind === 'issue') {
+      const isCannRepo = this.isCannDomainRepository(compiled)
+      const repoTemplates = (await this.host.loadRepoIssueTemplates?.().catch(() => [])) ?? []
+      const normalizeSectionKey = (s: string): string =>
+        s.replace(/[*_`（）()\[\]：:\s]/g, '').toLowerCase()
+
+      if (prRules.issueCheckEnabled && repoTemplates.length > 0) {
+        // Align directly with live repository Issue templates (same single source of truth as SA `issue-check`)
+        const matchedTemplate = repoTemplates.find(tpl =>
+          tpl.titlePrefix && title.toLowerCase().startsWith(tpl.titlePrefix.trim().toLowerCase()),
+        ) ?? repoTemplates
+          .map(tpl => {
+            const hits = tpl.requiredFields.filter(f => normalizeSectionKey(cleanBody).includes(normalizeSectionKey(f))).length
+            return { tpl, hits }
+          })
+          .sort((a, b) => b.hits - a.hits)[0]?.tpl
+
+        if (matchedTemplate && matchedTemplate.requiredFields.length > 0) {
+          const normBody = normalizeSectionKey(cleanBody)
+          const missingFields = matchedTemplate.requiredFields.filter(field => {
+            const key = normalizeSectionKey(field)
+            if (!key || !normBody.includes(key)) return true
+            // Ensure the heading has meaningful content after it (not blank or just placeholder)
+            const headingRx = new RegExp(`${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\n]*\\n([\\s\\S]*?)(?=\\n#{2,3}\\s|$)`, 'i')
+            const sec = headingRx.exec(cleanBody)
+            if (sec && sec[1]!.replace(/[-*_`>\s]/g, '').length < 3) return true
+            return false
+          })
+          if (missingFields.length > 0) {
+            findings.push({
+              severity: prRules.issueCheckBlockAccept ? 'blocking' : 'warning',
+              code: 'ISSUE_TEMPLATE_MISSING_FIELDS',
+              message: `对照仓库 Issue 模板「${matchedTemplate.name}」缺少或未填写必填项：${missingFields.join('、')}（提交后将触发远端 issue-check 补证拦截）。`,
+              remediation: `请补齐模板「${matchedTemplate.name}」中的 ${missingFields.join('、')} 有效内容后再提交。`,
+            })
+          }
+        }
+      } else if (isCannRepo) {
+        const hasEnvOrVersion = /\b(?:cann|8\.0|7\.0|ascend|910|310|npu|linux|aarch64|x86_64|python|pytorch|torch_npu)\b/i.test(combinedText)
+        const hasReproOrError = /\b(?:shape|dtype|bf16|fp16|fp32|报错|error|ez\d+|nan|复现|步骤|调用|traceback|assert)\b/i.test(combinedText)
+        const hasExpected = /(?:预期|期望|expected|应该|正常应)/i.test(combinedText)
+
+        if (!hasEnvOrVersion) {
+          findings.push({
+            severity: 'blocking',
+            code: 'ISSUE_MISSING_ENV_VERSION',
+            message: '未检测到 CANN 软件版本或硬件环境信息（提交后将触发 issue-check 补证拦截）。',
+            remediation: '请补充软件版本（如 CANN 8.0.RC3）与运行设备型号（如 Ascend 910B / npu:A2）。',
+          })
+        }
+        if (!hasReproOrError) {
+          findings.push({
+            severity: 'blocking',
+            code: 'ISSUE_MISSING_REPRO_FACTS',
+            message: '缺少可复现的输入参数（Shape / Dtype）或具体报错特征。',
+            remediation: '请补充触发问题的算子输入规模、数据类型与关键报错码，便于一次分诊到位。',
+          })
+        }
+        if (!hasExpected) {
+          findings.push({
+            severity: 'warning',
+            code: 'ISSUE_MISSING_EXPECTED_RESULT',
+            message: '未显式写明预期结果。',
+            remediation: '建议补充一句话说明预期输出或精度容差标准。',
+          })
+        }
+      } else {
+        if (cleanBody.length < 20) {
+          findings.push({
+            severity: prRules.issueCheckEnabled ? 'blocking' : 'warning',
+            code: 'ISSUE_DESCRIPTION_TOO_BRIEF',
+            message: `Issue 有效正文过短（去除模板注释后仅 ${cleanBody.length} 字符），缺少足够上下文信息。`,
+            remediation: '请补充问题背景、复现步骤或需求描述（不少于 20 字符），便于维护者与 SA 准确分诊。',
+          })
+        }
+        const hasContextSignal = /(?:复现|步骤|报错|日志|预期|期望|背景|场景|建议|repro|steps|error|expected|actual|traceback|version|环境)/i.test(combinedText)
+        if (cleanBody.length >= 20 && cleanBody.length < 80 && !hasContextSignal) {
+          findings.push({
+            severity: 'warning',
+            code: 'ISSUE_MISSING_REPRO_OR_CONTEXT',
+            message: '未检测到明显的复现步骤、报错现象或预期说明。',
+            remediation: '建议对照仓库 Issue 模板补充复现步骤、环境版本或期望行为，减少提交后补证往返。',
+          })
+        }
+      }
+
+      if (prRules.issueVerifyEnabled) {
+        findings.push({
+          severity: 'info',
+          code: 'ISSUE_VERIFY_ACTIVE',
+          message: `本仓已开启远端有效性验证${prRules.sourceAttributionEnabled ? '与源码归因' : ''}（issue-verify）。`,
+          remediation: '建议明确指明本仓受影响的模块、文件路径或命令输出，避免被误判为超出本仓范围（out_of_scope）。',
+        })
+      }
+    } else {
+      // Align exact regex with SA `pr-check/check.ts` (`ISSUE_REF_RE`) so bare `#123` never causes local/remote mismatch
+      const hasIssueRef = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|related\s+to|关联|修复)\s*#(\d+)/i.test(combinedText)
+
+      if (prRules.prCheckEnabled && prRules.requireLinkedIssue && !hasIssueRef) {
+        findings.push({
+          severity: 'blocking',
+          code: 'PR_MISSING_LINKED_ISSUE',
+          message: '本仓生效策略要求 PR 显式关联目标 Issue（与远端 pr-check 口径一致，需带 Fixes/Refs/关联 前缀）。',
+          remediation: '请在 PR 描述中添加 `Fixes #<Issue编号>` 或 `Refs #<Issue编号>`，或先通过查重关联到已有开放社区 Issue。',
+        })
+      }
+      if (prRules.prCheckEnabled && prRules.minDescriptionChars > 0 && cleanBody.length < prRules.minDescriptionChars) {
+        findings.push({
+          severity: 'blocking',
+          code: 'PR_DESCRIPTION_TOO_BRIEF',
+          message: `PR 有效描述过短（去除模板注释后仅 ${cleanBody.length} 字符，本仓要求至少 ${prRules.minDescriptionChars} 字符），缺少改动根因与自测说明。`,
+          remediation: `请简述修复根因、影响范围及本地自检结果（不少于 ${prRules.minDescriptionChars} 字符）。`,
+        })
+      }
+      if (prRules.prCheckEnabled && prRules.requireDco && !/^Signed-off-by:\s+.+<[^>]+>/im.test(body)) {
+        findings.push({
+          severity: 'blocking',
+          code: 'PR_MISSING_DCO',
+          message: '本仓生效策略要求包含 DCO 签署行（pr-check: requireDco=true）。',
+          remediation: '请在 PR 描述或提交信息中补充 `Signed-off-by: Your Name <you@example.com>`。',
+        })
+      }
+      if (prRules.prCheckEnabled && prRules.maxChangedFiles > 0 && changedPaths.length > prRules.maxChangedFiles) {
+        findings.push({
+          severity: 'warning',
+          code: 'PR_TOO_MANY_FILES',
+          message: `本次 PR 变更了 ${changedPaths.length} 个文件（超过本仓建议上限 ${prRules.maxChangedFiles}）。`,
+          remediation: '建议按模块拆分为更小的独立 PR，以加快评审与门禁合入速度。',
+        })
+      }
+      if (prRules.conflictWarningEnabled && changedPaths.length > 0) {
+        const pathSet = new Set(changedPaths)
+        const overlappingPrs = this.host.listIndexedItems().filter(
+          item => item.kind === 'pr' && item.state === 'open' && item.changedPaths.some(p => pathSet.has(p)),
+        )
+        for (const conflictPr of overlappingPrs.slice(0, 3)) {
+          const shared = conflictPr.changedPaths.filter(p => pathSet.has(p))
+          findings.push({
+            severity: 'warning',
+            code: 'PR_CONCURRENT_FILE_CONFLICT',
+            message: `与进行中的 PR #${conflictPr.number}（${conflictPr.title}）存在 ${shared.length} 个重叠修改文件：${shared.slice(0, 3).join(', ')}。`,
+            remediation: `建议与 PR #${conflictPr.number} 协调整合顺序，避免合入冲突或重复返工。`,
+          })
+        }
+      }
+
+      if (prRules.blockSecretsAndSensitiveFiles) {
+        for (const filePath of changedPaths) {
+          if (SENSITIVE_FILE_PATTERNS.some(rx => rx.test(filePath))) {
+            findings.push({
+              severity: 'blocking',
+              code: 'PR_SENSITIVE_FILE_DETECTED',
+              message: `改动列表包含敏感凭据/环境文件：${filePath}`,
+              remediation: '请从提交中移除私钥或 .env 文件并加入 .gitignore。',
+            })
+          }
+          if (filePath === '.community-workflow/policy.yaml') {
+            findings.push({
+              severity: 'info',
+              code: 'POLICY_YAML_PROTECTED_BRANCH_NOTICE',
+              message: '检测到修改 .community-workflow/policy.yaml：根据 L-Sys 红线，待审 PR 源分支内的策略修改在合入受保护主干前零权限生效。',
+              remediation: '请确保已通过维护者策略 Schema 校验并在 PR 描述说明规约变更范围与 retroactive 影响。',
+            })
+          }
+        }
+      }
+
+      if (prRules.blockSecretsAndSensitiveFiles && input.addedDiffPreview) {
+        const addedLines = input.addedDiffPreview
+          .split(/\r?\n/)
+          .filter(line => !line.startsWith('+++') && (line.startsWith('+') || !input.addedDiffPreview!.includes('\n+')))
+          .join('\n')
+        findings.push(...scanTextForSecrets(addedLines, 'PR_DIFF_SECRET'))
+      }
+    }
+
+    // Match verification rules & mounted specs from CompiledPolicy
+    const isDocOnlyExempt = changedPaths.length > 0
+      && changedPaths.every(p => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, p))
+
+    const requiredCiSet = new Set<string>()
+    const requiredHwSet = new Set<string>()
+    if (!isDocOnlyExempt) {
+      for (const rule of compiled.verification.rules) {
+        if (!matchesTargetBranch(rule.targetBranches, targetBranch)) continue
+        const pathMatched = changedPaths.length === 0
+          ? input.kind === 'pr'
+          : changedPaths.some(p => matchesAnyGlob(rule.paths, p))
+        if (pathMatched) {
+          for (const job of rule.requiredCiJobs) requiredCiSet.add(job)
+          for (const hw of rule.requiredHardwareLabels) requiredHwSet.add(hw)
+        }
+      }
+    }
+
+    const mountedSpecs = compiled.orchestration.skillsAndSpecs
+      .filter(asset => changedPaths.length === 0 || changedPaths.some(p => matchesAnyGlob(asset.appliesToPaths, p)))
+      .map(asset => ({ id: asset.id, path: asset.repoRelativePath, enforcement: asset.enforcement }))
+
+    const collisions = detectSubmissionCollisions({
+      kind: input.kind,
+      title,
+      body,
+      changedPaths,
+      items: this.host.listIndexedItems(),
+      decisions: this.host.listConfirmedDecisions(),
+      openTickets: this.host.listOpenGoalTickets(),
+    })
+
+    const hasBlocking = findings.some(f => f.severity === 'blocking')
+    const redirectRef = collisions[0]?.redirectGoalTicket
+      ? (parseCommunityTargetRef(collisions[0].redirectGoalTicket.ticketId)?.displayLabel ?? collisions[0].redirectGoalTicket.ticketId)
+      : undefined
+    const redirectHint = collisions[0]?.redirectGoalTicket
+      ? `检测到在途关联社区事项 ${redirectRef}（${collisions[0].redirectGoalTicket.neededContribution}），可直接协同认领避免重复撞车。`
+      : '未发现高风险在途冲突。'
+
+    return {
+      repository: this.host.repository,
+      snapshotId: compiled.snapshot.snapshotId,
+      readyToSubmit: !hasBlocking,
+      findings,
+      matchedVerification: {
+        isDocOnlyExempt,
+        requiredCiJobs: [...requiredCiSet],
+        requiredHardwareLabels: [...requiredHwSet],
+        mountedSpecs,
+      },
+      collisions,
+      codingAgentPromptHint: hasBlocking
+        ? `@community-collab 请按仓规预检发现的 ${findings.filter(f => f.severity === 'blocking').length} 项阻塞项补齐内容或移除敏感凭据后再提交。${redirectHint}`
+        : `@community-collab 本地仓规预检已通过（快照 ${compiled.snapshot.snapshotId}）。${redirectHint}`,
+    }
+  }
+
+  async getMyWorkStatus(
+    token: string | undefined,
+    filterNumber?: number,
+  ): Promise<{
+    readonly viewer: ResolvedCommunityIdentity
+    readonly items: readonly ContributorWorkItemStatus[]
+  }> {
+    const viewer = await this.authenticate(token)
+    const all = await this.host.getContributorStatuses(viewer.login)
+    const filtered = filterNumber !== undefined
+      ? all.filter(i => i.number === filterNumber)
+      : all
+    // Enforce contributor-facing CI diagnostic redaction across all host implementations
+    const items = filtered.map(item => (
+      item.ciDiagnosis
+        ? {
+          ...item,
+          ciDiagnosis: {
+            ...item.ciDiagnosis,
+            summary: redactDiagnosticText(item.ciDiagnosis.summary, 280),
+          },
+        }
+        : item
+    ))
+    return { viewer, items }
+  }
+
+  // ==========================================================================
+  // 2. Maintainer Attention-Quota Inbox, Draft Review, Decision & Takeover
+  // ==========================================================================
+
+  private assertCanViewMaintainerInbox(viewer: ResolvedCommunityIdentity): void {
+    if (!viewer.capabilities.canViewMaintainerInbox) {
+      throw new GatewayDomainError(
+        403,
+        'MAINTAINER_OR_CANDIDATE_REQUIRED',
+        `当前登录账号 @${viewer.login} 在 ${this.host.repository} 角色为 ${viewer.role}，无权访问维护者待决收件箱。`,
+      )
+    }
+  }
+
+  private async resolveTargetContext(
+    targetNumbers: readonly number[],
+    isPullHint?: boolean,
+  ): Promise<{
+    readonly changedPaths: readonly string[]
+    readonly goalTicketId?: string
+  }> {
+    const indexed = this.host.listIndexedItems()
+    const staticCards = await this.host.getStaticMaintainerCards()
+    const openTickets = this.host.listOpenGoalTickets()
+    const pathSet = new Set<string>()
+    let goalTicketId: string | undefined
+
+    for (const num of targetNumbers) {
+      if (!num) continue
+      const item = indexed.find(
+        i => i.number === num && (isPullHint === undefined || (i.kind === 'pr') === isPullHint),
+      ) ?? (isPullHint === undefined ? indexed.find(i => i.number === num) : undefined)
+
+      if (item) {
+        if (!goalTicketId && item.goalTicketId) goalTicketId = item.goalTicketId
+        for (const p of item.changedPaths) {
+          if (p.trim()) pathSet.add(p.trim())
+        }
+      }
+
+      if (!goalTicketId) {
+        const linkedCard = staticCards.find(c => {
+          if (!c.goalTicketId || !c.targetNumbers.includes(num)) return false
+          if (isPullHint === undefined) return true
+          const cardIsPull = c.category === 'competing_pr_selection' || Boolean(c.heldDraft?.isPull)
+          return cardIsPull === isPullHint
+        })
+        if (linkedCard?.goalTicketId) goalTicketId = linkedCard.goalTicketId
+      }
+
+      if (!goalTicketId) {
+        const linkedTicket = openTickets.find(t => {
+          if (t.boundTargets && t.boundTargets.length > 0) {
+            return t.boundTargets.some(
+              b => b.number === num && (isPullHint === undefined || (b.kind === 'pr') === isPullHint),
+            )
+          }
+          const nums = t.targetNumbers ?? (t.primaryIssueNumber !== undefined ? [t.primaryIssueNumber] : [])
+          if (!nums.includes(num)) return false
+          if (isPullHint === undefined || !t.targetKind) return true
+          return (t.targetKind === 'pr') === isPullHint
+        })
+        if (linkedTicket) goalTicketId = linkedTicket.ticketId
+      }
+
+      if (pathSet.size === 0 || isPullHint === true || item?.kind === 'pr') {
+        const pullFlag = isPullHint ?? (item?.kind === 'pr')
+        if (pullFlag) {
+          const livePaths = this.host.resolveTargetChangedPaths
+            ? await this.host.resolveTargetChangedPaths(num, true)
+            : await this.host.gatedForge.changedPaths(num).catch(() => [])
+          for (const p of livePaths) {
+            if (p.trim()) pathSet.add(p.trim())
+          }
+        }
+      }
+    }
+
+    return {
+      changedPaths: [...pathSet],
+      ...(goalTicketId ? { goalTicketId } : {}),
+    }
+  }
+
+  private collectCommitterOwnedDirs(login: string, compiled: CompiledPolicy): readonly string[] {
+    const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const dirs: string[] = []
+
+    for (const [dirKey, owners] of compiled.admission.ownersMap.entries()) {
+      if (dirKey === '' || dirKey === '.' || dirKey === '*') continue
+      if (owners.some(o => matchesLogin(o, login, strictCase))) {
+        dirs.push(dirKey.replace(/^\/+|\/+$/g, ''))
+      }
+    }
+
+    return dirs
+  }
+
+  private assertAuthorizedForTargetScope(
+    viewer: ResolvedCommunityIdentity,
+    targetPaths: readonly string[],
+    actionLabel: string,
+  ): void {
+    // Repo-level Maintainers have repository-wide governance authority
+    if (viewer.role === 'maintainer') return
+
+    const compiled = this.host.hub.currentPolicy()
+    const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+
+    // Unpathed / repository-wide items (e.g. flood batches or unpathed Issues) require a repo-level Maintainer
+    if (targetPaths.length === 0) {
+      throw new GatewayDomainError(
+        403,
+        'DIRECTORY_SCOPE_MAINTAINER_REQUIRED',
+        `动作「${actionLabel}」涉及全仓级或尚未定界具体目录的事项，须由仓级 Maintainer 审批（当前 @${viewer.login} 为目录级 Committer）。`,
+      )
+    }
+
+    const ownedDirs = this.collectCommitterOwnedDirs(viewer.login, compiled)
+    if (ownedDirs.length === 0) {
+      throw new GatewayDomainError(
+        403,
+        'DIRECTORY_SCOPE_UNAUTHORIZED',
+        `当前 Committer (@${viewer.login}) 在有效合并 OWNERS 中未持有任何子目录所有权，无权执行「${actionLabel}」。`,
+      )
+    }
+
+    for (const filePath of targetPaths) {
+      // Evaluate strictly against the nearest effective merged OWNERS entry for each file:
+      // local in-repo OWNERS overrides stale SIG pathOwners and overrides ancestor directory wildcards.
+      const nearest = resolveOwnersForFile(filePath, compiled.admission.ownersMap)
+      const nearestNonRootMatches = Boolean(
+        nearest.matchedDir !== undefined
+        && nearest.matchedDir !== ''
+        && nearest.owners.some(o => matchesLogin(o, viewer.login, strictCase)),
+      )
+
+      if (!nearestNonRootMatches) {
+        const nearestDesc = nearest.matchedDir !== undefined
+          ? `${nearest.matchedDir || '<root>'}: [${nearest.owners.join(', ')}]`
+          : '无匹配子目录 OWNERS'
+        throw new GatewayDomainError(
+          403,
+          'DIRECTORY_SCOPE_UNAUTHORIZED',
+          `目录权限不匹配：目标路径 "${filePath}" 的最近有效 OWNERS (${nearestDesc}) 不包含 @${viewer.login}（当前持有目录：[${ownedDirs.join(', ')}]），拒绝执行「${actionLabel}」。`,
+        )
+      }
+    }
+  }
+
+  private assertCanMutateMaintainerDecision(
+    viewer: ResolvedCommunityIdentity,
+    actionLabel: string,
+    changedPaths?: readonly string[],
+  ): GoalMandateDraft {
+    if (!viewer.capabilities.canApproveDraftAndDecision) {
+      const hint = viewer.role === 'candidate_committer'
+        ? `观察期候补 Committer (@${viewer.login}，带教导师 @${viewer.candidateObservation?.mentor ?? 'mentor'}) 仅享有同单辅助检视与非计票陪审权限，策略闸门 ① 禁止直接执行「${actionLabel}」。`
+        : `贡献者账号 (@${viewer.login}) 无权执行维护者裁决动作「${actionLabel}」。`
+      throw new GatewayDomainError(403, 'EXPLICIT_MAINTAINER_AUTHORITY_REQUIRED', hint)
+    }
+
+    const compiled = this.host.hub.currentPolicy()
+    const ingress = evaluateIngress(compiled, {
+      deliveryId: `mcp-${Date.now()}-${viewer.login}`,
+      object: {
+        platform: this.host.platform,
+        repo: this.host.repository,
+        kind: 'comment',
+        nativeId: `mcp-action:${actionLabel}`,
+      },
+      actor: {
+        login: viewer.login,
+        isHuman: true,
+        platformRole: viewer.role === 'maintainer' ? 'maintainer' : 'collaborator',
+      },
+      commandIntent: 'delegate_explain',
+      addressedToAgent: true,
+      boundTickets: [],
+      ...(changedPaths && changedPaths.length > 0 ? { changedPaths } : {}),
+    })
+
+    if (ingress.verdict !== 'allow' || !ingress.mandate || ingress.mandate.strength !== 'explicit') {
+      throw new GatewayDomainError(
+        403,
+        'GATE1_INGRESS_DENIED',
+        `策略引擎准入闸门 ① 拒绝签发显式授权 Mandate (${ingress.verdict === 'allow' ? 'INFERRED_ONLY' : ingress.reasonCode})`,
+      )
+    }
+
+    return ingress.mandate
+  }
+
+  private formatNonCommentDraftSummary(entry: DraftHeldEntry): string {
+    const p = entry.payload
+    const op = typeof p.op === 'string' ? p.op : entry.kind
+    if (op === 'setLabels' || entry.kind === 'set_labels') {
+      const add = typeof p.add === 'string' && p.add ? `+${p.add}` : ''
+      const remove = typeof p.remove === 'string' && p.remove ? `-${p.remove}` : ''
+      return `[标签变更 set_labels] ${[add, remove].filter(Boolean).join(' ') || '(无变更)'}`
+    }
+    if (op === 'addAssignee' || entry.kind === 'assign_reviewer') {
+      return `[指派责任人 assign_reviewer] @${String(p.login ?? '')}`
+    }
+    if (op === 'publishReview') {
+      return `[发布代码评审 publishReview] headSha=${String(p.headSha ?? '')}`
+    }
+    if (op === 'closeIssue' || op === 'closePull') {
+      return `[关闭单据 ${op}] reason=${String(p.reason ?? 'default')}`
+    }
+    if (op === 'merge') {
+      return `[合入 PR merge] expectedHeadSha=${String(p.expectedHeadSha ?? 'latest')}`
+    }
+    return JSON.stringify(p, null, 2)
+  }
+
+  /** Parses SA governance Markdown comments into clean editable conclusion fields, stripping watermark & `<details>` noise. */
+  private parseStructuredGovernanceComment(rawBody: string): {
+    readonly heading?: string
+    readonly checkName?: string
+    readonly verdict?: string
+    readonly reason?: string
+    readonly nextStep?: string
+    readonly detailsBlocks: readonly string[]
+    readonly hasDetailsTemplate: boolean
+    readonly cleanPlainText: string
+  } {
+    const detailsBlocks = rawBody.match(/<details[\s\S]*?<\/details>/gi) ?? []
+    const stripped = rawBody
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<details[\s\S]*?<\/details>/gi, '')
+      .replace(/^>?\s*This is by an automated agent,\s*not a human\.\s*$/gim, '')
+      .replace(/^_经维护者[\s\S]*?_$/gim, '')
+      .trim()
+
+    const heading = /^###\s+(.+)$/m.exec(stripped)?.[1]?.trim()
+    const tableMatch = /^\|\s*\*\*([^*|\n]+?)\*\*\s*\|\s*\*\*([^*|\n]+?)\*\*\s*\|$/m.exec(stripped)
+    const checkName = tableMatch?.[1]?.trim()
+    const verdict = tableMatch?.[2]?.trim()
+    const nextStep = /\*\*下一步建议\*\*[:：]\s*([^\n]+)/.exec(stripped)?.[1]?.trim()
+
+    const reasonParts: string[] = []
+    const bulletRx = /^-\s*\*\*([^*：\n:]+)\*\*[:：]\s*(.+)$/gm
+    let m: RegExpExecArray | null
+    while ((m = bulletRx.exec(stripped)) !== null) {
+      const k = m[1]!.trim()
+      const v = m[2]!.trim()
+      if (!v) continue
+      reasonParts.push(k === '结论说明' ? v : `${k}：${v}`)
+    }
+
+    const cleanPlainText = stripped
+      .replace(/^###\s+.+$/gm, '')
+      .replace(/^\|[^\n]*\|$/gm, '')
+      .replace(/^>\s*以上验证结论属于.*$/gm, '')
+      .replace(/^\*\*下一步建议\*\*[:：].*$/gm, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+
+    const reason = reasonParts.length > 0 ? reasonParts.join('\n') : (cleanPlainText || undefined)
+    return {
+      ...(heading ? { heading } : {}),
+      ...(checkName ? { checkName } : {}),
+      ...(verdict ? { verdict } : {}),
+      ...(reason ? { reason } : {}),
+      ...(nextStep ? { nextStep } : {}),
+      detailsBlocks,
+      hasDetailsTemplate: detailsBlocks.length > 0,
+      cleanPlainText: cleanPlainText || stripped,
+    }
+  }
+
+  /** Rebuilds standardized governance Markdown from maintainer-edited structured conclusion fields while preserving `<details>` templates. */
+  private rebuildGovernanceCommentFromFields(
+    originalBody: string | undefined,
+    edits: { readonly verdictResult?: string; readonly conclusionReason?: string; readonly nextStep?: string },
+  ): string {
+    const parsed = originalBody ? this.parseStructuredGovernanceComment(originalBody) : {
+      detailsBlocks: [] as readonly string[],
+      hasDetailsTemplate: false,
+      cleanPlainText: '',
+    }
+    const verdict = (edits.verdictResult ?? parsed.verdict ?? '').trim()
+    const reason = (edits.conclusionReason ?? parsed.reason ?? '').trim()
+    const nextStep = (edits.nextStep ?? parsed.nextStep ?? '').trim()
+    const heading = parsed.heading || '治理评审结论'
+    const checkName = parsed.checkName
+
+    const lines: string[] = []
+    if (checkName || verdict) {
+      lines.push(`### ${heading}`)
+      lines.push('')
+      lines.push('| 检查项 | 结论 |')
+      lines.push('| --- | --- |')
+      lines.push(`| **${checkName || heading}** | **${verdict || '已确认'}** |`)
+      lines.push('')
+    } else if (parsed.heading) {
+      lines.push(`### ${parsed.heading}`)
+      lines.push('')
+    }
+
+    if (reason) {
+      lines.push(`- **结论说明**：${reason.replace(/\n+/g, '\n  ')}`)
+      lines.push('')
+    }
+    if (parsed.detailsBlocks.length > 0) {
+      lines.push(parsed.detailsBlocks.join('\n\n'))
+      lines.push('')
+    }
+    if (nextStep) {
+      lines.push(`**下一步建议**：${nextStep}`)
+    }
+    return lines.join('\n').trim()
+  }
+
+  private buildStructuredDraftReview(
+    entry: DraftHeldEntry,
+    siblings: readonly DraftHeldEntry[],
+    compiled: CompiledPolicy,
+    indexedItem?: { readonly title?: string; readonly author?: string; readonly labels?: readonly string[] },
+  ): StructuredDraftReview {
+    const num = entry.targetNumber ?? 0
+    const isPull = Boolean(entry.isPull)
+    const allEntries = [entry, ...siblings]
+    const commentEntry = allEntries.find(e => e.kind === 'post_comment' && typeof e.payload.body === 'string')
+    const labelEntry = allEntries.find(e => e.kind === 'set_labels' || e.payload.op === 'setLabels')
+    const assigneeEntry = allEntries.find(e => e.kind === 'assign_reviewer' || e.payload.op === 'addAssignee')
+    const reviewEntry = allEntries.find(e => e.payload.op === 'publishReview')
+    const closeEntry = allEntries.find(e => e.payload.op === 'closeIssue' || e.payload.op === 'closePull')
+
+    const bodyText = typeof commentEntry?.payload.body === 'string'
+      ? commentEntry.payload.body
+      : (typeof entry.payload.body === 'string' ? entry.payload.body : '')
+    const parsedComment = bodyText ? this.parseStructuredGovernanceComment(bodyText) : undefined
+    const addLabels = typeof labelEntry?.payload.add === 'string' ? labelEntry.payload.add : ''
+    const removeLabels = typeof labelEntry?.payload.remove === 'string' ? labelEntry.payload.remove : ''
+    const assigneeLogin = typeof assigneeEntry?.payload.login === 'string' ? assigneeEntry.payload.login : ''
+    const reviewPost = (reviewEntry?.payload.post && typeof reviewEntry.payload.post === 'object')
+      ? reviewEntry.payload.post as { event?: string; body?: string; comments?: readonly { path?: string; line?: number; body?: string }[] }
+      : undefined
+    const reviewEvent = typeof reviewPost?.event === 'string' ? reviewPost.event : 'COMMENT'
+    const reviewBody = typeof reviewPost?.body === 'string' ? reviewPost.body : bodyText
+    const cleanReviewBody = reviewBody ? this.parseStructuredGovernanceComment(reviewBody).cleanPlainText : ''
+    const reviewLineComments = Array.isArray(reviewPost?.comments)
+      ? reviewPost!.comments
+          .map(c => ({
+            path: typeof c?.path === 'string' ? c.path.trim() : '',
+            ...(typeof c?.line === 'number' && c.line > 0 ? { line: c.line } : {}),
+            body: typeof c?.body === 'string'
+              ? c.body.replace(/<!--[\s\S]*?-->/g, ' ').replace(/\s+/g, ' ').trim()
+              : '',
+          }))
+          .filter(c => c.path && c.body)
+      : []
+
+    const scenario = entry.scenarioId
+    const rawSource = entry.payload.source === 'github' ? 'github' : 'gitcode'
+    const egressMode = scenario ? (compiled.egress.scenarios[scenario] ?? 'draft') : 'draft'
+    const actionParts: string[] = []
+    if (addLabels || removeLabels) {
+      actionParts.push(`标签 ${[addLabels ? `+${addLabels}` : '', removeLabels ? `-${removeLabels}` : ''].filter(Boolean).join(' ')}`)
+    }
+    if (assigneeLogin) actionParts.push(`指派 @${assigneeLogin}`)
+    if (commentEntry) actionParts.push('发布结论评论')
+    if (reviewEntry) {
+      actionParts.push(
+        reviewLineComments.length > 0
+          ? `发布评审 (${reviewEvent} · 含 ${reviewLineComments.length} 条行级意见)`
+          : `发布评审 (${reviewEvent})`,
+      )
+    }
+    if (closeEntry) actionParts.push(`关闭${isPull ? ' PR' : ' Issue'}`)
+    const actionSummary = actionParts.length > 0 ? actionParts.join(' · ') : this.formatNonCommentDraftSummary(entry)
+
+    let stepId: string = scenario ?? entry.kind
+    let stepLabel = `治理评审 (${entry.kind})`
+    let programVerdictLabel = parsedComment?.verdict || '建议执行拟定动作'
+    let defaultOutcome = 'publish'
+    let options: StructuredDraftReview['decisionForm']['options'] = [
+      { value: 'publish', label: '认可并执行', shortLabel: '认可并执行', description: '按当前字段执行并同步平台', recommendedByAi: true },
+      { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖，继续流转', skipPublicWrite: true },
+    ]
+    const editableFields: StructuredDraftReview['decisionForm']['editableFields'][number][] = []
+
+    const pushStructuredCommentFields = (fallbackVerdict?: string): void => {
+      if (!commentEntry && !bodyText) return
+      const hasStruct = Boolean(parsedComment && (parsedComment.verdict || parsedComment.heading || parsedComment.nextStep))
+      if (hasStruct && parsedComment) {
+        editableFields.push({
+          key: 'verdictResult',
+          label: '检查/判定结论',
+          type: 'text',
+          value: parsedComment.verdict || fallbackVerdict || parsedComment.heading || '',
+          placeholder: '直接修改该步骤的最终判定结论',
+          group: 'primary',
+        })
+        editableFields.push({
+          key: 'conclusionReason',
+          label: '核心依据与说明',
+          type: 'textarea',
+          value: parsedComment.reason || parsedComment.cleanPlainText || '',
+          placeholder: '修改给社区用户展示的判定依据',
+          group: 'primary',
+        })
+        editableFields.push({
+          key: 'nextStep',
+          label: '下一步建议',
+          type: 'text',
+          value: parsedComment.nextStep || '',
+          placeholder: '可选：补充给作者/维护者的下一步指引',
+          group: 'primary',
+        })
+        editableFields.push({
+          key: 'editedBody',
+          label: '原始 Markdown 正文（高级微调，留空则按上方结构化字段自动组装）',
+          type: 'textarea',
+          value: '',
+          placeholder: '留空即自动根据上方「结论 / 依据 / 下一步」生成规范 Markdown 并保留模板',
+          group: 'advanced',
+        })
+      } else {
+        editableFields.push({
+          key: 'editedBody',
+          label: '发布内容（可修改）',
+          type: 'textarea',
+          value: parsedComment?.cleanPlainText || bodyText,
+          group: 'primary',
+        })
+      }
+    }
+
+    if (scenario === 'issue_missing_info') {
+      stepId = 'issue-check'
+      stepLabel = 'Issue 规范检查'
+      const isFailed = addLabels.includes('failed') || /未通过|不通过|未匹配|缺少/.test(bodyText)
+      if (isFailed) {
+        programVerdictLabel = parsedComment?.verdict || '未通过规范检查'
+        defaultOutcome = 'confirm_block'
+        options = [
+          { value: 'confirm_block', label: '维持不通过·退回整改', shortLabel: '不通过·退回整改', description: '打 failed 标签并发布整改引导', recommendedByAi: true },
+          { value: 'pass_and_continue', label: '改为通过·直接放行', shortLabel: '改为通过·放行', description: '打 passed 标签并立即续跑首响与分诊', unblocksFlow: true },
+          { value: 'skip_publish', label: '仅留痕跳过外发', shortLabel: '跳过外发', description: '不在原帖发帖', skipPublicWrite: true },
+        ]
+      } else {
+        programVerdictLabel = parsedComment?.verdict || '规范检查通过'
+        defaultOutcome = 'publish'
+        options = [
+          { value: 'publish', label: '确认通过', shortLabel: '确认通过', description: '同步通过标签并继续后续流程', recommendedByAi: true },
+          { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '静默通过不发帖', skipPublicWrite: true },
+        ]
+      }
+      pushStructuredCommentFields(isFailed ? '未通过（需补充必填项）' : '通过')
+      editableFields.push(
+        { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, placeholder: 'issue-check-failed / passed', group: 'primary' },
+        { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, placeholder: '需移除的标签', group: 'primary' },
+      )
+    } else if (scenario === 'intake_coarse_screening') {
+      if (isPull) {
+        stepId = 'pr-check'
+        stepLabel = 'PR 前置规范检查'
+        const isFailed = addLabels.includes('failed') || (!addLabels.includes('passed') && /未通过|不通过|未匹配|缺少|失败/.test(bodyText))
+        if (isFailed) {
+          programVerdictLabel = parsedComment?.verdict || 'PR 检查未通过'
+          defaultOutcome = 'confirm_block'
+          options = [
+            { value: 'confirm_block', label: '维持未通过·暂缓评审', shortLabel: '未通过·暂缓', description: '打 pr-check-failed 并通知整改', recommendedByAi: true },
+            { value: 'pass_and_continue', label: '改为通过·启动评审', shortLabel: '通过·启动评审', description: '放行 PR 并立即触发分诊与评审', unblocksFlow: true },
+            { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+          ]
+        } else {
+          programVerdictLabel = parsedComment?.verdict || 'PR 前置检查通过'
+          defaultOutcome = 'publish'
+          options = [
+            { value: 'publish', label: '确认通过', shortLabel: '确认通过', description: '同步通过标签并继续后续评审', recommendedByAi: true },
+            { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+          ]
+        }
+        pushStructuredCommentFields(isFailed ? 'PR 前置检查未通过' : 'PR 前置检查通过')
+      } else {
+        stepId = 'intake-guard'
+        stepLabel = '入口安全风控'
+        programVerdictLabel = parsedComment?.verdict || '命中风控·建议隔离'
+        defaultOutcome = 'confirm_block'
+        options = [
+          { value: 'confirm_block', label: '维持隔离', shortLabel: '维持隔离', description: '打 needs-human-review 隔离复核', recommendedByAi: true },
+          { value: 'allow_bypass', label: '误判放行', shortLabel: '误判放行', description: '打 guard-override 并立即续跑后续流程', unblocksFlow: true },
+          { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+        ]
+      }
+      if (!isPull) pushStructuredCommentFields('触发风控隔离')
+      editableFields.push(
+        { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, placeholder: isPull ? 'pr-check-failed / passed' : 'needs-human-review / guard-override', group: 'primary' },
+        { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, placeholder: '需移除的标签', group: 'primary' },
+      )
+    } else if (scenario === 'issue_root_cause_dedup') {
+      stepId = 'intake-dedup'
+      stepLabel = '同根查重与归并'
+      programVerdictLabel = parsedComment?.verdict || (closeEntry ? '重复单·建议归并关闭' : '存在关联历史单')
+      defaultOutcome = 'confirm_duplicate'
+      options = [
+        { value: 'confirm_duplicate', label: '认可查重并执行', shortLabel: '认可查重', description: '按当前查重结论回写平台', recommendedByAi: true },
+        { value: 'keep_independent', label: '判为独立单·放行', shortLabel: '独立单·放行', description: '打 dedup-override 并续跑后续流程', unblocksFlow: true },
+        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '不发帖不关单', skipPublicWrite: true },
+      ]
+      pushStructuredCommentFields(closeEntry ? '重复单' : '关联单')
+      editableFields.push(
+        { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, placeholder: 'duplicate / dedup-override', group: 'primary' },
+        { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, placeholder: '需移除的标签', group: 'primary' },
+      )
+    } else if (scenario === 'reviewer_recommendation') {
+      stepId = 'workflow-triage'
+      stepLabel = '分诊与指派'
+      programVerdictLabel = assigneeLogin ? `建议指派 @${assigneeLogin}` : (parsedComment?.verdict || '发布分诊通知')
+      defaultOutcome = 'publish'
+      options = [
+        { value: 'publish', label: '确认指派', shortLabel: '确认指派', description: '按当前指派对象执行', recommendedByAi: true },
+        { value: 'skip_publish', label: '暂不指派', shortLabel: '暂不指派', description: '仅留痕继续流转', skipPublicWrite: true },
+      ]
+      if (assigneeEntry) {
+        editableFields.push({ key: 'assigneeLogin', label: '指派责任人', type: 'text', value: assigneeLogin, placeholder: '输入账号（不含 @）', group: 'primary' })
+      }
+      pushStructuredCommentFields(assigneeLogin ? `已指派 @${assigneeLogin}` : '分诊确认')
+    } else if (scenario === 'pr_incremental_review') {
+      stepId = 'review'
+      stepLabel = 'PR 代码评审'
+      programVerdictLabel = `评审结论：${reviewEvent}`
+      defaultOutcome = 'publish'
+      options = [
+        { value: 'publish', label: '发布评审意见', shortLabel: '发布评审', description: '按当前评审级别与意见发布并通知作者', recommendedByAi: true },
+        { value: 'skip_publish', label: '跳过本次评审', shortLabel: '跳过评审', description: '不发布，保留人工评审', skipPublicWrite: true },
+      ]
+      if (reviewEntry) {
+        editableFields.push({
+          key: 'reviewEvent',
+          label: '评审结论级别',
+          type: 'select',
+          value: reviewEvent,
+          group: 'primary',
+          options: [
+            { value: 'COMMENT', label: 'COMMENT（评审意见）' },
+            { value: 'REQUEST_CHANGES', label: 'REQUEST_CHANGES（要求修改）' },
+            { value: 'APPROVE', label: 'APPROVE（通过）' },
+          ],
+        })
+      }
+      editableFields.push({ key: 'editedBody', label: '评审意见正文', type: 'textarea', value: cleanReviewBody || reviewBody, group: 'primary' })
+    } else if (scenario === 'issue_auto_response') {
+      const isLabelOnly = !commentEntry && Boolean(labelEntry)
+      stepId = isLabelOnly ? 'issue-triage-label' : 'auto-responder'
+      stepLabel = isLabelOnly ? 'Issue 自动打标' : '首响与有效性验证'
+      programVerdictLabel = isLabelOnly
+        ? `建议标签：${addLabels || '见下方'}`
+        : (parsedComment?.verdict || '首响与归因分析')
+      defaultOutcome = 'publish'
+      options = [
+        { value: 'publish', label: '认可并发布', shortLabel: '认可并发布', description: '回写当前结论/标签至原帖', recommendedByAi: true },
+        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '不发帖，继续后续分诊', skipPublicWrite: true },
+      ]
+      pushStructuredCommentFields('有效性验证')
+      if (labelEntry) {
+        editableFields.push(
+          { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, group: 'primary' },
+          { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, group: 'primary' },
+        )
+      }
+    } else if (scenario === 'pr_ci_diagnosis') {
+      stepId = 'ci-doctor'
+      stepLabel = 'CI 失败诊断'
+      programVerdictLabel = parsedComment?.verdict || '已定位 CI 失败根因'
+      defaultOutcome = 'publish'
+      options = [
+        { value: 'publish', label: '发布诊断建议', shortLabel: '发布诊断', description: '回写脱敏诊断与修复指引', recommendedByAi: true },
+        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+      ]
+      pushStructuredCommentFields('CI 失败诊断')
+    } else if (scenario === 'stale_lifecycle') {
+      stepId = 'stale-lifecycle'
+      stepLabel = '陈旧单治理'
+      programVerdictLabel = closeEntry ? '长期无响应·建议关闭' : '建议发送陈旧提醒'
+      defaultOutcome = 'publish'
+      options = [
+        { value: 'publish', label: '认可并执行', shortLabel: '认可执行', description: '按建议提醒或关闭', recommendedByAi: true },
+        { value: 'keep_open', label: '保持活跃', shortLabel: '保持活跃', description: '移除 stale 标签不关闭', unblocksFlow: true },
+        { value: 'skip_publish', label: '暂不处理', shortLabel: '暂不处理', description: '保持原状', skipPublicWrite: true },
+      ]
+      pushStructuredCommentFields('陈旧治理')
+    } else {
+      if (assigneeEntry) editableFields.push({ key: 'assigneeLogin', label: '指派责任人', type: 'text', value: assigneeLogin, group: 'primary' })
+      pushStructuredCommentFields()
+      if (labelEntry) {
+        editableFields.push(
+          { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, group: 'primary' },
+          { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, group: 'primary' },
+        )
+      }
+    }
+
+    editableFields.push({ key: 'note', label: '维护者备注（选填，仅写入内部审计回执）', type: 'text', value: '', placeholder: '可选备注', group: 'advanced' })
+
+    return {
+      target: {
+        repository: this.host.repository,
+        source: rawSource,
+        kind: isPull ? 'pr' : 'issue',
+        ...(num ? { number: num } : {}),
+        ...(indexedItem?.title ? { title: indexedItem.title } : {}),
+        ...(indexedItem?.author ? { author: indexedItem.author } : {}),
+        ...(indexedItem?.labels ? { labels: indexedItem.labels } : {}),
+        stage: isPull ? 'P3' : 'I0',
+      },
+      analysis: {
+        stepId,
+        stepLabel,
+        ...(scenario ? { scenarioId: scenario } : {}),
+        egressMode,
+        programVerdictLabel,
+        actionSummary,
+        siblingDraftCount: allEntries.length,
+        ...(parsedComment ? {
+          parsedConclusion: {
+            ...(parsedComment.heading ? { heading: parsedComment.heading } : {}),
+            ...(parsedComment.checkName ? { checkName: parsedComment.checkName } : {}),
+            ...(parsedComment.verdict ? { verdict: parsedComment.verdict } : {}),
+            ...(parsedComment.reason ? { reason: parsedComment.reason } : {}),
+            ...(parsedComment.nextStep ? { nextStep: parsedComment.nextStep } : {}),
+            hasDetailsTemplate: parsedComment.hasDetailsTemplate,
+          },
+        } : {}),
+        ...(reviewLineComments.length > 0 ? { reviewLineComments } : {}),
+      },
+      decisionForm: {
+        defaultOutcome,
+        options,
+        editableFields,
+      },
+      metadata: {
+        actionId: entry.actionId,
+        draftKind: entry.kind,
+        routedMaintainers: entry.routedMaintainers,
+        createdAt: entry.createdAt,
+      },
+    }
+  }
+
+  private async buildHeldDraftCard(
+    entry: DraftHeldEntry,
+    compiled: CompiledPolicy,
+    siblings: readonly DraftHeldEntry[] = [],
+  ): Promise<MaintainerInboxCard> {
+    const num = entry.targetNumber ?? 0
+    const isPull = Boolean(entry.isPull)
+    const isCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment'
+    const bodyText = isCommentDraft && typeof entry.payload.body === 'string'
+      ? entry.payload.body
+      : (typeof entry.payload.body === 'string' && entry.payload.op === 'updateComment'
+        ? entry.payload.body
+        : this.formatNonCommentDraftSummary(entry))
+
+    const targetCtx = num ? await this.resolveTargetContext([num], isPull) : { changedPaths: [] as readonly string[] }
+    const indexedItem = num
+      ? this.host.listIndexedItems().find(i => i.number === num && (i.kind === 'pr') === isPull)
+      : undefined
+    const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const pairedCoReviewers: string[] = []
+
+    if (targetCtx.changedPaths.length > 0) {
+      for (const cand of compiled.admission.candidateCommitters) {
+        const mentorPaired = entry.routedMaintainers.some(m => matchesLogin(m, cand.mentor, strictCase))
+        const pathsCovered = targetCtx.changedPaths.every(p => matchesAnyGlob(cand.paths, p))
+        if (mentorPaired && pathsCovered) {
+          pairedCoReviewers.push(cand.gitcodeId)
+        }
+      }
+    }
+
+    const communityTargetRef = num ? formatCommunityTargetRef(isPull ? 'pr' : 'issue', num) : undefined
+    const effectiveGoalTicketId = targetCtx.goalTicketId ?? communityTargetRef
+    const frozen = Boolean(
+      (targetCtx.goalTicketId && this.host.hub.writeLeases.isTicketFrozen(targetCtx.goalTicketId))
+      || (communityTargetRef && this.host.hub.writeLeases.isTicketFrozen(communityTargetRef)),
+    )
+    const structuredReview = this.buildStructuredDraftReview(entry, siblings, compiled, indexedItem)
+
+    return {
+      cardId: `DRAFT-${entry.actionId}`,
+      category: 'held_draft',
+      priority: entry.scenarioId === 'pr_ci_diagnosis' ? 'P1' : 'P2',
+      stage: isPull ? 'P3' : 'I0',
+      title: `${structuredReview.analysis.stepLabel} → ${isPull ? 'PR' : 'Issue'} #${num}${indexedItem?.title ? `：${indexedItem.title}` : ''}`,
+      rawEventsCondensed: 1 + siblings.length,
+      savedDownstreamRuns: 1 + siblings.length,
+      savedNpuJobs: isPull ? 1 : 0,
+      summary: `${structuredReview.analysis.programVerdictLabel} · 拟执行：${structuredReview.analysis.actionSummary}。请核对或修改下方决策项并提交最终评审结论。`,
+      targetNumbers: num ? [num] : [],
+      ...(effectiveGoalTicketId ? { goalTicketId: effectiveGoalTicketId } : {}),
+      routedMaintainers: entry.routedMaintainers,
+      pairedCoReviewers,
+      authorityStatus: frozen ? 'Taken_Over_By_Human' : 'Hypothesis_Pending_Human_Decision',
+      heldDraft: {
+        actionId: entry.actionId,
+        kind: entry.kind,
+        ...(entry.scenarioId ? { scenarioId: entry.scenarioId } : {}),
+        ...(entry.targetNumber !== undefined ? { targetNumber: entry.targetNumber } : {}),
+        ...(entry.isPull !== undefined ? { isPull: entry.isPull } : {}),
+        proposedBody: bodyText,
+        createdAt: entry.createdAt,
+        structuredReview,
+      },
+      availableActions: frozen ? [] : ['approve_draft', 'discard_draft'],
+    }
+  }
+
+  async getMaintainerInbox(token: string | undefined): Promise<MaintainerInboxView> {
+    const viewer = await this.authenticate(token)
+    this.assertCanViewMaintainerInbox(viewer)
+    await this.host.syncLiveStates?.()
+
+    const compiled = this.host.hub.currentPolicy()
+    const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const maxPending = compiled.egress.attention.maxPendingPerMaintainer
+    const fallbacks = compiled.egress.attention.moduleFallbacks['*'] ?? []
+
+    // Consolidate sibling drafts for the exact same (targetNumber, isPull, scenarioId) into one structured review card
+    // (preferring `post_comment` / `publishReview` as primary and surfacing companion labels/close actions in the same form).
+    const groupedDrafts = new Map<string, DraftHeldEntry[]>()
+    for (const d of this.host.gatedForge.draftQueue) {
+      const groupKey = (d.targetNumber !== undefined && d.scenarioId)
+        ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
+        : `single:${d.actionId}`
+      const bucket = groupedDrafts.get(groupKey)
+      if (bucket) bucket.push(d)
+      else groupedDrafts.set(groupKey, [d])
+    }
+    const heldDraftCards = await Promise.all(
+      [...groupedDrafts.values()].map(bucket => {
+        const primary = bucket.find(d => d.kind === 'post_comment')
+          ?? bucket.find(d => d.payload.op === 'publishReview')
+          ?? bucket[0]!
+        const siblings = bucket.filter(d => d.actionId !== primary.actionId)
+        return this.buildHeldDraftCard(primary, compiled, siblings)
+      }),
+    )
+    const staticCards = await this.host.getStaticMaintainerCards()
+    let combined: MaintainerInboxCard[] = [...heldDraftCards, ...staticCards]
+
+    const repositoryPendingCards = combined.filter(c => c.authorityStatus === 'Hypothesis_Pending_Human_Decision')
+
+    // Candidate Committer strictly sees ONLY cards within active observation paths AND paired with their mentor!
+    const indexedAll = this.host.listIndexedItems()
+    const approvedAsgs = this.host.listApprovedAssignments?.() ?? []
+    const isAssignedToViewer = (kind: 'issue' | 'pr', nums: readonly number[]): boolean => {
+      for (const n of nums) {
+        const it = indexedAll.find(i => i.kind === kind && i.number === n)
+        if (it && it.assignees.some(a => matchesLogin(a, viewer.login, strictCase))) return true
+        if (approvedAsgs.some(a => a.kind === kind && a.number === n && matchesLogin(a.assigneeLogin, viewer.login, strictCase))) return true
+      }
+      return false
+    }
+
+    if (viewer.role === 'candidate_committer') {
+      const obs = viewer.candidateObservation
+      if (!obs) {
+        combined = []
+      } else {
+        const filtered: MaintainerInboxCard[] = []
+        for (const card of combined) {
+          const isPairedToViewer = card.pairedCoReviewers.some(c => matchesLogin(c, viewer.login, strictCase))
+          const hasPairedMentor = card.routedMaintainers.some(m => matchesLogin(m, obs.mentor, strictCase))
+          if (!isPairedToViewer || !hasPairedMentor) continue
+
+          const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+          const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
+          if (targetCtx.changedPaths.length === 0) continue
+          if (!targetCtx.changedPaths.every(p => matchesAnyGlob(obs.paths, p))) continue
+
+          // Strip all write actions and omit internal anti-spam contributor trust dossiers (`cannTrustAdvisory`)
+          const { cannTrustAdvisory: _omittedTrust, ...restCard } = card
+          void _omittedTrust
+          filtered.push({
+            ...restCard,
+            scopeAccess: 'out_of_scope_readonly',
+            routingBucket: 'assigned_to_me',
+            availableActions: [],
+          })
+        }
+        combined = filtered
+      }
+    } else if (viewer.role === 'committer') {
+      // Subdirectory Committer: align visible actions with exact directory OWNERS scope (never show clickable approve buttons that 403!)
+      const scopedCards: MaintainerInboxCard[] = []
+      const ownedDirs = this.collectCommitterOwnedDirs(viewer.login, compiled)
+      for (const card of combined) {
+        const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+        const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
+        const inOwnedScope = ownedDirs.length > 0
+          && targetCtx.changedPaths.length > 0
+          && targetCtx.changedPaths.every(filePath => {
+            const nearest = resolveOwnersForFile(filePath, compiled.admission.ownersMap)
+            return Boolean(
+              nearest.matchedDir !== undefined
+              && nearest.matchedDir !== ''
+              && nearest.owners.some(o => matchesLogin(o, viewer.login, strictCase)),
+            )
+          })
+        if (inOwnedScope) {
+          scopedCards.push({
+            ...card,
+            scopeAccess: 'authorized',
+            routingBucket: 'assigned_to_me',
+          })
+        } else {
+          scopedCards.push({
+            ...card,
+            scopeAccess: 'out_of_scope_readonly',
+            routingBucket: 'out_of_scope',
+            availableActions: [],
+          })
+        }
+      }
+      combined = scopedCards
+    } else {
+      // Repo-level Maintainer: bucket into `assigned_to_me` (routed/assigned directly to viewer) vs `repo_pool`
+      combined = combined.map(card => {
+        const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+        const kind: 'issue' | 'pr' = isPull ? 'pr' : 'issue'
+        const directlyRouted = card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
+          || isAssignedToViewer(kind, card.targetNumbers)
+        return {
+          ...card,
+          scopeAccess: 'authorized' as const,
+          routingBucket: directlyRouted ? 'assigned_to_me' as const : 'repo_pool' as const,
+        }
+      })
+    }
+
+    const bucketOrder: Record<NonNullable<MaintainerInboxCard['routingBucket']>, number> = {
+      assigned_to_me: 0,
+      repo_pool: 1,
+      out_of_scope: 2,
+    }
+    combined.sort((a, b) => {
+      const ba = bucketOrder[a.routingBucket ?? 'repo_pool']
+      const bb = bucketOrder[b.routingBucket ?? 'repo_pool']
+      if (ba !== bb) return ba - bb
+      return 0
+    })
+
+    const actionableCards = combined.filter(c => c.scopeAccess !== 'out_of_scope_readonly' || viewer.role === 'candidate_committer')
+    const unresolvedCards = actionableCards.filter(c => c.authorityStatus === 'Hypothesis_Pending_Human_Decision')
+    const assignedToMeCount = unresolvedCards.filter(c => c.routingBucket === 'assigned_to_me').length
+    const repoPoolCount = unresolvedCards.filter(c => c.routingBucket === 'repo_pool').length
+    const outOfScopeCount = combined.filter(c => c.routingBucket === 'out_of_scope').length
+    const viewerPersonalPending = assignedToMeCount > 0 ? assignedToMeCount : unresolvedCards.length
+    const quotaBoundedCards = combined.slice(0, Math.max(maxPending, combined.length))
+    const rawTotal = combined.reduce((acc, c) => acc + c.rawEventsCondensed, 0)
+    const reductionPct = rawTotal > 0
+      ? Math.max(0, Math.round(((rawTotal - unresolvedCards.length) / rawTotal) * 1000) / 10)
+      : 0
+
+    const visibleTicketIds = new Set(combined.map(c => c.goalTicketId).filter((id): id is string => Boolean(id)))
+    const visibleCardIds = new Set(combined.map(c => c.cardId))
+    const visibleExactTargetRefs = new Set<string>()
+    for (const c of combined) {
+      const isPull = c.category === 'competing_pr_selection'
+        || (c.category === 'held_draft' && Boolean(c.heldDraft?.isPull))
+      const prefix = isPull ? 'PR' : 'Issue'
+      for (const num of c.targetNumbers) {
+        visibleExactTargetRefs.add(`${prefix}#${num}`)
+      }
+    }
+
+    const activeTakeoversMap = new Map<string, MaintainerInboxView['activeTakeovers'][number]>()
+    const addActiveTakeover = (session: MaintainerInboxView['activeTakeovers'][number] | undefined): void => {
+      if (!session) return
+      if (viewer.role === 'candidate_committer' && !visibleTicketIds.has(session.ticketId)) return
+      if (!activeTakeoversMap.has(session.ticketId)) {
+        activeTakeoversMap.set(session.ticketId, session)
+      }
+    }
+    if (this.host.listActiveTakeovers) {
+      for (const session of this.host.listActiveTakeovers()) {
+        addActiveTakeover(session)
+      }
+    }
+    for (const ticket of this.host.listOpenGoalTickets()) {
+      if (viewer.role === 'candidate_committer' && !visibleTicketIds.has(ticket.ticketId)) continue
+      addActiveTakeover(this.host.hub.writeLeases.takeoverStatus(ticket.ticketId))
+    }
+    for (const tid of visibleTicketIds) {
+      addActiveTakeover(this.host.hub.writeLeases.takeoverStatus(tid))
+    }
+    const activeTakeovers = [...activeTakeoversMap.values()]
+
+    const matchesVisibleCandidateReceipt = (targetRef: string): boolean => {
+      const trimmed = targetRef.trim()
+      if (visibleTicketIds.has(trimmed) || visibleCardIds.has(trimmed)) return true
+      const parenId = /\(([^)]+)\)\s*$/.exec(trimmed)?.[1]?.trim()
+      if (parenId && (visibleCardIds.has(parenId) || visibleTicketIds.has(parenId))) return true
+      const exactItem = /^(PR|Issue)#(\d+)(?!\d)/.exec(trimmed)
+      if (exactItem && visibleExactTargetRefs.has(`${exactItem[1]}#${exactItem[2]}`)) return true
+      return false
+    }
+
+    const allReceipts = this.host.listAuditReceipts()
+    const recentAuditReceipts = (viewer.role === 'candidate_committer'
+      ? allReceipts.filter(r => matchesVisibleCandidateReceipt(r.targetRef))
+      : allReceipts
+    ).slice(0, 15)
+
+    const pendingCountByMaintainer = new Map<string, number>()
+    for (const c of repositoryPendingCards) {
+      for (const m of c.routedMaintainers) {
+        const key = m.trim().toLowerCase()
+        if (!key) continue
+        pendingCountByMaintainer.set(key, (pendingCountByMaintainer.get(key) ?? 0) + 1)
+      }
+    }
+    const saturatedMaintainers = [...pendingCountByMaintainer.entries()]
+      .filter(([, count]) => count >= maxPending)
+      .map(([login]) => login)
+    const overflowDetected = saturatedMaintainers.length > 0 || repositoryPendingCards.length > maxPending
+
+    const notifications = await this.buildRoleNotificationsForViewer(viewer, {
+      compiled,
+      visibleCards: quotaBoundedCards,
+      activeTakeovers,
+      recentAuditReceipts,
+      quotaContext: {
+        quotaSaturated: viewerPersonalPending >= maxPending,
+        fallbackMaintainers: fallbacks,
+        repoPoolCount,
+        maxPendingPerMaintainer: maxPending,
+        saturatedMaintainers,
+        overflowDetected,
+      },
+    })
+
+    const acknowledgedNotificationIds = this.host.listAckedNotificationIds?.(viewer.login) ?? []
+
+    return {
+      repository: this.host.repository,
+      viewer,
+      attentionQuota: {
+        maxPendingPerMaintainer: maxPending,
+        currentPendingForViewer: Math.min(viewerPersonalPending, maxPending),
+        quotaSaturated: viewerPersonalPending >= maxPending,
+        fallbackMaintainers: fallbacks,
+        rawIncomingLastHour: rawTotal,
+        condensedActionableCards: unresolvedCards.length,
+        assignedToMeCount,
+        repoPoolCount,
+        outOfScopeCount,
+        attentionReductionRatio: `${rawTotal} 条原始事件 → ${unresolvedCards.length} 张待决卡（降噪 ${reductionPct}%）`,
+      },
+      cards: quotaBoundedCards,
+      notifications,
+      acknowledgedNotificationIds,
+      activeTakeovers,
+      recentAuditReceipts,
+    }
+  }
+
+  /**
+   * Proactive role-scoped notification feed (`动态知会`) for ALL roles (Maintainer, Committer, Candidate, Contributor).
+   * Covers assignments (`assigned_to_me`), co-review pairing, contributor appeals, PR review conclusions, check remediations,
+   * author triage updates, CI failure alerts, gate unblocks, lifecycle closes/merges, peer governance sync, and Admin read-only ops alerts.
+   */
+  async getRoleNotifications(token: string | undefined): Promise<RoleNotificationFeed> {
+    const viewer = await this.authenticate(token)
+    await this.host.syncLiveStates?.()
+    const compiled = this.host.hub.currentPolicy()
+    const isMaintRole = viewer.capabilities.canViewMaintainerInbox
+    let acknowledgedIds = this.host.listAckedNotificationIds?.(viewer.login) ?? []
+    let visibleCards: readonly MaintainerInboxCard[] = []
+    let activeTakeovers: MaintainerInboxView['activeTakeovers'] = []
+    let recentAuditReceipts: readonly OutboundGovernanceReceipt[] = []
+    if (isMaintRole) {
+      const inbox = await this.getMaintainerInbox(token)
+      const items = inbox.notifications ?? []
+      acknowledgedIds = inbox.acknowledgedNotificationIds ?? acknowledgedIds
+      return {
+        repository: this.host.repository,
+        viewer,
+        totalCount: items.length,
+        actionNeededCount: items.filter(n => n.severity === 'action_needed').length,
+        urgentPopupCount: items.filter(n => n.deliveryLevel === 'urgent_popup' && !acknowledgedIds.includes(n.notificationId)).length,
+        unreadDotCount: items.filter(n => n.deliveryLevel === 'unread_dot' && !acknowledgedIds.includes(n.notificationId)).length,
+        acknowledgedIds: inbox.acknowledgedNotificationIds ?? acknowledgedIds,
+        items,
+      }
+    }
+    const items = await this.buildRoleNotificationsForViewer(viewer, {
+      compiled,
+      visibleCards,
+      activeTakeovers,
+      recentAuditReceipts,
+    })
+    return {
+      repository: this.host.repository,
+      viewer,
+      totalCount: items.length,
+      actionNeededCount: items.filter(n => n.severity === 'action_needed').length,
+      urgentPopupCount: items.filter(n => n.deliveryLevel === 'urgent_popup' && !acknowledgedIds.includes(n.notificationId)).length,
+      unreadDotCount: items.filter(n => n.deliveryLevel === 'unread_dot' && !acknowledgedIds.includes(n.notificationId)).length,
+      acknowledgedIds,
+      items,
+    }
+  }
+
+  /** Persists cross-device read acknowledgements for the authenticated user's notifications. */
+  async ackRoleNotifications(
+    token: string | undefined,
+    notificationIds: readonly string[],
+  ): Promise<{ readonly ok: true; readonly acknowledgedIds: readonly string[] }> {
+    const viewer = await this.authenticate(token)
+    const clean = notificationIds.map(id => String(id ?? '').trim()).filter(Boolean).slice(0, 200)
+    if (clean.length > 0) {
+      this.host.ackNotifications?.(viewer.login, clean)
+    }
+    return {
+      ok: true,
+      acknowledgedIds: this.host.listAckedNotificationIds?.(viewer.login) ?? clean,
+    }
+  }
+
+  /**
+   * Contributor structured appeal submission (`community_submit_appeal` / `POST /gateway/api/contributor/appeals`).
+   * Routes a sanitized counter-example appeal directly into Maintainer「待决审批」(`CARD-APPEAL-*`) &「动态知会」.
+   */
+  async submitContributorAppeal(
+    token: string | undefined,
+    params: {
+      readonly kind: 'issue' | 'pr'
+      readonly number: number
+      readonly reason: string
+      readonly counterExample?: string
+    },
+  ): Promise<{
+    readonly ok: true
+    readonly appeal: ContributorAppealRecord
+    readonly message: string
+  }> {
+    const viewer = await this.authenticate(token)
+    await this.host.syncLiveStates?.()
+    const num = Number(params.number)
+    if (!Number.isInteger(num) || num <= 0) {
+      throw new GatewayDomainError(400, 'INVALID_APPEAL_TARGET', '请提供有效的 Issue / PR 编号。')
+    }
+    const reason = (params.reason ?? '').trim()
+    const counterExample = (params.counterExample ?? '').trim()
+    if (reason.length < 6) {
+      throw new GatewayDomainError(400, 'APPEAL_REASON_TOO_SHORT', '请至少填写 6 个字符的复议理由或独立根因说明。')
+    }
+    const secretHits = [
+      ...scanTextForSecrets(reason, 'BODY_SECRET'),
+      ...(counterExample ? scanTextForSecrets(counterExample, 'BODY_SECRET') : []),
+    ]
+    if (secretHits.length > 0) {
+      throw new GatewayDomainError(400, 'APPEAL_CONTAINS_SECRET', '复议内容疑似包含敏感密钥或 Token，请移除后再提交。')
+    }
+
+    const compiled = this.host.hub.currentPolicy()
+    const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const targetItem = this.host.listIndexedItems().find(i => i.kind === params.kind && i.number === num)
+    if (!targetItem) {
+      throw new GatewayDomainError(404, 'APPEAL_TARGET_NOT_FOUND', `未在当前仓库找到 ${params.kind === 'pr' ? 'PR' : 'Issue'} #${num}。`)
+    }
+    if (targetItem.state !== 'open') {
+      throw new GatewayDomainError(409, 'APPEAL_TARGET_CLOSED', `${params.kind === 'pr' ? 'PR' : 'Issue'} #${num} 当前状态为 ${targetItem.state}，已关闭/合入的工单无需复议。`)
+    }
+    const isAuthor = matchesLogin(targetItem.author, viewer.login, strictCase)
+    if (!isAuthor && viewer.role !== 'maintainer') {
+      throw new GatewayDomainError(403, 'APPEAL_AUTHOR_REQUIRED', `仅原帖作者 @${targetItem.author} 或仓级维护者可对 #${num} 提交复议。`)
+    }
+
+    const lowerLabels = targetItem.labels.map(l => l.toLowerCase())
+    const isGuard = lowerLabels.includes('needs-human-review')
+    const isDup = lowerLabels.includes('duplicate')
+    const isCheckFailed = lowerLabels.includes('issue-check-failed') || lowerLabels.includes('pr-check-failed')
+    if (!isGuard && !isDup && !isCheckFailed) {
+      throw new GatewayDomainError(
+        409,
+        'APPEAL_NOT_NEEDED',
+        `${params.kind === 'pr' ? 'PR' : 'Issue'} #${num} 当前未被风控隔离、查重或规范拦截，无需提交复议。`,
+      )
+    }
+
+    // No await between the pending check and save: duplicate submissions share one pending appeal.
+    const pending = this.host.listAppeals?.('pending').find(a => a.repository === this.host.repository && a.kind === params.kind && a.number === num)
+    if (pending) return { ok: true, appeal: pending, message: '该事项已有待审复议，请等待维护者处理。' }
+
+    const appealType: ContributorAppealRecord['appealType'] = isGuard
+      ? 'guard_override'
+      : isDup
+        ? 'dedup_override'
+        : 'check_recheck'
+    const nowIso = new Date().toISOString()
+    const appeal: ContributorAppealRecord = {
+      appealId: `APPEAL-${params.kind.toUpperCase()}-${num}-${randomUUID()}`,
+      repository: this.host.repository,
+      kind: params.kind,
+      number: num,
+      appealType,
+      authorLogin: viewer.login,
+      reason: redactDiagnosticText(reason, 360),
+      ...(counterExample ? { counterExample: redactDiagnosticText(counterExample, 360) } : {}),
+      status: 'pending',
+      createdAt: nowIso,
+    }
+    this.host.saveAppeal?.(appeal)
+
+    this.recordReceipt({
+      viewer,
+      action: 'submit_contributor_appeal',
+      targetRef: `${params.kind === 'pr' ? 'PR' : 'Issue'}#${num} (${appeal.appealId})`,
+      gateVerdict: 'PENDING_MAINTAINER_REVIEW',
+      trace: {
+        snapshotId: compiled.snapshot.snapshotId,
+        evaluatedDomainHash: compiled.snapshot.domains.egress,
+        baselineCommitSha: compiled.snapshot.baselineCommitSha,
+        gate: 'G3_EGRESS',
+        effectiveMode: 'draft',
+        circuitTripped: false,
+        reasonCode: 'CONTRIBUTOR_APPEAL_SUBMITTED',
+      },
+      platformNote: `作者 @${viewer.login} 已对 ${params.kind === 'pr' ? 'PR' : 'Issue'} #${num} 提交结构化复议（${appealType}），已推送至维护者待决审批队列。`,
+    })
+
+    return {
+      ok: true,
+      appeal,
+      message: `已提交 ${params.kind === 'pr' ? 'PR' : 'Issue'} #${num} 的结构化复议申诉，维护者将在「待决审批」与「动态知会」中第一时间收到并核验放行。`,
+    }
+  }
+
+  private async buildRoleNotificationsForViewer(
+    viewer: ResolvedCommunityIdentity,
+    ctx: {
+      readonly compiled: CompiledPolicy
+      readonly visibleCards: readonly MaintainerInboxCard[]
+      readonly activeTakeovers: MaintainerInboxView['activeTakeovers']
+      readonly recentAuditReceipts: readonly OutboundGovernanceReceipt[]
+      readonly quotaContext?: {
+        readonly quotaSaturated: boolean
+        readonly fallbackMaintainers: readonly string[]
+        readonly repoPoolCount: number
+        readonly maxPendingPerMaintainer: number
+        readonly saturatedMaintainers: readonly string[]
+        readonly overflowDetected: boolean
+      }
+    },
+  ): Promise<readonly RoleNotificationItem[]> {
+    const repo = this.host.repository
+    const strictCase = ctx.compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const indexed = this.host.listIndexedItems()
+    const indexedMap = new Map(indexed.map(i => [`${i.kind}:${i.number}`, i]))
+    const approvedAssignments = this.host.listApprovedAssignments?.() ?? []
+    const confirmedDecisions = this.host.listConfirmedDecisions()
+    const collabSignals = this.host.listCollaborationSignals?.() ?? []
+    const collabSignalMap = new Map(collabSignals.map(s => [`${s.kind}:${s.number}`, s]))
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+
+    const byId = new Map<string, RoleNotificationItem>()
+    const pushNotice = (item: Omit<RoleNotificationItem, 'deliveryLevel'> & { deliveryLevel?: RoleNotificationItem['deliveryLevel'] }): void => {
+      const maintUrgent = ['sla_timeout_escalation', 'quota_overflow_reroute', 'direct_mention_reply']
+      const authorUrgent = ['ci_failure_alert', 'pr_merge_conflict', 'check_remediation_required', 'sla_timeout_escalation', 'direct_mention_reply']
+      const urgent = (viewer.capabilities.canViewMaintainerInbox && viewer.role !== 'candidate_committer' && maintUrgent.includes(item.category))
+        || (item.category === 'contributor_appeal' && item.severity === 'action_needed')
+        || authorUrgent.includes(item.category)
+        || (item.category === 'pr_review_feedback' && item.severity === 'action_needed')
+        || (item.category === 'ops_health_alert' && item.severity === 'action_needed')
+      const deliveryLevel = item.deliveryLevel ?? (urgent ? 'urgent_popup' : 'unread_dot')
+      if (!byId.has(item.notificationId)) {
+        byId.set(item.notificationId, { ...item, deliveryLevel })
+      }
+    }
+
+    // Build consolidated open assignment map: targetKey -> { assignees, assignedBy, assignedAt, source }
+    const assignedTargets = new Map<string, {
+      readonly kind: 'issue' | 'pr'
+      readonly number: number
+      readonly assignees: Set<string>
+      assignedBy?: string
+      assignedAt: string
+      sourceLabel: string
+    }>()
+    const ensureAssignedTarget = (kind: 'issue' | 'pr', num: number, assignedAt: string, sourceLabel: string) => {
+      const key = `${kind}:${num}`
+      let entry = assignedTargets.get(key)
+      if (!entry) {
+        entry = { kind, number: num, assignees: new Set<string>(), assignedAt, sourceLabel }
+        assignedTargets.set(key, entry)
+      }
+      return entry
+    }
+
+    for (const item of indexed) {
+      if (item.state !== 'open' || item.assignees.length === 0) continue
+      const entry = ensureAssignedTarget(item.kind, item.number, item.updatedAt || nowIso, '平台指派')
+      for (const a of item.assignees) entry.assignees.add(a)
+    }
+    for (const asg of approvedAssignments) {
+      const item = indexedMap.get(`${asg.kind}:${asg.number}`)
+      if (item && item.state !== 'open') continue
+      const entry = ensureAssignedTarget(
+        asg.kind,
+        asg.number,
+        asg.assignedAt || nowIso,
+        asg.source === 'approved_draft' ? '维护者审批指派' : 'SA 工单分诊指派',
+      )
+      entry.assignees.add(asg.assigneeLogin)
+      if (asg.assignedBy && !entry.assignedBy) entry.assignedBy = asg.assignedBy
+    }
+    for (const dec of confirmedDecisions) {
+      if (dec.kind !== 'triage_assignment' && dec.kind !== 'competing_pr_selection') continue
+      const kind: 'issue' | 'pr' = dec.kind === 'competing_pr_selection' ? 'pr' : 'issue'
+      const item = indexedMap.get(`${kind}:${dec.primaryNumber}`)
+      if (item && item.state !== 'open') continue
+      // Strictly use structured `assignedOwners` (never scrape `经 @confirmer 拍板` from summary text!)
+      const owners = (dec.assignedOwners ?? []).map(o => o.trim()).filter(Boolean)
+      if (owners.length === 0) continue
+      const entry = ensureAssignedTarget(kind, dec.primaryNumber, dec.confirmedAt || nowIso, '维护者拍板指派')
+      for (const m of owners) entry.assignees.add(m)
+      if (!entry.assignedBy) entry.assignedBy = dec.confirmedBy
+    }
+
+    // 1. `assigned_to_me`: Proactively notify the assignee for EVERY open Issue/PR assigned to them (ALL roles!)
+    for (const entry of assignedTargets.values()) {
+      const assignedToViewer = [...entry.assignees].some(a => matchesLogin(a, viewer.login, strictCase))
+      if (!assignedToViewer) continue
+      const item = indexedMap.get(`${entry.kind}:${entry.number}`)
+      if (item && item.state !== 'open') continue
+      const label = `${entry.kind === 'pr' ? 'PR' : 'Issue'} #${entry.number}`
+      const bySuffix = entry.assignedBy ? `（由 @${entry.assignedBy} 确认）` : ''
+      pushNotice({
+        notificationId: `assigned:${entry.kind}:${entry.number}:${viewer.login.toLowerCase()}`,
+        category: 'assigned_to_me',
+        severity: 'action_needed',
+        audienceReason: '你是责任人',
+        targetKind: entry.kind,
+        targetNumber: entry.number,
+        ...(item?.title ? { targetTitle: item.title } : {}),
+        title: `${label} 已指派给你跟进${item?.title ? `：${item.title}` : ''}`,
+        summary: `来源：${entry.sourceLabel}${bySuffix}。${item?.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item?.stage ?? (entry.kind === 'pr' ? 'P2' : 'I1')}。`,
+        recommendedAction: entry.kind === 'pr'
+          ? '请跟进代码评审、门禁检查与合入结论。'
+          : '请跟进问题定界、方案确认或关联修复 PR。',
+        timestamp: entry.assignedAt,
+        repository: repo,
+      })
+    }
+
+    // 2. `co_review_paired`: Candidate Committer co-review notifications & mentor awareness
+    for (const card of ctx.visibleCards) {
+      if (card.authorityStatus === 'Confirmed_Decision' || card.pairedCoReviewers.length === 0) continue
+      const num = card.targetNumbers[0]
+      const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+      const label = num ? `${isPull ? 'PR' : 'Issue'} #${num}` : card.cardId
+      const isCandidateSelf = card.pairedCoReviewers.some(c => matchesLogin(c, viewer.login, strictCase))
+      const isMentorSelf = viewer.role !== 'candidate_committer'
+        && card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
+      if (isCandidateSelf) {
+        pushNotice({
+          notificationId: `coreview:${card.cardId}:${viewer.login.toLowerCase()}`,
+          category: 'co_review_paired',
+          severity: 'info',
+          audienceReason: '陪审结对',
+          targetKind: num ? (isPull ? 'pr' : 'issue') : 'repo',
+          ...(num ? { targetNumber: num } : {}),
+          targetTitle: card.title,
+          title: `陪审结对通知：${label} 已配对给你观察学习`,
+          summary: `带教导师 @${card.routedMaintainers.join(', @')} 负责该事项，你可在只读陪审视图跟踪评审思路与仓规依据。`,
+          recommendedAction: '查阅原帖变更与评审要点，与导师同步复盘。',
+          timestamp: card.heldDraft?.createdAt ?? nowIso,
+          repository: repo,
+        })
+      } else if (isMentorSelf) {
+        pushNotice({
+          notificationId: `mentor-coreview:${card.cardId}`,
+          category: 'co_review_paired',
+          severity: 'info',
+          audienceReason: '带教导师知会',
+          targetKind: num ? (isPull ? 'pr' : 'issue') : 'repo',
+          ...(num ? { targetNumber: num } : {}),
+          targetTitle: card.title,
+          title: `陪审结对知会：观察期候补 @${card.pairedCoReviewers.join(', @')} 已配对 ${label}`,
+          summary: `该候补处于考察目录内，已自动开启只读陪审视图（无写权限）。`,
+          timestamp: card.heldDraft?.createdAt ?? nowIso,
+          repository: repo,
+        })
+      }
+    }
+
+    // 3. Author-centric notifications (PR review feedback, remediation, CI failure, triage assigned, gate unblocked, terminal state)
+    const myStatuses = await this.host.getContributorStatuses(viewer.login)
+    for (const st of myStatuses) {
+      const label = `${st.kind === 'pr' ? 'PR' : 'Issue'} #${st.number}`
+      const rawItem = indexedMap.get(`${st.kind}:${st.number}`)
+      const ts = rawItem?.updatedAt ?? nowIso
+
+      if (st.state === 'closed' || st.state === 'merged') {
+        pushNotice({
+          notificationId: `terminal:${st.kind}:${st.number}:${st.state}`,
+          category: 'lifecycle_terminal',
+          severity: st.state === 'merged' ? 'success' : 'info',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}：${st.title}`,
+          summary: st.waitingReason,
+          recommendedAction: st.nextContributorAction,
+          timestamp: ts,
+          repository: repo,
+        })
+        continue
+      }
+
+      if (st.prReviewFeedback) {
+        const fb = st.prReviewFeedback
+        const needFix = fb.verdict === 'changes_requested'
+        pushNotice({
+          notificationId: `pr-review:${st.number}:${fb.verdict}:${fb.revisionFingerprint ?? shortFingerprint([fb.findings, fb.summary])}`,
+          category: 'pr_review_feedback',
+          severity: needFix ? 'action_needed' : fb.verdict === 'approved' ? 'success' : 'info',
+          audienceReason: '你是作者',
+          targetKind: 'pr',
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: needFix
+            ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见（${fb.verdictLabel}）`
+            : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见（已评论）`,
+          summary: `评审方：${fb.reviewers.join('、')} — ${fb.summary}`,
+          recommendedAction: st.nextContributorAction,
+          ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
+          timestamp: fb.findings[0]?.updatedAt ?? ts,
+          repository: repo,
+        })
+      }
+
+      if (st.ciDiagnosis) {
+        const ci = st.ciDiagnosis
+        pushNotice({
+          notificationId: `ci-fail:${st.number}:${ci.jobName}`,
+          category: 'ci_failure_alert',
+          severity: 'action_needed',
+          audienceReason: '你是作者',
+          targetKind: 'pr',
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `PR #${st.number} CI 门禁失败（${ci.jobName} · ${ci.category}）`,
+          summary: redactDiagnosticText(ci.summary, 220),
+          recommendedAction: redactDiagnosticText(ci.suggestedFix, 180),
+          localCodingAgentCommand: ci.localCodingAgentCommand,
+          timestamp: ts,
+          repository: repo,
+        })
+      }
+
+      const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
+      const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
+      const hasMergeConflict = st.kind === 'pr' && (
+        Boolean(st.mergeConflict)
+        || rawItem?.mergeable === false
+        || collabForSelf?.mergeable === false
+        || lowerLabels.includes('merge-conflict')
+        || lowerLabels.includes('conflict')
+      )
+      const previousConflict = this.conflictStates.get(st.number)
+      const conflictEpoch = (previousConflict?.epoch ?? 0) + (hasMergeConflict && !previousConflict?.active ? 1 : 0)
+      if (st.kind === 'pr') this.conflictStates.set(st.number, { active: hasMergeConflict, epoch: conflictEpoch })
+      if (hasMergeConflict) {
+        const targetBranch = this.host.targetBranch || 'main'
+        pushNotice({
+          notificationId: `pr-conflict:${st.number}:${collabForSelf?.headSha ?? rawItem?.headSha ?? 'unknown'}:${collabForSelf?.conflictEpoch ?? rawItem?.conflictEpoch ?? ''}:${conflictEpoch}`,
+          category: 'pr_merge_conflict',
+          severity: 'action_needed',
+          audienceReason: '你是作者',
+          targetKind: 'pr',
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `PR #${st.number} 与目标分支 ${targetBranch} 存在合并冲突`,
+          summary: `目标分支近期有新提交合入，当前分支无法自动合并；建议尽快变基解决冲突后重推。`,
+          recommendedAction: `请在本地同步 ${targetBranch} 分支、解决冲突并强制推送分支更新。`,
+          localCodingAgentCommand: `@community-collab 请对 PR #${st.number} 执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
+          timestamp: ts,
+          repository: repo,
+        })
+      }
+
+      const hasBlockingLabel = lowerLabels.includes('issue-check-failed')
+        || lowerLabels.includes('pr-check-failed')
+        || lowerLabels.includes('needs-human-review')
+        || lowerLabels.includes('duplicate')
+      const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
+      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info'
+      if (hasBlockingLabel || verifyNeedsAttention || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
+        pushNotice({
+          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
+          category: 'check_remediation_required',
+          severity: 'action_needed',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} ${st.statusSummary}`,
+          summary: st.waitingReason,
+          recommendedAction: st.nextContributorAction,
+          timestamp: ts,
+          repository: repo,
+        })
+      } else if (
+        lowerLabels.includes('issue-check-passed')
+        || lowerLabels.includes('pr-check-passed')
+        || lowerLabels.includes('passed')
+        || lowerLabels.includes('guard-override')
+        || lowerLabels.includes('dedup-override')
+      ) {
+        pushNotice({
+          notificationId: `unblocked:${st.kind}:${st.number}`,
+          category: 'gate_unblocked_progress',
+          severity: 'success',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} 前置检查已通过，正在推进中`,
+          summary: `当前处于阶段 ${st.stage}，${st.waitingReason}`,
+          timestamp: ts,
+          repository: repo,
+        })
+      }
+
+      // Author stale / long-pending remediation warning (`sla_timeout_escalation`)
+      const updatedMs = Date.parse(ts)
+      const authorWaitHours = Number.isFinite(updatedMs) ? (nowMs - updatedMs) / 3_600_000 : 0
+      const isStaleMarked = lowerLabels.includes('stale')
+      if (isStaleMarked || ((hasBlockingLabel || verifyNeedsAttention) && authorWaitHours >= 48)) {
+        const waitDesc = isStaleMarked
+          ? '已被标记为 stale（长期无更新）'
+          : `已等待补充/整改超过 ${Math.floor(authorWaitHours)} 小时`
+        pushNotice({
+          notificationId: `sla-author:${st.kind}:${st.number}:${isStaleMarked ? 'stale' : Math.floor(authorWaitHours / 24)}`,
+          category: 'sla_timeout_escalation',
+          severity: 'action_needed',
+          audienceReason: '超时预警',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} ${waitDesc}，请及时更新以免自动关闭`,
+          summary: st.waitingReason,
+          recommendedAction: st.nextContributorAction,
+          timestamp: ts,
+          repository: repo,
+        })
+      }
+
+      // Notify author when their open Issue/PR has been triaged & assigned to an owner (other than self)
+      const assignedEntry = assignedTargets.get(`${st.kind}:${st.number}`)
+      const otherOwners = assignedEntry
+        ? [...assignedEntry.assignees].filter(a => !matchesLogin(a, viewer.login, strictCase))
+        : []
+      if (otherOwners.length > 0) {
+        pushNotice({
+          notificationId: `author-triaged:${st.kind}:${st.number}:${otherOwners.join(',').toLowerCase()}`,
+          category: 'triage_assigned_author',
+          severity: 'info',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} 已分诊指派责任人：@${otherOwners.join(', @')}`,
+          summary: `责任人已确认，后续评审与推进进度将自动同步至侧边栏，无需在原帖催办。`,
+          timestamp: assignedEntry!.assignedAt,
+          repository: repo,
+        })
+      }
+    }
+
+    // 4. Lifecycle terminal notices for recently closed/merged items that were assigned to viewer (non-author)
+    for (const item of indexed) {
+      if (item.state !== 'closed' && item.state !== 'merged') continue
+      const isAssignee = item.assignees.some(a => matchesLogin(a, viewer.login, strictCase))
+      const isAuthor = matchesLogin(item.author, viewer.login, strictCase)
+      if (!isAssignee || isAuthor) continue
+      const label = `${item.kind === 'pr' ? 'PR' : 'Issue'} #${item.number}`
+      pushNotice({
+        notificationId: `assignee-terminal:${item.kind}:${item.number}:${item.state}`,
+        category: 'lifecycle_terminal',
+        severity: item.state === 'merged' ? 'success' : 'info',
+        audienceReason: '你是责任人',
+        targetKind: item.kind,
+        targetNumber: item.number,
+        targetTitle: item.title,
+        title: `你负责的 ${label} ${item.state === 'merged' ? '已合入' : '已关闭'}：${item.title}`,
+        summary: `该工单已进入终态，相关待办与草稿已自动结单。`,
+        timestamp: item.updatedAt || nowIso,
+        repository: repo,
+      })
+    }
+
+    // 5. Pending contributor appeals (`contributor_appeal`) -> notify Maintainers (action_needed) & submitting author (info)
+    const pendingAppeals = this.host.listAppeals?.('pending') ?? []
+    for (const appeal of pendingAppeals) {
+      const targetItem = indexedMap.get(`${appeal.kind}:${appeal.number}`)
+      if (targetItem && targetItem.state !== 'open') continue
+      const label = `${appeal.kind === 'pr' ? 'PR' : 'Issue'} #${appeal.number}`
+      const isAppealAuthor = matchesLogin(appeal.authorLogin, viewer.login, strictCase)
+      const canReviewAppeal = viewer.role === 'maintainer' || (viewer.role === 'committer' && ctx.visibleCards.some(card =>
+        card.cardId === `CARD-APPEAL-${appeal.kind.toUpperCase()}-${appeal.number}`
+        && card.scopeAccess !== 'out_of_scope_readonly' && card.availableActions.length > 0))
+      if (canReviewAppeal) {
+        pushNotice({
+          notificationId: `appeal:${appeal.appealId}`,
+          category: 'contributor_appeal',
+          severity: 'action_needed',
+          audienceReason: '贡献者复议申诉',
+          targetKind: appeal.kind,
+          targetNumber: appeal.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          title: `收到复议申诉：${label}（@${appeal.authorLogin} 申请重新核验）`,
+          summary: `${appeal.reason}${appeal.counterExample ? `｜反例依据：${appeal.counterExample}` : ''}`,
+          recommendedAction: '请前往「待决审批」核验反例并一键放行或维持原判。',
+          timestamp: appeal.createdAt,
+          repository: repo,
+        })
+      } else if (isAppealAuthor) {
+        pushNotice({
+          notificationId: `appeal-self:${appeal.appealId}`,
+          category: 'contributor_appeal',
+          severity: 'info',
+          audienceReason: '我的复议申诉',
+          targetKind: appeal.kind,
+          targetNumber: appeal.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          title: `已提交 ${label} 的复议申诉，等待维护者核验`,
+          summary: `复议理由：${appeal.reason}`,
+          timestamp: appeal.createdAt,
+          repository: repo,
+        })
+      }
+    }
+
+    // 5B. Resolved contributor appeals (`appeal_resolved`) -> explicit resolution receipt back to the submitting author
+    const resolvedAppeals = (this.host.listAppeals?.('resolved') ?? []).slice(0, 15)
+    for (const appeal of resolvedAppeals) {
+      if (!matchesLogin(appeal.authorLogin, viewer.login, strictCase)) continue
+      const resolvedAt = appeal.resolvedAt ?? appeal.createdAt
+      const resolvedMs = Date.parse(resolvedAt)
+      if (Number.isFinite(resolvedMs) && nowMs - resolvedMs > 14 * 24 * 3_600_000) continue
+      const targetItem = indexedMap.get(`${appeal.kind}:${appeal.number}`)
+      const label = `${appeal.kind === 'pr' ? 'PR' : 'Issue'} #${appeal.number}`
+      const approved = appeal.resolutionOutcome === 'approved'
+      const outcomeLabel = approved ? '复议已通过并放行' : '复议已核验（维持原判）'
+      const bySuffix = appeal.resolvedBy ? `（处理人 @${appeal.resolvedBy}）` : ''
+      pushNotice({
+        notificationId: `appeal-resolved:${appeal.appealId}:${appeal.resolutionOutcome ?? 'resolved'}`,
+        category: 'appeal_resolved',
+        severity: approved ? 'success' : 'info',
+        audienceReason: '复议结果回执',
+        targetKind: appeal.kind,
+        targetNumber: appeal.number,
+        ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+        title: `${label} ${outcomeLabel}${bySuffix}`,
+        summary: appeal.resolutionNote
+          ? redactDiagnosticText(appeal.resolutionNote, 220)
+          : (approved ? '维护者已采纳你的反例依据并放行继续推进。' : '维护者已核验反例并维持原治理结论，详情请查阅原帖说明。'),
+        recommendedAction: approved
+          ? '门禁已放行，后续推进将自动同步至侧边栏。'
+          : '请按维护者核验结论调整方案或在原帖补充新的技术证据。',
+        timestamp: resolvedAt,
+        repository: repo,
+      })
+    }
+
+    // 5C. Bidirectional collaboration loop signals:
+    //     - `author_updated_ready_for_rereview` (author updated/pushed after review -> notify reviewer/assignee)
+    //     - `pr_ready_to_merge` (PR approved + clean mergeable + no blocking labels -> notify assignee/maintainer)
+    //     - `direct_mention_reply` (human directly `@mentioned` viewer on an open thread and viewer hasn't replied yet)
+    for (const sig of collabSignals) {
+      const targetItem = indexedMap.get(`${sig.kind}:${sig.number}`)
+      if (targetItem && targetItem.state !== 'open') continue
+      const label = `${sig.kind === 'pr' ? 'PR' : 'Issue'} #${sig.number}`
+      const targetAuthor = targetItem?.author ?? ''
+      const isTargetAuthor = Boolean(targetAuthor && matchesLogin(targetAuthor, viewer.login, strictCase))
+      const assignedEntry = assignedTargets.get(`${sig.kind}:${sig.number}`)
+      const isAssignedToViewer = Boolean(
+        assignedEntry && [...assignedEntry.assignees].some(a => matchesLogin(a, viewer.login, strictCase)),
+      )
+      const isPriorReviewer = Boolean(
+        sig.reviewers?.some(r => matchesLogin(r, viewer.login, strictCase)),
+      )
+
+      // (a) `author_updated_ready_for_rereview`
+      const authorRespondedAfterReview = Boolean(
+        sig.authorPushedNewCommit
+        || (sig.latestAuthorActivityAt && sig.latestReviewOrRemediationAt && sig.latestAuthorActivityAt > sig.latestReviewOrRemediationAt),
+      )
+      if (
+        authorRespondedAfterReview
+        && !isTargetAuthor
+        && (isAssignedToViewer || isPriorReviewer || (viewer.role === 'maintainer' && !assignedEntry && (!sig.reviewers || sig.reviewers.length === 0)))
+      ) {
+        const updateKind = sig.authorPushedNewCommit ? '已推送新提交' : '已回应并更新内容'
+        const activityTs = sig.latestAuthorActivityAt ?? targetItem?.updatedAt ?? nowIso
+        pushNotice({
+          notificationId: `rereview:${sig.kind}:${sig.number}:${activityTs.slice(0, 16)}:${sig.authorPushedNewCommit ? 'sha' : 'reply'}`,
+          category: 'author_updated_ready_for_rereview',
+          severity: 'action_needed',
+          audienceReason: isPriorReviewer ? '你是原评审人' : '你是责任人',
+          targetKind: sig.kind,
+          targetNumber: sig.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          title: `${label} 作者${updateKind}，可进行复审${targetItem?.title ? `：${targetItem.title}` : ''}`,
+          summary: `作者${targetAuthor ? ` @${targetAuthor}` : ''} 在你上次评审/整改反馈后${updateKind}，请复核修改是否满足要求。`,
+          recommendedAction: sig.kind === 'pr'
+            ? '请查看最新提交差异并确认评审结论，避免作者长时间等待。'
+            : '请复核作者补充的复现信息或方案回应并推进下一步。',
+          timestamp: activityTs,
+          repository: repo,
+        })
+      }
+
+      // (b) `pr_ready_to_merge`
+      if (sig.kind === 'pr' && (isAssignedToViewer || viewer.role === 'maintainer')) {
+        const lowerTargetLabels = (targetItem?.labels ?? []).map(l => l.toLowerCase())
+        const hasBlocker = lowerTargetLabels.includes('pr-check-failed')
+          || lowerTargetLabels.includes('needs-human-review')
+          || lowerTargetLabels.includes('duplicate')
+          || lowerTargetLabels.includes('merge-conflict')
+          || lowerTargetLabels.includes('conflict')
+          || sig.mergeable === false
+          || targetItem?.mergeable === false
+        if (sig.prReviewFeedback?.verdict === 'approved' && !hasBlocker) {
+          pushNotice({
+            notificationId: `pr-ready-merge:${sig.number}`,
+            category: 'pr_ready_to_merge',
+            severity: 'action_needed',
+            audienceReason: isAssignedToViewer ? '你是责任人' : '维护者合入权限',
+            targetKind: 'pr',
+            targetNumber: sig.number,
+            ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+            title: `PR #${sig.number} 评审通过且无冲突，已具备合入条件${targetItem?.title ? `：${targetItem.title}` : ''}`,
+            summary: `评审方 ${sig.prReviewFeedback.reviewers.join('、')} 已给出通过结论，当前无阻塞标签与合并冲突。`,
+            recommendedAction: '请确认门禁状态后执行最终合入，避免长期搁置产生新的主干冲突。',
+            timestamp: sig.prReviewFeedback.findings[0]?.updatedAt ?? targetItem?.updatedAt ?? nowIso,
+            repository: repo,
+          })
+        }
+      }
+
+      // (c) `direct_mention_reply`
+      const viewerLastReplyAt = sig.latestCommentAtByActor?.[viewer.login.toLowerCase()]
+      for (const m of sig.directMentions ?? []) {
+        if (!matchesLogin(m.mentionedLogin, viewer.login, strictCase)) continue
+        if (matchesLogin(m.actor, viewer.login, strictCase)) continue
+        if (viewerLastReplyAt && viewerLastReplyAt >= m.at) continue
+        pushNotice({
+          notificationId: `mention:${sig.kind}:${sig.number}:${m.actor.toLowerCase()}:${m.at.slice(0, 16)}`,
+          category: 'direct_mention_reply',
+          severity: 'action_needed',
+          audienceReason: `@${m.actor} 提及了你`,
+          targetKind: sig.kind,
+          targetNumber: sig.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          title: `@${m.actor} 在 ${label} 中 @了你`,
+          summary: m.excerpt || `对方在 ${label} 评论区直接提及你，请查阅上下文并回复。`,
+          recommendedAction: '点击查看原帖对话并回复确认，避免阻塞当前协作。',
+          timestamp: m.at,
+          repository: repo,
+        })
+      }
+    }
+
+    // 5D. Cross-item linked progress (`linked_item_progress`):
+    //     (a) PR references `Fixes/Closes/Resolves #N` -> notify Issue #N author (if different from PR author)
+    //     (b) Confirmed `root_cause_dedup` decision -> notify duplicate sub-issue authors of primary issue progress
+    const linkedIssueRx = /(?:fixes|closes|resolves|fix|close|resolve|关联|修复)\s*(?:issue\s*)?#(\d+)/gi
+    for (const prItem of indexed) {
+      if (prItem.kind !== 'pr' || !prItem.body) continue
+      if (matchesLogin(prItem.author, viewer.login, strictCase)) continue
+      const seenLinked = new Set<number>()
+      let m: RegExpExecArray | null
+      linkedIssueRx.lastIndex = 0
+      while ((m = linkedIssueRx.exec(prItem.body)) !== null) {
+        const issueNum = Number(m[1])
+        if (!Number.isInteger(issueNum) || issueNum <= 0 || seenLinked.has(issueNum)) continue
+        seenLinked.add(issueNum)
+        const issueItem = indexedMap.get(`issue:${issueNum}`)
+        if (!issueItem || !matchesLogin(issueItem.author, viewer.login, strictCase)) continue
+        const prStateDesc = prItem.state === 'merged'
+          ? '已合入目标分支'
+          : prItem.state === 'closed'
+            ? '已关闭'
+            : '正在推进中'
+        pushNotice({
+          notificationId: `linked-pr:${issueNum}:pr:${prItem.number}:${prItem.state}`,
+          category: 'linked_item_progress',
+          severity: prItem.state === 'merged' ? 'success' : 'info',
+          audienceReason: '关联 Issue 进展',
+          targetKind: 'pr',
+          targetNumber: prItem.number,
+          targetTitle: prItem.title,
+          title: `你提交的 Issue #${issueNum} 关联 PR #${prItem.number} ${prStateDesc}`,
+          summary: `由 @${prItem.author} 提交的 PR #${prItem.number}（${prItem.title}）已关联修复你的 Issue #${issueNum}。`,
+          recommendedAction: prItem.state === 'merged'
+            ? '修复代码已合入，欢迎验证是否已彻底解决原问题。'
+            : `可关注 PR #${prItem.number} 的评审进展或补充验收反馈。`,
+          timestamp: prItem.updatedAt || nowIso,
+          repository: repo,
+        })
+      }
+    }
+    for (const dec of confirmedDecisions) {
+      if (dec.kind !== 'root_cause_dedup' || dec.relatedNumbers.length === 0) continue
+      const primaryItem = indexedMap.get(`issue:${dec.primaryNumber}`)
+      if (!primaryItem || matchesLogin(primaryItem.author, viewer.login, strictCase)) continue
+      const primaryClosed = primaryItem.state === 'closed' || primaryItem.state === 'merged'
+      const primaryAssignees = primaryItem.assignees
+      if (!primaryClosed && primaryAssignees.length === 0) continue
+      for (const dupNum of dec.relatedNumbers) {
+        const dupItem = indexedMap.get(`issue:${dupNum}`)
+        if (!dupItem || !matchesLogin(dupItem.author, viewer.login, strictCase)) continue
+        const statusDesc = primaryClosed
+          ? `主跟踪单 Issue #${dec.primaryNumber} 已闭环（${primaryItem.state}）`
+          : `主跟踪单 Issue #${dec.primaryNumber} 已由 @${primaryAssignees.join(', @')} 接手推进`
+        pushNotice({
+          notificationId: `linked-dedup:${dupNum}:primary:${dec.primaryNumber}:${primaryItem.state}`,
+          category: 'linked_item_progress',
+          severity: primaryClosed ? 'success' : 'info',
+          audienceReason: '同根主单进展同步',
+          targetKind: 'issue',
+          targetNumber: dec.primaryNumber,
+          targetTitle: primaryItem.title,
+          title: `你归并的 Issue #${dupNum} 所属${statusDesc}`,
+          summary: `同根主单：Issue #${dec.primaryNumber}（${primaryItem.title}）。`,
+          recommendedAction: primaryClosed
+            ? '主跟踪单已完结，请验证原问题是否已解决。'
+            : '后续修复进展将持续同步，无需重复跟踪。',
+          timestamp: primaryItem.updatedAt || dec.confirmedAt || nowIso,
+          repository: repo,
+        })
+      }
+    }
+
+    if (ctx.quotaContext) {
+      const active = ctx.quotaContext.overflowDetected
+      this.quotaState = { active, epoch: this.quotaState.epoch + (active && !this.quotaState.active ? 1 : 0) }
+    }
+    // 5E. Maintainer SLA draft timeout escalation (`sla_timeout_escalation`) & Quota overflow reroute (`quota_overflow_reroute`)
+    if (viewer.capabilities.canViewMaintainerInbox && viewer.role !== 'candidate_committer') {
+      const fallbacks = ctx.quotaContext?.fallbackMaintainers ?? []
+      const isFallbackViewer = fallbacks.some(f => matchesLogin(f, viewer.login, strictCase))
+      for (const card of ctx.visibleCards) {
+        if (card.authorityStatus !== 'Hypothesis_Pending_Human_Decision' || card.scopeAccess === 'out_of_scope_readonly' || !card.heldDraft?.createdAt) continue
+        const draftMs = Date.parse(card.heldDraft.createdAt)
+        const ageHours = Number.isFinite(draftMs) ? (nowMs - draftMs) / 3_600_000 : 0
+        if (ageHours < 24) continue
+        const isRouted = card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
+        if (!isRouted && !isFallbackViewer && viewer.role !== 'maintainer') continue
+        const num = card.heldDraft.targetNumber ?? card.targetNumbers[0]
+        const isPull = Boolean(card.heldDraft.isPull)
+        const label = num ? `${isPull ? 'PR' : 'Issue'} #${num}` : card.cardId
+        pushNotice({
+          notificationId: `sla-draft:${card.heldDraft.actionId}:${Math.floor(ageHours / 24)}`,
+          category: 'sla_timeout_escalation',
+          severity: 'action_needed',
+          audienceReason: isRouted ? '审批超时预警' : '备选维护者超时升级',
+          targetKind: num ? (isPull ? 'pr' : 'issue') : 'repo',
+          ...(num ? { targetNumber: num } : {}),
+          targetTitle: card.title,
+          title: `待审草稿超时预警：${label} 已等待审批 ${Math.floor(ageHours)} 小时`,
+          summary: '该待审事项已超过 24 小时未处理，可能阻塞开发进度。',
+          recommendedAction: '请前往「待决审批」尽快拍板放行或改判，防止贡献者长时等待。',
+          timestamp: card.heldDraft.createdAt,
+          repository: repo,
+        })
+      }
+
+      const peerSaturated = (ctx.quotaContext?.saturatedMaintainers ?? []).filter(
+        m => !matchesLogin(m, viewer.login, strictCase),
+      )
+      if (
+        ctx.quotaContext?.overflowDetected
+        && (
+          isFallbackViewer
+          || (viewer.role === 'maintainer' && (ctx.quotaContext.repoPoolCount > 0 || peerSaturated.length > 0))
+        )
+      ) {
+        const satList = peerSaturated.length > 0 ? peerSaturated : ctx.quotaContext.saturatedMaintainers
+        const satSuffix = satList.length > 0 ? `（@${satList.join(', @')} 已达单人上限 ${ctx.quotaContext.maxPendingPerMaintainer} 项）` : ''
+        pushNotice({
+          notificationId: `quota-overflow:${repo}:${[...ctx.quotaContext.saturatedMaintainers].sort().join(',')}:${this.quotaState.epoch}`,
+          category: 'quota_overflow_reroute',
+          severity: 'action_needed',
+          audienceReason: isFallbackViewer ? '备选维护者接力' : '同仓配额分担',
+          targetKind: 'repo',
+          title: `维护者审批配额饱和${satSuffix}，当前有 ${Math.max(ctx.quotaContext.repoPoolCount, 1)} 项待分担`,
+          summary: `主路由维护者待决配额已满，系统已将溢出事项开放至公共待决池，请备选维护者协助分流审批。`,
+          recommendedAction: '请前往「待决审批」优先认领公共池中的高优待决事项。',
+          timestamp: nowIso,
+          repository: repo,
+        })
+      }
+    }
+
+    // 6. Read-only Ops Health Alerts ONLY for PolicyV2 `rbac.admins` (never exposes Admin Panel write endpoints!)
+    if (viewer.isAdmin) {
+      for (const alert of this.host.getOpsHealthAlerts?.() ?? []) {
+        pushNotice({
+          notificationId: alert.alertId,
+          category: 'ops_health_alert',
+          severity: alert.severity,
+          audienceReason: '管理员只读运维知会',
+          targetKind: 'repo',
+          title: alert.title,
+          summary: alert.summary,
+          recommendedAction: 'MCP 网关与运维后台物理隔离，请前往 SA Admin Panel (3082) 核查处理。',
+          timestamp: alert.timestamp,
+          repository: repo,
+        })
+      }
+    }
+
+    // 7. Maintainer / Committer / scoped Candidate governance sync notifications (peer decisions, takeovers, auto-reconcile)
+    if (viewer.capabilities.canViewMaintainerInbox) {
+      for (const tk of ctx.activeTakeovers) {
+        const parsed = parseCommunityTargetRef(tk.ticketId)
+        const label = parsed ? `${parsed.kind === 'pr' ? 'PR' : 'Issue'} #${parsed.number}` : tk.ticketId
+        pushNotice({
+          notificationId: `takeover:${tk.ticketId}:${tk.generation}`,
+          category: 'governance_decision_sync',
+          severity: 'info',
+          deliveryLevel: matchesLogin(tk.initiatedBy, viewer.login, strictCase) ? 'silent' : 'unread_dot',
+          audienceReason: matchesLogin(tk.initiatedBy, viewer.login, strictCase) ? '你已接管' : '同仓维护协同',
+          targetKind: parsed ? parsed.kind : 'repo',
+          ...(parsed ? { targetNumber: parsed.number } : {}),
+          title: `人工接管生效中：${label}（接管人 @${tk.initiatedBy}）`,
+          summary: `该工单的自动处理与外发写入已由策略闸门 ③ 暂停，避免与人工介入冲突。`,
+          timestamp: tk.initiatedAt,
+          repository: repo,
+        })
+      }
+
+      const formatGovernanceActionChinese = (action: string): string => {
+        if (action === 'approve_draft:assign_reviewer') return '审批指派责任人'
+        if (action === 'approve_draft:set_labels') return '审批同步标签'
+        if (action === 'approve_draft:publish_review') return '审批发布代码评审'
+        if (action.startsWith('approve_draft')) return '审批发布治理结论'
+        if (action === 'discard_draft') return '否决待审草稿'
+        if (action === 'review_decision:pass_and_continue') return '改判通过并放行'
+        if (action === 'review_decision:allow_bypass') return '误判豁免放行'
+        if (action === 'review_decision:keep_independent') return '判为独立单并放行'
+        if (action === 'review_decision:skip_publish') return '记录评审结论（跳过外发）'
+        if (action.startsWith('review_decision:')) return '提交步骤评审结论'
+        if (action === 'confirm_dedup_decision') return '确认查重归并'
+        if (action === 'keep_independent_decision') return '标记独立单（dedup-override）'
+        if (action === 'confirm_pr_selection') return '确认 PR 选稿与主审'
+        if (action === 'assign_with_co_reviewer') return '确认主审与陪审结对'
+        if (action === 'batch_quarantine_confirm') return '确认维持风控隔离'
+        if (action === 'grant_guard_override') return '授予风控豁免放行'
+        if (action === 'resume_takeover') return '解除人工接管并恢复推进'
+        return '治理操作'
+      }
+      const cleanUserFacingNote = (note: string): string =>
+        redactDiagnosticText(
+          note
+            .replace(/已通过\s*PolicyEngineBridge\s*执行\s*[a-z_]+\s*草稿\s*\([^)]+\)\s*(?:并同步至\s*SA\s*策略状态库)?/gi, '已完成审批并同步至远端平台')
+            .replace(/\s*\(draft_ev_[^)]+\)/gi, '')
+            .replace(/\s*\(CARD-[^)]+\)/gi, '')
+            .trim(),
+          220,
+        )
+
+      for (const rcpt of ctx.recentAuditReceipts.slice(0, 10)) {
+        const parsedTarget = /^(PR|Issue)#(\d+)/i.exec(rcpt.targetRef)
+        const targetKind: 'issue' | 'pr' | 'repo' = parsedTarget
+          ? (parsedTarget[1]!.toLowerCase() === 'pr' ? 'pr' : 'issue')
+          : 'repo'
+        const targetNumber = parsedTarget ? Number(parsedTarget[2]) : undefined
+        const cleanTargetRef = parsedTarget ? `${parsedTarget[1]} #${parsedTarget[2]}` : rcpt.targetRef.replace(/\s*\([^)]+\)\s*$/, '')
+        if (rcpt.action === 'target_state_reconcile') {
+          pushNotice({
+            notificationId: `reconcile:${rcpt.receiptId}`,
+            category: 'lifecycle_terminal',
+            severity: 'info',
+            audienceReason: '状态自动同步',
+            targetKind,
+            ...(targetNumber ? { targetNumber } : {}),
+            title: `工单终态自动同步：${cleanTargetRef}`,
+            summary: cleanUserFacingNote(rcpt.platformNote),
+            timestamp: rcpt.timestamp,
+            repository: repo,
+          })
+        } else if (
+          rcpt.action.startsWith('approve_draft')
+          || rcpt.action.startsWith('review_decision:')
+          || rcpt.action === 'discard_draft'
+          || rcpt.action === 'confirm_dedup_decision'
+          || rcpt.action === 'confirm_pr_selection'
+          || rcpt.action === 'assign_with_co_reviewer'
+          || rcpt.action === 'batch_quarantine_confirm'
+          || rcpt.action === 'grant_guard_override'
+          || rcpt.action === 'keep_independent_decision'
+          || rcpt.action === 'resume_takeover'
+        ) {
+          const isSelf = matchesLogin(rcpt.operatorLogin, viewer.login, strictCase)
+          pushNotice({
+            notificationId: `gov-sync:${rcpt.receiptId}`,
+            category: 'governance_decision_sync',
+            severity: 'info',
+            deliveryLevel: isSelf ? 'silent' : 'unread_dot',
+            audienceReason: isSelf ? '我的操作留痕' : '同仓维护协同',
+            targetKind,
+            ...(targetNumber ? { targetNumber } : {}),
+            title: `@${rcpt.operatorLogin} 已完成「${formatGovernanceActionChinese(rcpt.action)}」（${cleanTargetRef}）`,
+            summary: cleanUserFacingNote(rcpt.platformNote),
+            timestamp: rcpt.timestamp,
+            repository: repo,
+          })
+        }
+      }
+    }
+
+    const severityRank: Record<RoleNotificationItem['severity'], number> = {
+      action_needed: 0,
+      success: 1,
+      info: 1,
+    }
+    return [...byId.values()]
+      .sort((a, b) => {
+        if (severityRank[a.severity] !== severityRank[b.severity]) {
+          return severityRank[a.severity] - severityRank[b.severity]
+        }
+        return b.timestamp.localeCompare(a.timestamp)
+      })
+      .slice(0, 50)
+  }
+
+  async reviewHeldDraft(
+    token: string | undefined,
+    params: {
+      readonly actionId: string
+      readonly decision: 'approve' | 'discard'
+      readonly editedBody?: string
+      readonly finalOutcome?: string
+      readonly addLabels?: string
+      readonly removeLabels?: string
+      readonly assigneeLogin?: string
+      readonly reviewEvent?: string
+      readonly verdictResult?: string
+      readonly conclusionReason?: string
+      readonly nextStep?: string
+      readonly note?: string
+      readonly skipPublicWrite?: boolean
+    },
+  ): Promise<{
+    readonly ok: true
+    readonly decision: 'approve' | 'discard'
+    readonly receipt: OutboundGovernanceReceipt
+  }> {
+    const viewer = await this.authenticate(token)
+    if (!isValidGovernanceMarkerId(params.actionId)) {
+      throw new GatewayDomainError(400, 'INVALID_GOVERNANCE_MARKER_ID', `草稿标识 "${params.actionId}" 含非法字符。`)
+    }
+    const preAuthMandate = this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`)
+
+    const queue = this.host.gatedForge.draftQueue
+    const idx = queue.findIndex(entry => entry.actionId === params.actionId)
+    const resolution = this.host.getDraftResolution?.(params.actionId)
+    const receipt = this.host.listAuditReceipts().find(r => r.actionId === params.actionId && (!r.repository || r.repository === this.host.repository))
+    const parsed = receipt ? parseCommunityTargetRef(receipt.targetRef.replace(/\s*\([^)]+\)$/, '')) : undefined
+    const resolvedTarget = resolution?.targetNumber ?? parsed?.number
+    if (idx < 0) {
+      if (resolution || receipt) {
+        // Recheck target authorization before disclosing who handled a removed card.
+        if (resolvedTarget) {
+          const context = await this.resolveTargetContext([resolvedTarget], resolution?.isPull ?? parsed?.kind === 'pr')
+          this.assertAuthorizedForTargetScope(viewer, context.changedPaths, '查看待审事项处理状态')
+        } else if (viewer.role !== 'maintainer') {
+          throw new GatewayDomainError(403, 'TARGET_SCOPE_REQUIRED', '无法确认该事项的授权范围。')
+        }
+        throw this.draftHandledError(resolution?.operatorLogin ?? receipt?.operatorLogin, resolution?.resolvedAt ?? receipt?.timestamp, resolution?.status ?? (receipt?.action === 'discard_draft' ? 'discarded' : 'approved'))
+      }
+      throw new GatewayDomainError(404, 'DRAFT_NOT_FOUND', '待审事项不存在，请刷新列表。')
+    }
+    const entry = queue[idx]!
+    if (!isValidGovernanceMarkerId(entry.actionId)) {
+      throw new GatewayDomainError(400, 'INVALID_GOVERNANCE_MARKER_ID', '队列中草稿 actionId 非法，拒绝拼接治理标记。')
+    }
+
+    const targetNum = entry.targetNumber ?? 0
+    const isPull = Boolean(entry.isPull)
+    const targetCtx = targetNum
+      ? await this.resolveTargetContext([targetNum], isPull)
+      : { changedPaths: [] as readonly string[] }
+
+    this.assertAuthorizedForTargetScope(
+      viewer,
+      targetCtx.changedPaths,
+      `审发 ${isPull ? 'PR' : 'Issue'} #${targetNum} 待审草稿`,
+    )
+    const mandate = targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
+      ? this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`, targetCtx.changedPaths)
+      : preAuthMandate
+
+    const canonicalActionId = typeof entry.payload.__draftId === 'string' ? entry.payload.__draftId : entry.actionId
+    const lockKey = `${this.host.gatedForge.source}:${this.host.repository}:${canonicalActionId}`
+    const busy = inFlightDraftActions.get(lockKey)
+    if (busy) throw this.draftHandledError(busy.operator, busy.startedAt, 'processing')
+    const completed = this.host.getDraftResolution
+      ? this.host.getDraftResolution(canonicalActionId)
+      : this.host.listAuditReceipts().find(r => r.actionId === canonicalActionId)
+    if (completed) {
+      throw this.draftHandledError(completed.operatorLogin,
+        'resolvedAt' in completed ? completed.resolvedAt : 'timestamp' in completed ? completed.timestamp : undefined,
+        'status' in completed ? completed.status : completed.action === 'discard_draft' ? 'discarded' : 'approved')
+    }
+    inFlightDraftActions.set(lockKey, { operator: viewer.login, startedAt: new Date().toISOString() })
+    try {
+      const override: DraftDecisionOverrideInput | undefined = (
+        params.finalOutcome !== undefined
+        || params.addLabels !== undefined
+        || params.removeLabels !== undefined
+        || params.assigneeLogin !== undefined
+        || params.reviewEvent !== undefined
+        || params.verdictResult !== undefined
+        || params.conclusionReason !== undefined
+        || params.nextStep !== undefined
+        || params.note !== undefined
+        || params.skipPublicWrite !== undefined
+      )
+        ? {
+            ...(params.finalOutcome !== undefined ? { finalOutcome: params.finalOutcome } : {}),
+            ...(params.addLabels !== undefined ? { addLabels: params.addLabels } : {}),
+            ...(params.removeLabels !== undefined ? { removeLabels: params.removeLabels } : {}),
+            ...(params.assigneeLogin !== undefined ? { assigneeLogin: params.assigneeLogin } : {}),
+            ...(params.reviewEvent !== undefined ? { reviewEvent: params.reviewEvent } : {}),
+            ...(params.verdictResult !== undefined ? { verdictResult: params.verdictResult } : {}),
+            ...(params.conclusionReason !== undefined ? { conclusionReason: params.conclusionReason } : {}),
+            ...(params.nextStep !== undefined ? { nextStep: params.nextStep } : {}),
+            ...(params.note !== undefined ? { note: params.note } : {}),
+            ...(params.skipPublicWrite !== undefined ? { skipPublicWrite: params.skipPublicWrite } : {}),
+          }
+        : undefined
+      const hasStructuredConclusionEdits = Boolean(
+        (params.verdictResult !== undefined && params.verdictResult.trim())
+        || (params.conclusionReason !== undefined && params.conclusionReason.trim())
+        || (params.nextStep !== undefined && params.nextStep.trim()),
+      )
+      const rawDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
+      // If maintainer edited structured conclusion fields without manually overriding raw Markdown, rebuild clean standardized Markdown!
+      const effectiveEditedBody = (params.editedBody !== undefined && params.editedBody.trim())
+        ? params.editedBody
+        : (hasStructuredConclusionEdits
+            ? this.rebuildGovernanceCommentFromFields(rawDraftBody, {
+                verdictResult: params.verdictResult,
+                conclusionReason: params.conclusionReason,
+                nextStep: params.nextStep,
+              })
+            : undefined)
+      const noteSuffix = params.note?.trim() ? `（维护者备注：${params.note.trim()}）` : ''
+      const isSkipPublic = Boolean(override?.skipPublicWrite || override?.finalOutcome === 'skip_publish')
+      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
+      const isFlipUnblock = Boolean(override?.finalOutcome && UNBLOCK_OUTCOMES.has(override.finalOutcome))
+
+      if (params.decision === 'discard') {
+        let discardNote = `维护者已否决并跳过该步骤草稿，平台保持零发帖${noteSuffix}。`
+        if (this.host.executeHeldDraftAction) {
+          const execRes = await this.host.executeHeldDraftAction({
+            actionId: entry.actionId,
+            kind: entry.kind,
+            operatorLogin: viewer.login,
+            decision: 'discard',
+            ...(override ? { override } : {}),
+          })
+          if (!execRes.ok) throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '草稿处理失败', execRes.details)
+          if (execRes.ok && execRes.note) discardNote = `${execRes.note}${noteSuffix}`
+        } else {
+          this.host.onHeldDraftResolved?.(entry.actionId, 'discard', viewer.login)
+        }
+        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        if (stillIdx >= 0) queue.splice(stillIdx, 1)
+        const receipt = this.recordReceipt({
+          viewer,
+          actionId: canonicalActionId,
+          action: 'discard_draft',
+          targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
+          gateVerdict: 'discarded_by_maintainer',
+          trace: entry.trace,
+          platformNote: discardNote,
+        })
+        return { ok: true, decision: 'discard', receipt }
+      }
+
+      // Non-comment held drafts (e.g. `set_labels`, `assign_reviewer`, `publishReview`, `updateComment`, `closeIssue`, `merge`)
+      // OR structured override/skip-publish decisions route through the host's typed executor.
+      const communityTargetRef = targetNum ? formatCommunityTargetRef(isPull ? 'pr' : 'issue', targetNum) : undefined
+      const frozenRef = (targetCtx.goalTicketId && this.host.hub.writeLeases.isTicketFrozen(targetCtx.goalTicketId))
+        ? targetCtx.goalTicketId
+        : (communityTargetRef && this.host.hub.writeLeases.isTicketFrozen(communityTargetRef) ? communityTargetRef : undefined)
+
+      if (isSkipPublic) {
+        let skipNote = `维护者已完成本步骤评审（仅记录结论，跳过平台外发）${noteSuffix}。`
+        if (this.host.executeHeldDraftAction) {
+          const execRes = await this.host.executeHeldDraftAction({
+            actionId: entry.actionId,
+            kind: entry.kind,
+            operatorLogin: viewer.login,
+            decision: 'approve',
+            override: { ...override, skipPublicWrite: true },
+          })
+          if (!execRes.ok) {
+            throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '记录评审结论失败', execRes.details)
+          }
+          if (execRes.note) skipNote = `${execRes.note}${noteSuffix}`
+        } else {
+          this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
+        }
+        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        if (stillIdx >= 0) queue.splice(stillIdx, 1)
+        const receipt = this.recordReceipt({
+          viewer,
+          actionId: canonicalActionId,
+          action: `review_decision:${override?.finalOutcome ?? 'skip_publish'}`,
+          targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
+          gateVerdict: 'reviewed_no_public_write',
+          trace: entry.trace,
+          platformNote: skipNote,
+        })
+        return { ok: true, decision: 'approve', receipt }
+      }
+
+      const isStandardCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment'
+      if (!isStandardCommentDraft || isFlipUnblock) {
+        if (frozenRef) {
+          const frozenLabel = parseCommunityTargetRef(frozenRef)?.displayLabel ?? frozenRef
+          throw new GatewayDomainError(
+            409,
+            'GATE3_INTERCEPT_TICKET_TAKEN_OVER_OR_LEASE_REVOKED',
+            `出口策略闸门 ③ 截停回写：${frozenLabel} 当前处于人工接管冻结状态。`,
+          )
+        }
+        if (!this.host.executeHeldDraftAction) {
+          throw new GatewayDomainError(
+            400,
+            'UNSUPPORTED_NON_COMMENT_DRAFT',
+            `草稿 ${entry.actionId} 属于非评论类或改判动作 (${override?.finalOutcome ?? entry.kind})，当前宿主未配置对应执行器，请通过 SA 策略中心审批执行。`,
+          )
+        }
+        let safeEditedBody: string | undefined
+        const originalDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
+        if (effectiveEditedBody !== undefined && effectiveEditedBody.trim()) {
+          const rendered = renderConfirmedPublicComment({
+            markerId: entry.actionId,
+            rawBody: effectiveEditedBody.trim(),
+            footerLine: `_经维护者 @${viewer.login} 原位评审确认发布_`,
+            ...(originalDraftBody ? { preserveSaMarkersFrom: originalDraftBody } : {}),
+          })
+          if (!rendered.ok) {
+            throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
+          }
+          safeEditedBody = rendered.renderedBody
+        }
+        const execRes = await this.host.executeHeldDraftAction({
+          actionId: entry.actionId,
+          kind: entry.kind,
+          operatorLogin: viewer.login,
+          decision: 'approve',
+          ...(safeEditedBody !== undefined ? { editedBody: safeEditedBody } : {}),
+          ...(override ? { override } : {}),
+        })
+        if (!execRes.ok) {
+          throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '草稿执行失败', execRes.details)
+        }
+        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        if (stillIdx >= 0) queue.splice(stillIdx, 1)
+        this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
+        const receipt = this.recordReceipt({
+          viewer,
+          actionId: canonicalActionId,
+          action: override?.finalOutcome ? `review_decision:${override.finalOutcome}` : `approve_draft:${entry.kind}`,
+          targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
+          gateVerdict: 'send_auto',
+          trace: {
+            snapshotId: mandate.pinnedSnapshot.snapshotId,
+            evaluatedDomainHash: mandate.pinnedSnapshot.domains.egress,
+            baselineCommitSha: mandate.pinnedSnapshot.baselineCommitSha,
+            gate: 'G3_EGRESS',
+            effectiveMode: 'auto',
+            circuitTripped: false,
+            reasonCode: 'EXPLICIT_MAINTAINER_DRAFT_APPROVED',
+          },
+          platformNote: `${execRes.note ?? `已执行 ${entry.kind} 待审草稿 (${entry.actionId})。`}${noteSuffix}`,
+        })
+        return { ok: true, decision: 'approve', receipt }
+      }
+
+      const originalDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
+      const rawBody = (effectiveEditedBody ?? originalDraftBody ?? '').trim()
+      // Preserve exact whitelisted SA plugin markers (e.g. `<!-- dsh-superagent-issue-check -->`) ONLY when
+      // delivering through the real SA PolicyEngineBridge executor (which uses the unwrapped raw forge after RBAC
+      // approval so the marker cannot re-trigger Gate ③ draft-holding, while allowing SA plugins to update their
+      // own comments in place on subsequent edits).
+      const shouldPreserveSaMarkers = Boolean(this.host.executeHeldDraftAction && originalDraftBody)
+      const rendered = renderConfirmedPublicComment({
+        markerId: entry.actionId,
+        rawBody,
+        footerLine: `_经维护者 @${viewer.login} 原位审阅确认发布_`,
+        ...(shouldPreserveSaMarkers ? { preserveSaMarkersFrom: originalDraftBody } : {}),
+      })
+      if (!rendered.ok) {
+        throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
+      }
+
+      // Unified SA execution path (Fix 4): when the host provides `executeHeldDraftAction` (i.e. real SA PolicyEngineBridge),
+      // always execute approved comment drafts via `PolicyEngineBridge.resolveDraft()` with the sanitized/rendered body
+      // (after enforcing takeover freeze here) so 3088 and 3082 have 100% identical delivery semantics even on circuit-tripped
+      // or dual-host scenarios. Standalone/in-memory hosts without `executeHeldDraftAction` fall through to `gatedForge.withScope`.
+      const draftOriginSource = typeof entry.payload.source === 'string' ? entry.payload.source : undefined
+      if (this.host.executeHeldDraftAction) {
+        if (frozenRef) {
+          const frozenLabel = parseCommunityTargetRef(frozenRef)?.displayLabel ?? frozenRef
+          throw new GatewayDomainError(
+            409,
+            'GATE3_INTERCEPT_TICKET_TAKEN_OVER_OR_LEASE_REVOKED',
+            `出口策略闸门 ③ 截停回写：${frozenLabel} 当前处于人工接管冻结状态。`,
+          )
+        }
+        const execRes = await this.host.executeHeldDraftAction({
+          actionId: entry.actionId,
+          kind: entry.kind,
+          operatorLogin: viewer.login,
+          decision: 'approve',
+          editedBody: rendered.renderedBody,
+          ...(override ? { override } : {}),
+        })
+        if (!execRes.ok) {
+          throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '评论草稿执行失败', execRes.details)
+        }
+        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        if (stillIdx >= 0) queue.splice(stillIdx, 1)
+        this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
+        const targetPrefix = draftOriginSource && draftOriginSource !== this.host.gatedForge.source
+          ? `${draftOriginSource}:`
+          : ''
+        const receipt = this.recordReceipt({
+          viewer,
+          actionId: canonicalActionId,
+          action: override?.finalOutcome ? `review_decision:${override.finalOutcome}` : 'approve_draft',
+          targetRef: `${targetPrefix}${isPull ? 'PR' : 'Issue'}#${targetNum} (${entry.actionId})`,
+          gateVerdict: 'send_auto',
+          trace: {
+            snapshotId: mandate.pinnedSnapshot.snapshotId,
+            evaluatedDomainHash: mandate.pinnedSnapshot.domains.egress,
+            baselineCommitSha: mandate.pinnedSnapshot.baselineCommitSha,
+            gate: 'G3_EGRESS',
+            effectiveMode: 'auto',
+            circuitTripped: false,
+            reasonCode: 'EXPLICIT_MAINTAINER_DRAFT_APPROVED',
+          },
+          platformNote: `${execRes.note ?? `已通过 ${draftOriginSource ?? this.host.gatedForge.source} Forge 回写 ${isPull ? 'PR' : 'Issue'} #${targetNum} 原帖留痕。`}${noteSuffix}`,
+        })
+        return { ok: true, decision: 'approve', receipt }
+      }
+
+      let capturedDecision: EgressReviewDecision | undefined
+      // Pin a single PolicyGatedForge instance for the entire withScope transaction so dynamic host getters
+      // (e.g. SA ForgeRegistry returning a fresh wrapper per call) never lose AsyncLocalStorage explicit mandate scope.
+      const gatedForge = this.host.gatedForge
+
+      await gatedForge.withScope(
+        {
+          actionId: `confirm-${entry.actionId}`,
+          ...(targetCtx.goalTicketId ? { ticketId: targetCtx.goalTicketId } : {}),
+          mandate,
+          readSet: {
+            createdUnderSnapshot: mandate.pinnedSnapshot,
+            ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
+          },
+          targetAudience: 'public_thread',
+        },
+        async () => {
+          const beforeIntercepts = gatedForge.interceptLedger.length
+          const beforeShadows = gatedForge.shadowLedger.length
+          const beforeDrafts = gatedForge.draftQueue.length
+
+          await gatedForge.comment(targetNum, rendered.renderedBody, isPull)
+
+          if (gatedForge.interceptLedger.length > beforeIntercepts) {
+            const latest = gatedForge.interceptLedger[gatedForge.interceptLedger.length - 1]!
+            throw new GatewayDomainError(
+              409,
+              `GATE3_INTERCEPT_${latest.interceptReason}`,
+              `出口策略闸门 ③ 截停回写：${latest.interceptReason} (${latest.trace.reasonCode})`,
+            )
+          }
+          if (
+            gatedForge.shadowLedger.length > beforeShadows
+            || gatedForge.draftQueue.length > beforeDrafts
+          ) {
+            throw new GatewayDomainError(
+              409,
+              'GATE3_ACTION_DEFERRED_BY_POLICY',
+              '出口策略闸门 ③ 当前处于熔断或影子降级状态，草稿未实际回写原帖。',
+            )
+          }
+
+          capturedDecision = {
+            verdict: 'send_auto',
+            requireThreadFreshnessReread: false,
+            routedMaintainers: [viewer.login],
+            trace: {
+              snapshotId: mandate.pinnedSnapshot.snapshotId,
+              evaluatedDomainHash: mandate.pinnedSnapshot.domains.egress,
+              baselineCommitSha: mandate.pinnedSnapshot.baselineCommitSha,
+              gate: 'G3_EGRESS',
+              effectiveMode: 'auto',
+              circuitTripped: false,
+              reasonCode: 'EXPLICIT_MAINTAINER_DRAFT_APPROVED',
+            },
+          }
+        },
+      )
+
+      const resolvedIdx = queue.findIndex(item => item.actionId === entry.actionId)
+      if (resolvedIdx >= 0) queue.splice(resolvedIdx, 1)
+      this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
+      const receipt = this.recordReceipt({
+        viewer,
+        actionId: canonicalActionId,
+        action: 'approve_draft',
+        targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum} (${entry.actionId})`,
+        gateVerdict: capturedDecision?.verdict ?? 'send_auto',
+        trace: capturedDecision!.trace,
+        platformNote: `已回写 ${this.host.repository} ${isPull ? 'PR' : 'Issue'} #${targetNum} 原帖留痕。`,
+      })
+
+      return { ok: true, decision: 'approve', receipt }
+    } finally {
+      inFlightDraftActions.delete(lockKey)
+    }
+  }
+
+  async confirmCardDecision(
+    token: string | undefined,
+    params: {
+      readonly cardId: string
+      readonly action: CardDecisionAction
+      readonly note?: string
+    },
+  ): Promise<{
+    readonly ok: true
+    readonly cardId: string
+    readonly receipt: OutboundGovernanceReceipt
+  }> {
+    const viewer = await this.authenticate(token)
+    if (!ALLOWED_CARD_DECISION_SET.has(params.action)) {
+      throw new GatewayDomainError(
+        400,
+        'INVALID_DECISION_ACTION',
+        `不支持的卡片裁决动作 "${String(params.action)}"（允许值：${ALLOWED_CARD_DECISION_ACTIONS.join(', ')}）。`,
+      )
+    }
+
+    const preAuthMandate = this.assertCanMutateMaintainerDecision(viewer, `${params.cardId}:${params.action}`)
+
+    const cards = await this.host.getStaticMaintainerCards()
+    const card = cards.find(c => c.cardId === params.cardId)
+    if (!card) {
+      throw new GatewayDomainError(404, 'CARD_NOT_FOUND', `待决卡片 ${params.cardId} 不存在。`)
+    }
+    if (!isValidGovernanceMarkerId(card.cardId)) {
+      throw new GatewayDomainError(400, 'INVALID_GOVERNANCE_MARKER_ID', `卡片标识 "${card.cardId}" 非法。`)
+    }
+    if (!card.availableActions.includes(params.action)) {
+      throw new GatewayDomainError(
+        400,
+        'ACTION_NOT_ALLOWED_FOR_CARD',
+        `卡片 ${card.cardId} 不支持动作 "${params.action}"（当前允许动作：[${card.availableActions.join(', ')}]）。`,
+      )
+    }
+    if (card.authorityStatus === 'Confirmed_Decision') {
+      throw new GatewayDomainError(409, 'CARD_ALREADY_CONFIRMED', `卡片 ${card.cardId} 已确认完成，请勿重复提交。`)
+    }
+
+    if (params.note !== undefined && params.note.trim().length > 0) {
+      const noteCheck = detectPublicDesensitizationViolation(params.note)
+      if (noteCheck.violated) {
+        throw new GatewayDomainError(
+          400,
+          'SA_COMP_05_PUBLIC_DESENSITIZATION_BLOCKED',
+          '公开决定备注严禁包含内部信用分、反刷阈值或敏感凭据字段（SA-COMP-05 脱敏红线拦截）。',
+        )
+      }
+    }
+
+    const primaryNum = card.targetNumbers[0]
+    if (!primaryNum || primaryNum <= 0) {
+      throw new GatewayDomainError(
+        400,
+        'CARD_TARGET_UNBOUND',
+        `卡片 ${card.cardId} 尚未绑定明确的平台 Issue / PR 编号，保持只读，禁止回写远端线程。`,
+      )
+    }
+    const isPull = card.category === 'competing_pr_selection'
+    const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
+    const ticketId = card.goalTicketId ?? targetCtx.goalTicketId
+
+    this.assertAuthorizedForTargetScope(
+      viewer,
+      targetCtx.changedPaths,
+      `确认卡片 ${card.cardId} (${params.action})`,
+    )
+    const mandate = targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
+      ? this.assertCanMutateMaintainerDecision(viewer, `${params.cardId}:${params.action}`, targetCtx.changedPaths)
+      : preAuthMandate
+
+    // Pin a single PolicyGatedForge instance for the entire withScope transaction so dynamic host getters
+    // (e.g. SA ForgeRegistry returning a fresh PolicyGatedForge per call) preserve explicit mandate AsyncLocalStorage scope.
+    const gatedForge = this.host.gatedForge
+    const beforeIntercepts = gatedForge.interceptLedger.length
+    const beforeShadows = gatedForge.shadowLedger.length
+    const beforeDrafts = gatedForge.draftQueue.length
+    let assignedOwnersForDecision: string[] = []
+    let platformNote = ''
+
+    const recommendedAssignee = card.cannTriageAdvisory?.recommendedPrimary[0]?.handle
+      ?? card.routedMaintainers[0]
+      ?? viewer.login
+
+    const postOrUpdateConfirmComment = async (targetNum: number, renderedBody: string, isPullTarget: boolean): Promise<void> => {
+      const marker = `<!-- dsh-superagent-confirm:${card.cardId} -->`
+      const existingComments = await gatedForge.comments(targetNum, isPullTarget).catch(() => [])
+      const existingMatch = existingComments.find(c => typeof c.text === 'string' && c.text.includes(marker))
+      if (existingMatch) {
+        if (existingMatch.text.trim() === renderedBody.trim()) return
+        if (typeof gatedForge.updateComment === 'function') {
+          await gatedForge.updateComment(existingMatch.id, renderedBody, isPullTarget)
+          return
+        }
+      }
+      await gatedForge.comment(targetNum, renderedBody, isPullTarget)
+    }
+
+    await gatedForge.withScope(
+      {
+        actionId: `decision-${card.cardId}-${Date.now()}`,
+        ...(ticketId ? { ticketId } : {}),
+        candidateMaintainers: [recommendedAssignee],
+        mandate,
+        readSet: {
+          createdUnderSnapshot: mandate.pinnedSnapshot,
+          ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
+        },
+        targetAudience: 'public_thread',
+      },
+      async () => {
+        if (params.action === 'confirm_dedup_decision') {
+          const relatedNums = card.targetNumbers.slice(1)
+          const rawDecisionBody = relatedNums.length > 0
+            ? [
+                '### 同根问题归并确认',
+                `- **确认人**：@${viewer.login}`,
+                `- **主跟踪单**：Issue #${primaryNum}`,
+                `- **归并关联单**：${relatedNums.map(n => `#${n}`).join('、')}`,
+                ...(card.counterExampleWarning ? [`- **排除范围**：${card.counterExampleWarning}`] : []),
+                ...(params.note?.trim() ? [`- **说明**：${params.note.trim()}`] : []),
+              ].join('\n')
+            : [
+                '### 维护者确认跟踪',
+                `- **确认人**：@${viewer.login}`,
+                `- **跟踪单**：Issue #${primaryNum}`,
+                '- **结论**：确认为独立主跟踪单（无归并关联单）',
+                ...(params.note?.trim() ? [`- **说明**：${params.note.trim()}`] : []),
+              ].join('\n')
+          const rendered = renderConfirmedPublicComment({
+            markerId: card.cardId,
+            rawBody: rawDecisionBody,
+          })
+          if (!rendered.ok) {
+            throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
+          }
+          await postOrUpdateConfirmComment(primaryNum, rendered.renderedBody, false)
+          platformNote = relatedNums.length > 0
+            ? `已在主单 Issue #${primaryNum} 确认归并 ${relatedNums.map(n => `#${n}`).join('、')}。`
+            : `已在 Issue #${primaryNum} 确认作为独立主跟踪单继续推进。`
+        } else if (params.action === 'keep_independent_decision') {
+          await gatedForge.setLabels(primaryNum, 'dedup-override', '', undefined, false)
+          platformNote = `已为 Issue #${primaryNum} 添加 dedup-override 豁免标签并保持各单独立跟踪。`
+        } else if (params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer') {
+          const coRev = card.pairedCoReviewers[0]
+          const relatedPrs = card.targetNumbers.slice(1)
+          let effectiveAssignee = recommendedAssignee
+          let platformAssigneeNote: string | undefined
+          const isPrivilegeRejection = (err: unknown): boolean => {
+            const msg = err instanceof Error ? err.message : String(err)
+            return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
+          }
+          try {
+            await gatedForge.addAssignee(primaryNum, recommendedAssignee, true)
+          } catch (err) {
+            if (!isPrivilegeRejection(err)) throw err
+            if (viewer.login.toLowerCase() !== recommendedAssignee.toLowerCase()) {
+              try {
+                await gatedForge.addAssignee(primaryNum, viewer.login, true)
+                effectiveAssignee = viewer.login
+                platformAssigneeNote = `（原推荐 @${recommendedAssignee} 在当前仓库暂无平台指派权限，已自动改派当前确认维护者 @${viewer.login}）`
+              } catch (fallbackErr) {
+                if (!isPrivilegeRejection(fallbackErr)) throw fallbackErr
+                platformAssigneeNote = `（@${recommendedAssignee} 与 @${viewer.login} 在平台侧暂无 PR Assignee 仓库成员权限，已通过评论区明确主审人）`
+              }
+            } else {
+              platformAssigneeNote = `（@${recommendedAssignee} 在平台侧暂无 PR Assignee 仓库成员权限，已通过评论区明确主审人）`
+            }
+          }
+          const rawPrBody = [
+            '### PR 评审指派确认',
+            `- **确认人**：@${viewer.login}`,
+            `- **主线 PR**：#${primaryNum}`,
+            `- **主审人**：@${effectiveAssignee}`,
+            ...(coRev ? [`- **陪审人**：@${coRev}（观察期非计票）`] : []),
+            ...(relatedPrs.length > 0 ? [`- **其他候选 PR**：${relatedPrs.map(n => `#${n}`).join('、')}（保留分析记录，建议认领相邻开放任务）`] : []),
+            ...(params.note?.trim() ? [`- **说明**：${params.note.trim()}`] : []),
+          ].join('\n')
+          const rendered = renderConfirmedPublicComment({
+            markerId: card.cardId,
+            rawBody: rawPrBody,
+          })
+          if (!rendered.ok) {
+            throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
+          }
+          await postOrUpdateConfirmComment(primaryNum, rendered.renderedBody, true)
+          assignedOwnersForDecision = [effectiveAssignee, ...(coRev ? [coRev] : [])]
+          platformNote = `已确认 PR #${primaryNum} 为主线候选稿，主审 @${effectiveAssignee}${coRev ? `，陪审 @${coRev}` : ''}${platformAssigneeNote ?? ''}。`
+        } else if (params.action === 'batch_quarantine_confirm') {
+          await gatedForge.setLabels(primaryNum, 'needs-human-review', '', undefined, false)
+          platformNote = `已确认维持 ${card.rawEventsCondensed} 笔异常洪峰投稿的 needs-human-review 隔离短路状态（保护下游评审与 NPU 门禁队列）。`
+        } else if (params.action === 'grant_guard_override') {
+          await gatedForge.setLabels(primaryNum, 'guard-override', 'needs-human-review', undefined, false)
+          platformNote = `已添加 guard-override 显式放行标签并解除 #${primaryNum} 隔离。`
+        }
+      },
+    )
+
+    if (gatedForge.interceptLedger.length > beforeIntercepts) {
+      const latest = gatedForge.interceptLedger[gatedForge.interceptLedger.length - 1]!
+      throw new GatewayDomainError(
+        409,
+        `GATE3_INTERCEPT_${latest.interceptReason}`,
+        `出口策略闸门 ③ 拦截动作（工单可能处于人工接管冻结或权限变更）：${latest.interceptReason}`,
+      )
+    }
+
+    if (
+      gatedForge.shadowLedger.length > beforeShadows
+      || gatedForge.draftQueue.length > beforeDrafts
+    ) {
+      throw new GatewayDomainError(
+        409,
+        'GATE3_ACTION_NOT_EXECUTED',
+        '出口策略闸门 ③ 将平台写动作降级为 shadow/draft，未在远端实际执行，卡片保持待决状态。',
+      )
+    }
+
+    const decisionRecord = {
+      decisionId: `DEC-${card.cardId}`,
+      revision: 1,
+      kind: card.category === 'root_cause_dedup'
+        ? 'root_cause_dedup' as const
+        : card.category === 'competing_pr_selection'
+          ? 'competing_pr_selection' as const
+          : card.category === 'flood_anomaly_batch'
+            ? 'flood_quarantine' as const
+            : 'triage_assignment' as const,
+      summary: `${card.title}（经 @${viewer.login} 拍板执行 ${params.action}）`,
+      primaryNumber: primaryNum,
+      relatedNumbers: card.targetNumbers.slice(1),
+      confirmedBy: viewer.login,
+      confirmedAt: new Date().toISOString(),
+      ...(assignedOwnersForDecision.length > 0 ? { assignedOwners: assignedOwnersForDecision } : {}),
+      ...(ticketId ? { goalTicketId: ticketId } : {}),
+    }
+    this.host.markCardResolved(card.cardId, {
+      status: 'Confirmed_Decision',
+      decision: decisionRecord,
+    })
+
+    // Auto-close redundant pending Gate ③ drafts covering the exact same target & step as this card decision
+    const scenariosToClose: ('reviewer_recommendation' | 'intake_coarse_screening' | 'issue_root_cause_dedup')[] =
+      (params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer')
+        ? ['reviewer_recommendation']
+        : (params.action === 'grant_guard_override' || params.action === 'batch_quarantine_confirm')
+          ? ['intake_coarse_screening']
+          : (params.action === 'keep_independent_decision' || params.action === 'confirm_dedup_decision')
+            ? ['issue_root_cause_dedup']
+            : []
+    if (scenariosToClose.length > 0) {
+      this.host.reconcileDraftsAfterCardDecision?.({
+        targetNumbers: card.targetNumbers,
+        isPull,
+        scenarios: scenariosToClose,
+        operatorLogin: viewer.login,
+      })
+    }
+
+    // Resolve any pending contributor appeals targeting this card's Issue/PR numbers
+    const appealApproved = params.action === 'grant_guard_override' || params.action === 'keep_independent_decision'
+    const matchingAppeals = (this.host.listAppeals?.('pending') ?? []).filter(
+      a => (a.kind === 'pr') === isPull && card.targetNumbers.includes(a.number),
+    )
+    for (const ap of matchingAppeals) {
+      this.host.saveAppeal?.({
+        ...ap,
+        status: 'resolved',
+        resolvedBy: viewer.login,
+        resolvedAt: new Date().toISOString(),
+        resolutionOutcome: appealApproved ? 'approved' : 'upheld',
+        resolutionNote: redactDiagnosticText(platformNote, 240),
+      })
+    }
+
+    const trace: PolicyTraceMeta = {
+      snapshotId: mandate.pinnedSnapshot.snapshotId,
+      evaluatedDomainHash: mandate.pinnedSnapshot.domains.egress,
+      baselineCommitSha: mandate.pinnedSnapshot.baselineCommitSha,
+      gate: 'G3_EGRESS',
+      effectiveMode: 'auto',
+      circuitTripped: false,
+      reasonCode: `EXPLICIT_DECISION_${params.action.toUpperCase()}`,
+    }
+    const receipt = this.recordReceipt({
+      viewer,
+      action: params.action,
+      targetRef: `${isPull ? 'PR' : 'Issue'}#${primaryNum} (${card.cardId})`,
+      gateVerdict: 'send_auto',
+      trace,
+      platformNote,
+    })
+
+    return { ok: true, cardId: card.cardId, receipt }
+  }
+
+  async preemptTakeover(
+    token: string | undefined,
+    params: {
+      readonly targetKind?: 'issue' | 'pr'
+      readonly targetNumber?: number
+      readonly targetRef?: string
+      readonly ticketId?: string
+      readonly mode: 'initiate' | 'resume'
+      readonly reason?: string
+    },
+  ): Promise<{
+    readonly ok: true
+    readonly lane: 'preempt'
+    readonly targetRef: string
+    readonly ticketId: string
+    readonly state: 'taking_over' | 'handed_over' | 'active'
+    readonly revokedLeaseIds: readonly string[]
+    readonly receipt: OutboundGovernanceReceipt
+  }> {
+    const viewer = await this.authenticate(token)
+    if (!viewer.capabilities.canInitiatePreemptTakeover) {
+      throw new GatewayDomainError(
+        403,
+        'MAINTAINER_TAKEOVER_ONLY',
+        `紧急抢占与人工接管（第 1 控制抢占通道）仅限仓库正式 Maintainer 执行（当前 @${viewer.login} 为 ${viewer.role}）。`,
+      )
+    }
+
+    let resolvedTargetId = ''
+    if (params.targetKind && typeof params.targetNumber === 'number' && Number.isInteger(params.targetNumber) && params.targetNumber > 0) {
+      resolvedTargetId = formatCommunityTargetRef(params.targetKind, params.targetNumber)
+    } else if (typeof params.targetRef === 'string' && params.targetRef.trim()) {
+      const parsed = parseCommunityTargetRef(params.targetRef)
+      resolvedTargetId = parsed ? parsed.canonicalId : params.targetRef.trim()
+    } else if (typeof params.ticketId === 'string' && params.ticketId.trim()) {
+      const parsed = parseCommunityTargetRef(params.ticketId)
+      resolvedTargetId = parsed ? parsed.canonicalId : params.ticketId.trim()
+    }
+    if (!resolvedTargetId) {
+      throw new GatewayDomainError(
+        400,
+        'TAKEOVER_TARGET_REQUIRED',
+        '请指定需要接管或恢复的社区 Issue / PR（例如 targetKind="issue", targetNumber=10 或 targetRef="issue#10"）。',
+      )
+    }
+    const parsedTarget = parseCommunityTargetRef(resolvedTargetId)
+    const displayLabel = parsedTarget ? parsedTarget.displayLabel : resolvedTargetId
+    const objectKind: 'issue' | 'pr' = parsedTarget?.kind ?? 'issue'
+
+    const compiled = this.host.hub.currentPolicy()
+    const ingress = evaluateIngress(compiled, {
+      deliveryId: `preempt-${Date.now()}-${resolvedTargetId}`,
+      object: {
+        platform: this.host.platform,
+        repo: this.host.repository,
+        kind: objectKind,
+        nativeId: resolvedTargetId,
+      },
+      actor: {
+        login: viewer.login,
+        isHuman: true,
+        platformRole: 'maintainer',
+      },
+      commandIntent: params.mode === 'initiate' ? 'takeover' : 'resume',
+      addressedToAgent: true,
+      boundTickets: [{
+        ticketId: resolvedTargetId,
+        status: this.host.hub.writeLeases.isTicketFrozen(resolvedTargetId) ? 'handed_over' : 'active',
+        assignees: [viewer.login],
+      }],
+      // Even under saturated queues, Gate ① MUST admit human takeover (`initiate`) into `preempt` lane!
+      ...(params.mode === 'initiate' ? { queueLoad: { committedFull: true, publicEvalQuotaExhausted: true } } : {}),
+    })
+
+    const expectedLane = params.mode === 'initiate' ? 'preempt' : 'committed'
+    if (ingress.verdict !== 'allow' || ingress.lane !== expectedLane) {
+      throw new GatewayDomainError(403, 'PREEMPT_GATE_REJECTED', '策略闸门 ① 未放行控制抢占或恢复请求。')
+    }
+
+    if (params.mode === 'initiate') {
+      const session = this.host.hub.writeLeases.initiateTakeover({
+        ticketId: resolvedTargetId,
+        operatorLogin: viewer.login,
+        operatorIsAuthorizedMaintainer: true,
+      })
+      const receipt = this.recordReceipt({
+        viewer,
+        action: 'preempt_takeover_initiate',
+        targetRef: displayLabel,
+        gateVerdict: `lane:${ingress.lane} -> ${session.state}`,
+        trace: ingress.trace,
+        platformNote: `已通过第 1 控制抢占通道接管并冻结 ${displayLabel}，后续自动处理与外发写入已立即暂停，交由维护者人工跟进。${params.reason ? `原因：${params.reason}` : ''}`,
+      })
+      return {
+        ok: true,
+        lane: 'preempt',
+        targetRef: displayLabel,
+        ticketId: session.ticketId,
+        state: session.state,
+        revokedLeaseIds: session.revokedLeaseIds,
+        receipt,
+      }
+    }
+
+    const resumed = this.host.hub.writeLeases.resumeFromHandover({
+      ticketId: resolvedTargetId,
+      operatorLogin: viewer.login,
+      operatorIsAuthorizedMaintainer: true,
+    })
+    const receipt = this.recordReceipt({
+      viewer,
+      action: 'preempt_takeover_resume',
+      targetRef: displayLabel,
+      gateVerdict: `lane:preempt -> active (gen ${resumed.generation})`,
+      trace: ingress.trace,
+      platformNote: `维护者 @${viewer.login} 已解除 ${displayLabel} 的人工接管冻结（generation=${resumed.generation}），恢复受控协同推进。`,
+    })
+    return {
+      ok: true,
+      lane: 'preempt',
+      targetRef: displayLabel,
+      ticketId: resolvedTargetId,
+      state: 'active',
+      revokedLeaseIds: [],
+      receipt,
+    }
+  }
+
+  // ==========================================================================
+  // 3. Three-Layer Policy Read-Only Inspection & Schema-Validated Draft Preview
+  // ==========================================================================
+
+  async inspectPolicyHierarchy(token: string | undefined): Promise<PolicyHierarchyInspectionView> {
+    const viewer = await this.authenticate(token)
+    if (!viewer.capabilities.canViewMaintainerInbox && !viewer.capabilities.canPrecheckContract) {
+      throw new GatewayDomainError(403, 'AUTH_REQUIRED', '需登录后查看生效策略层级。')
+    }
+
+    const compiled = this.host.hub.currentPolicy()
+    const circuitSnapshot = this.host.hub.circuitBreaker.snapshot()
+    const scenariosView = {} as Record<ScenarioId, {
+      readonly repoConfigured: 'off' | 'shadow' | 'draft' | 'auto'
+      readonly effectiveMode: 'off' | 'shadow' | 'draft' | 'auto'
+      readonly circuitTripped: boolean
+    }>
+
+    for (const id of SCENARIO_IDS) {
+      const repoConfigured = compiled.egress.scenarios[id]
+      const eff = resolveEffectiveEgressMode(repoConfigured, circuitSnapshot, id)
+      scenariosView[id] = {
+        repoConfigured,
+        effectiveMode: eff.effectiveMode,
+        circuitTripped: eff.circuitTripped,
+      }
+    }
+
+    const roster = compiled.admission.sigRoster
+    const liveOrgBaseline = this.host.getOrgBaseline?.() ?? DEFAULT_L_ORG_BASELINE
+    const effectiveFloorPlugins = liveOrgBaseline.lockedFloors?.floorPlugins ?? liveOrgBaseline.floorPlugins
+    const effectiveMaxPending = liveOrgBaseline.defaultService?.egress?.maxPendingPerMaintainer
+      ?? liveOrgBaseline.defaultMaxPendingPerMaintainer
+
+    return {
+      repository: this.host.repository,
+      snapshot: compiled.snapshot,
+      lSysRedlines: [
+        { id: 'L-SYS-01', rule: `领域插件与执行沙箱强制零平台写凭据 (allowPluginWriteToken=${L_SYS_INVARIANTS.allowPluginWriteToken})`, immutable: true },
+        { id: 'L-SYS-02', rule: `严禁代推外部贡献者个人 Fork 分支 (allowPushExternalContributorFork=${L_SYS_INVARIANTS.allowPushExternalContributorFork})`, immutable: true },
+        { id: 'L-SYS-03', rule: '规约与 OWNERS 仅从目标受保护分支已合入基线读取，待审 PR 源分支零权限生效', immutable: true },
+        { id: 'L-SYS-04', rule: 'auto 主动评论仅作带机器声明的 AI Hypothesis，绝不自动升格为权威 Decision，且严禁外泄内部信用分', immutable: true },
+        { id: 'L-SYS-05', rule: '任何 Agent / 插件 / MCP 网关禁止自动修改或提交 .community-workflow/policy.yaml (SA-COMP-06)', immutable: true },
+      ],
+      lOrgBaseline: {
+        floorPlugins: [...effectiveFloorPlugins],
+        allowedRosterRepos: [...liveOrgBaseline.allowedRosterRepos],
+        defaultScenarioMode: 'shadow',
+        defaultMaxPendingPerMaintainer: effectiveMaxPending,
+        symmetricCircuitGuardrails: [
+          '维护者防过载护栏：主动提示人工推翻率超标或评审负荷集中度越界时，单向熔断退回 shadow/off',
+          '贡献者防误拦对称护栏：新贡献者与有效补丁误退率越界时，单向熔断退回 shadow/off',
+        ],
+      },
+      lRepoEffective: {
+        ownersFiles: compiled.admission.ownersFiles,
+        trustedBots: [...compiled.admission.trustedBots],
+        ...(roster ? {
+          sigRosterSummary: {
+            sourceRepo: roster.sourceRepo,
+            rosterCommitSha: roster.rosterCommitSha,
+            matchedSigs: roster.matchedSigs,
+            maintainersCount: roster.maintainers.length,
+            committersCount: roster.committers.length,
+            activeCandidatesCount: compiled.admission.candidateCommitters.length,
+          },
+        } : {}),
+        scenarios: scenariosView,
+        verificationRules: compiled.verification.rules,
+        attention: compiled.egress.attention,
+      },
+      currentRepoPolicyYaml: this.host.getRawPolicyYaml(),
+      writeRestrictionNotice: '合规约束 (SA-COMP-06)：L-Sys 系统红线与 L-Org 社区底线为只读继承；本仓 L-Repo 策略调整在下方通过 Schema 预检后仅生成合规 YAML 草稿，需由维护者人工审阅并走受保护主干分支 PR 合入，MCP 网关与 Agent 绝不自动改写仓库策略文件。',
+    }
+  }
+
+  async validateRepoPolicyDraft(
+    token: string | undefined,
+    yamlText: string,
+  ): Promise<ValidateRepoPolicyDraftResult> {
+    const viewer = await this.authenticate(token)
+    if (!viewer.capabilities.canValidateRepoPolicyDraft) {
+      throw new GatewayDomainError(
+        403,
+        'MAINTAINER_POLICY_VALIDATION_ONLY',
+        `仓库级策略草案校验与生成仅对正式 Maintainer / Committer 开放（当前 @${viewer.login} 为 ${viewer.role}）。`,
+      )
+    }
+
+    const current = this.host.hub.currentPolicy()
+    let rawObj: unknown
+    try {
+      rawObj = parseYaml(yamlText)
+    } catch (err) {
+      return {
+        valid: false,
+        usedLkgFallback: true,
+        errors: [`YAML 语法解析失败（线上若合入将触发 LKG 安全回退保持旧快照 ${current.snapshot.snapshotId}）：${err instanceof Error ? err.message : String(err)}`],
+        warnings: [],
+        scopeDiffsFromCurrent: [],
+        normalizedYamlDraft: yamlText,
+        manualPrInstruction: '请修正 YAML 缩进或语法错误后重新预检。',
+      }
+    }
+
+    const isV2Input = Boolean(
+      rawObj
+      && typeof rawObj === 'object'
+      && !Array.isArray(rawObj)
+      && (rawObj as Record<string, unknown>).version === 2,
+    )
+    const parsed = isV2Input
+      ? PolicyV2Schema.safeParse(rawObj)
+      : RepoPolicySchema.safeParse(rawObj ?? {})
+    if (!parsed.success) {
+      const errors = parsed.error.issues.map(
+        iss => `字段 "${iss.path.join('.') || '<root>'}": ${iss.message}`,
+      )
+      return {
+        valid: false,
+        usedLkgFallback: true,
+        errors,
+        warnings: [],
+        scopeDiffsFromCurrent: [],
+        normalizedYamlDraft: yamlText,
+        manualPrInstruction: `Schema 严格白名单校验未通过（策略引擎拒绝未知或越权字段，线上会保持 LKG 快照 ${current.snapshot.snapshotId}）。请按错误提示修正字段。`,
+      }
+    }
+
+    try {
+      const hostCtx = this.host.getPolicyCompileContext?.() ?? {}
+      const resolvedOrgBaseline: LOrgBaseline | undefined = this.host.getOrgBaseline?.()
+      const resolvedOwnersFilesContent = hostCtx.ownersFilesContent
+        ?? this.reconstructOwnersFilesContentFromPolicy(current)
+      const resolvedSigRosterBundle = hostCtx.sigRosterBundle
+        ?? this.reconstructSigRosterBundleFromPolicy(current)
+      const previewCompiled = compilePolicy({
+        repoKey: current.snapshot.repoKey,
+        targetBranch: current.snapshot.targetBranch,
+        baselineCommitSha: hostCtx.baselineCommitSha ?? current.snapshot.baselineCommitSha,
+        sourceMode: current.snapshot.sourceMode === 'sa-panel' ? 'repo-strict' : current.snapshot.sourceMode,
+        ...(resolvedOrgBaseline ? { orgBaseline: resolvedOrgBaseline } : {}),
+        repoPolicy: parsed.data,
+        ...(resolvedOwnersFilesContent ? { ownersFilesContent: resolvedOwnersFilesContent } : {}),
+        ...(resolvedSigRosterBundle ? { sigRosterBundle: resolvedSigRosterBundle } : {}),
+      })
+      const diffs = diffPolicySnapshots(current, previewCompiled)
+      const retroCount = diffs.filter(d => d.retroactive).length
+      const schemaLabel = isV2Input ? 'PolicyV2Schema' : 'RepoPolicySchema'
+      const normalized = `# Validated by @community-workflows/policy-engine ${schemaLabel} (preview by @${viewer.login})\n${stringifyYaml(parsed.data)}`
+
+      return {
+        valid: true,
+        usedLkgFallback: false,
+        errors: [],
+        warnings: previewCompiled.warnings,
+        previewSnapshot: previewCompiled.snapshot,
+        scopeDiffsFromCurrent: diffs,
+        ...(retroCount > 0 ? {
+          retroactiveImpactWarning: `注意：本次修改包含 ${retroCount} 项规则域的追溯（retroactive=true 或准入/强制规格）策略变更，合入受保护主干后将触发横向反向重核路径 B 重新校验匹配范围的在途社区 Issue / PR。`,
+        } : {}),
+        normalizedYamlDraft: normalized,
+        manualPrInstruction: '校验通过！请将生成的 YAML 草稿保存至本地工作区文件，人工检查 Diff 后自行提交 PR 合入受保护主干分支（系统遵守 SA-COMP-06 绝不自动代推该文件）。',
+      }
+    } catch (err) {
+      return {
+        valid: false,
+        usedLkgFallback: true,
+        errors: [err instanceof Error ? err.message : String(err)],
+        warnings: [],
+        scopeDiffsFromCurrent: [],
+        normalizedYamlDraft: yamlText,
+        manualPrInstruction: '触发 L-Sys / L-Org 硬安全红线拦截，请移除违规配置项。',
+      }
+    }
+  }
+
+  async getThreadComments(token: string | undefined, number: number, isPull: boolean) {
+    await this.authenticate(token)
+    return this.host.listPlatformThreadComments(number, isPull)
+  }
+
+  async resetDemo(token: string | undefined) {
+    const viewer = await this.authenticate(token)
+    if (!this.host.resetDemoScenario) {
+      throw new GatewayDomainError(400, 'DEMO_RESET_UNSUPPORTED', '当前连接的真实 SA 运行时不支持演示基线重置。')
+    }
+    await this.host.resetDemoScenario()
+    return { ok: true, resetBy: viewer.login, snapshotId: this.host.hub.currentPolicy().snapshot.snapshotId }
+  }
+
+  private reconstructOwnersFilesContentFromPolicy(
+    current: CompiledPolicy,
+  ): Readonly<Record<string, string>> | undefined {
+    if (current.admission.ownersMap.size === 0) return undefined
+    const primaryFile = current.admission.ownersFiles[0] ?? 'OWNERS'
+    const roster = current.admission.sigRoster
+    const synthesizedRoot = roster
+      ? [...new Set([...roster.maintainers, ...roster.committers])]
+      : undefined
+    const out: Record<string, string> = {}
+    for (const [dir, logins] of current.admission.ownersMap.entries()) {
+      if (logins.length === 0) continue
+      if (
+        dir === ''
+        && synthesizedRoot
+        && logins.length === synthesizedRoot.length
+        && logins.every((v, i) => v === synthesizedRoot[i])
+      ) {
+        continue
+      }
+      if (
+        roster
+        && dir !== ''
+        && roster.pathOwners[dir]
+        && logins.length === roster.pathOwners[dir]!.length
+        && logins.every((v, i) => v === roster.pathOwners[dir]![i])
+      ) {
+        continue
+      }
+      const pathKey = dir ? `${dir}/${primaryFile}` : primaryFile
+      out[pathKey] = `approvers:\n${logins.map(l => `  - ${l}`).join('\n')}\n`
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+
+  private reconstructSigRosterBundleFromPolicy(
+    current: CompiledPolicy,
+  ): SigRosterBundle | undefined {
+    const r = current.admission.sigRoster
+    if (!r) return undefined
+    const rawRepo = current.snapshot.repoKey
+    const cleanRepo = (rawRepo.includes(':') ? rawRepo.split(':').slice(1).join(':') : rawRepo)
+      .trim()
+      .replace(/\.git$/, '')
+    const maintSet = new Set(r.maintainers)
+    const primarySig = r.matchedSigs[0] ?? 'sig-default'
+    const pathRules = Object.entries(r.pathOwners).map(([dir, owners]) => ({
+      repos: [cleanRepo],
+      ...(dir && dir !== '*' ? { paths: [`${dir}/**`] } : {}),
+      maintainers: owners.filter(o => maintSet.has(o)),
+      committers: owners.filter(o => !maintSet.has(o)),
+      contributors: [] as readonly string[],
+      candidateCommitters: [],
+    }))
+    return {
+      sourceRepo: r.sourceRepo,
+      sourceBranch: 'master',
+      rosterCommitSha: r.rosterCommitSha,
+      orgMaintainers: [],
+      sigs: [
+        {
+          sigName: primarySig,
+          maintainers: [...r.maintainers],
+          committers: [...r.committers],
+          contributors: [...r.contributors],
+          candidateCommitters: [...r.candidateCommitters],
+          repositories: [
+            {
+              repos: [cleanRepo],
+              maintainers: [],
+              committers: [],
+              contributors: [],
+              candidateCommitters: [],
+            },
+            ...pathRules,
+          ],
+        },
+        ...r.matchedSigs.slice(1).map(sigName => ({
+          sigName,
+          maintainers: [] as readonly string[],
+          committers: [] as readonly string[],
+          contributors: [] as readonly string[],
+          candidateCommitters: [],
+          repositories: [
+            {
+              repos: [cleanRepo],
+              maintainers: [] as readonly string[],
+              committers: [] as readonly string[],
+              contributors: [] as readonly string[],
+              candidateCommitters: [],
+            },
+          ],
+        })),
+      ],
+    }
+  }
+
+  private draftHandledError(operator?: string, at?: string, decision?: string): GatewayDomainError {
+    const who = operator ? `@${operator}` : '其他维护者'
+    return new GatewayDomainError(409, 'DRAFT_ALREADY_HANDLED', decision === 'processing'
+      ? `该待审事项正由 ${who} 处理中，请稍候刷新查看最新状态。`
+      : `该待审事项已由 ${who} 处理完成，无需重复操作。`, {
+      ...(operator ? { handledBy: operator } : {}), ...(at ? { handledAt: at } : {}),
+      ...(decision ? { handledDecision: decision } : {}),
+    })
+  }
+
+  private recordReceipt(params: {
+    readonly actionId?: string
+    readonly viewer: ResolvedCommunityIdentity
+    readonly action: string
+    readonly targetRef: string
+    readonly gateVerdict: string
+    readonly trace: PolicyTraceMeta
+    readonly platformNote: string
+  }): OutboundGovernanceReceipt {
+    const receipt: OutboundGovernanceReceipt = Object.freeze({
+      receiptId: `rcpt_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      repository: this.host.repository,
+      operatorLogin: params.viewer.login,
+      operatorRole: params.viewer.role,
+      ...(params.actionId ? { actionId: params.actionId } : {}),
+      action: params.action,
+      targetRef: params.targetRef,
+      gateVerdict: params.gateVerdict,
+      trace: params.trace,
+      platformNote: params.platformNote,
+    })
+    this.host.recordAuditReceipt(receipt)
+    return receipt
+  }
+}

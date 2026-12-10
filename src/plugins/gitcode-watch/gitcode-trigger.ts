@@ -1,10 +1,81 @@
 /** GitCode issues, pull requests, comments, and pipeline transitions as domain Triggers. */
+import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../../core/index.ts'
 import { DEFAULT_GITCODE_HOST, gitcodeHost } from '../../hosting/gitcode-api.ts'
 import { sameName } from '../../infra/text.ts'
 import { mentions } from '../github-watch/github-trigger.ts'
 
 export const SOURCE = 'gitcode'
+
+const TWIN_PROVENANCE_REGEX = /<!--\s*twin-provenance:v1\s+(\{[\s\S]*?\})\s*-->/
+
+const TwinProvenancePayloadSchema = z.object({
+  upstreamRepo: z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+  kind: z.enum(['issue', 'pr', 'comment']).optional(),
+  upstreamNumber: z.number().int().positive(),
+  originalAuthor: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/),
+  originalCreatedAt: z.string().trim().min(1).max(64).optional(),
+  originalUserType: z.string().trim().min(1).max(32).optional(),
+})
+
+export type TwinProvenancePayload = z.infer<typeof TwinProvenancePayloadSchema>
+
+export interface UnwrappedTwinProvenance {
+  readonly unwrapped: boolean
+  readonly effectiveLogin: string
+  readonly effectiveUserType?: string
+  readonly mirroredBy?: string
+  readonly upstreamRepo?: string
+  readonly upstreamNumber?: number
+  readonly upstreamRef?: string
+  readonly originalCreatedAt?: string
+}
+
+/**
+ * Unwraps a `<!-- twin-provenance:v1 {...} -->` envelope ONLY when the physical AtomGit sender `rawLogin`
+ * matches `trustedMirrorBots` case-exactly (`TWIN-SEC-01`) and neither `rawLogin` nor `originalAuthor`
+ * collides with the agent's own login (`TWIN-SEC-03`).
+ */
+export function unwrapTwinProvenance(input: {
+  rawLogin: string
+  rawUserType?: string
+  body: string | null | undefined
+  agentLogin?: string
+  trustedMirrorBots?: readonly string[]
+}): UnwrappedTwinProvenance {
+  const { rawLogin, rawUserType, body, agentLogin, trustedMirrorBots } = input
+  const fallback: UnwrappedTwinProvenance = {
+    unwrapped: false,
+    effectiveLogin: rawLogin,
+    ...(rawUserType ? { effectiveUserType: rawUserType } : {}),
+  }
+  if (!rawLogin || !body || !trustedMirrorBots?.length) return fallback
+  // TWIN-SEC-03: Never unwrap envelopes posted by the agent's own account.
+  if (agentLogin && sameName(rawLogin, agentLogin)) return fallback
+  // TWIN-SEC-01: Case-exact physical sender verification against explicit whitelist.
+  if (!trustedMirrorBots.includes(rawLogin)) return fallback
+
+  const match = TWIN_PROVENANCE_REGEX.exec(body)
+  if (!match?.[1]) return fallback
+  let rawJson: unknown
+  try { rawJson = JSON.parse(match[1]) }
+  catch { return fallback }
+  const parsed = TwinProvenancePayloadSchema.safeParse(rawJson)
+  if (!parsed.success) return fallback
+  // TWIN-SEC-03: Prevent forged or misconfigured provenance from impersonating the agent itself.
+  if (agentLogin && sameName(parsed.data.originalAuthor, agentLogin)) return fallback
+
+  return {
+    unwrapped: true,
+    effectiveLogin: parsed.data.originalAuthor,
+    effectiveUserType: parsed.data.originalUserType ?? 'User',
+    mirroredBy: rawLogin,
+    upstreamRepo: parsed.data.upstreamRepo,
+    upstreamNumber: parsed.data.upstreamNumber,
+    upstreamRef: `${parsed.data.upstreamRepo}#${parsed.data.upstreamNumber}`,
+    ...(parsed.data.originalCreatedAt ? { originalCreatedAt: parsed.data.originalCreatedAt } : {}),
+  }
+}
 
 /** Thread ID segment within GitCode: separates issue and pull request sequences because GitCode numbers them independently. */
 export const gitcodeThreadId = (number: number, pr: boolean): string => `${pr ? 'pull' : 'issue'}:${number}`
@@ -51,6 +122,7 @@ export interface GitcodeNote {
   diffHunk?: string
   inReplyTo?: number | string
   discussionId?: string
+  provenance?: UnwrappedTwinProvenance
 }
 
 export interface GitcodeOpened {
@@ -61,6 +133,18 @@ export interface GitcodeOpened {
   userType?: string
   createdAt: string
   url?: string
+  provenance?: UnwrappedTwinProvenance
+}
+
+function provenanceMeta(prov: UnwrappedTwinProvenance | undefined): Record<string, unknown> {
+  if (!prov?.unwrapped) return {}
+  return {
+    ...(prov.mirroredBy ? { mirroredBy: prov.mirroredBy } : {}),
+    ...(prov.upstreamRepo ? { upstreamRepo: prov.upstreamRepo } : {}),
+    ...(prov.upstreamNumber !== undefined ? { upstreamNumber: prov.upstreamNumber } : {}),
+    ...(prov.upstreamRef ? { upstreamRef: prov.upstreamRef } : {}),
+    ...(prov.originalCreatedAt ? { originalCreatedAt: prov.originalCreatedAt } : {}),
+  }
 }
 
 function inlineHeader(note: GitcodeNote): string {
@@ -87,36 +171,43 @@ export function gitcodeCiTrigger(number: number, revision: number, summary: stri
 /** A newly opened GitCode issue's title and body (used in non-delegated mode, aligned with GitHub's `issueTrigger`). */
 export function gitcodeIssueTrigger(issue: GitcodeOpened, agent: string): Trigger {
   const body = issue.body ?? ''
+  const effectiveLogin = issue.provenance?.unwrapped ? issue.provenance.effectiveLogin : issue.login
+  const effectiveUserType = issue.provenance?.unwrapped ? issue.provenance.effectiveUserType : issue.userType
+  // TWIN-SEC-02: Mirrored items never implicitly elevate `@mention` into an explicit write mandate.
+  const addressed = !issue.provenance?.unwrapped && mentions(body, agent) ? { addressed: 'mention' as const } : {}
   return {
     id: key('gitcode-issue', String(issue.number)),
     source: SOURCE,
     threads: [{ source: SOURCE, id: gitcodeThreadId(issue.number, false) }],
-    actor: { source: SOURCE, id: issue.login },
-    human: isHumanGitcodeLogin({ login: issue.login, ...(issue.userType ? { type: issue.userType } : {}) }) && !sameName(issue.login, agent),
+    actor: { source: SOURCE, id: effectiveLogin },
+    human: isHumanGitcodeLogin({ login: effectiveLogin, ...(effectiveUserType ? { type: effectiveUserType } : {}) }) && !sameName(effectiveLogin, agent),
     at: issue.createdAt,
     text: `${issue.title}\n\n${body}`,
-    ...(mentions(body, agent) ? { addressed: 'mention' as const } : {}),
+    ...addressed,
     channel: gitcodeChannel(issue.number, issue.url, undefined, false),
     ...(issue.url ? { url: issue.url } : {}),
-    meta: { number: issue.number, isPr: false, kind: 'issue' },
+    meta: { number: issue.number, isPr: false, kind: 'issue', ...provenanceMeta(issue.provenance) },
   }
 }
 
 /** A newly opened GitCode pull request's title and description (used in non-delegated mode, aligned with GitHub's `pullTrigger`). */
 export function gitcodePullTrigger(pull: GitcodeOpened, agent: string): Trigger {
   const body = pull.body ?? ''
+  const effectiveLogin = pull.provenance?.unwrapped ? pull.provenance.effectiveLogin : pull.login
+  const effectiveUserType = pull.provenance?.unwrapped ? pull.provenance.effectiveUserType : pull.userType
+  const addressed = !pull.provenance?.unwrapped && mentions(body, agent) ? { addressed: 'mention' as const } : {}
   return {
     id: key('gitcode-pull', String(pull.number)),
     source: SOURCE,
     threads: [{ source: SOURCE, id: gitcodeThreadId(pull.number, true) }],
-    actor: { source: SOURCE, id: pull.login },
-    human: isHumanGitcodeLogin({ login: pull.login, ...(pull.userType ? { type: pull.userType } : {}) }) && !sameName(pull.login, agent),
+    actor: { source: SOURCE, id: effectiveLogin },
+    human: isHumanGitcodeLogin({ login: effectiveLogin, ...(effectiveUserType ? { type: effectiveUserType } : {}) }) && !sameName(effectiveLogin, agent),
     at: pull.createdAt,
     text: `${pull.title}\n\n${body}`,
-    ...(mentions(body, agent) ? { addressed: 'mention' as const } : {}),
+    ...addressed,
     channel: gitcodeChannel(pull.number, pull.url, undefined, true),
     ...(pull.url ? { url: pull.url } : {}),
-    meta: { number: pull.number, isPr: true, prAuthor: pull.login, kind: 'pull' },
+    meta: { number: pull.number, isPr: true, prAuthor: effectiveLogin, kind: 'pull', ...provenanceMeta(pull.provenance) },
   }
 }
 
@@ -124,15 +215,19 @@ export function gitcodePullTrigger(pull: GitcodeOpened, agent: string): Trigger 
 export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boolean, agent: string, author?: string, kind: 'conversation' | 'inline' = 'conversation'): Trigger {
   const place = kind === 'inline' ? inlineHeader(note) : ''
   const text = [place, note.body].filter(Boolean).join('\n\n')
+  const effectiveLogin = note.provenance?.unwrapped ? note.provenance.effectiveLogin : note.login
+  const effectiveUserType = note.provenance?.unwrapped ? note.provenance.effectiveUserType : note.userType
+  // TWIN-SEC-02: Mirrored comments from `twin-sync-bot` never trigger `@mention` explicit write delegation.
+  const addressed = !note.provenance?.unwrapped && mentions(note.body, agent) ? { addressed: 'mention' as const } : {}
   return {
     id: key('gitcode-comment', pr ? 'pull' : 'issue', String(number), String(note.id), note.at),
     source: SOURCE,
     threads: [{ source: SOURCE, id: gitcodeThreadId(number, pr) }],
-    actor: { source: SOURCE, id: note.login },
-    human: isHumanGitcodeLogin({ login: note.login, ...(note.userType ? { type: note.userType } : {}) }) && !sameName(note.login, agent),
+    actor: { source: SOURCE, id: effectiveLogin },
+    human: isHumanGitcodeLogin({ login: effectiveLogin, ...(effectiveUserType ? { type: effectiveUserType } : {}) }) && !sameName(effectiveLogin, agent),
     at: note.at,
     text,
-    ...(mentions(note.body, agent) ? { addressed: 'mention' as const } : {}),
+    ...addressed,
     channel: gitcodeChannel(number, note.url, note.id, pr, note.discussionId),
     ...(note.url ? { url: note.url } : {}),
     meta: {
@@ -144,6 +239,8 @@ export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boo
       ...(note.path ? { path: note.path, line: note.line ?? null } : {}),
       ...(note.inReplyTo !== undefined ? { inReplyTo: note.inReplyTo } : {}),
       ...(note.discussionId ? { discussionId: note.discussionId } : {}),
+      ...(note.provenance?.unwrapped ? { mirroredPassive: true } : {}),
+      ...provenanceMeta(note.provenance),
     },
   }
 }

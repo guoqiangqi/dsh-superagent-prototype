@@ -1,0 +1,31 @@
+{
+  "name": "@community-workflows/mcp-gateway",
+  "version": "0.2.4",
+  "private": true,
+  "description": "Role-adaptive In-Place Community Collaboration MCP Gateway & Skills suite for contributors and maintainers (physically isolated from Admin Panel).",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start:http": "node ./src/http/server-main.ts",
+    "start:stdio": "node ./src/mcp/server-cli.ts",
+    "test": "node --test ./tests/*.spec.ts",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "dependencies": {
+    "@community-workflows/policy-engine": "workspace:*",
+    "yaml": "2.9.1",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.0",
+    "typescript": "6.0.3"
+  }
+}

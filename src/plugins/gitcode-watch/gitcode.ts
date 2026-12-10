@@ -12,9 +12,9 @@ import { cursorAt, pause, POLL_HORIZON_MS, pollThreads } from '../../sources/pol
 import { clientOf, gitcodeLink, sendGitcode } from './gitcode-channel.ts'
 import { gitcodeThreadContext } from './gitcode-read.ts'
 import { adoptGitcodePull, gitcodePullsOf, settleMergedGitcodeIssues } from './gitcode-pr.ts'
-import { gitcodeBranchCiTrigger, gitcodeCiTrigger, gitcodeCommentTrigger, gitcodeIssueTrigger, gitcodePage, gitcodePullTrigger, gitcodeThreadKey, parseGitcodeThread, SOURCE, type GitcodeNote } from './gitcode-trigger.ts'
+import { gitcodeBranchCiTrigger, gitcodeCiTrigger, gitcodeCommentTrigger, gitcodeIssueTrigger, gitcodePage, gitcodePullTrigger, gitcodeThreadKey, parseGitcodeThread, SOURCE, unwrapTwinProvenance, type GitcodeNote, type UnwrappedTwinProvenance } from './gitcode-trigger.ts'
 
-const GitcodeConfigSchema = GitcodeAccountsSchema.extend({
+const GitcodeConfigBaseSchema = GitcodeAccountsSchema.extend({
   pollSeconds: z.number().int().min(60).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   maintainersFile: OptionalRosterPathSchema.default(''),
@@ -23,8 +23,35 @@ const GitcodeConfigSchema = GitcodeAccountsSchema.extend({
   observePulls: z.boolean().default(false),
   observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false),
+  trustedMirrorBots: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/)).optional(),
+  webhookSecret: z.string().max(256).optional(),
 }).strict()
+
+const GitcodeConfigSchema = GitcodeConfigBaseSchema.superRefine((val, ctx) => {
+  if (val.login && val.trustedMirrorBots?.some(bot => sameName(bot, val.login))) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['trustedMirrorBots'],
+      message: 'trustedMirrorBots cannot include the agent GitCode login (TWIN-SEC-03)',
+    })
+  }
+})
 export type GitcodeConfig = z.infer<typeof GitcodeConfigSchema>
+
+function resolveProvenance(
+  config: GitcodeConfig,
+  rawLogin: string | undefined,
+  rawUserType: string | undefined,
+  body: string | null | undefined,
+): UnwrappedTwinProvenance {
+  return unwrapTwinProvenance({
+    rawLogin: rawLogin ?? '',
+    ...(rawUserType ? { rawUserType } : {}),
+    body,
+    ...(config.login ? { agentLogin: config.login } : {}),
+    ...(config.trustedMirrorBots?.length ? { trustedMirrorBots: config.trustedMirrorBots } : {}),
+  })
+}
 
 const ready = (config: GitcodeConfig): boolean => !!(config.repository && config.token && config.login)
 const deleted = (error: unknown): boolean => error instanceof GitcodeError && error.status === 410
@@ -139,7 +166,7 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
     ],
     explicit: { zh: '名单里的管理员账号在任意 Issue/PR 评论中 @ 智能体即可直接介入。', en: 'An admin account on this list mentions the agent in any issue or PR comment to intervene directly.' },
     rows(stored) {
-      const config = GitcodeConfigSchema.partial().parse(stored)
+      const config = GitcodeConfigBaseSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
       const row = (id: 'issues' | 'pulls' | 'comments', label: { zh: string; en: string }, observed: boolean | undefined) =>
         ({ id, label, note: note(observed), cells: { listedUnaddressed: !!observed, unlistedAddressed: true, unlistedUnaddressed: !!observed } })
@@ -191,27 +218,52 @@ export function apply(ctx: Context): void {
   })
 }
 
-/** Polls until aborted. An empty repository or token waits instead of failing. */
+/** Polls until aborted. Supports Single-Flight `onPoke` immediate wakeups without leaking dangling sleep timers. */
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let failures = 0
   await ctx.ready
   if (!ctx.configured()) { ctx.report('gitcode', health('paused', 'setupPending')); return }
   if (ctx.problem) { ctx.report('gitcode', { state: 'error', detail: ctx.problem.detail }); return }
-  while (!signal.aborted) {
-    const config = ctx.config<GitcodeConfig>(SOURCE)
-    let interval = config?.pollSeconds ?? 60
-    try {
-      if (!config) ctx.report('gitcode', health('paused', 'sourceOff'))
-      else if (!ready(config)) ctx.report('gitcode', { state: 'paused', detail: '填写 GitCode 仓库、账号和令牌后开始轮询。' })
-      else interval = await pollRound(ctx, config, signal)
-      failures = 0
-    } catch (error) {
-      failures += 1
-      if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 3)) {
-        ctx.report('gitcode', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
+  let pendingImmediatePass = false
+  let sleepAbort: AbortController | undefined
+  const unsubPoke = ctx.onPoke?.(() => {
+    pendingImmediatePass = true
+    sleepAbort?.abort()
+  })
+  try {
+    while (!signal.aborted) {
+      pendingImmediatePass = false
+      const config = ctx.config<GitcodeConfig>(SOURCE)
+      let interval = config?.pollSeconds ?? 60
+      try {
+        if (!config) ctx.report('gitcode', health('paused', 'sourceOff'))
+        else if (!ready(config)) ctx.report('gitcode', { state: 'paused', detail: '填写 GitCode 仓库、账号和令牌后开始轮询。' })
+        else interval = await pollRound(ctx, config, signal)
+        failures = 0
+      } catch (error) {
+        failures += 1
+        if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 3)) {
+          ctx.report('gitcode', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
+        }
+      }
+      if (pendingImmediatePass || signal.aborted) continue
+      const waiter = new AbortController()
+      sleepAbort = waiter
+      const onParentAbort = () => waiter.abort()
+      signal.addEventListener('abort', onParentAbort, { once: true })
+      try {
+        if (!pendingImmediatePass && !signal.aborted) {
+          await pause(interval * 1000, waiter.signal)
+        }
+      } finally {
+        signal.removeEventListener('abort', onParentAbort)
+        if (sleepAbort === waiter) sleepAbort = undefined
       }
     }
-    await pause(interval * 1000, signal)
+  } finally {
+    sleepAbort?.abort()
+    sleepAbort = undefined
+    unsubPoke?.()
   }
 }
 
@@ -302,8 +354,10 @@ async function readIssues(ctx: SourceContext, config: GitcodeConfig, round: Roun
     await ctx.checkIssue?.(number, SOURCE)
     await ctx.triageIssue?.(number, SOURCE)
     if (!ctx.delegate) {
+      const provenance = resolveProvenance(config, issue.user?.login, issue.user?.type, issue.body)
       await ctx.receive(gitcodeIssueTrigger({ number, title: issue.title ?? '', body: issue.body, login: issue.user?.login ?? 'ghost',
-        ...(issue.user?.type ? { userType: issue.user.type } : {}), createdAt: issue.created_at, ...(issue.html_url ? { url: issue.html_url } : {}) }, config.login))
+        ...(issue.user?.type ? { userType: issue.user.type } : {}), createdAt: issue.created_at, ...(issue.html_url ? { url: issue.html_url } : {}),
+        ...(provenance.unwrapped ? { provenance } : {}) }, config.login))
     }
   }
   ctx.state.set(KV.gitcode.stream('issues'), { since: cursorAt(round.started), started: { issues: startedAt } })
@@ -323,12 +377,15 @@ async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round
     const created = !!pull.created_at && Date.parse(pull.created_at) >= Date.parse(startedAt)
     const known = !!ctx.state.get(KV.gitcode.owner(`pull:${pullNum}`))?.sha || !!ctx.state.get(KV.gitcode.owner(String(pullNum)))?.sha
     if (!created && !known) continue
+    const provenance = resolveProvenance(config, pull.user?.login, pull.user?.type, pull.body)
+    const effectivePullAuthor = provenance.unwrapped ? provenance.effectiveLogin : pull.user?.login
     describeThread(ctx, config, pullNum, true, pull.title ?? '', pull.html_url)
     await ctx.triagePull?.(pullNum, SOURCE)
-    await syncPipeline(ctx, { ...pull, number: pullNum })
+    await syncPipeline(ctx, { ...pull, number: pullNum, ...(effectivePullAuthor ? { user: { ...pull.user, login: effectivePullAuthor } } : {}) })
     if (created && !ctx.delegate && !sameName(pull.user?.login ?? '', config.login)) {
       await ctx.receive(gitcodePullTrigger({ number: pullNum, title: pull.title ?? '', body: pull.body, login: pull.user?.login ?? 'ghost',
-        ...(pull.user?.type ? { userType: pull.user.type } : {}), createdAt: pull.created_at!, ...(pull.html_url ? { url: pull.html_url } : {}) }, config.login))
+        ...(pull.user?.type ? { userType: pull.user.type } : {}), createdAt: pull.created_at!, ...(pull.html_url ? { url: pull.html_url } : {}),
+        ...(provenance.unwrapped ? { provenance } : {}) }, config.login))
     }
   }
   ctx.state.set(KV.gitcode.stream('pulls'), { since: cursorAt(round.started), started: { pulls: startedAt } })
@@ -357,9 +414,11 @@ async function syncKnownPulls(ctx: SourceContext, config: GitcodeConfig, round: 
     if (!number) continue
     try {
       const pull = await client.get<RawIssue>(`pulls/${number}`, round.signal)
+      const provenance = resolveProvenance(config, pull.user?.login, pull.user?.type, pull.body)
+      const effectivePullAuthor = provenance.unwrapped ? provenance.effectiveLogin : pull.user?.login
       await adoptGitcodePull(ctx, client, { ...pull, number }, config.login, config.repository, config.host)
       await ctx.triagePull?.(number, SOURCE)
-      await syncPipeline(ctx, { ...pull, number })
+      await syncPipeline(ctx, { ...pull, number, ...(effectivePullAuthor ? { user: { ...pull.user, login: effectivePullAuthor } } : {}) })
       ctx.threads.patch(gitcodeThreadKey(number, true), { pollError: undefined })
       if (!followed.has(number)) continue
       const state = (pull.state ?? '').toLowerCase()
@@ -430,7 +489,9 @@ async function readComments(ctx: SourceContext, config: GitcodeConfig, since: st
   for (const pull of pulls) {
     if (round.signal.aborted) return
     if (!pull.number) continue
-    await takeNotes(ctx, config, pull.number, true, since, pull.user?.login, seen, true, false, round.signal)
+    const pullProv = resolveProvenance(config, pull.user?.login, pull.user?.type, pull.body)
+    const pullAuthor = pullProv.unwrapped ? pullProv.effectiveLogin : pull.user?.login
+    await takeNotes(ctx, config, pull.number, true, since, pullAuthor, seen, true, false, round.signal)
   }
 }
 
@@ -475,6 +536,7 @@ async function oneComment(ctx: SourceContext, config: GitcodeConfig, comment: Ra
   const at = comment.updated_at ?? comment.created_at
   if (!comment.body || !comment.user?.login || !at || Date.parse(at) < Date.parse(since)) return
   if (sameName(comment.user.login, config.login)) return
+  const provenance = resolveProvenance(config, comment.user.login, comment.user.type, comment.body)
   const line = comment.line ?? comment.new_line ?? comment.old_line ?? undefined
   const note: GitcodeNote = {
     id: comment.id ?? 0,
@@ -488,9 +550,11 @@ async function oneComment(ctx: SourceContext, config: GitcodeConfig, comment: Ra
     ...comment.diff_hunk ? { diffHunk: comment.diff_hunk } : {},
     ...comment.in_reply_to_id !== undefined && comment.in_reply_to_id !== null ? { inReplyTo: comment.in_reply_to_id } : {},
     ...comment.discussion_id ? { discussionId: comment.discussion_id } : {},
+    ...(provenance.unwrapped ? { provenance } : {}),
   }
   const inline = !!comment.path || comment.comment_type === 'diff_comment'
-  if (pr && !inline) await ctx.noteMerge?.(number, comment.user.login, comment.body, at, SOURCE)
+  // TWIN-SEC-02: Mirrored comments from `twin-sync-bot` never count as live maintainer merge approvals.
+  if (pr && !inline && !provenance.unwrapped) await ctx.noteMerge?.(number, comment.user.login, comment.body, at, SOURCE)
   const trigger = gitcodeCommentTrigger(note, number, pr, config.login, author, inline ? 'inline' : 'conversation')
   if (!trigger.human) {
     if (!subscribed && !config.observeComments && trigger.addressed !== 'mention') return

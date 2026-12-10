@@ -14,8 +14,55 @@ export class SourceRegistry implements SourceScope {
   private readonly kinds = new Map<string, SourceKind>()
   private readonly health = new Map<string, HealthEntry>()
   private readonly listeners = new Set<(kind: SourceKind) => void | (() => void)>()
+  private readonly pokeListeners = new Map<string, Set<() => void>>()
+  private readonly pendingPokes = new Map<string, ReturnType<typeof setTimeout>>()
   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
     private readonly registered: (kind: SourceKind) => () => void = () => () => {}) {}
+
+  /** Subscribes a running Source watch loop to immediate debounced poke wakeups. */
+  onPoke(id: string, listener: () => void): () => void {
+    let set = this.pokeListeners.get(id)
+    if (!set) {
+      set = new Set()
+      this.pokeListeners.set(id, set)
+    }
+    set.add(listener)
+    return () => {
+      const cur = this.pokeListeners.get(id)
+      if (!cur) return
+      cur.delete(listener)
+      if (cur.size === 0) this.pokeListeners.delete(id)
+    }
+  }
+
+  /**
+   * Triggers a Single-Flight debounced wakeup (default `250ms` coalescing window) for an active Source watch loop.
+   * Bursts arriving inside the debounce window coalesce into a single wakeup notification.
+   */
+  poke(id: string, options?: { reason?: string; debounceMs?: number }): { accepted: boolean; coalesced: boolean; watchers: number } {
+    const kind = this.kinds.get(id)
+    if (!kind) return { accepted: false, coalesced: false, watchers: 0 }
+    const instance = this.resolve(kind, this.settings().sources[id])
+    const watchers = this.pokeListeners.get(id)?.size ?? 0
+    if (!instance.enabled) return { accepted: false, coalesced: false, watchers }
+    if (this.pendingPokes.has(id)) {
+      return { accepted: true, coalesced: true, watchers }
+    }
+    const debounceMs = Math.max(0, Math.min(5000, Math.trunc(options?.debounceMs ?? 250)))
+    const fire = () => {
+      this.pendingPokes.delete(id)
+      for (const wake of [...(this.pokeListeners.get(id) ?? [])]) {
+        try { wake() } catch { /* isolate wake listener */ }
+      }
+    }
+    if (debounceMs === 0) {
+      fire()
+      return { accepted: true, coalesced: false, watchers }
+    }
+    const timer = setTimeout(fire, debounceMs)
+    this.pendingPokes.set(id, timer)
+    return { accepted: true, coalesced: false, watchers }
+  }
 
   /** Subscribes to future `register(kind)` calls (used by multi-repo `CommunityManager` to propagate late-loading source plugins to child runtimes). */
   onRegister(listener: (kind: SourceKind) => void | (() => void)): () => void {
@@ -52,6 +99,11 @@ export class SourceRegistry implements SourceScope {
       } catch { /* isolate listener failure from primary source registration */ }
     }
     return () => {
+      const pendingTimer = this.pendingPokes.get(kind.kind)
+      if (pendingTimer !== undefined) {
+        clearTimeout(pendingTimer)
+        this.pendingPokes.delete(kind.kind)
+      }
       for (const dispose of listenerDisposers.splice(0).reverse()) {
         try { dispose() } catch { /* ignore listener cleanup error */ }
       }

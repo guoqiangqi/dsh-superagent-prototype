@@ -1,0 +1,755 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createRequire, registerHooks } from 'node:module'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import { Readable } from 'node:stream'
+import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications, evaluateAlerts, createRenderGate, isEditing, mergeAlertState } from '../media/alert-engine.mjs'
+
+const notice = (id, level = 'urgent_popup', number = 7) => ({ notificationId: id, deliveryLevel: level, targetKind: 'pr', targetNumber: number, title: `请处理 ${id}` })
+const card = (scopeAccess = 'authorized') => ({ cardId: 'card7', category: 'held_draft', heldDraft: { isPull: true, targetNumber: 7 }, title: '评审待决', authorityStatus: 'Hypothesis_Pending_Human_Decision', scopeAccess, availableActions: ['approve_draft'] })
+const context = { gatewayUrl: 'http://localhost:3088', platform: 'atomgit', repository: 'org/repo', login: 'alice' }
+const snapshot = (items = [], cards = []) => ({ repository: context.repository, items, cards })
+
+test('scope includes gateway, platform, repo and exact login; silent/read items never count', () => {
+  const key = buildAlertScopeKey(context)
+  for (const field of Object.keys(context)) assert.notEqual(buildAlertScopeKey({ ...context, [field]: 'another' }), key)
+  assert.equal(buildAlertScopeKey({ ...context, gatewayUrl: context.gatewayUrl + '/' }), key)
+  assert.equal(countUnreadNotifications([notice('a'), notice('b', 'unread_dot'), notice('c', 'silent')], ['a']), 1)
+})
+
+test('baseline, incremental merge, same-target dedup, reconnect and reload persistence', () => {
+  let state = evaluateAlerts({}, snapshot([notice('old')]))
+  assert.equal(state.pendingUrgentAlert, null)
+  state = evaluateAlerts(state, snapshot([notice('old'), notice('new'), notice('dot', 'unread_dot')], [card()]))
+  assert.equal(state.pendingUrgentAlert.count, 1)
+  assert.equal(state.pendingUrgentAlert.targetTab, 'inbox')
+  assert.match(state.pendingUrgentAlert.summary, /org\/repo.*PR #7.*评审待决/)
+  assert.equal(state.pendingUrgentAlert.eventIds.length, 2)
+  assert.equal(evaluateAlerts(JSON.parse(JSON.stringify(state)), snapshot([notice('old'), notice('new')], [card()])).pendingUrgentAlert, null)
+  // A failed poll does not call evaluateAlerts; the old baseline survives.
+  const recovered = evaluateAlerts(state, snapshot([notice('after-disconnect', 'urgent_popup', 8), notice('another', 'urgent_popup', 9)]))
+  assert.equal(recovered.pendingUrgentAlert.count, 2)
+})
+
+test('only actionable pending cards alert, including readonly -> authorized transitions', () => {
+  let state = evaluateAlerts({}, snapshot([], [card('out_of_scope_readonly')]))
+  state = evaluateAlerts(state, snapshot([], [card()]))
+  assert.equal(state.pendingUrgentAlert.count, 1)
+  state = evaluateAlerts(state, snapshot([], [card('out_of_scope_readonly')]))
+  assert.equal(state.pendingUrgentAlert, null)
+  state = evaluateAlerts(state, snapshot([], [card()]))
+  assert.equal(state.pendingUrgentAlert.count, 1)
+  for (const nonActionable of [{ ...card(), availableActions: [] }, { ...card(), authorityStatus: 'Confirmed_Decision' }]) {
+    assert.equal(evaluateAlerts({}, snapshot([], [nonActionable])).urgentCount, 0)
+  }
+})
+
+test('edit gate delays only DOM repaint and applies latest render on blur/submit', () => {
+  let renders = 0; let pending = false
+  const gate = createRenderGate(() => ++renders, value => { pending = value })
+  gate.request(isEditing({ tagName: 'textarea' }))
+  assert.equal(pending, true); assert.equal(renders, 0)
+  gate.flush(true); assert.equal(renders, 0)
+  gate.request(true); gate.flush(false)
+  assert.equal(renders, 1); assert.equal(pending, false)
+  gate.request(true); gate.flush(); assert.equal(renders, 2)
+})
+
+const warnings = []; const commands = []
+const vscodeMock = {
+  workspace: { getConfiguration: () => ({ get: () => context.gatewayUrl }) },
+  Uri: { file: path => path },
+  window: { showWarningMessage: async (...args) => { warnings.push(args); return '立即查看' }, showInformationMessage() {} },
+  commands: { executeCommand: async (...args) => commands.push(args) },
+}
+globalThis.__sidebarVscodeMock = vscodeMock
+const hooks = registerHooks({
+  resolve(specifier, ctx, next) { return specifier === 'vscode' ? { url: 'mock:vscode', shortCircuit: true } : next(specifier, ctx) },
+  load(url, ctx, next) { return url === 'mock:vscode' ? { format: 'module', source: 'const v = globalThis.__sidebarVscodeMock; export const workspace=v.workspace, Uri=v.Uri, window=v.window, commands=v.commands;', shortCircuit: true } : next(url, ctx) },
+})
+const { CommunitySidebarProvider, deactivate } = await import('../extension.mjs')
+hooks.deregister()
+delete globalThis.__sidebarVscodeMock
+function eventSlot() {
+  const listeners = new Set()
+  return { on(fn) { listeners.add(fn); return { dispose() { listeners.delete(fn) } } }, async fire(arg) { for (const fn of [...listeners]) await fn(arg) }, listeners }
+}
+async function hostHarness() {
+  const messages = eventSlot(); const visibility = eventSlot(); const disposal = eventSlot()
+  const posted = []; const requests = []; const timers = new Map(); const workspaceData = new Map()
+  let response = { items: [] }; let failure = false; let timerSeq = 0
+  const view = { visible: true, badge: undefined, show() {},
+    webview: { asWebviewUri: uri => uri, postMessage: msg => posted.push(msg), onDidReceiveMessage: fn => messages.on(fn) },
+    onDidChangeVisibility: fn => visibility.on(fn), onDidDispose: fn => disposal.on(fn) }
+  const provider = new CommunitySidebarProvider({ secrets: { get: async () => 'test-pat', store: async () => {} },
+    workspaceState: { get: (key, fallback) => workspaceData.get(key) ?? fallback, update: async (key, value) => workspaceData.set(key, value) } }, {
+    fetchImpl: async (url, init) => { requests.push({ url, init }); if (failure) throw new Error('offline'); return { ok: true, json: async () => response } },
+    pollIntervalMs: 37, setIntervalImpl: (fn, ms) => { assert.equal(ms, 37); timers.set(++timerSeq, fn); return timerSeq }, clearIntervalImpl: id => timers.delete(id),
+  })
+  await provider.resolveWebviewView(view)
+  const sync = async (state, extra = {}) => messages.fire({ type: 'syncAlertState', ...context, viewerLogin: context.login, canViewMaintainerInbox: true, ...state, ...extra })
+  return { provider, view, posted, requests, timers, messages, visibility, disposal, sync, setResponse: data => { response = data }, setFailure: value => { failure = value } }
+}
+
+test('real extension host: visible and collapsed share one presenter; badge, authenticated single endpoint and cleanup', async () => {
+  warnings.length = 0; commands.length = 0
+  const h = await hostHarness()
+  const initial = evaluateAlerts({}, snapshot())
+  await h.sync(initial)
+  assert.equal(h.timers.size, 0)
+  await h.provider.probe(); assert.equal(h.requests.length, 0)
+  const delta = evaluateAlerts(initial, snapshot([notice('visible')]))
+  await h.sync(delta)
+  await h.sync(delta)
+  assert.equal(warnings.length, 1)
+  assert.equal(h.view.badge.value, 1)
+  assert.ok(h.posted.some(msg => msg.type === 'navigateToAlert' && msg.targetId === 'visible'))
+  h.view.visible = false; await h.visibility.fire()
+  assert.equal(h.timers.size, 1)
+  h.setFailure(true); await h.provider.probe(); assert.equal(warnings.length, 1)
+  h.setFailure(false); h.setResponse({ notifications: [notice('hidden')], cards: [] })
+  await h.provider.probe()
+  assert.equal(warnings.length, 2)
+  assert.match(h.requests.at(-1).url, /\/gateway\/api\/maintainer\/inbox$/)
+  assert.equal(h.requests.at(-1).init.headers.Authorization, 'Bearer test-pat')
+  assert.equal(h.requests.at(-1).init.headers['X-Community-Repo'], 'org/repo')
+  h.view.visible = true; await h.visibility.fire()
+  const shared = h.posted.filter(m => m.type === 'syncAlertStateFromHost').at(-1).alertState
+  await h.sync(evaluateAlerts(shared, snapshot([notice('hidden')])))
+  assert.equal(warnings.length, 2); assert.equal(h.timers.size, 0)
+  await h.sync(evaluateAlerts({}, snapshot()), { repository: 'org/second', canViewMaintainerInbox: false })
+  h.view.visible = false; await h.visibility.fire(); h.setResponse({ items: [] })
+  const count = h.requests.length; await h.provider.probe()
+  assert.equal(h.requests.length, count + 1)
+  assert.match(h.requests.at(-1).url, /\/gateway\/api\/notifications$/)
+  assert.equal(h.requests.at(-1).init.headers['X-Community-Repo'], 'org/second')
+  await h.messages.fire({ type: 'clearAlertContext' })
+  assert.equal(h.timers.size, 0); assert.equal(h.view.badge, undefined)
+  await h.disposal.fire(); assert.equal(h.messages.listeners.size, 0)
+  h.provider.dispose(); deactivate()
+})
+
+test('real extension host rejects a stale hidden request after repository switch or dispose', async () => {
+  const h = await hostHarness()
+  await h.sync(evaluateAlerts({}, snapshot()))
+  h.view.visible = false; await h.visibility.fire()
+  let release
+  h.provider.fetchImpl = () => new Promise(resolve => { release = resolve })
+  const oldProbe = h.provider.probe()
+  await h.sync(evaluateAlerts({}, snapshot()), { repository: 'org/new' })
+  release({ ok: true, json: async () => ({ notifications: [notice('obsolete')] }) })
+  await oldProbe
+  assert.equal(h.view.badge, undefined)
+  deactivate()
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.messages.listeners.size, 0)
+})
+
+// Execute the real browser controller with a minimal DOM boundary. No copied refresh logic.
+function browserHarness() {
+  const elements = new Map(); const globalEvents = new Map(); const documentEvents = new Map(); const intervals = []
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, { id, textContent: '', innerHTML: '', hidden: true, style: {}, className: '', dataset: {}, value: '', classList: { add() {}, remove() {}, toggle() {} }, appendChild() {},
+      addEventListener(type, fn) { this[type] = fn }, querySelectorAll() { return [] }, querySelector() { return null } })
+    return elements.get(id)
+  }
+  const document = { hidden: false, activeElement: null, getElementById: element, createElement: () => element(Symbol()), querySelectorAll: () => [],
+    addEventListener: (name, fn) => documentEvents.set(name, fn), body: { classList: { toggle() {}, add() {} } } }
+  const storage = new Map()
+  const sandbox = { document, URLSearchParams, console, setTimeout, clearTimeout, setInterval: fn => intervals.push(fn),
+    location: { search: '?repo=org/old', origin: context.gatewayUrl }, localStorage: { getItem: key => storage.get(key), setItem: (key, val) => storage.set(key, val) },
+    sessionStorage: { getItem: () => '', setItem() {} }, addEventListener: (name, fn) => globalEvents.set(name, fn),
+    buildAlertScopeKey, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
+    fetch: async () => { throw new Error('not configured') } }
+  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/, '')
+    .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
+    + '\n;globalThis.app = { state, refreshAll, startAutoRefreshLoop, loadThreadModal, handleActionError, receiptDisplay };'
+  // Keep production binding and rendering; suppress only initial network bootstrap and timer start.
+  vm.runInNewContext(source, sandbox)
+  return { sandbox, elements, element, document, intervals, events: globalEvents, app: sandbox.app }
+}
+
+test('real app snapshots repository/token and invalidates all stale refresh responses on switch', async () => {
+  const h = browserHarness(); const requests = []; let resolveWho
+  h.app.state.token = 'old-token'
+  h.sandbox.fetch = async (url, init) => {
+    requests.push({ url, init })
+    if (url.endsWith('/whoami')) return new Promise(resolve => { resolveWho = resolve })
+    throw new Error('old subrequest must not start after switching')
+  }
+  const old = h.app.refreshAll()
+  h.app.state.threadModal = { old: true }
+  h.app.state.token = ''
+  await h.element('repoSelect').change({ target: { value: 'org/new' } })
+  assert.equal(h.app.state.threadModal, null)
+  resolveWho({ ok: true, json: async () => ({ viewer: { capabilities: { canViewMaintainerInbox: true } } }) })
+  assert.equal((await old).superseded, true)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].init.headers['x-community-repo'], 'org/old')
+  assert.equal(h.app.state.viewer, null)
+})
+
+test('real app polls during editing, updates alerts, defers tab DOM; failures reconnect quietly', async () => {
+  const h = browserHarness(); const requests = []
+  const viewer = { login: 'alice', repository: 'org/old', displayName: 'Alice', role: 'contributor', capabilities: { canViewMaintainerInbox: false } }
+  let feed = []; let fail = false
+  h.sandbox.fetch = async (url, init) => {
+    requests.push({ url, init })
+    if (fail) throw new Error('offline')
+    const data = url.endsWith('/whoami') ? { viewer } : url.endsWith('/mcp') ? { result: { tools: [] } }
+      : url.endsWith('/notifications') ? { items: feed } : {}
+    return { ok: true, json: async () => data }
+  }
+  h.app.state.token = 'token'; h.app.state.activeTab = 'notices'
+  await h.app.refreshAll()
+  const before = h.element('sidebarBody').innerHTML
+  h.document.activeElement = { tagName: 'TEXTAREA' }; feed = [notice('editing')]
+  await h.app.refreshAll({ background: true })
+  assert.equal(h.element('sidebarBody').innerHTML, before)
+  assert.equal(h.element('pendingUpdates').hidden, false)
+  assert.equal(h.element('urgentAlert').hidden, false)
+  assert.ok(requests.every(r => r.init.headers['x-community-repo'] === 'org/old'))
+  fail = true; await h.app.refreshAll({ background: true })
+  assert.equal(h.element('reconnectStatus').hidden, false)
+  assert.notEqual(h.element('toastBar').className, 'toast-bar visible error')
+  fail = false; await h.app.refreshAll({ background: true })
+  assert.equal(h.element('reconnectStatus').hidden, true)
+  h.document.activeElement = null; await h.app.refreshAll()
+  assert.notEqual(h.element('sidebarBody').innerHTML, before)
+})
+
+test('gateway serves the exact alert-engine module with JavaScript content type', async () => {
+  const { createGatewayRequestHandler } = await import('../../../packages/mcp-gateway/src/http/gateway-http.ts')
+  const handler = createGatewayRequestHandler({ service: { listRepositories: () => [] } })
+  const req = Readable.from([]); req.url = '/alert-engine.mjs'; req.method = 'GET'; req.headers = { host: 'localhost' }
+  let status; const headers = {}; let body = ''
+  const res = { setHeader(k, v) { headers[k.toLowerCase()] = v }, writeHead(code, values) { status = code; for (const [k,v] of Object.entries(values ?? {})) headers[k.toLowerCase()] = v }, end(value) { body += value ?? '' } }
+  await handler(req, res)
+  assert.equal(status, 200)
+  assert.match(headers['content-type'], /javascript/)
+  assert.equal(body, readFileSync(new URL('../media/alert-engine.mjs', import.meta.url), 'utf8'))
+})
+
+
+test('real app clears failed new-repo loads, rejects stale thread detail and only refreshes explicit handled conflicts', async () => {
+  const h = browserHarness()
+  h.app.state.token = 'token'
+  let release
+  h.sandbox.fetch = () => new Promise(resolve => { release = resolve })
+  const old = h.app.loadThreadModal('pr', 7)
+  h.app.state.token = ''
+  await h.element('repoSelect').change({ target: { value: 'org/new' } })
+  release({ ok: true, json: async () => ({ comments: [{ text: 'old repo detail' }] }) })
+  await old
+  assert.equal(h.app.state.threadModal, null)
+  let requests = 0
+  h.sandbox.fetch = async () => { ++requests; throw new Error('new repo denied') }
+  await h.app.refreshAll()
+  assert.equal(h.app.state.viewer, null)
+  assert.equal(h.app.state.notificationsFeed, null)
+  assert.equal(h.element('sidebarBody').innerHTML, '')
+  const before = requests
+  await h.app.handleActionError(Object.assign(new Error('其他失败'), { code: 'OTHER_CONFLICT' }))
+  assert.equal(requests, before)
+  await h.app.handleActionError(Object.assign(new Error('已处理'), { code: 'DRAFT_ALREADY_HANDLED' }))
+  assert.equal(requests, before + 1)
+  const clean = h.app.receiptDisplay({ action: 'approve_draft', targetRef: 'PR#7 (draft_ev_7)', platformNote: '已通过 PolicyEngineBridge 执行 assign_reviewer 草稿 (draft_ev_7) 并同步至 SA 策略状态库。' })
+  assert.equal(clean.target, 'PR#7')
+  assert.doesNotMatch(JSON.stringify(clean), /draft_ev_|PolicyEngineBridge|approve_draft/)
+})
+
+// Reuse SuperAgent's existing dev dependency; exercise actual parsed elements/events.
+const { JSDOM } = createRequire(new URL('../../../superagent/package.json', import.meta.url))('jsdom')
+function domHarness({ hostState, savedState } = {}) {
+  const dom = new JSDOM(readFileSync(new URL('../media/index.html', import.meta.url), 'utf8'), {
+    url: `${context.gatewayUrl}/?repo=org/repo`, runScripts: 'outside-only', pretendToBeVisual: true,
+  })
+  const { window } = dom
+  const posted = []
+  window.CSS = { escape: value => String(value).replace(/[^a-zA-Z0-9_-]/g, c => `\\${c}`) }
+  Object.assign(window, { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
+    fetch: async () => { throw new Error('unexpected fetch') } })
+  if (hostState) {
+    window.__COMMUNITY_BOOTSTRAP__ = { gatewayUrl: context.gatewayUrl, alertScopes: { [buildAlertScopeKey(context)]: hostState } }
+    window.acquireVsCodeApi = () => ({ getState: () => ({ alertScopes: { [buildAlertScopeKey(context)]: savedState } }), setState() {}, postMessage: msg => posted.push(msg) })
+  }
+  window.HTMLElement.prototype.scrollIntoView = function () { this.dataset.scrolled = 'true' }
+  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/, '')
+    .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
+    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels};'
+  vm.runInContext(source, dom.getInternalVMContext())
+  Object.assign(window.app.state, { token: 'old-token', repo: context.repository, activeTab: 'precheck',
+    viewer: { login: context.login, platform: context.platform, role: 'maintainer', capabilities: { canViewMaintainerInbox: true, canValidateRepoPolicyDraft: true } },
+    policyHierarchy: { snapshot: {}, lSysRedlines: [], lOrgBaseline: { floorPlugins: [], allowedRosterRepos: [], symmetricCircuitGuardrails: [] },
+      lRepoEffective: {}, currentRepoPolicyYaml: 'enabled: true' } })
+  window.app.renderActiveTab()
+  return { dom, window, document: window.document, app: window.app, posted }
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 10))
+const precheckResponse = { readyToSubmit: true, findings: [], collisions: [], codingAgentPromptHint: '完成', matchedVerification: { isDocOnlyExempt: false, requiredCiJobs: [], requiredHardwareLabels: [], mountedSpecs: [] } }
+
+test('F2 real DOM: edited input -> mousedown -> blur -> timer -> click submits unsaved values', async () => {
+  const h = domHarness()
+  try {
+    const input = h.document.querySelector('#preTitle')
+    const button = h.document.querySelector('#btnRunPrecheck')
+    input.focus(); input.value = '尚未保存的标题'
+    h.app.renderGate.request(true)
+    button.dispatchEvent(new h.window.MouseEvent('mousedown', { bubbles: true }))
+    button.focus() // jsdom emits blur/focusout before focusing the button.
+    await tick()
+    assert.equal(button.isConnected, true)
+    assert.equal(h.document.querySelector('#preTitle').value, '尚未保存的标题')
+    let payload; let release
+    h.window.fetch = async (_url, init) => {
+      payload = JSON.parse(init.body)
+      return new Promise(resolve => { release = resolve })
+    }
+    button.click()
+    h.app.renderGate.request(false) // A poll finishing while submit is in flight also waits.
+    await tick()
+    assert.equal(button.isConnected, true)
+    assert.equal(payload.params.arguments.title, '尚未保存的标题')
+    release({ ok: true, json: async () => ({ result: { structuredContent: precheckResponse } }) })
+    await tick()
+    assert.equal(h.app.state.precheckResult.readyToSubmit, true)
+    assert.equal(h.document.querySelector('#pendingUpdates').hidden, true)
+  } finally { h.dom.window.close() }
+})
+
+test('F3 real DOM: precheck/validation callbacks and errors cannot write after repo, token or sequence changes', async () => {
+  for (const action of ['precheck', 'policy']) for (const changed of ['repo', 'token', 'authSwitchSeq']) for (const fail of [false, true]) {
+    const h = domHarness()
+    try {
+      h.app.state.activeTab = action; h.app.renderActiveTab()
+      const requests = []; let release; let reject
+      h.window.fetch = (url, init) => {
+        requests.push({ url, init })
+        return new Promise((resolve, rejectPromise) => { release = resolve; reject = rejectPromise })
+      }
+      h.document.querySelector(action === 'precheck' ? '#btnRunPrecheck' : '#btnValidatePolicyYaml').click()
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0].init.headers['x-community-repo'], context.repository)
+      assert.equal(requests[0].init.headers.authorization, 'Bearer old-token')
+      h.app.state[changed] = changed === 'authSwitchSeq' ? 1 : 'changed'
+      const bodyBefore = h.document.querySelector('#sidebarBody').innerHTML
+      const chatBefore = h.document.querySelector('#agentChatStream').innerHTML
+      const wireBefore = h.document.querySelector('#mcpWireLog').innerHTML
+      const toastBefore = h.document.querySelector('#toastBar').className
+      if (fail) reject(new Error('旧仓请求失败'))
+      else release({ ok: true, json: async () => action === 'precheck' ? { result: { structuredContent: precheckResponse } } : { valid: true, errors: [], warnings: [] } })
+      await tick()
+      assert.equal(h.app.state.precheckResult, null)
+      assert.equal(h.app.state.policyValidationResult, null)
+      assert.equal(h.document.querySelector('#sidebarBody').innerHTML, bodyBefore)
+      assert.equal(h.document.querySelector('#agentChatStream').innerHTML, chatBefore)
+      assert.equal(h.document.querySelector('#mcpWireLog').innerHTML, wireBefore)
+      assert.equal(h.document.querySelector('#toastBar').className, toastBefore)
+    } finally { h.dom.window.close() }
+  }
+})
+
+test('F4 host round 3 survives stale webview round 1, then re-entry alerts at round 4', async () => {
+  const h = await hostHarness()
+  try {
+    let initial = evaluateAlerts({}, snapshot())
+    await h.sync(initial)
+    const old = evaluateAlerts(initial, snapshot([], [card()]))
+    await h.sync(old)
+    h.view.visible = false; await h.visibility.fire()
+    for (let round = 2; round <= 3; round++) {
+      h.setResponse({ cards: [] }); await h.provider.probe()
+      h.setResponse({ cards: [card()] }); await h.provider.probe()
+    }
+    const key = buildAlertScopeKey(context)
+    const third = h.provider.alertScopes[key]
+    assert.equal(third.cardEpochs.card7, 3)
+    const warningCount = warnings.length
+    await h.sync({ ...old, activeCardIds: [] })
+    assert.equal(h.provider.alertScopes[key].revision, third.revision)
+    assert.deepEqual(h.provider.alertScopes[key].activeCardIds, ['card7'])
+    assert.equal(h.provider.alertScopes[key].cardEpochs.card7, 3)
+    assert.equal(warnings.length, warningCount)
+    h.setResponse({ cards: [] }); await h.provider.probe()
+    h.setResponse({ cards: [card()] }); await h.provider.probe()
+    assert.equal(h.provider.alertScopes[key].cardEpochs.card7, 4)
+    assert.equal(warnings.length, warningCount + 1)
+  } finally { h.provider.dispose() }
+})
+
+test('F4 real DOM: fresh host bootstrap wins over getState; visible page waits for host alignment', async () => {
+  const key = buildAlertScopeKey(context)
+  const third = { initialized: true, revision: 6, activeCardIds: ['card7'], cardEpochs: { card7: 3 }, seenUrgentIds: ['card:card7:actionable:3'] }
+  const first = { initialized: true, revision: 2, activeCardIds: [], cardEpochs: { card7: 1 }, seenUrgentIds: [] }
+  const h = domHarness({ hostState: third, savedState: first })
+  try {
+    assert.equal(h.app.alertScopes[key].cardEpochs.card7, 3)
+    assert.deepEqual([...h.app.alertScopes[key].activeCardIds], ['card7'])
+    h.document.dispatchEvent(new h.window.Event('visibilitychange'))
+    assert.equal(h.posted.at(-1).type, 'requestAlertState')
+    const count = h.posted.length
+    h.app.updateAlertState()
+    assert.equal(h.posted.length, count)
+    // No fetch is needed for this assertion: hold the resume refresh at its first await.
+    h.window.fetch = () => new Promise(() => {})
+    h.window.dispatchEvent(new h.window.MessageEvent('message', { data: { type: 'syncAlertStateFromHost', scopeKey: key, alertState: { ...third, revision: 7, activeCardIds: [] } } }))
+    h.app.state.maintainerInbox = { cards: [card()] }
+    h.app.updateAlertState()
+    const next = h.posted.at(-1)
+    assert.equal(next.baseRevision, 7)
+    assert.equal(next.cardEpochs.card7, 4)
+    assert.ok(next.pendingUrgentAlert)
+    h.window.dispatchEvent(new h.window.MessageEvent('message', { data: { type: 'syncAlertStateFromHost', scopeKey: key, alertState: first } }))
+    assert.equal(h.app.alertScopes[key].revision, 7)
+    assert.equal(h.app.alertScopes[key].cardEpochs.card7, 3)
+  } finally { h.dom.window.close() }
+})
+
+test('H1 production-shaped PR appeal cards deduplicate with same-PR urgent notices', () => {
+  for (const category of ['flood_anomaly_batch', 'root_cause_dedup']) {
+    const appeal = { cardId: 'CARD-APPEAL-PR-7', category, priority: 'P0', stage: 'P0', title: '贡献者复议申诉：PR #7',
+      targetNumbers: [7], goalTicketId: 'pr#7', routedMaintainers: ['alice'], pairedCoReviewers: [],
+      authorityStatus: 'Hypothesis_Pending_Human_Decision', availableActions: ['grant_guard_override', 'preempt_takeover'] }
+    for (const target of [{ goalTicketId: 'pr#7' }, { goalTicketId: undefined, targetKind: 'pr' }]) {
+      const next = evaluateAlerts(evaluateAlerts({}, snapshot()), snapshot([notice('appeal')], [{ ...appeal, ...target }]))
+      assert.equal(next.pendingUrgentAlert.count, 1)
+      assert.equal(next.urgentCount, 1)
+      assert.match(next.pendingUrgentAlert.summary, /PR #7.*贡献者复议申诉/)
+      assert.doesNotMatch(next.pendingUrgentAlert.summary, /Issue/)
+    }
+  }
+})
+
+test('H2 real DOM: immediately view opens ancestor details before scrolling to read notice', () => {
+  const h = domHarness()
+  try {
+    h.app.state.activeTab = 'notices'
+    h.app.state.notificationsFeed = { items: [notice('unread'), notice('read')], acknowledgedIds: ['read'] }
+    h.app.renderActiveTab()
+    assert.equal(h.document.querySelector('details').open, false)
+    let ancestorDetailsOpen = false
+    h.window.HTMLElement.prototype.scrollIntoView = function () { ancestorDetailsOpen = this.closest('details').open }
+    h.app.navigateToAlert({ targetTab: 'notices', targetId: 'read' })
+    assert.equal(ancestorDetailsOpen, true)
+    assert.equal(h.document.querySelector('[data-alert-id="read"]').classList.contains('alert-highlight'), true)
+  } finally { h.dom.window.close() }
+})
+
+test('all-repos (__all__) alerts exclude silent notices, scope dedup per repo, and poll workspace/summary when collapsed', async () => {
+  const summary1 = {
+    viewerLogin: 'alice',
+    viewerDisplayName: 'Alice',
+    totals: { repositoriesCount: 2, pendingDecisions: 0, unreadNotifications: 0, urgentNotifications: 0 },
+    repositories: [{ repository: 'org/repo-a', role: 'maintainer' }, { repository: 'org/repo-b', role: 'maintainer' }],
+    pendingItems: [],
+    notifications: [{ repository: 'org/repo-a', notificationId: 'self-audit', deliveryLevel: 'silent', targetKind: 'pr', targetNumber: 1, title: '本人同步记录' }],
+    acknowledgedByRepo: {},
+  }
+  const summary2 = {
+    ...summary1,
+    pendingItems: [
+      { repository: 'org/repo-a', kind: 'decision_card', id: 'c7', priority: 'P0', title: 'A仓PR7待审', targetKind: 'pr', targetNumbers: [7], scopeAccess: 'authorized' },
+      { repository: 'org/repo-b', kind: 'decision_card', id: 'c7', priority: 'P0', title: 'B仓PR7待审', targetKind: 'pr', targetNumbers: [7], scopeAccess: 'authorized' },
+    ],
+    notifications: [
+      ...summary1.notifications,
+      { repository: 'org/repo-a', notificationId: 'n1', deliveryLevel: 'unread_dot', targetKind: 'issue', targetNumber: 2, title: 'A仓普通知会' },
+      { repository: 'org/repo-b', notificationId: 'n2', deliveryLevel: 'urgent_popup', targetKind: 'pr', targetNumber: 9, title: 'B仓紧急冲突' },
+    ],
+  }
+  const base = evaluateAlerts({}, buildWorkspaceAlertSnapshot(summary1))
+  assert.equal(base.unreadCount, 0)
+  assert.equal(base.pendingUrgentAlert, null)
+  const delta = evaluateAlerts(base, buildWorkspaceAlertSnapshot(summary2))
+  // Silent self-audit notice is excluded; 2 non-silent unread notices remain; PR #7 in repo-a & repo-b do NOT collide.
+  assert.equal(delta.unreadCount, 2)
+  assert.equal(delta.urgentCount, 3)
+  assert.equal(delta.pendingUrgentAlert.count, 3)
+  assert.equal(delta.pendingUrgentAlert.targetTab, 'all-todos')
+  assert.match(delta.pendingUrgentAlert.summary, /全部仓库 有 3 项紧急待办/)
+
+  // Collapsed IDE extension host probes /gateway/api/workspace/summary without X-Community-Repo
+  warnings.length = 0
+  const h = await hostHarness()
+  await h.sync(base, { repository: '__all__', platform: 'all' })
+  h.view.visible = false; await h.visibility.fire()
+  h.setResponse(summary2)
+  await h.provider.probe()
+  assert.match(h.requests.at(-1).url, /\/gateway\/api\/workspace\/summary$/)
+  assert.equal(h.requests.at(-1).init.headers['X-Community-Repo'], undefined)
+  assert.equal(h.view.badge.value, 2)
+  assert.equal(warnings.length, 1)
+  await h.disposal.fire()
+})
+
+test('all-repos (__all__) background poll failure keeps view intact and shows reconnect status instead of clearing DOM', async () => {
+  const h = domHarness({ hostState: {}, savedState: {} })
+  try {
+    h.app.state.multiRepo = true
+    h.app.state.repo = '__all__'
+    h.app.state.repositories = [{ repository: 'org/repo-a', platform: 'gitcode' }, { repository: 'org/repo-b', platform: 'gitcode' }]
+    h.app.state.token = 'test-pat'
+    const ws = {
+      viewerLogin: 'alice',
+      viewerDisplayName: 'Alice',
+      totals: { repositoriesCount: 2, pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 1, urgentNotifications: 0 },
+      repositories: [
+        { repository: 'org/repo-a', role: 'maintainer', pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 1, urgentNotifications: 0 },
+        { repository: 'org/repo-b', role: 'maintainer', pendingDecisions: 0, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
+      ],
+      pendingItems: [{ repository: 'org/repo-a', kind: 'decision_card', id: 'c1', priority: 'P1', title: '跨仓审批1', summary: '待决', targetKind: 'pr', targetNumbers: [1], scopeAccess: 'authorized' }],
+      notifications: [
+        { repository: 'org/repo-a', notificationId: 'silent1', deliveryLevel: 'silent', category: 'governance_sync', audienceReason: '本人记录', title: '静默审计', summary: '不计入未读' },
+        { repository: 'org/repo-a', notificationId: 'dot1', deliveryLevel: 'unread_dot', category: 'assigned_to_me', audienceReason: '指派给你', title: '普通知会', summary: '计入未读' },
+      ],
+      acknowledgedByRepo: {},
+    }
+    let fail = false
+    h.window.fetch = async (url) => {
+      if (fail) throw new Error('network hiccup')
+      if (String(url).includes('/workspace/summary')) return { ok: true, json: async () => ws }
+      return { ok: true, json: async () => ({ personas: [] }) }
+    }
+    await h.app.refreshAll()
+    assert.equal(h.app.state.viewer.isAllReposView, true)
+    assert.match(h.document.getElementById('sidebarBody').textContent, /跨仓审批1/)
+    assert.ok(h.posted.some(m => m.type === 'syncAlertState' && m.repository === '__all__' && m.unreadCount === 1))
+
+    // Transient background poll failure must NOT clear the __all__ view!
+    fail = true
+    await h.app.refreshAll({ background: true })
+    assert.ok(h.app.state.viewer, 'viewer must survive transient background failure in __all__ mode')
+    assert.match(h.document.getElementById('sidebarBody').textContent, /跨仓审批1/)
+    assert.equal(h.document.getElementById('reconnectStatus').hidden, false)
+  } finally { h.dom.window.close() }
+})
+
+test('theme toggle cycles light -> dark -> system, persists the choice, and follows the IDE theme in system mode', async () => {
+  const h = domHarness({ hostState: {}, savedState: {} })
+  try {
+    const root = h.document.documentElement
+    const btn = h.document.getElementById('btnThemeToggle')
+    assert.equal(root.getAttribute('data-theme-mode'), 'system')
+    assert.equal(root.getAttribute('data-theme'), 'dark')
+    assert.match(btn.title, /跟随系统/)
+
+    // "System" inside an IDE webview follows the IDE body class, including live theme switches.
+    h.document.body.classList.add('vscode-light')
+    await tick()
+    assert.equal(root.getAttribute('data-theme'), 'light')
+    assert.equal(root.getAttribute('data-ide-theme'), '1')
+
+    btn.click()
+    assert.equal(root.getAttribute('data-theme-mode'), 'light')
+    assert.equal(root.getAttribute('data-theme'), 'light')
+    assert.equal(root.hasAttribute('data-ide-theme'), false)
+    assert.match(btn.title, /浅色/)
+    btn.click()
+    assert.equal(root.getAttribute('data-theme-mode'), 'dark')
+    assert.equal(root.getAttribute('data-theme'), 'dark')
+    // Explicit dark ignores the light IDE theme.
+    h.document.body.classList.replace('vscode-light', 'vscode-high-contrast-light')
+    await tick()
+    assert.equal(root.getAttribute('data-theme'), 'dark')
+    btn.click()
+    assert.equal(root.getAttribute('data-theme-mode'), 'system')
+    assert.equal(root.getAttribute('data-theme'), 'light')
+    assert.deepEqual(h.posted.filter(m => m.type === 'saveThemeMode').map(m => m.mode), ['light', 'dark', 'system'])
+    assert.equal(h.window.localStorage.getItem('communityCollabTheme'), 'system')
+  } finally { h.dom.window.close() }
+})
+
+test('extension host injects the saved theme mode and persists valid theme changes only', async () => {
+  const h = await hostHarness()
+  assert.match(h.view.webview.html, /"themeMode":"system"/)
+  await h.messages.fire({ type: 'saveThemeMode', mode: 'light' })
+  await h.messages.fire({ type: 'saveThemeMode', mode: 'neon' })
+  assert.equal(h.provider.themeStore().get('communityCollab.themeMode'), 'light')
+  await h.disposal.fire()
+})
+
+function workItem(number, extra = {}) {
+  return { kind: 'pr', number, state: 'open', title: `work-${number}`, stage: 'P3', statusSummary: '等待推进', waitingReason: '等待评审', nextContributorAction: '查看动态', pendingApproverRoles: [], missingVerificationReceipts: [], ...extra }
+}
+function decisionCard(id, extra = {}) {
+  return { cardId: id, category: 'held_draft', title: `card-${id}`, stage: 'P3', summary: '', priority: 'P1', authorityStatus: 'Hypothesis_Pending_Human_Decision', targetNumbers: [7], availableActions: ['approve_draft'], routedMaintainers: [], pairedCoReviewers: [], signals: [], savedDownstreamRuns: 0, savedNpuJobs: 0,
+    heldDraft: { actionId: id, isPull: true, kind: 'post_comment', proposedBody: '原始草稿' }, ...extra }
+}
+function setInbox(h, cards) {
+  h.app.state.activeTab = 'inbox'
+  h.app.state.maintainerInbox = { viewer: h.app.state.viewer, repository: 'org/repo', cards, attentionQuota: { fallbackMaintainers: [] }, activeTakeovers: [], recentAuditReceipts: [] }
+}
+function setWork(h, items) {
+  h.app.state.activeTab = 'my-work'
+  h.app.state.contributorOverview = { viewer: h.app.state.viewer, repository: 'org/repo', items }
+}
+
+test('P2-5 real DOM: all three thread entry points anchor inline, toggle and move between distinct cards', async () => {
+  const h = domHarness()
+  try {
+    h.window.fetch = async () => ({ ok: true, json: async () => ({ comments: [{ id: 1, actor: 'reviewer', text: '评论内容' }] }) })
+    for (const view of ['work', 'notice', 'inbox']) {
+      h.app.state.threadModal = null
+      if (view === 'work') setWork(h, [workItem(7), workItem(8)])
+      if (view === 'inbox') setInbox(h, [decisionCard('a'), decisionCard('b')])
+      if (view === 'notice') {
+        h.app.state.activeTab = 'notices'
+        h.app.state.notificationsFeed = { items: ['a', 'b'].map(id => ({ ...notice(id, 'unread_dot'), severity: 'info', category: 'pr_review_feedback', timestamp: '2026-12-10T10:00:00Z' })) }
+      }
+      h.app.renderActiveTab()
+      const selector = view === 'work' ? '[data-contrib-view-thread]' : view === 'notice' ? '[data-notice-view-thread]' : '[data-view-thread]'
+      const buttons = () => h.document.querySelectorAll(selector)
+      assert.equal(buttons().length, 2, view)
+      buttons()[0].click(); await tick()
+      let panel = h.document.querySelector('.thread-panel')
+      assert.ok(panel, view)
+      const firstAnchor = panel.dataset.threadAnchor
+      assert.match(panel.textContent, /评论内容/)
+      if (view === 'notice') assert.equal(panel.previousElementSibling.contains(buttons()[0]), true)
+      else assert.equal(buttons()[0].closest('article').contains(panel), true)
+      buttons()[1].click(); await tick()
+      panel = h.document.querySelector('.thread-panel')
+      assert.notEqual(panel.dataset.threadAnchor, firstAnchor)
+      assert.equal(h.document.querySelectorAll('.thread-panel').length, 1)
+      buttons()[1].click(); await tick()
+      assert.equal(h.document.querySelector('.thread-panel'), null)
+    }
+  } finally { h.dom.window.close() }
+})
+
+test('P2-5 real DOM: terminal details stay open across redraws and show closed/merged item comments', async () => {
+  const h = domHarness()
+  try {
+    for (const terminalState of ['closed', 'merged']) {
+      h.app.state.threadModal = null
+      setWork(h, [workItem(7, { state: terminalState })])
+      h.app.renderActiveTab()
+      const details = () => h.document.querySelector('#sidebarBody details.compact-details')
+      details().open = true
+      h.app.renderActiveTab()
+      assert.equal(details().open, true, 'manual expansion survives redraw')
+      let complete
+      h.window.fetch = () => new Promise(resolve => { complete = resolve })
+      h.document.querySelector('[data-contrib-view-thread="pr:7"]').click()
+      assert.equal(details().open, true, 'loading keeps the terminal list open')
+      // The active thread must also reopen its parent if it was collapsed during loading.
+      details().open = false
+      complete({ ok: true, json: async () => ({ comments: [{ actor: 'reviewer', text: `${terminalState} 评论内容` }] }) })
+      await tick()
+      const panel = h.document.querySelector('.thread-panel')
+      assert.equal(panel.closest('details').open, true)
+      assert.equal(panel.closest('details:not([open]), [hidden]'), null)
+      assert.match(panel.textContent, new RegExp(`${terminalState} 评论内容`))
+    }
+  } finally { h.dom.window.close() }
+})
+
+test('P2-5 real DOM: A-to-B out-of-order, close, tab switch and repository switch discard stale comments', async () => {
+  const h = domHarness()
+  try {
+    setWork(h, [workItem(7), workItem(8)])
+    const requests = []
+    h.window.fetch = () => new Promise(resolve => requests.push(resolve))
+    const complete = (index, text) => requests[index]({ ok: true, json: async () => ({ comments: [{ actor: 'reviewer', text }] }) })
+    const a = h.app.loadThreadModal('pr', 7, 'pr:7')
+    const b = h.app.loadThreadModal('pr', 8, 'pr:8')
+    complete(1, 'B comment'); await b; complete(0, 'A stale'); await a
+    assert.match(h.document.querySelector('.thread-panel').textContent, /B comment/)
+    assert.doesNotMatch(h.document.body.textContent, /A stale/)
+    const c = h.app.loadThreadModal('pr', 7, 'pr:7'); h.app.closeThreadModal(); complete(2, 'closed stale'); await c
+    assert.equal(h.app.state.threadModal, null)
+    const d = h.app.loadThreadModal('pr', 7, 'pr:7'); h.app.state.activeTab = 'notices'; h.app.renderActiveTab(); complete(3, 'tab stale'); await d
+    assert.equal(h.document.querySelector('.thread-panel'), null)
+    h.app.state.activeTab = 'my-work'
+    const e = h.app.loadThreadModal('pr', 7, 'pr:7'); h.app.state.repo = 'org/new'; h.app.clearRepositoryView(); complete(4, 'repo stale'); await e
+    assert.equal(h.app.state.threadModal, null)
+  } finally { h.dom.window.close() }
+})
+
+test('P1-2/P1-4/P2-7 real DOM: three review tones, verification warnings and terminal colors/counts agree', () => {
+  const h = domHarness()
+  try {
+    const feedback = verdict => ({ verdict, verdictLabel: verdict, reviewers: ['alice'], findingCount: 1, findings: [{ reviewer: 'alice', excerpt: '说明' }] })
+    setWork(h, [workItem(1, { prReviewFeedback: feedback('commented'), statusSummary: '收到 PR 评审意见（已评论）' }), workItem(2, { prReviewFeedback: feedback('approved') }), workItem(3, { prReviewFeedback: feedback('changes_requested') }),
+      ...['out_of_scope', 'invalid', 'needs_info'].map((verdict, i) => workItem(i + 4, { issueVerification: { verdict }, statusSummary: '待核对归属' })),
+      workItem(7, { state: 'closed', issueVerification: { verdict: 'invalid' }, statusSummary: '已关闭' }), workItem(8, { state: 'merged', statusSummary: '已合入目标分支' })])
+    h.app.renderActiveTab()
+    const cards = [...h.document.querySelectorAll('article')]
+    assert.equal(cards.length, 8)
+    assert.match(cards[0].textContent, /PR 评审已评论/)
+    assert.doesNotMatch(cards[0].textContent, /待你修改|评审已通过/)
+    assert.match(cards[0].querySelector('.sub-evidence-title').getAttribute('style'), /ca-blue/)
+    assert.match(cards[1].textContent, /PR 评审已通过/)
+    for (const i of [2, 3, 4, 5]) assert.match(cards[i].getAttribute('style'), /240,136,62/)
+    assert.match(h.document.querySelector('#sidebarBody').textContent, /你有 4 项待处理/)
+    assert.match(cards[6].innerHTML, /var\(--ca-blue\)/)
+    assert.match(cards[7].innerHTML, /var\(--ca-green\)/)
+  } finally { h.dom.window.close() }
+})
+
+for (const action of ['submit-review', 'approve-draft', 'discard-draft', 'card-action']) {
+  test(`P2-8 real DOM: ${action} survives polling, blocks sibling/double clicks and restores edits after failure`, async () => {
+    const h = domHarness()
+    try {
+      const c = decisionCard('pending')
+      if (action === 'submit-review') c.heldDraft.structuredReview = {
+        metadata: { actionId: 'pending' },
+        target: { kind: 'pr', number: 7 },
+        step: { stepId: 'pr-check', label: 'PR 检查' },
+        analysis: { programVerdictLabel: '通过', evidence: [], actionSummary: '更新标签' },
+        decisionForm: { defaultOutcome: 'publish', options: [{ value: 'publish', label: '确认通过', description: '执行' }], editableFields: [{ key: 'editedBody', label: '正文', type: 'textarea', value: '原始草稿' }] },
+      }
+      if (action === 'card-action') { delete c.heldDraft; c.availableActions = ['confirm_dedup_decision'] }
+      setInbox(h, [c]); h.app.renderActiveTab()
+      const textarea = h.document.querySelector('textarea')
+      if (textarea) textarea.value = '保留我的修改'
+      let reject; let calls = 0
+      h.window.fetch = async () => { calls++; return new Promise((_resolve, r) => { reject = r }) }
+      const btn = h.document.querySelector(`[data-${action}]`)
+      assert.ok(btn, action)
+      btn.click(); btn.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })); await tick()
+      assert.equal(calls, 1)
+      assert.equal(h.app.state.pendingActions.size, 1)
+      h.app.renderActiveTab() // Same render used by the periodic refresh.
+      const cardNode = h.document.querySelector('article')
+      assert.ok(cardNode.classList.contains('action-pending'))
+      assert.ok([...cardNode.querySelectorAll('button')].every(b => b.disabled))
+      assert.equal(h.document.querySelector(`[data-${action}]`).textContent, '执行中...')
+      if (textarea) assert.equal(h.document.querySelector('textarea').value, '保留我的修改')
+      h.document.querySelector(`[data-${action}]`).dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })); await tick()
+      assert.equal(calls, 1)
+      reject(new Error('回写失败')); await tick()
+      assert.equal(h.app.state.pendingActions.size, 0)
+      assert.equal(cardNode.classList.contains('action-pending'), false)
+      assert.equal(h.document.querySelector(`[data-${action}]`).disabled, false)
+      if (textarea) assert.equal(h.document.querySelector('textarea').value, '保留我的修改')
+      // The key is scoped to the repository, so a pending old-repo card cannot disable another repo.
+      h.app.state.pendingActions.add('other/repo::pending'); h.app.renderActiveTab()
+      assert.equal(h.document.querySelector(`[data-${action}]`).disabled, false)
+      let writes = 0
+      const viewer = { ...h.app.state.viewer, repository: context.repository }
+      const inbox = h.app.state.maintainerInbox
+      h.window.fetch = async (url, init) => {
+        if (init?.method === 'POST' && !url.endsWith('/mcp')) { writes++; return { ok: true, json: async () => ({ receipt: { platformNote: '执行成功' } }) } }
+        const data = url.endsWith('/whoami') ? { viewer } : url.endsWith('/inbox') ? inbox : url.endsWith('/mcp') ? { result: { tools: [] } } : url.endsWith('/overview') ? { items: [] } : {}
+        return { ok: true, json: async () => data }
+      }
+      h.document.querySelector(`[data-${action}]`).click(); await tick(); await tick()
+      assert.equal(writes, 1)
+      assert.equal(h.app.state.pendingActions.has('org/repo::pending'), false)
+      assert.equal(h.document.querySelector(`[data-${action}]`).disabled, false)
+      assert.doesNotMatch(h.document.querySelector(`[data-${action}]`).textContent, /执行中/)
+    } finally { h.dom.window.close() }
+  })
+}
+
+test('P2-10 real DOM: all-repo topbar and tab use complete totals, independent of truncated pending items', () => {
+  const h = domHarness()
+  try {
+    Object.assign(h.app.state, { multiRepo: true, repo: '__all__', activeTab: 'all-todos', repositories: [{ repository: 'org/repo' }], workspaceSummary: { repositories: [], pendingItems: [{ id: 'only-one' }], totals: { pendingDecisions: 3, openContributorItems: 8, actionNeededContributorItems: 2 } } })
+    h.app.updateRepoSelectLabels(); h.app.renderTabs()
+    assert.match(h.document.querySelector('#repoSelect').textContent, /全部仓库 · 待办 11/)
+    assert.match(h.document.querySelector('[data-tab="all-todos"]').textContent, /待办\s*11/)
+  } finally { h.dom.window.close() }
+})

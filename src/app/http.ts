@@ -1,6 +1,7 @@
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
@@ -85,6 +86,58 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
   const host = req.headers.host
   if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
   return req.headers['x-orchestrator-request'] === '1' && (req.headers.origin === undefined || req.headers.origin === `http://${host}`)
+}
+async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Buffer> {
+  let size = 0; const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    const bytes = Buffer.from(chunk); size += bytes.length
+    if (size > maxBytes) throw new RouteError(400, `Request exceeds ${maxBytes} bytes`)
+    chunks.push(bytes)
+  }
+  return Buffer.concat(chunks)
+}
+function safeSecretEquals(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected, 'utf8')
+  const b = Buffer.from(actual, 'utf8')
+  if (a.length === 0 || a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+async function handleGitcodeWebhook(req: IncomingMessage, res: ServerResponse, host: HttpHost): Promise<void> {
+  if ((req.method ?? 'GET') !== 'POST') { json(res, 404, { error: 'POST required' }); return }
+  const rawBody = await readRawBody(req)
+  await host.ready
+  const secretRaw = host.store.settings().sources.gitcode?.config?.webhookSecret
+  const secret = typeof secretRaw === 'string' ? secretRaw.trim() : ''
+  if (!secret) { json(res, 403, { error: 'GitCode webhookSecret is not configured' }); return }
+
+  const tokenHeader = typeof req.headers['x-gitcode-token'] === 'string'
+    ? req.headers['x-gitcode-token']
+    : typeof req.headers['x-gitlab-token'] === 'string'
+      ? req.headers['x-gitlab-token']
+      : undefined
+  const sigHeader = typeof req.headers['x-gitcode-signature-256'] === 'string'
+    ? req.headers['x-gitcode-signature-256']
+    : typeof req.headers['x-hub-signature-256'] === 'string'
+      ? req.headers['x-hub-signature-256']
+      : undefined
+
+  let verified = false
+  if (tokenHeader && safeSecretEquals(secret, tokenHeader)) {
+    verified = true
+  } else if (sigHeader) {
+    const expectedHmac = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`
+    if (safeSecretEquals(expectedHmac, sigHeader.trim())) verified = true
+  }
+  if (!verified) { json(res, 403, { error: 'Invalid GitCode webhook token or signature' }); return }
+
+  const poked = typeof host.sources.poke === 'function'
+    ? host.sources.poke('gitcode', { reason: 'webhook' })
+    : { accepted: false, coalesced: false, watchers: 0 }
+  const triggerCorpus = poked.accepted && Boolean(host.dedup)
+  if (triggerCorpus) {
+    void Promise.resolve(host.dedup!.syncNow()).catch(() => { /* background sync logs errors */ })
+  }
+  json(res, 200, { ok: true, ...poked, corpusSyncTriggered: triggerCorpus })
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
@@ -186,6 +239,26 @@ function routes(runtime: HttpHost): Routes {
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
+    'POST sources/:id/poke': async ({ params, body }) => {
+      let raw: unknown = {}
+      try { raw = await body() } catch { raw = {} }
+      const req = z.object({
+        reason: z.string().trim().max(80).optional(),
+        debounceMs: z.number().int().min(0).max(5000).optional(),
+        syncCorpus: z.boolean().optional(),
+      }).parse(raw ?? {})
+      const res = typeof runtime.sources.poke === 'function'
+        ? runtime.sources.poke(params.id, {
+            ...(req.reason ? { reason: req.reason } : {}),
+            ...(req.debounceMs !== undefined ? { debounceMs: req.debounceMs } : {}),
+          })
+        : { accepted: false, coalesced: false, watchers: 0 }
+      const triggerCorpus = res.accepted && req.syncCorpus !== false && Boolean(runtime.dedup)
+      if (triggerCorpus) {
+        void Promise.resolve(runtime.dedup!.syncNow()).catch(() => { /* background sync logs its own errors */ })
+      }
+      return { ...res, corpusSyncTriggered: triggerCorpus }
+    },
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
       return threadList(views(runtime), filter, offset, limit)
@@ -512,6 +585,11 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
+      if (url.pathname === '/orchestrator/webhooks/gitcode') {
+        try { await handleGitcodeWebhook(req, res, runtime) }
+        catch (error) { json(res, ...failure(error)) }
+        return
+      }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {
@@ -557,6 +635,17 @@ export function registerCommunityHttp(
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
+      if (url.pathname === '/orchestrator/webhooks/gitcode') {
+        try {
+          await manager.ready
+          const headerProj = typeof req.headers['x-orchestrator-project'] === 'string' ? req.headers['x-orchestrator-project'] : undefined
+          const projectId = headerProj || url.searchParams.get('project') || 'default'
+          const host = manager.resolveHost(projectId)
+          if (!host) throw new RouteError(404, `Project "${projectId}" is not running or does not exist`)
+          await handleGitcodeWebhook(req, res, host)
+        } catch (error) { json(res, ...failure(error)) }
+        return
+      }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {

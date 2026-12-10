@@ -88,5 +88,7 @@ export interface SourceContext {
   noteMerge?(number: number, actor: string, text: string, at: string, source?: string): Promise<void> | void
   /** Asks a maintainer to confirm a merge, once the ticket has reported ready. Absent when no gate is installed. `source` defaults to GitHub. */
   askMerge?(number: number, source?: string): Promise<void> | void
+  /** Subscribes a polling watch loop to debounced immediate wakeup signals (`poke` / verified webhook). */
+  onPoke?(listener: () => void): () => void
 }
 export const sourceContext = (host: SourceHost, kind: { kind: string; health: readonly string[] }): SourceContext => host.context(kind)

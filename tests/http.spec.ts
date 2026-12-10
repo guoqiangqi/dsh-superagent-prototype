@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
@@ -97,4 +98,60 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('handles POST sources/:id/poke and fail-closed HMAC/token verification on /orchestrator/webhooks/gitcode', async () => {
+  const pokes: unknown[] = []
+  let corpusSynced = 0
+  let webhookSecret = ''
+  let rawHandler: Handler = async () => {}
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { rawHandler = route.handler; return () => {} } } }
+  registerHttp(ctx as never, {
+    ready: Promise.resolve(),
+    store: {
+      settings: () => ({
+        sources: { gitcode: { enabled: true, config: { repository: 'cann-demo/ops-nn', ...(webhookSecret ? { webhookSecret } : {}) } } },
+      }),
+    },
+    sources: {
+      poke: (id: string, opts?: unknown) => {
+        pokes.push({ id, opts })
+        return { accepted: id === 'gitcode', coalesced: false, watchers: 1 }
+      },
+    },
+    dedup: { syncNow: async () => { corpusSynced += 1 } },
+  } as unknown as HttpHost)
+
+  const sendRaw = async (url: string, body: string, headers: Headers) => {
+    let status = 0, text = ''
+    const buf = Buffer.from(body, 'utf8')
+    const req = { method: 'POST', url, headers, async *[Symbol.asyncIterator]() { yield buf } }
+    await rawHandler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    return { status, body: text ? JSON.parse(text) as Record<string, unknown> : {} }
+  }
+
+  // 1) Loopback Admin `POST /orchestrator/api/sources/gitcode/poke`
+  const pokeRes = await sendRaw('/orchestrator/api/sources/gitcode/poke', JSON.stringify({ reason: 'twin_sync', debounceMs: 0 }), {
+    host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+  })
+  expect(pokeRes).toEqual({
+    status: 200,
+    body: { accepted: true, coalesced: false, watchers: 1, corpusSyncTriggered: true },
+  })
+  expect(pokes).toHaveLength(1)
+  expect(corpusSynced).toBe(1)
+
+  // 2) Webhook fails closed (403) when `webhookSecret` is unset or invalid
+  expect((await sendRaw('/orchestrator/webhooks/gitcode', '{"event":"issue"}', { 'x-gitcode-token': 'any' })).status).toBe(403)
+  webhookSecret = 'whsec_test_9988'
+  expect((await sendRaw('/orchestrator/webhooks/gitcode', '{"event":"issue"}', { 'x-gitcode-token': 'wrong' })).status).toBe(403)
+
+  // 3) Valid `X-GitCode-Token` and valid `X-GitCode-Signature-256` HMAC both wake polling
+  const okToken = await sendRaw('/orchestrator/webhooks/gitcode', '{"event":"issue"}', { 'x-gitcode-token': 'whsec_test_9988' })
+  expect(okToken.status).toBe(200)
+  const payload = '{"event":"merge_request","number":12}'
+  const sig = `sha256=${createHmac('sha256', webhookSecret).update(payload).digest('hex')}`
+  const okHmac = await sendRaw('/orchestrator/webhooks/gitcode', payload, { 'x-gitcode-signature-256': sig })
+  expect(okHmac.status).toBe(200)
+  expect(pokes).toHaveLength(3)
 })

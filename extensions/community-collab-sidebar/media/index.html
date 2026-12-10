@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Community Agentic Workflows · 原位无感协同 (MCP + Sidebar)</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!--__VSCODE_BOOTSTRAP__-->
+  <script>
+    // Apply the saved appearance before first paint to avoid a theme flash; app.mjs refines "system" inside IDEs.
+    (function () {
+      try {
+        var boot = window.__COMMUNITY_BOOTSTRAP__ || {};
+        var mode = boot.themeMode || localStorage.getItem('communityCollabTheme') || 'system';
+        if (mode !== 'light' && mode !== 'dark') mode = 'system';
+        var effective = mode === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : mode;
+        document.documentElement.setAttribute('data-theme-mode', mode);
+        document.documentElement.setAttribute('data-theme', effective);
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="ideShell" class="ide-shell">
+    <!-- Left Stage: Browser IDE Split-Screen Simulation (Auto-hidden inside actual VS Code / Antigravity sidebar) -->
+    <section class="ide-left-stage" aria-label="IDE 原位协同与 MCP 协议实时联动演示区">
+      <header class="ide-stage-topbar">
+        <div class="stage-brand">
+          <span>VS Code / Antigravity / OpenCode 本地工作区</span>
+          <span class="stage-pill">零新增独立门户 · MCP 原位无感协同</span>
+        </div>
+        <div class="btn-row" style="margin:0;">
+          <button id="btnCopyMcpJson" class="btn" type="button">复制 MCP 配置</button>
+          <button id="btnTestIsolation" class="btn" type="button" title="验证用户 MCP 网关与 Admin Panel 物理权限隔离">验证运维台物理隔离 (403)</button>
+          <button id="btnToggleEmbedView" class="btn" type="button">切换纯侧边栏视图</button>
+        </div>
+      </header>
+
+      <div class="ide-workspace-grid">
+        <div class="code-context-banner">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="repoBannerTab" class="code-file-tab">community-repo · loading...</span>
+            <span id="branchBannerTag" class="tag">目标分支: loading...</span>
+            <span id="snapshotBadgeLeft" class="tag">Snapshot: loading...</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);">
+            工程交付效率 × 贡献者与维护者体验 × 合入质量与安全
+          </div>
+        </div>
+
+        <div class="agent-chat-pane">
+          <!-- Coding Agent @ Collaboration Chat -->
+          <div class="chat-column">
+            <div class="pane-subheader">
+              <span>本地 Coding Agent 对话区（共享同一套 @community-workflows/mcp-gateway）</span>
+              <span id="activeToolsCountBadge" class="tag">MCP Tools: --</span>
+            </div>
+            <div id="agentChatStream" class="chat-stream"></div>
+            <div class="chat-composer">
+              <div class="quick-at-chips">
+                <button class="chip-btn" type="button" data-mcp-quick="whoami">@ 查看当前 GitCode 角色与可用 MCP 工具</button>
+                <button class="chip-btn" type="button" data-mcp-quick="contract">@ 拉取生效仓规只读预检契约</button>
+                <button class="chip-btn" type="button" data-mcp-quick="diagnose-ci">@ 诊断本人失败 PR 门禁报错</button>
+                <button class="chip-btn" type="button" data-mcp-quick="maintainer-inbox">@ 拉取维护者配额内待决收件箱</button>
+              </div>
+              <div class="composer-row">
+                <input id="chatPromptInput" class="composer-input" type="text" placeholder="输入 @community-collab 指令，或点击右侧侧边栏「@ 发送至本地 Coding Agent」..." />
+                <button id="btnSendChatPrompt" class="btn primary" type="button">通过 MCP 执行</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real-Time MCP JSON-RPC 2.0 Wire Log -->
+          <div class="mcp-wire-column">
+            <div class="pane-subheader">
+              <span>POST /mcp 实时 JSON-RPC 2.0 报文</span>
+              <button id="btnClearWireLog" class="btn" type="button" style="padding:1px 6px;font-size:10.5px;">清空</button>
+            </div>
+            <div id="mcpWireLog" class="mcp-wire-log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Stage: Embeddable Sidebar Webview Panel -->
+    <aside class="sidebar-panel" aria-label="社区原位协同侧边栏插件面板">
+      <div id="urgentAlert" class="urgent-alert" role="alert" hidden>
+        <div class="urgent-alert-body">
+          <span class="urgent-alert-dot" aria-hidden="true"></span>
+          <div id="urgentAlertSummary" class="urgent-alert-summary"></div>
+        </div>
+        <div class="urgent-alert-actions">
+          <button id="urgentAlertView" class="btn urgent-btn" type="button">立即查看</button>
+          <button id="urgentAlertDismiss" class="btn ghost" type="button">知道了</button>
+        </div>
+      </div>
+      <div id="pendingUpdates" class="sync-status" role="status" hidden>有新动态待同步（编辑完成后自动刷新）</div>
+      <div id="reconnectStatus" class="sync-status" role="status" hidden>重连中…</div>
+      <header class="sidebar-header">
+        <div class="titlebar">
+          <span class="titlebar-label">社区协同</span>
+          <div class="header-actions">
+            <button id="btnThemeToggle" class="btn ghost compact icon-btn theme-toggle" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统（点击切换）">
+              <svg class="ic-light" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>
+              <svg class="ic-dark" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13.2 9.6A5.5 5.5 0 0 1 6.4 2.8a5.5 5.5 0 1 0 6.8 6.8Z"/></svg>
+              <svg class="ic-system" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="8.5" rx="1.2"/><path d="M5.5 13.8h5M8 11v2.8"/></svg>
+            </button>
+            <span id="btnExpandIdeStage" class="isolation-tag" style="display:none;">双栏</span>
+            <button id="btnResetDemo" class="btn ghost compact" type="button" style="display:none;" title="一键重置演示初始数据">重置</button>
+          </div>
+        </div>
+
+        <div class="header-top-row">
+          <div class="repo-badge">
+            <svg class="repo-glyph" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5A1.5 1.5 0 0 1 4.5 1h8a.5.5 0 0 1 .5.5v11a.5.5 0 0 1-.5.5H11v1.5l-1.5-1-1.5 1V13H4.5A1.5 1.5 0 0 1 3 11.5v-9Zm1.5-.5a.5.5 0 0 0-.5.5v7.59c.16-.06.32-.09.5-.09H12V2H4.5Zm0 9a.5.5 0 0 0 0 1H8v-1H4.5Zm6.5 0v1h1v-1h-1Z"/></svg>
+            <span id="repoNameBadge" class="repo-name-text">选择仓库...</span>
+            <select id="repoSelect" class="repo-select" aria-label="选择目标仓库" style="display:none;"></select>
+          </div>
+        </div>
+
+        <div class="identity-box">
+          <div class="identity-line">
+            <div class="identity-user">
+              <span id="viewerAvatar" class="avatar" aria-hidden="true">?</span>
+              <strong id="viewerDisplayName">加载身份中...</strong>
+              <span id="viewerHandle" class="identity-handle"></span>
+              <span id="viewerRolePill" class="role-pill contributor">--</span>
+            </div>
+            <button id="btnTogglePatInput" class="btn ghost compact" type="button" title="填入或切换个人 GitCode Personal Access Token">PAT 登录</button>
+          </div>
+
+          <div id="personaSelectRow" class="persona-select-row" style="display:none;">
+            <select id="personaSelect" aria-label="演示角色快捷切换"></select>
+          </div>
+
+          <div id="patInputRow" class="pat-input-row" style="display:none;">
+            <input id="patPasswordInput" type="password" placeholder="粘贴 GitCode PAT（调用 /api/v5/user 校验）" style="flex:1;" />
+            <button id="btnApplyPat" class="btn primary compact" type="button">核验</button>
+          </div>
+        </div>
+      </header>
+
+      <nav id="sidebarTabs" class="nav-tabs" role="tablist"></nav>
+
+      <main id="sidebarBody" class="sidebar-body"></main>
+
+      <footer id="toastBar" class="toast-bar" role="status"></footer>
+    </aside>
+  </div>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

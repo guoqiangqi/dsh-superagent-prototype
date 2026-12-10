@@ -1,0 +1,2341 @@
+/**
+ * Thin `superagent/src/app/runtime.ts` Mount Adapter (`mountSaRuntimeMcpGateway`) for `oss-compass/community-agentic-workflows` (`3fd4ec4+`).
+ *
+ * Reuses `Runtime`'s native `PolicyEngineBridge` (`SqlitePolicyStateStore` + `PolicyEngineCordisService` + `PolicyGatedForge`)
+ * without duplicating policy compilation or modifying `packages/policy-engine/*` or `superagent/src/plugins/*`:
+ * - Preserves `SA-COMP-07` (`PolicyEngineBridge` + `policyEngine.wrapForge` untouched in `runtime.ts`);
+ * - Shares `SqlitePolicyStateStore` takeover freezes, write-lease revocations, and pending `Draft` approvals in real time with Policy Center (`3082`);
+ * - Supports direct LAN IP:Port joint debugging via `COMMUNITY_MCP_HOST` (e.g. `0.0.0.0`) & `COMMUNITY_MCP_ALLOWED_HOSTS`.
+ */
+import { createHash } from 'node:crypto'
+import type { Server } from 'node:http'
+import {
+  PolicyGatedForge,
+  matchesAnyGlob,
+  type CompiledPolicy,
+  type DraftHeldEntry,
+  type DraftQueueRecord,
+  type LOrgBaseline,
+  type PolicyGovernanceHub,
+  type PolicyStateStore,
+  type RuntimeCircuitBreaker,
+  type SaForgeLike,
+  type ScenarioId,
+  type TakeoverSession,
+  type TakeoverSessionRecord,
+  type WriteLeaseRecord,
+} from '../../../policy-engine/src/index.ts'
+import { GitcodeIdentityResolver } from '../auth/gitcode-identity.ts'
+import { CommunityMcpGatewayService } from '../gateway/core-service.ts'
+import { createGatewayHttpServer, resolveGatewayBindHost } from '../http/gateway-http.ts'
+import { McpProtocolDispatcher } from '../mcp/protocol.ts'
+import {
+  coerceForgeCorpusItem,
+  extractAllSaTicketThreadBindings,
+  extractSaTicketThreadTargets,
+  formatCommunityDisplayRef,
+  formatCommunityTargetRef,
+  isSaTicketBoundToTarget,
+  normalizeWorkflowStage,
+  parseCommunityTargetRef,
+  type ConfirmedDecisionRecord,
+  type DirectMentionSignal,
+  type HostPolicyCompileContext,
+  type HostPrecheckRules,
+  type IndexedCommunityItem,
+  type McpGatewayHost,
+  type OpenGoalTicketSummary,
+  type TargetCollaborationSignals,
+  type SaRuntimeLike,
+} from './sa-runtime-host.ts'
+import { redactDiagnosticText } from '../gateway/desensitize.ts'
+import type { ContributorAppealRecord, ContributorWorkItemStatus, DraftDecisionOverrideInput, MaintainerInboxCard, OutboundGovernanceReceipt, RepoIssueTemplateSummary } from '../types.ts'
+
+/** Structural subset of `superagent/src/app/policy-engine-bridge.ts` (`PolicyEngineBridge`) used for zero-coupling mounting. */
+export interface SaPolicyEngineBridgeLike {
+  readonly stateStore: PolicyStateStore
+  readonly service: {
+    readonly core: {
+      getOrgBaseline(): LOrgBaseline
+      getCircuitBreaker(): RuntimeCircuitBreaker
+      getStateStore(): PolicyStateStore
+    }
+  }
+  getCompiled(): CompiledPolicy
+  effectiveView(operatorLogin?: string): {
+    readonly repoKey: string
+    readonly effectiveYaml: string
+    readonly activeCircuits?: readonly { readonly targetKey: string; readonly reason?: string; readonly trippedAt?: string }[]
+    readonly repoPolicy: {
+      readonly found: boolean
+      readonly branch: string
+      readonly commitSha: string
+      readonly rawYaml?: string
+      readonly error?: string
+      readonly syncedAt?: string
+    }
+  }
+  listDrafts(status?: DraftQueueRecord['status'], limit?: number): readonly DraftQueueRecord[]
+  resolveDraft?(input: {
+    readonly draftId: string
+    readonly decision: 'approved' | 'rejected'
+    readonly operatorLogin: string
+    readonly editedBody?: string
+    readonly override?: {
+      readonly outcome?: string
+      readonly addLabels?: string
+      readonly removeLabels?: string
+      readonly assigneeLogin?: string
+      readonly reviewEvent?: string
+      readonly note?: string
+      readonly skipPublicWrite?: boolean
+    }
+    readonly cascadeSiblings?: boolean
+  }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
+  startTakeover(ticketId: string, operatorLogin: string, reason?: string): TakeoverSessionRecord
+  resumeTakeover(ticketId: string, operatorLogin: string, reason?: string): TakeoverSessionRecord
+  isTicketTakenOver(ticketId: string): boolean
+  auditView?(limit?: number): {
+    readonly activeLeases: readonly WriteLeaseRecord[]
+  }
+  saveConfirmedDecision?(record: ConfirmedDecisionRecord): void
+  listConfirmedDecisions?(limit?: number): readonly ConfirmedDecisionRecord[]
+  setCardState?(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human'): void
+  listCardStates?(): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>>
+  saveAuditReceipt?(receipt: OutboundGovernanceReceipt): void
+  listAuditReceipts?(limit?: number): readonly OutboundGovernanceReceipt[]
+  saveAppeal?(appeal: ContributorAppealRecord): void
+  listAppeals?(status?: string, limit?: number): readonly ContributorAppealRecord[]
+  ackNotifications?(actorLogin: string, notificationIds: readonly string[]): void
+  listAckedNotificationIds?(actorLogin: string): readonly string[]
+  getTakeoverGeneration?(ticketId: string): number
+  listActiveTakeoverTicketIds?(): readonly string[]
+  reconcileClosedTarget?(input: {
+    readonly source?: 'gitcode' | 'github'
+    readonly repo?: string
+    readonly targetNumber: number
+    readonly isPull: boolean
+    readonly state: 'closed' | 'merged'
+    readonly operatorLogin?: string
+  }): { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] }
+  reconcileDraftsForCardDecision?(input: {
+    readonly source?: 'gitcode' | 'github'
+    readonly repo?: string
+    readonly targetNumbers: readonly number[]
+    readonly isPull: boolean
+    readonly scenarios: readonly ScenarioId[]
+    readonly operatorLogin: string
+  }): readonly string[]
+}
+
+export interface PersistedCiDiagnosisLike {
+  readonly headSha?: string
+  readonly kind?: string
+  readonly jobName?: string
+  readonly gateRuleId?: string
+  readonly summary?: string
+  readonly suggestedFix?: string
+  readonly errorSignals?: readonly string[]
+  readonly updatedAt?: string
+}
+
+export interface CreateSaPolicyEngineBridgeHostOptions {
+  readonly platform?: 'gitcode' | 'atomgit'
+  readonly targetBranch?: string
+  readonly getRepository: () => string
+  /** Optional active forge source (`'gitcode' | 'github'`) used to scope dual-host runtimes (`default:gitcode` vs `default:github`). */
+  readonly getPrimarySource?: () => 'gitcode' | 'github'
+  readonly policyEngine: SaPolicyEngineBridgeLike
+  readonly getForge: () => SaForgeLike | PolicyGatedForge | undefined
+  readonly runtime?: SaRuntimeLike
+  readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
+  readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
+  /** Optional reader for SA `ci-doctor` structured SQLite diagnosis cache (`plugin_cache`). */
+  readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
+  /** Optional reader for SA `issue-verify` structured SQLite verdict cache (`plugin_cache`). */
+  readonly getIssueVerification?: (issueNumber: number) => { readonly verdict?: string; readonly summary?: string } | undefined
+  /** Optional live SA `prCheck` / `issueCheck` rule settings. */
+  readonly getPrecheckRules?: () => HostPrecheckRules
+  /** Optional write-through sync back into SA `corpus` & `policyEngine` when MCP live checks detect closed/merged/reopened/updated items. */
+  readonly syncObservedItemState?: (item: {
+    readonly kind: 'issue' | 'pr'
+    readonly number: number
+    readonly state?: 'open' | 'closed' | 'merged'
+    readonly title?: string
+    readonly labels?: readonly string[]
+    readonly author?: string
+    readonly body?: string
+    readonly changedPaths?: readonly string[]
+    readonly updatedAt?: string
+  }) => { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] } | void
+}
+
+function isPolicyGatedForgeInstance(candidate: unknown): candidate is PolicyGatedForge {
+  return Boolean(
+    candidate
+    && typeof candidate === 'object'
+    && 'draftQueue' in candidate
+    && Array.isArray((candidate as PolicyGatedForge).draftQueue)
+    && typeof (candidate as PolicyGatedForge).withScope === 'function',
+  )
+}
+
+function createUnconfiguredFallbackForge(getRepository: () => string): SaForgeLike {
+  const failUnconfigured = async (): Promise<never> => {
+    throw new Error('SA 尚未配置有效的 GitCode / GitHub Forge 写凭据，请先在 SA 平台与凭据面板完成配置。')
+  }
+  return {
+    source: 'gitcode',
+    hostLabel: 'GitCode',
+    get repository() {
+      return getRepository()
+    },
+    login: 'unconfigured-forge',
+    load: failUnconfigured,
+    comments: async () => [],
+    changedPaths: async () => [],
+    maintainers: async () => '',
+    comment: failUnconfigured,
+    updateComment: failUnconfigured,
+    addAssignee: failUnconfigured,
+    setLabels: failUnconfigured,
+    closeIssue: failUnconfigured,
+    closePull: failUnconfigured,
+    merge: failUnconfigured,
+    readFile: async () => undefined,
+    listDirectory: async () => [],
+    listRecent: async () => [],
+    loadOpenPull: async () => undefined,
+    pullFiles: async () => [],
+    reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+    publishReview: failUnconfigured,
+    prepareReviewWorktree: failUnconfigured,
+  }
+}
+
+function hydrateSqlDraftsIntoQueue(
+  queue: DraftHeldEntry[],
+  persistedPending: readonly DraftQueueRecord[],
+  persistedAll: readonly DraftQueueRecord[],
+  compiled: CompiledPolicy,
+): void {
+  // Build authoritative SQLite lookup maps (keyed by globally unique `draftId` so post-restart `egress-1` collisions never drop or cross-close drafts).
+  const pendingByDraftId = new Map<string, DraftQueueRecord>()
+  const pendingCountByActionId = new Map<string, number>()
+  const persistedAllDraftIds = new Set<string>()
+  const persistedAllActionIds = new Set<string>()
+  for (const rec of persistedAll) {
+    persistedAllDraftIds.add(rec.draftId)
+    persistedAllActionIds.add(rec.actionId)
+  }
+  for (const rec of persistedPending) {
+    pendingByDraftId.set(rec.draftId, rec)
+    pendingCountByActionId.set(rec.actionId, (pendingCountByActionId.get(rec.actionId) ?? 0) + 1)
+  }
+
+  // Prune stale/resolved SQLite-backed entries from the in-memory queue (e.g. resolved via Admin Panel 3082 or already approved)
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    const entry = queue[i]!
+    const boundDraftId = typeof entry.payload.__draftId === 'string' ? entry.payload.__draftId : undefined
+    if (boundDraftId) {
+      if (!pendingByDraftId.has(boundDraftId)) {
+        queue.splice(i, 1)
+      }
+      continue
+    }
+    if (persistedAllDraftIds.has(entry.actionId)) {
+      if (!pendingByDraftId.has(entry.actionId)) {
+        queue.splice(i, 1)
+      }
+      continue
+    }
+    if (persistedAllActionIds.has(entry.actionId) && !pendingCountByActionId.has(entry.actionId)) {
+      queue.splice(i, 1)
+    }
+  }
+
+  for (const rec of persistedPending) {
+    const hasCollision = (pendingCountByActionId.get(rec.actionId) ?? 0) > 1
+    // When multiple pending SQLite drafts share the same local `actionId` (e.g. `egress-1` across a restart),
+    // expose each record under its globally unique `draftId` so none are silently dropped or cross-resolved.
+    const exposedActionId = hasCollision ? rec.draftId : rec.actionId
+    const alreadyPresent = queue.some(existing => {
+      const existingDraftId = typeof existing.payload.__draftId === 'string' ? existing.payload.__draftId : undefined
+      if (existingDraftId === rec.draftId) return true
+      if (existing.actionId === rec.draftId) return true
+      if (!hasCollision && existing.actionId === rec.actionId) {
+        // Attach `__draftId` metadata to the matching in-memory entry only if unbound
+        if (!existingDraftId) {
+          ;(existing.payload as Record<string, unknown>).__draftId = rec.draftId
+        }
+        return true
+      }
+      return false
+    })
+    if (alreadyPresent) continue
+
+    const rawTarget = rec.payload.targetNumber ?? rec.payload.number
+    const targetNumber = typeof rawTarget === 'number'
+      ? rawTarget
+      : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
+    const isPull = rec.payload.isPull !== undefined
+      ? Boolean(rec.payload.isPull)
+      : (rec.payload.pull !== undefined ? Boolean(rec.payload.pull) : undefined)
+    const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
+    const effectiveRouted = [...new Set([...(rec.routedMaintainers ?? []), ...rbacMaintainers].filter(Boolean))]
+    queue.push({
+      actionId: exposedActionId,
+      kind: rec.kind,
+      ...(targetNumber !== undefined ? { targetNumber } : {}),
+      ...(isPull !== undefined ? { isPull } : {}),
+      ...(rec.scenarioId ? { scenarioId: rec.scenarioId } : {}),
+      routedMaintainers: effectiveRouted,
+      payload: { ...rec.payload, __draftId: rec.draftId },
+      createdAt: rec.createdAt,
+      trace: {
+        snapshotId: compiled.snapshot.snapshotId,
+        evaluatedDomainHash: compiled.snapshot.domains.egress,
+        baselineCommitSha: compiled.snapshot.baselineCommitSha,
+        gate: 'G3_EGRESS',
+        effectiveMode: 'draft',
+        circuitTripped: false,
+        reasonCode: 'HYDRATED_FROM_SA_POLICY_STATE_STORE',
+      },
+    })
+  }
+}
+
+/**
+ * Adapts `superagent` `Runtime` + `PolicyEngineBridge` (`3fd4ec4+`) into an `McpGatewayHost`.
+ */
+export function createSaPolicyEngineBridgeGatewayHost(
+  options: CreateSaPolicyEngineBridgeHostOptions,
+): McpGatewayHost {
+  const platform = options.platform ?? 'atomgit'
+  const fallbackTargetBranch = options.targetBranch ?? 'master'
+  const decisions: ConfirmedDecisionRecord[] = []
+  const receipts: OutboundGovernanceReceipt[] = []
+  const appeals = new Map<string, ContributorAppealRecord>()
+  const ackedNoticesByActor = new Map<string, Set<string>>()
+  const cardStates = new Map<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>()
+  const ticketGenerations = new Map<string, number>()
+  const rawForgeWrapperCache = new WeakMap<object, PolicyGatedForge>()
+  let fallbackGatedForge: PolicyGatedForge | undefined
+  let cachedRecentItems: { readonly expiresAt: number; readonly items: readonly IndexedCommunityItem[] } | undefined
+  let cachedIssueTemplates: { readonly repoKey: string; readonly expiresAt: number; readonly items: readonly RepoIssueTemplateSummary[] } | undefined
+  const liveItemMetaCache = new Map<string, {
+    readonly expiresAt: number
+    readonly kind: 'issue' | 'pr'
+    readonly number: number
+    readonly state?: 'open' | 'closed' | 'merged'
+    readonly title?: string
+    readonly labels?: readonly string[]
+    readonly assignees?: readonly string[]
+    readonly mergeable?: boolean
+    readonly headSha?: string
+    readonly conflictEpoch?: string
+    readonly updatedAt?: string
+    readonly commentsLoaded?: boolean
+    readonly remediationSummary?: string
+    readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
+    readonly latestAuthorActivityAt?: string
+    readonly latestReviewOrRemediationAt?: string
+    readonly authorPushedNewCommit?: boolean
+    readonly reviewers?: readonly string[]
+    readonly directMentions?: readonly DirectMentionSignal[]
+    readonly latestCommentAtByActor?: Readonly<Record<string, string>>
+  }>()
+  const isTerminalState = (state: string | undefined): state is 'closed' | 'merged' =>
+    state === 'closed' || state === 'merged'
+
+  const makeLiveCacheKey = (kind: 'issue' | 'pr', number: number): string =>
+    `${(options.getRepository() || 'default/repo').toLowerCase()}:${kind}:${number}`
+
+  const parseLoadedState = (loaded: Record<string, unknown>): 'open' | 'closed' | 'merged' | undefined => {
+    if (loaded.merged === true || Boolean(loaded.mergedAt) || Boolean(loaded.merged_at)) return 'merged'
+    const rawState = String(loaded.state ?? '').trim().toLowerCase()
+    if (rawState === 'merged') return 'merged'
+    if (rawState === 'closed' || rawState === 'rejected') return 'closed'
+    if (rawState === 'open' || rawState === 'opened') return 'open'
+    return undefined
+  }
+
+  const parseLoadedLabels = (loaded: Record<string, unknown>): readonly string[] | undefined => {
+    if (!Array.isArray(loaded.labels)) return undefined
+    return loaded.labels
+      .map(l => (typeof l === 'string' ? l : (l as { name?: string } | null)?.name ?? '').trim())
+      .filter(Boolean)
+  }
+
+  const parseLoadedAssignees = (loaded: Record<string, unknown>): readonly string[] | undefined => {
+    if (!Array.isArray(loaded.assignees)) return undefined
+    return loaded.assignees
+      .map(a => (typeof a === 'string' ? a : (a as { login?: string } | null)?.login ?? '').trim())
+      .filter(Boolean)
+  }
+
+  const recordAutoReconcileReceipt = (
+    kind: 'issue' | 'pr',
+    number: number,
+    state: 'closed' | 'merged',
+    reconciled: { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] },
+  ): void => {
+    if (reconciled.closedDraftIds.length === 0 && reconciled.releasedTakeoverKeys.length === 0) return
+    const displayRef = formatCommunityDisplayRef(kind, number)
+    const parts: string[] = []
+    if (reconciled.closedDraftIds.length > 0) parts.push(`自动结单 ${reconciled.closedDraftIds.length} 条滞留待审草稿`)
+    if (reconciled.releasedTakeoverKeys.length > 0) parts.push(`自动解除 ${reconciled.releasedTakeoverKeys.length} 项人工接管冻结`)
+    const compiled = options.policyEngine.getCompiled()
+    const receipt: OutboundGovernanceReceipt = {
+      receiptId: `RCPT-SYNC-${kind.toUpperCase()}-${number}-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      repository: options.getRepository() || 'default/repo',
+      operatorLogin: `system:target-${state}`,
+      operatorRole: 'maintainer',
+      action: 'target_state_reconcile',
+      targetRef: `${kind === 'pr' ? 'PR' : 'Issue'}#${number}`,
+      gateVerdict: `AUTO_SYNC_${state.toUpperCase()}`,
+      trace: {
+        snapshotId: compiled.snapshot.snapshotId,
+        evaluatedDomainHash: compiled.snapshot.domains.egress,
+        baselineCommitSha: compiled.snapshot.baselineCommitSha,
+        gate: 'G3_EGRESS',
+        effectiveMode: 'auto',
+        circuitTripped: false,
+        reasonCode: state === 'merged' ? 'TARGET_MERGED_AUTO_RECONCILED' : 'TARGET_CLOSED_AUTO_RECONCILED',
+      },
+      platformNote: `${displayRef} 已${state === 'merged' ? '合入' : '关闭'}，已同步刷新收件箱并${parts.join('、')}。`,
+    }
+    options.policyEngine.saveAuditReceipt?.(receipt)
+    receipts.unshift(receipt)
+    if (receipts.length > 500) receipts.length = 500
+  }
+
+  const syncObservedToHost = (item: {
+    readonly kind: 'issue' | 'pr'
+    readonly number: number
+    readonly state?: 'open' | 'closed' | 'merged'
+    readonly title?: string
+    readonly labels?: readonly string[]
+    readonly author?: string
+    readonly body?: string
+    readonly changedPaths?: readonly string[]
+    readonly updatedAt?: string
+  }): { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] } => {
+    let reconciled: { readonly closedDraftIds: readonly string[]; readonly releasedTakeoverKeys: readonly string[] } | undefined
+    if (options.syncObservedItemState) {
+      reconciled = options.syncObservedItemState(item) ?? undefined
+    } else if (isTerminalState(item.state) && typeof options.policyEngine.reconcileClosedTarget === 'function') {
+      reconciled = options.policyEngine.reconcileClosedTarget({
+        ...(options.getPrimarySource ? { source: options.getPrimarySource() } : {}),
+        repo: options.getRepository(),
+        targetNumber: item.number,
+        isPull: item.kind === 'pr',
+        state: item.state,
+      })
+    }
+    const res = reconciled ?? { closedDraftIds: [], releasedTakeoverKeys: [] }
+    if (isTerminalState(item.state)) {
+      recordAutoReconcileReceipt(item.kind, item.number, item.state, res)
+    }
+    return res
+  }
+
+  const applyLiveOverlay = (item: IndexedCommunityItem): IndexedCommunityItem => {
+    const hit = liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))
+    if (!hit) return item
+    return {
+      ...item,
+      ...(hit.state ? { state: hit.state } : {}),
+      ...(hit.title ? { title: hit.title } : {}),
+      ...(hit.labels ? { labels: hit.labels } : {}),
+      ...(hit.assignees ? { assignees: hit.assignees } : {}),
+      ...(hit.headSha ? { headSha: hit.headSha } : {}),
+      ...(hit.conflictEpoch ? { conflictEpoch: hit.conflictEpoch } : {}),
+      ...(typeof hit.mergeable === 'boolean' ? { mergeable: hit.mergeable } : {}),
+    }
+  }
+
+  const isTargetKnownClosed = (kind: 'issue' | 'pr', number: number): boolean => {
+    const hit = liveItemMetaCache.get(makeLiveCacheKey(kind, number))
+    if (hit && isTerminalState(hit.state)) return true
+    const recentMatch = cachedRecentItems?.items.find(i => i.kind === kind && i.number === number)
+    if (recentMatch && isTerminalState(recentMatch.state)) return true
+    return false
+  }
+
+  const refreshLiveItemState = async (
+    kind: 'issue' | 'pr',
+    number: number,
+    opts?: { readonly force?: boolean; readonly authorLogin?: string; readonly includeComments?: boolean },
+  ): Promise<{
+    readonly state?: 'open' | 'closed' | 'merged'
+    readonly title?: string
+    readonly labels?: readonly string[]
+    readonly assignees?: readonly string[]
+    readonly mergeable?: boolean
+    readonly headSha?: string
+    readonly conflictEpoch?: string
+    readonly updatedAt?: string
+    readonly remediationSummary?: string
+    readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
+  } | undefined> => {
+    const forge = options.getForge()
+    if (!forge || typeof forge.load !== 'function') return undefined
+    const cacheKey = makeLiveCacheKey(kind, number)
+    const now = Date.now()
+    const hit = liveItemMetaCache.get(cacheKey)
+    if (
+      !opts?.force
+      && hit
+      && hit.expiresAt > now
+      && (!opts?.includeComments || isTerminalState(hit.state) || hit.commentsLoaded)
+    ) {
+      return hit
+    }
+    const loaded = await forge.load(number, kind === 'pr').catch(() => undefined)
+    if (!loaded || typeof loaded !== 'object') return hit
+    const rec = loaded as unknown as Record<string, unknown>
+    const liveState = parseLoadedState(rec)
+    const liveTitle = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined
+    const liveLabels = parseLoadedLabels(rec)
+    const liveAssignees = parseLoadedAssignees(rec)
+    const liveMergeable = typeof rec.mergeable === 'boolean' ? rec.mergeable : undefined
+    const liveHeadSha = typeof (rec.head as { sha?: string } | undefined)?.sha === 'string'
+      ? (rec.head as { sha: string }).sha.trim()
+      : undefined
+    const liveUpdatedAt = typeof rec.updatedAt === 'string'
+      ? rec.updatedAt
+      : (typeof rec.updated_at === 'string' ? rec.updated_at : undefined)
+    const liveAuthor = typeof (rec.user as { login?: string } | undefined)?.login === 'string'
+      ? (rec.user as { login: string }).login
+      : opts?.authorLogin
+
+    let remediationSummary: string | undefined = hit?.remediationSummary
+    let prReviewFeedback: ContributorWorkItemStatus['prReviewFeedback'] | undefined = hit?.prReviewFeedback
+    let commentsLoaded = Boolean(hit?.commentsLoaded)
+    let latestAuthorActivityAt: string | undefined = hit?.latestAuthorActivityAt
+    let latestReviewOrRemediationAt: string | undefined = hit?.latestReviewOrRemediationAt
+    let authorPushedNewCommit: boolean | undefined = hit?.authorPushedNewCommit
+    let reviewers: readonly string[] | undefined = hit?.reviewers
+    let directMentions: readonly DirectMentionSignal[] | undefined = hit?.directMentions
+    let latestCommentAtByActor: Readonly<Record<string, string>> | undefined = hit?.latestCommentAtByActor
+    const effectiveState = liveState ?? hit?.state ?? 'open'
+    const effectiveLabels = liveLabels ?? hit?.labels ?? []
+    if (opts?.includeComments && effectiveState === 'open' && typeof forge.comments === 'function') {
+      const lowerLabels = effectiveLabels.map(l => l.toLowerCase())
+      const needsRemediation = lowerLabels.includes('issue-check-failed')
+        || lowerLabels.includes('pr-check-failed')
+        || lowerLabels.includes('needs-human-review')
+        || lowerLabels.includes('duplicate')
+      const comments = await forge.comments(number, kind === 'pr').catch(() => [])
+      commentsLoaded = true
+      const author = liveAuthor ?? ''
+      if (needsRemediation) {
+        remediationSummary = extractGovernanceRemediationSummary(comments, author)
+      }
+      if (kind === 'pr') {
+        prReviewFeedback = extractPublishedPrReviewFeedback(number, comments, author)
+      }
+      const collab = extractCollaborationCommentSignals(comments, author, liveHeadSha, forge.login)
+      latestAuthorActivityAt = collab.latestAuthorActivityAt
+      latestReviewOrRemediationAt = collab.latestReviewOrRemediationAt
+      authorPushedNewCommit = collab.authorPushedNewCommit
+      reviewers = collab.reviewers
+      directMentions = collab.directMentions
+      latestCommentAtByActor = collab.latestCommentAtByActor
+    }
+
+    if (liveItemMetaCache.size > 300) {
+      const oldest = liveItemMetaCache.keys().next().value
+      if (oldest !== undefined) liveItemMetaCache.delete(oldest)
+    }
+    const entry = {
+      expiresAt: now + 15_000,
+      kind,
+      number,
+      ...(liveState ? { state: liveState } : {}),
+      ...(liveTitle ? { title: liveTitle } : {}),
+      ...(liveLabels ? { labels: liveLabels } : {}),
+      ...(liveAssignees ? { assignees: liveAssignees } : {}),
+      ...(liveHeadSha ? { headSha: liveHeadSha } : {}),
+      ...(typeof liveMergeable === 'boolean' ? { mergeable: liveMergeable } : {}),
+      ...(liveUpdatedAt ? { updatedAt: liveUpdatedAt } : {}),
+      ...(commentsLoaded ? { commentsLoaded } : {}),
+      ...(remediationSummary ? { remediationSummary } : {}),
+      ...(prReviewFeedback ? { prReviewFeedback } : {}),
+      ...(latestAuthorActivityAt ? { latestAuthorActivityAt } : {}),
+      ...(latestReviewOrRemediationAt ? { latestReviewOrRemediationAt } : {}),
+      ...(authorPushedNewCommit ? { authorPushedNewCommit } : {}),
+      ...(reviewers && reviewers.length > 0 ? { reviewers } : {}),
+      ...(directMentions && directMentions.length > 0 ? { directMentions } : {}),
+      ...(latestCommentAtByActor && Object.keys(latestCommentAtByActor).length > 0 ? { latestCommentAtByActor } : {}),
+    }
+    liveItemMetaCache.set(cacheKey, entry)
+
+    if (liveState || liveTitle || liveLabels) {
+      syncObservedToHost({
+        kind,
+        number,
+        ...(liveState ? { state: liveState } : {}),
+        ...(liveTitle ? { title: liveTitle } : {}),
+        ...(liveLabels ? { labels: liveLabels } : {}),
+        ...(liveAuthor ? { author: liveAuthor } : {}),
+        ...(typeof rec.body === 'string' ? { body: rec.body } : {}),
+      })
+    }
+    return entry
+  }
+
+  const extractPublishedPrReviewFeedback = (
+    prNumber: number,
+    comments: readonly { readonly id?: string | number; readonly actor: string; readonly text: string; readonly at?: string }[],
+    authorLogin: string,
+  ): ContributorWorkItemStatus['prReviewFeedback'] | undefined => {
+    const boilerplateRx = /###\s*(?:维护者分诊与指派|PR\s*评审指派确认|负责人指派确认|维护者确认跟踪|同根问题归并确认)/
+    const aiReviewRx = /<!--\s*dsh-superagent-review:|^\s*\*\*(?:Correctness|Security|Maintainability|Performance|Style)\*\*\s*$|###\s*(?:PR\s*)?(?:增量)?代码评审|REVIEW\s+SUMMARY|REQUEST_CHANGES|评审结论/im
+    const revisionSource: unknown[] = []
+    const reviewFindings: { readonly reviewer: string; readonly category?: string; readonly excerpt: string; readonly updatedAt?: string }[] = []
+    let verdict: 'changes_requested' | 'commented' | 'approved' = 'commented'
+
+    // Forge providers may concatenate review and comment endpoints; order by review time.
+    const ordered = [...comments].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''))
+    for (const c of ordered) {
+      const text = (c.text ?? '').replace(/^\s*>[^\n]*(?:\n|$)/gm, '').trim()
+      if (!text || boilerplateRx.test(text)) continue
+      const isAiReview = aiReviewRx.test(text)
+      const isOtherHuman = c.actor.toLowerCase() !== authorLogin.toLowerCase()
+      // Ignore non-review bot comments (e.g. issue-check / pr-check / guard / dedup / auto-responder / delegation acks)
+      const isNonReviewPlugin = /<!--\s*dsh-superagent-(?:issue-check|pr-check|guard|dedup|auto-responder|issue-verify|triage|delegation|stale)/i.test(text)
+      if (isNonReviewPlugin && !isAiReview) continue
+      if (!isAiReview && !isOtherHuman) continue
+
+      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*/i.exec(text)
+      const category = catMatch?.[1]
+      const cleaned = text
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/>\s*This is by an automated agent,\s*not a human\./gi, ' ')
+        .replace(/This is by an automated agent,\s*not a human\./gi, ' ')
+        .replace(/_经维护者\s*\[?@[^\n_]+原位审阅确认发布_/g, ' ')
+        .replace(/^#+\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!cleaned) continue
+
+      // Negation only applies to its own clause, never to a later defect.
+      const clauses = text.replace(/<!--[\s\S]*?-->/g, ' ').split(/[。！？!?；;，,\n]+|\bbut\b|但是|不过|然而|但/iu)
+      // A resolved substring cannot clear partial, unresolved or pending findings elsewhere.
+      const hasUnresolved = clauses.some(clause =>
+        /部分.*(?:解决|修复)|(?:并非|并未).*(?:解决|修复)|(?:尚未|未完全|未全部|未)(?:被)?(?:解决|修复)|待处理/.test(clause)
+        || (/(?:仍有|剩余)/.test(clause) && !/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/.test(clause)))
+      const hasDefect = clauses.some(clause => {
+        const remaining = clause
+          .replace(/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/g, '')
+          .replace(/(?:未发现|未见|没有发现|没有|并无|暂无|无)(?:实质性问题|明显问题|明显缺陷|运行时或边界行为影响|安全漏洞|安全风险|漏洞|问题|缺陷|隐患|风险|错误)/g, '')
+        return /REQUEST_CHANGES|要求修改|需要修改|缺陷|不一致|假陈述|漏|风险|建议修改|建议同时|请修改|需修复/i.test(remaining)
+      })
+      if (hasDefect || hasUnresolved) verdict = 'changes_requested'
+      else if (/\bAPPROVE\b|\bLGTM\b|评审通过|同意合入|looks good|(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/i.test(text)) verdict = 'approved'
+      // A neutral follow-up doesn't clear an outstanding change request.
+
+      revisionSource.push([c.id ?? null, c.at ?? null, c.actor, c.text])
+      reviewFindings.push({
+        reviewer: isAiReview && !isOtherHuman ? 'AI 评审专家' : c.actor,
+        ...(category ? { category } : {}),
+        excerpt: redactDiagnosticText(cleaned, 220),
+        ...(c.at ? { updatedAt: c.at } : {}),
+      })
+    }
+
+    if (reviewFindings.length === 0) return undefined
+    const latestFindings = reviewFindings.slice(-5).reverse()
+    const reviewers = [...new Set(latestFindings.map(f => f.reviewer))]
+    const verdictLabel = verdict === 'changes_requested'
+      ? '待修改处理（Review Changes Requested）'
+      : verdict === 'approved'
+        ? '评审通过（Approved）'
+        : '收到新评审意见（Commented）'
+    const summary = latestFindings
+      .slice(0, 2)
+      .map(f => `${f.category ? `[${f.category}] ` : ''}${f.excerpt}`)
+      .join(' ； ')
+
+    return {
+      verdict,
+      verdictLabel,
+      reviewers,
+      revisionFingerprint: createHash('sha256').update(JSON.stringify(revisionSource)).digest('hex').slice(0, 12),
+      findingCount: reviewFindings.length,
+      summary: redactDiagnosticText(summary, 280),
+      findings: latestFindings,
+      localCodingAgentCommand: `@community-collab 请拉取 PR #${prNumber} 的最新代码评审意见并在本地逐项修复后推送更新`,
+    }
+  }
+
+  const extractGovernanceRemediationSummary = (
+    comments: readonly { readonly actor: string; readonly text: string }[],
+    authorLogin: string,
+  ): string | undefined => {
+    const markerRx = /<!--\s*(?:dsh-superagent-(?:issue-check|pr-check|guard|dedup)|community-collab:)/i
+    const candidate = [...comments].reverse().find(c => markerRx.test(c.text))
+      ?? [...comments].reverse().find(c => c.actor.toLowerCase() !== authorLogin.toLowerCase() && c.text.trim().length > 0)
+    if (!candidate) return undefined
+    const cleaned = candidate.text
+      .replace(/<details[\s\S]*?<\/details>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/This is by an automated agent,\s*not a human\./gi, ' ')
+      .replace(/\|[^\n]*\|/g, ' ')
+      .replace(/^#+\s*/gm, '')
+      .replace(/\*\*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return cleaned ? redactDiagnosticText(cleaned, 240) : undefined
+  }
+
+  const extractCollaborationCommentSignals = (
+    comments: readonly { readonly id?: string | number; readonly actor: string; readonly text: string; readonly at?: string }[],
+    authorLogin: string,
+    liveHeadSha?: string,
+    botLogin?: string,
+  ): {
+    readonly latestAuthorActivityAt?: string
+    readonly latestReviewOrRemediationAt?: string
+    readonly authorPushedNewCommit: boolean
+    readonly reviewers: readonly string[]
+    readonly directMentions: readonly DirectMentionSignal[]
+    readonly latestCommentAtByActor: Readonly<Record<string, string>>
+  } => {
+    const authorLower = authorLogin.trim().toLowerCase()
+    const botLower = (botLogin ?? '').trim().toLowerCase()
+    const automatedCommentRx = /<!--\s*dsh-superagent-|This is by an automated agent,\s*not a human\.|###\s*(?:维护者分诊与指派|PR\s*评审指派确认|负责人指派确认|维护者确认跟踪|同根问题归并确认)/i
+    const reviewOrRemediationRx = /<!--\s*dsh-superagent-(?:review|issue-check|pr-check|issue-verify)|REQUEST_CHANGES|评审结论|请补充|待整改|未通过|Changes\s+Requested/i
+    const reviewedHeadRx = /<!--\s*dsh-superagent-review:[^>]*\bhead=([0-9a-f]{7,40})\b/i
+    const latestCommentAtByActor: Record<string, string> = {}
+    const reviewers = new Set<string>()
+    const mentionsByTarget = new Map<string, DirectMentionSignal>()
+    let latestAuthorActivityAt: string | undefined
+    let latestReviewOrRemediationAt: string | undefined
+    let latestReviewedHeadSha: string | undefined
+
+    const ordered = [...comments].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''))
+    for (const c of ordered) {
+      const actor = (c.actor ?? '').trim()
+      const actorLower = actor.toLowerCase()
+      const text = (c.text ?? '').trim()
+      const at = c.at ?? new Date().toISOString()
+      if (!actor || !text) continue
+
+      const isAutomated = automatedCommentRx.test(text)
+      if (!isAutomated) {
+        if (!latestCommentAtByActor[actorLower] || at >= latestCommentAtByActor[actorLower]!) {
+          latestCommentAtByActor[actorLower] = at
+        }
+      }
+
+      if (authorLower && actorLower === authorLower && !isAutomated) {
+        if (!latestAuthorActivityAt || at >= latestAuthorActivityAt) {
+          latestAuthorActivityAt = at
+        }
+      }
+
+      const headMatch = reviewedHeadRx.exec(text)
+      if (headMatch?.[1]) {
+        latestReviewedHeadSha = headMatch[1].toLowerCase()
+      }
+
+      if (reviewOrRemediationRx.test(text) || (authorLower && actorLower !== authorLower && !isAutomated && /LGTM|建议修改|需要修改|请修改|问题|bug|nit/i.test(text))) {
+        if (!latestReviewOrRemediationAt || at >= latestReviewOrRemediationAt) {
+          latestReviewOrRemediationAt = at
+        }
+        if (actor && (!authorLower || actorLower !== authorLower) && (!botLower || actorLower !== botLower)) {
+          reviewers.add(actor)
+        }
+      }
+
+      // Extract human-to-human direct `@mention` signals (skip bots & code blocks)
+      if (!isAutomated) {
+        const stripped = text
+          .replace(/```[\s\S]*?```/g, ' ')
+          .replace(/`[^`]*`/g, ' ')
+          .replace(/<!--[\s\S]*?-->/g, ' ')
+        const mentionRx = /(?:^|[\s(（【,:;，。！？])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,38})\b/g
+        let m: RegExpExecArray | null
+        const cleanExcerpt = redactDiagnosticText(stripped.replace(/\s+/g, ' ').trim(), 160)
+        while ((m = mentionRx.exec(stripped)) !== null) {
+          const target = m[1]!
+          const targetLower = target.toLowerCase()
+          if (targetLower === actorLower) continue
+          mentionsByTarget.set(targetLower, {
+            mentionedLogin: target,
+            actor,
+            excerpt: cleanExcerpt,
+            at,
+          })
+        }
+      }
+    }
+
+    const normLiveSha = liveHeadSha?.trim().toLowerCase()
+    const authorPushedNewCommit = Boolean(
+      latestReviewedHeadSha
+      && normLiveSha
+      && !normLiveSha.startsWith(latestReviewedHeadSha)
+      && !latestReviewedHeadSha.startsWith(normLiveSha),
+    )
+
+    return {
+      ...(latestAuthorActivityAt ? { latestAuthorActivityAt } : {}),
+      ...(latestReviewOrRemediationAt ? { latestReviewOrRemediationAt } : {}),
+      authorPushedNewCommit,
+      reviewers: [...reviewers],
+      directMentions: [...mentionsByTarget.values()],
+      latestCommentAtByActor,
+    }
+  }
+
+  const matchesActiveSource = (source?: unknown, repoKey?: unknown): boolean => {
+    const activeSource = options.getPrimarySource?.()
+    if (!activeSource) return true
+    const src = typeof source === 'string' ? source.trim().toLowerCase() : ''
+    if (src === 'gitcode' || src === 'github') {
+      return src === activeSource
+    }
+    const activeRepo = options.getRepository?.()?.trim().toLowerCase() ?? ''
+    const recRepo = typeof repoKey === 'string' ? repoKey.trim().toLowerCase() : ''
+    if (activeRepo && activeRepo !== 'default/repo' && recRepo && recRepo !== 'default/repo') {
+      return recRepo === activeRepo
+    }
+    return true
+  }
+
+  const matchesDraftScope = (source: unknown, repoKey: unknown): boolean => {
+    if (!matchesActiveSource(source, repoKey)) return false
+    // Legacy aggregate hosts omit a primary source; peer repository mounts always specify it.
+    if (!options.getPrimarySource) return true
+    const repository = options.getRepository().trim().toLowerCase()
+    return typeof repoKey === 'string' && repoKey.trim().toLowerCase() === repository
+  }
+
+  const ticketMatchesActiveSource = (t: {
+    readonly channels?: readonly { readonly source?: string; readonly thread?: string }[]
+    readonly follows?: readonly { readonly thread: string }[]
+  }): boolean => {
+    const activeSource = options.getPrimarySource?.()
+    if (!activeSource) return true
+    const seen = new Set<'gitcode' | 'github'>()
+    for (const ch of t.channels ?? []) {
+      if (ch.source === 'gitcode' || ch.source === 'github') seen.add(ch.source)
+      if (ch.thread?.startsWith('gitcode:')) seen.add('gitcode')
+      if (ch.thread?.startsWith('github:')) seen.add('github')
+    }
+    for (const f of t.follows ?? []) {
+      if (f.thread.startsWith('gitcode:')) seen.add('gitcode')
+      if (f.thread.startsWith('github:')) seen.add('github')
+    }
+    return seen.size === 0 || seen.has(activeSource)
+  }
+
+  const findBoundOpenSaTickets = (targetNumber: number, isPull: boolean) => {
+    return (options.runtime?.store.tickets.open() ?? []).filter(
+      t => !t.ended && ticketMatchesActiveSource(t) && isSaTicketBoundToTarget(t, targetNumber, isPull),
+    )
+  }
+
+  const isAnyBoundTicketTakenOver = (ticketId?: string, targetNumber?: number, isPull?: boolean): boolean => {
+    if (ticketId) {
+      const parsed = parseCommunityTargetRef(ticketId)
+      if (parsed) {
+        if (options.policyEngine.isTicketTakenOver(parsed.storeKey)) return true
+        if (findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr').some(t => options.policyEngine.isTicketTakenOver(t.id))) {
+          return true
+        }
+      } else if (options.policyEngine.isTicketTakenOver(ticketId)) {
+        return true
+      }
+    }
+    if (typeof targetNumber === 'number' && targetNumber > 0) {
+      const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
+      if (options.policyEngine.isTicketTakenOver(targetKey)) return true
+      if (findBoundOpenSaTickets(targetNumber, Boolean(isPull)).some(t => options.policyEngine.isTicketTakenOver(t.id))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const wrapRawForgeForGateway = (rawForge: SaForgeLike): PolicyGatedForge => {
+    return new PolicyGatedForge(rawForge, {
+      getCompiledPolicy: () => options.policyEngine.getCompiled(),
+      circuitBreaker: options.policyEngine.service.core.getCircuitBreaker(),
+      isTicketFrozenOrTakenOver: (ticketId, targetNumber, isPull) =>
+        isAnyBoundTicketTakenOver(ticketId, targetNumber, isPull),
+      isWriteLeaseValid: (leaseId) => {
+        const lease = options.policyEngine.stateStore.getWriteLease(leaseId)
+        if (!lease || lease.revoked) return false
+        return Date.parse(lease.expiresAt) > Date.now()
+      },
+      throwOnIntercept: false,
+    })
+  }
+
+  const resolveActiveGatedForge = (): PolicyGatedForge => {
+    const candidate = options.getForge()
+    let gated: PolicyGatedForge
+    if (!candidate) {
+      fallbackGatedForge ??= wrapRawForgeForGateway(createUnconfiguredFallbackForge(options.getRepository))
+      gated = fallbackGatedForge
+    } else if (isPolicyGatedForgeInstance(candidate)) {
+      gated = candidate
+    } else {
+      const existing = rawForgeWrapperCache.get(candidate)
+      if (existing) {
+        gated = existing
+      } else {
+        gated = wrapRawForgeForGateway(candidate)
+        rawForgeWrapperCache.set(candidate, gated)
+      }
+    }
+    const persistedPending = options.policyEngine.listDrafts('pending', 100)
+      .filter(rec => matchesActiveSource(rec.payload?.source, rec.repoKey))
+    const persistedRecentAll = options.policyEngine.listDrafts(undefined, 200)
+      .filter(rec => matchesActiveSource(rec.payload?.source, rec.repoKey))
+    hydrateSqlDraftsIntoQueue(
+      gated.draftQueue,
+      persistedPending,
+      persistedRecentAll,
+      options.policyEngine.getCompiled(),
+    )
+    return gated
+  }
+
+  // Structural `PolicyGovernanceHub` projection backed directly by `PolicyEngineBridge` + `SqlitePolicyStateStore`
+  const hubProjection = {
+    currentPolicy: () => options.policyEngine.getCompiled(),
+    get circuitBreaker(): RuntimeCircuitBreaker {
+      return options.policyEngine.service.core.getCircuitBreaker()
+    },
+    writeLeases: {
+      isTicketFrozen: (ticketId: string) => isAnyBoundTicketTakenOver(ticketId),
+      takeoverStatus: (ticketId: string): TakeoverSession | undefined => {
+        const parsed = parseCommunityTargetRef(ticketId)
+        if (parsed) {
+          let rec = options.policyEngine.stateStore.getTakeoverSession(parsed.storeKey)
+          if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over')) {
+            for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
+              const candidate = options.policyEngine.stateStore.getTakeoverSession(saTicket.id)
+              if (candidate && (candidate.phase === 'taking_over' || candidate.phase === 'handed_over')) {
+                rec = candidate
+                break
+              }
+            }
+          }
+          if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over')) {
+            return undefined
+          }
+          return {
+            ticketId: parsed.canonicalId,
+            state: rec.phase,
+            initiatedBy: rec.operatorLogin,
+            initiatedAt: rec.startedAt,
+            deadlineAt: rec.updatedAt,
+            revokedLeaseIds: [],
+            pendingInFlightActions: [],
+            timedOutWithChecklist: false,
+            generation: options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+              ?? ticketGenerations.get(parsed.storeKey)
+              ?? 1,
+          }
+        }
+        const rec = options.policyEngine.stateStore.getTakeoverSession(ticketId)
+        if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over')) {
+          return undefined
+        }
+        return {
+          ticketId: rec.ticketId,
+          state: rec.phase,
+          initiatedBy: rec.operatorLogin,
+          initiatedAt: rec.startedAt,
+          deadlineAt: rec.updatedAt,
+          revokedLeaseIds: [],
+          pendingInFlightActions: [],
+          timedOutWithChecklist: false,
+          generation: options.policyEngine.getTakeoverGeneration?.(ticketId) ?? ticketGenerations.get(ticketId) ?? 1,
+        }
+      },
+      initiateTakeover: (input: {
+        readonly ticketId: string
+        readonly operatorLogin: string
+        readonly operatorIsAuthorizedMaintainer: boolean
+      }): TakeoverSession => {
+        const parsed = parseCommunityTargetRef(input.ticketId)
+        const activeLeases = options.policyEngine.auditView?.().activeLeases ?? []
+        if (parsed) {
+          const boundSaTickets = findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')
+          const matchIds = new Set<string>([parsed.storeKey, ...boundSaTickets.map(t => t.id)])
+          const revokedLeaseIds = activeLeases
+            .filter(l => matchIds.has(l.ticketId) && !l.revoked)
+            .map(l => l.leaseId)
+          // Persist target-keyed community takeover AND silently freeze/cancel all bound internal SA worker tickets
+          const rec = options.policyEngine.startTakeover(parsed.storeKey, input.operatorLogin)
+          for (const saTicket of boundSaTickets) {
+            options.policyEngine.startTakeover(saTicket.id, input.operatorLogin)
+          }
+          const gen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+            ?? ticketGenerations.get(parsed.storeKey)
+            ?? 1
+          return {
+            ticketId: parsed.canonicalId,
+            state: rec.phase === 'taking_over' ? 'taking_over' : 'handed_over',
+            initiatedBy: rec.operatorLogin,
+            initiatedAt: rec.startedAt,
+            deadlineAt: rec.updatedAt,
+            revokedLeaseIds,
+            pendingInFlightActions: [],
+            timedOutWithChecklist: false,
+            generation: gen,
+          }
+        }
+        const revokedLeaseIds = activeLeases
+          .filter(l => l.ticketId === input.ticketId && !l.revoked)
+          .map(l => l.leaseId)
+        const rec = options.policyEngine.startTakeover(input.ticketId, input.operatorLogin)
+        const gen = options.policyEngine.getTakeoverGeneration?.(input.ticketId) ?? ticketGenerations.get(input.ticketId) ?? 1
+        return {
+          ticketId: rec.ticketId,
+          state: rec.phase === 'taking_over' ? 'taking_over' : 'handed_over',
+          initiatedBy: rec.operatorLogin,
+          initiatedAt: rec.startedAt,
+          deadlineAt: rec.updatedAt,
+          revokedLeaseIds,
+          pendingInFlightActions: [],
+          timedOutWithChecklist: false,
+          generation: gen,
+        }
+      },
+      resumeFromHandover: (input: {
+        readonly ticketId: string
+        readonly operatorLogin: string
+        readonly operatorIsAuthorizedMaintainer: boolean
+      }): { readonly generation: number } => {
+        const parsed = parseCommunityTargetRef(input.ticketId)
+        if (parsed) {
+          options.policyEngine.resumeTakeover(parsed.storeKey, input.operatorLogin)
+          for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
+            if (options.policyEngine.stateStore.isTicketTakenOver(saTicket.id)) {
+              options.policyEngine.resumeTakeover(saTicket.id, input.operatorLogin)
+            }
+          }
+          const persistedGen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+          const nextGen = persistedGen ?? ((ticketGenerations.get(parsed.storeKey) ?? 1) + 1)
+          ticketGenerations.set(parsed.storeKey, nextGen)
+          if (ticketGenerations.size > 1_000) {
+            const oldest = ticketGenerations.keys().next().value
+            if (oldest !== undefined) ticketGenerations.delete(oldest)
+          }
+          return { generation: nextGen }
+        }
+        options.policyEngine.resumeTakeover(input.ticketId, input.operatorLogin)
+        const persistedGen = options.policyEngine.getTakeoverGeneration?.(input.ticketId)
+        const nextGen = persistedGen ?? ((ticketGenerations.get(input.ticketId) ?? 1) + 1)
+        ticketGenerations.set(input.ticketId, nextGen)
+        if (ticketGenerations.size > 1_000) {
+          const oldest = ticketGenerations.keys().next().value
+          if (oldest !== undefined) ticketGenerations.delete(oldest)
+        }
+        return { generation: nextGen }
+      },
+    },
+  } as unknown as PolicyGovernanceHub
+
+  const mergeCorpusAndRecentItems = (
+    explicit: readonly IndexedCommunityItem[] | undefined,
+    recent: readonly IndexedCommunityItem[] | undefined,
+  ): readonly IndexedCommunityItem[] => {
+    const byKey = new Map<string, IndexedCommunityItem>()
+    for (const item of explicit ?? []) {
+      byKey.set(`${item.kind}:${item.number}`, item)
+    }
+    for (const item of recent ?? []) {
+      const k = `${item.kind}:${item.number}`
+      const prev = byKey.get(k)
+      byKey.set(k, prev
+        ? {
+            ...prev,
+            title: item.title || prev.title,
+            body: item.body || prev.body,
+            state: item.state,
+            author: item.author || prev.author,
+            labels: item.labels,
+            assignees: item.assignees.length > 0 ? item.assignees : prev.assignees,
+            changedPaths: item.changedPaths.length > 0 ? item.changedPaths : prev.changedPaths,
+            updatedAt: item.updatedAt || prev.updatedAt,
+          }
+        : item)
+    }
+    return [...byKey.values()].map(applyLiveOverlay)
+  }
+
+  const loadCorpusItemsAsync = async (): Promise<readonly IndexedCommunityItem[]> => {
+    const explicit = options.listCorpusItems?.() ?? []
+    const forge = options.getForge()
+    const listRecentFn = forge && 'listRecent' in forge && typeof (forge as SaForgeLike).listRecent === 'function'
+      ? (forge as SaForgeLike).listRecent!.bind(forge)
+      : undefined
+    if (!listRecentFn) {
+      return explicit.map(applyLiveOverlay)
+    }
+    const now = Date.now()
+    if (!cachedRecentItems || cachedRecentItems.expiresAt <= now) {
+      const rawList = await listRecentFn(40).catch(() => [])
+      const normalized = rawList
+        .map(item => coerceForgeCorpusItem(item))
+        .filter((item): item is IndexedCommunityItem => item !== undefined)
+      cachedRecentItems = { expiresAt: now + 15_000, items: normalized }
+      // Write back newly discovered closed/merged, reopened, or updated items into SA corpus & policyEngine
+      const explicitMap = new Map(explicit.map(i => [`${i.kind}:${i.number}`, i]))
+      for (const item of normalized) {
+        const prev = explicitMap.get(`${item.kind}:${item.number}`)
+        const changedState = !prev || prev.state !== item.state
+        const changedTitle = Boolean(prev && item.title && prev.title !== item.title)
+        const changedLabels = Boolean(prev && (prev.labels.length !== item.labels.length || prev.labels.some((l, idx) => l !== item.labels[idx])))
+        if (isTerminalState(item.state) || changedState || changedTitle || changedLabels) {
+          syncObservedToHost({
+            kind: item.kind,
+            number: item.number,
+            state: item.state,
+            title: item.title,
+            labels: item.labels,
+            author: item.author,
+            body: item.body,
+            changedPaths: item.changedPaths,
+            updatedAt: item.updatedAt,
+          })
+        }
+      }
+    }
+    return mergeCorpusAndRecentItems(explicit, cachedRecentItems.items)
+  }
+
+  const listIndexedItemsSync = (): readonly IndexedCommunityItem[] =>
+    mergeCorpusAndRecentItems(options.listCorpusItems?.(), cachedRecentItems?.items)
+
+  /**
+   * Projects open community work items (GitCode / GitHub Issues & PRs) keyed exclusively by
+   * public community refs (`issue#N` / `pr#N`). SA internal worker `Ticket` IDs and unbound
+   * internal tickets are intentionally never disclosed to developers or maintainers.
+   */
+  const listOpenGoalTickets = (): readonly OpenGoalTicketSummary[] => {
+    const out: OpenGoalTicketSummary[] = []
+    const seen = new Set<string>()
+    const openSaTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
+    const corpusOpen = listIndexedItemsSync().filter(ci => ci.state === 'open')
+
+    for (const item of corpusOpen) {
+      const targetRef = formatCommunityTargetRef(item.kind, item.number)
+      if (seen.has(targetRef)) continue
+      seen.add(targetRef)
+      const boundSa = openSaTickets.find(t => isSaTicketBoundToTarget(t, item.number, item.kind === 'pr'))
+      const stage = boundSa?.stage ? normalizeWorkflowStage(boundSa.stage, item.stage) : item.stage
+      out.push({
+        ticketId: targetRef,
+        title: item.title,
+        stage,
+        ...(item.kind === 'issue' ? { primaryIssueNumber: item.number } : {}),
+        targetKind: item.kind,
+        targetNumbers: [item.number],
+        boundTargets: [{ kind: item.kind, number: item.number }],
+        requiredDeliverables: item.kind === 'pr' ? ['代码评审确认', '门禁检查通过'] : ['复现信息确认', '关联修复 PR'],
+        neededContribution: item.kind === 'pr' ? '协助评审改动边界或补充回归用例' : '补充最小复现或提交关联修复 PR',
+      })
+    }
+
+    // Also project community Issues/PRs bound to active SA work not yet present in the corpus snapshot
+    for (const t of openSaTickets) {
+      const extracted = extractSaTicketThreadTargets(t)
+      if (!extracted.kind || extracted.numbers.length === 0) continue
+      const primaryNum = extracted.numbers[0]!
+      if (isTargetKnownClosed(extracted.kind, primaryNum)) continue
+      const targetRef = formatCommunityTargetRef(extracted.kind, primaryNum)
+      if (seen.has(targetRef)) continue
+      seen.add(targetRef)
+      const isPull = extracted.kind === 'pr'
+      const inferredFallback = t.delivery
+        ? (isPull ? 'P4' : 'I3')
+        : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
+          ? (isPull ? 'P3' : 'I2')
+          : (isPull ? 'P0' : 'I0')
+      const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+      const firstIssue = extracted.allBindings.find(b => b.kind === 'issue')
+      out.push({
+        ticketId: targetRef,
+        title: t.title,
+        stage,
+        ...(firstIssue !== undefined ? { primaryIssueNumber: firstIssue.number } : {}),
+        targetKind: extracted.kind,
+        targetNumbers: extracted.numbers,
+        boundTargets: extractAllSaTicketThreadBindings(t),
+        requiredDeliverables: isPull ? ['代码评审确认', '门禁检查通过'] : ['复现信息确认', '关联修复 PR'],
+        neededContribution: isPull ? '协助评审改动边界或补充回归用例' : '补充最小复现或提交关联修复 PR',
+      })
+    }
+
+    return out
+  }
+
+  const listActiveTakeovers = (): readonly TakeoverSession[] => {
+    const stateStoreWithTakeovers = options.policyEngine.stateStore as unknown as {
+      listActiveTakeoverTicketIds?: () => readonly string[]
+    }
+    const rawIds: readonly string[] = options.policyEngine.listActiveTakeoverTicketIds?.()
+      ?? (typeof stateStoreWithTakeovers.listActiveTakeoverTicketIds === 'function'
+        ? stateStoreWithTakeovers.listActiveTakeoverTicketIds()
+        : [])
+    if (rawIds.length === 0) return []
+    const openSaTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
+    const byPublicId = new Map<string, TakeoverSession>()
+    for (const rawId of rawIds) {
+      const parsed = parseCommunityTargetRef(rawId)
+      if (parsed) {
+        if (isTargetKnownClosed(parsed.kind, parsed.number)) continue
+        const session = hubProjection.writeLeases.takeoverStatus(parsed.canonicalId)
+        if (session && !byPublicId.has(parsed.canonicalId)) {
+          byPublicId.set(parsed.canonicalId, session)
+        }
+        continue
+      }
+      // Translate internal SA worker ticket takeovers (e.g. initiated from Admin Panel) into public community Issue/PR refs;
+      // unbound internal SA worker tickets are never exposed to developers or maintainers.
+      const boundSa = openSaTickets.find(t => t.id === rawId)
+      if (!boundSa) continue
+      const extracted = extractSaTicketThreadTargets(boundSa)
+      if (!extracted.kind || extracted.numbers.length === 0) continue
+      if (isTargetKnownClosed(extracted.kind, extracted.numbers[0]!)) continue
+      const publicRef = formatCommunityTargetRef(extracted.kind, extracted.numbers[0]!)
+      if (byPublicId.has(publicRef)) continue
+      const session = hubProjection.writeLeases.takeoverStatus(publicRef)
+      if (session) byPublicId.set(publicRef, session)
+    }
+    return [...byPublicId.values()]
+  }
+
+  const syncLiveStates = async (): Promise<void> => {
+    const mergedCorpus = await loadCorpusItemsAsync()
+    const targets = new Map<string, { readonly kind: 'issue' | 'pr'; readonly number: number }>()
+    const addTarget = (kind: 'issue' | 'pr', number: number | undefined): void => {
+      if (!number || !Number.isInteger(number) || number <= 0) return
+      const key = `${kind}:${number}`
+      if (!targets.has(key)) targets.set(key, { kind, number })
+    }
+
+    // 1. Targets referenced by pending Gate ③ drafts
+    for (const d of options.policyEngine.listDrafts('pending', 100)) {
+      if (!matchesActiveSource(d.payload?.source, d.repoKey)) continue
+      const num = typeof d.payload?.targetNumber === 'number' ? d.payload.targetNumber : undefined
+      addTarget(d.payload?.isPull ? 'pr' : 'issue', num)
+    }
+    // 2. Targets referenced by active takeovers
+    for (const tk of listActiveTakeovers()) {
+      const parsed = parseCommunityTargetRef(tk.ticketId)
+      if (parsed) addTarget(parsed.kind, parsed.number)
+    }
+    // 3. Targets referenced by open SA worker tickets
+    for (const t of (options.runtime?.store.tickets.open() ?? []).filter(tk => !tk.ended && ticketMatchesActiveSource(tk))) {
+      const extracted = extractSaTicketThreadTargets(t)
+      if (extracted.kind && extracted.numbers[0]) addTarget(extracted.kind, extracted.numbers[0])
+    }
+    // 4. Open corpus items triggering static maintainer cards, open PRs, or assigned/remediation threads
+    for (const ci of mergedCorpus) {
+      if (ci.state !== 'open') continue
+      if (
+        ci.kind === 'pr'
+        || ci.assignees.length > 0
+        || ci.labels.includes('needs-human-review')
+        || ci.labels.includes('duplicate')
+        || ci.labels.includes('issue-check-failed')
+        || ci.labels.includes('pr-check-failed')
+      ) {
+        addTarget(ci.kind, ci.number)
+      }
+    }
+
+    // Bounded live reconciliation (up to 15 targets per 15s cache window; top 10 also extract comment collaboration signals)
+    const batch = [...targets.values()].slice(0, 15)
+    if (batch.length > 0) {
+      const authorLookup = new Map(mergedCorpus.map(ci => [`${ci.kind}:${ci.number}`, ci.author]))
+      await Promise.all(
+        batch.map((t, idx) =>
+          refreshLiveItemState(t.kind, t.number, {
+            authorLogin: authorLookup.get(`${t.kind}:${t.number}`),
+            includeComments: idx < 10,
+          }),
+        ),
+      )
+    }
+  }
+
+  const toCollaborationSignal = (
+    entry: {
+      readonly kind: 'issue' | 'pr'
+      readonly number: number
+      readonly mergeable?: boolean
+      readonly headSha?: string
+      readonly conflictEpoch?: string
+      readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
+      readonly latestAuthorActivityAt?: string
+      readonly latestReviewOrRemediationAt?: string
+      readonly authorPushedNewCommit?: boolean
+      readonly reviewers?: readonly string[]
+      readonly directMentions?: readonly DirectMentionSignal[]
+      readonly latestCommentAtByActor?: Readonly<Record<string, string>>
+    },
+  ): TargetCollaborationSignals => ({
+    kind: entry.kind,
+    number: entry.number,
+    ...(entry.headSha ? { headSha: entry.headSha } : {}),
+    ...(entry.conflictEpoch ? { conflictEpoch: entry.conflictEpoch } : {}),
+    ...(typeof entry.mergeable === 'boolean' ? { mergeable: entry.mergeable } : {}),
+    ...(entry.prReviewFeedback ? { prReviewFeedback: entry.prReviewFeedback } : {}),
+    ...(entry.latestAuthorActivityAt ? { latestAuthorActivityAt: entry.latestAuthorActivityAt } : {}),
+    ...(entry.latestReviewOrRemediationAt ? { latestReviewOrRemediationAt: entry.latestReviewOrRemediationAt } : {}),
+    ...(entry.authorPushedNewCommit ? { authorPushedNewCommit: entry.authorPushedNewCommit } : {}),
+    ...(entry.reviewers && entry.reviewers.length > 0 ? { reviewers: entry.reviewers } : {}),
+    ...(entry.directMentions && entry.directMentions.length > 0 ? { directMentions: entry.directMentions } : {}),
+    ...(entry.latestCommentAtByActor ? { latestCommentAtByActor: entry.latestCommentAtByActor } : {}),
+  })
+
+  return {
+    platform,
+    get repository(): string {
+      return options.getRepository() || 'default/repo'
+    },
+    get targetBranch(): string {
+      return options.policyEngine.getCompiled().snapshot.targetBranch || fallbackTargetBranch
+    },
+    get hub(): PolicyGovernanceHub {
+      return hubProjection
+    },
+    get gatedForge(): PolicyGatedForge {
+      return resolveActiveGatedForge()
+    },
+    getOrgBaseline: () => options.policyEngine.service.core.getOrgBaseline(),
+    getRawPolicyYaml: () => {
+      const eff = options.policyEngine.effectiveView()
+      if (eff.repoPolicy.found && eff.repoPolicy.rawYaml && eff.repoPolicy.rawYaml.trim()) {
+        return eff.repoPolicy.rawYaml
+      }
+      return eff.effectiveYaml
+    },
+    getPolicyCompileContext: (): HostPolicyCompileContext => {
+      const eff = options.policyEngine.effectiveView()
+      return {
+        ...(eff.repoPolicy.commitSha ? { baselineCommitSha: eff.repoPolicy.commitSha } : {}),
+      }
+    },
+    ...(options.getPrecheckRules ? { getPrecheckRules: options.getPrecheckRules } : {}),
+    async loadRepoIssueTemplates(): Promise<readonly RepoIssueTemplateSummary[]> {
+      const repoKey = (options.getRepository() || 'default/repo').toLowerCase()
+      const now = Date.now()
+      if (cachedIssueTemplates && cachedIssueTemplates.repoKey === repoKey && cachedIssueTemplates.expiresAt > now) {
+        return cachedIssueTemplates.items
+      }
+      const forge = options.getForge()
+      if (!forge || typeof forge.listDirectory !== 'function' || typeof forge.readFile !== 'function') {
+        return []
+      }
+      const optionalHeadingRx = /(?:[（(\[]\s*(?:选填|可选|optional)\s*[）)\]]|(?:^|[：:])\s*(?:选填|可选|optional))\s*$/i
+      const instructionHeadingRx = /^(?:填写说明|提交说明|使用说明|instructions|submission\s*instructions)$/i
+      const requiredMarkRx = /必填|必选|必须\s*(?:填写|填入|提供|选择|勾选)|\b(?:required|mandatory)\b|^[*＊][^*＊\s]|[^*＊][*＊]\s*$/i
+
+      const parseTemplateFile = (fileName: string, raw: string): RepoIssueTemplateSummary | undefined => {
+        const lower = fileName.toLowerCase()
+        if (lower === 'config.yml' || lower === 'config.yaml') return undefined
+        if (lower.endsWith('.yml') || lower.endsWith('.yaml')) {
+          const nameMatch = /^name\s*:\s*["']?(.+?)["']?\s*$/m.exec(raw)
+          const titleMatch = /^title\s*:\s*["']?(.+?)["']?\s*$/m.exec(raw)
+          const requiredFields: string[] = []
+          const blocks = raw.split(/^\s*-\s+type\s*:/m).slice(1)
+          for (const block of blocks) {
+            if (/^\s*markdown\b/i.test(block)) continue
+            const labelMatch = /^\s+label\s*:\s*["']?(.+?)["']?\s*$/m.exec(block)
+            const label = labelMatch?.[1]?.trim()
+            if (!label) continue
+            const explicitlyRequired = /^\s+required\s*:\s*true\b/m.test(block)
+            if (explicitlyRequired || (requiredMarkRx.test(label) && !optionalHeadingRx.test(label))) {
+              if (!requiredFields.includes(label)) requiredFields.push(label)
+            }
+          }
+          if (!nameMatch && requiredFields.length === 0) return undefined
+          return {
+            fileName,
+            name: nameMatch?.[1]?.trim() || fileName.replace(/\.(?:ya?ml)$/i, ''),
+            ...(titleMatch?.[1]?.trim() ? { titlePrefix: titleMatch[1].trim() } : {}),
+            requiredFields,
+          }
+        }
+        if (lower.endsWith('.md')) {
+          const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw)
+          const fm = fmMatch?.[1] ?? ''
+          const bodyText = (fmMatch?.[2] ?? raw).replace(/<!--[\s\S]*?-->/g, '')
+          const nameMatch = /^name\s*:\s*["']?(.+?)["']?\s*$/m.exec(fm)
+          const titleMatch = /^title\s*:\s*["']?(.+?)["']?\s*$/m.exec(fm)
+          const requiredFields: string[] = []
+          for (const line of bodyText.split(/\r?\n/)) {
+            const h = /^#{2,3}\s+(.+?)\s*$/.exec(line.trim())
+            if (!h?.[1]) continue
+            const heading = h[1].replace(/[*_`]/g, '').trim()
+            if (!heading || instructionHeadingRx.test(heading) || optionalHeadingRx.test(heading)) continue
+            if (!requiredFields.includes(heading)) requiredFields.push(heading)
+          }
+          if (!nameMatch && requiredFields.length === 0) return undefined
+          return {
+            fileName,
+            name: nameMatch?.[1]?.trim() || fileName.replace(/\.md$/i, ''),
+            ...(titleMatch?.[1]?.trim() ? { titlePrefix: titleMatch[1].trim() } : {}),
+            requiredFields,
+          }
+        }
+        return undefined
+      }
+
+      const dirs = options.getPrimarySource?.() === 'github'
+        ? ['.github/ISSUE_TEMPLATE', '.gitcode/ISSUE_TEMPLATE']
+        : ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE']
+      const templates: RepoIssueTemplateSummary[] = []
+      for (const dir of dirs) {
+        const entries = await forge.listDirectory(dir).catch(() => [])
+        const candidateFiles = entries
+          .filter(e => e.type === 'file' && /\.(?:ya?ml|md)$/i.test(e.name) && !/^config\.ya?ml$/i.test(e.name))
+          .slice(0, 6)
+        if (candidateFiles.length === 0) continue
+        const loaded = await Promise.all(
+          candidateFiles.map(async f => {
+            const content = await forge.readFile(f.path).catch(() => undefined)
+            return content ? parseTemplateFile(f.name, content) : undefined
+          }),
+        )
+        for (const tpl of loaded) {
+          if (tpl) templates.push(tpl)
+        }
+        if (templates.length > 0) break
+      }
+
+      cachedIssueTemplates = { repoKey, expiresAt: now + 60_000, items: templates }
+      return templates
+    },
+    getDraftResolution(actionId) {
+      // Exact globally unique draft ID first; source/repository constrain legacy action IDs.
+      const drafts = (options.policyEngine.stateStore.listDrafts?.() ?? options.policyEngine.listDrafts()).filter(d => matchesDraftScope(d.payload.source, d.repoKey))
+      const draft = drafts.find(d => d.draftId === actionId)
+        ?? drafts.find(d => d.actionId === actionId && d.status === 'pending')
+        ?? [...drafts].reverse().find(d => d.actionId === actionId)
+      if (!draft || draft.status === 'pending') return undefined
+      const rawTarget = draft.payload.targetNumber ?? draft.payload.number
+      const targetNumber = typeof rawTarget === 'number' ? rawTarget : typeof rawTarget === 'string' && /^\d+$/.test(rawTarget) ? Number(rawTarget) : undefined
+      return {
+        status: draft.status === 'approved' ? 'approved' : 'discarded',
+        operatorLogin: draft.resolvedBy, resolvedAt: draft.resolvedAt,
+        targetNumber,
+        isPull: Boolean(draft.payload.isPull),
+      }
+    },
+    onHeldDraftResolved(actionId, decision, operatorLogin) {
+      const mappedStatus = decision === 'approve' ? 'approved' : 'rejected'
+      const pendingList = options.policyEngine.listDrafts('pending', 100).filter(d => matchesDraftScope(d.payload.source, d.repoKey))
+      // Prefer exact globally unique `draftId` match first (avoids cross-closing colliding `egress-1` across restarts)
+      const exactByDraftId = pendingList.find(p => p.draftId === actionId)
+      if (exactByDraftId) {
+        options.policyEngine.stateStore.updateDraftStatus(exactByDraftId.draftId, mappedStatus, operatorLogin)
+        return
+      }
+      const matchByActionId = pendingList.find(p => p.actionId === actionId)
+      if (matchByActionId) {
+        options.policyEngine.stateStore.updateDraftStatus(matchByActionId.draftId, mappedStatus, operatorLogin)
+      }
+    },
+    ...(typeof options.policyEngine.resolveDraft === 'function' ? {
+      async executeHeldDraftAction(params: {
+        readonly actionId: string
+        readonly kind: string
+        readonly operatorLogin: string
+        readonly decision?: 'approve' | 'discard'
+        readonly editedBody?: string
+        readonly override?: DraftDecisionOverrideInput
+      }) {
+        const pendingList = options.policyEngine.listDrafts('pending', 100).filter(d => matchesDraftScope(d.payload.source, d.repoKey))
+        const pending = pendingList.find(d => d.draftId === params.actionId)
+          ?? pendingList.find(d => d.actionId === params.actionId)
+        if (!pending) {
+          const resolved = (options.policyEngine.stateStore.listDrafts?.() ?? options.policyEngine.listDrafts()).find(d => matchesDraftScope(d.payload.source, d.repoKey) && (d.draftId === params.actionId || d.actionId === params.actionId) && d.status !== 'pending')
+          return { ok: false, code: resolved ? 'DRAFT_ALREADY_HANDLED' : 'DRAFT_NOT_FOUND', error: resolved
+            ? `该待审事项已由 @${resolved.resolvedBy ?? '其他维护者'} 处理完成，无需重复操作。`
+            : '待审事项不存在，请刷新列表。', ...(resolved ? { details: { handledBy: resolved.resolvedBy, handledAt: resolved.resolvedAt, handledDecision: resolved.status } } : {}) }
+        }
+        const saDecision = params.decision === 'discard' ? 'rejected' : 'approved'
+        const pendingTargetNum = typeof pending.payload?.targetNumber === 'number' ? pending.payload.targetNumber : undefined
+        const pendingIsPull = Boolean(pending.payload?.isPull)
+        if (saDecision === 'approved' && !params.override?.skipPublicWrite && pendingTargetNum) {
+          const liveTarget = await refreshLiveItemState(pendingIsPull ? 'pr' : 'issue', pendingTargetNum, { force: true })
+          if (liveTarget && isTerminalState(liveTarget.state)) {
+            const label = formatCommunityDisplayRef(pendingIsPull ? 'pr' : 'issue', pendingTargetNum)
+            const verb = liveTarget.state === 'merged' ? '已合入' : '已关闭'
+            return {
+              ok: true,
+              note: `${label} 当前${verb}，已自动结单，无需重复操作。`,
+            }
+          }
+        }
+        const res = await options.policyEngine.resolveDraft!({
+          draftId: pending.draftId,
+          decision: saDecision,
+          operatorLogin: params.operatorLogin,
+          ...(params.editedBody !== undefined ? { editedBody: params.editedBody } : {}),
+          ...(params.override ? {
+            override: {
+              ...(params.override.finalOutcome ? { outcome: params.override.finalOutcome } : {}),
+              ...(params.override.addLabels !== undefined ? { addLabels: params.override.addLabels } : {}),
+              ...(params.override.removeLabels !== undefined ? { removeLabels: params.override.removeLabels } : {}),
+              ...(params.override.assigneeLogin !== undefined ? { assigneeLogin: params.override.assigneeLogin } : {}),
+              ...(params.override.reviewEvent !== undefined ? { reviewEvent: params.override.reviewEvent } : {}),
+              ...(params.override.note !== undefined ? { note: params.override.note } : {}),
+              ...(params.override.skipPublicWrite !== undefined ? { skipPublicWrite: params.override.skipPublicWrite } : {}),
+            },
+          } : {}),
+        })
+        if (!res.ok) {
+          return { ok: false, error: res.error ?? '草稿执行失败', ...(res.code ? { code: res.code } : {}), ...(res.details ? { details: res.details } : {}) }
+        }
+        liveItemMetaCache.clear()
+        cachedRecentItems = undefined
+        const cascadeSuffix = res.cascadedDraftIds?.length ? `（并联动结单 ${res.cascadedDraftIds.length} 条配套草稿）` : ''
+        const unblockSuffix = res.unblockedGate ? '，已解除门禁阻塞并自动续跑后续流程' : ''
+        const verb = saDecision === 'rejected'
+          ? '已记录维护者否决结论'
+          : params.override?.skipPublicWrite || params.override?.finalOutcome === 'skip_publish'
+            ? '已记录维护者结论（跳过平台外发）'
+            : params.override?.finalOutcome
+              ? '已按维护者最终结论执行'
+              : '已发布审批确认的治理结论'
+        return {
+          ok: true,
+          ...(res.unblockedGate ? { unblockedGate: true } : {}),
+          ...(res.cascadedDraftIds?.length ? { cascadedCount: res.cascadedDraftIds.length } : {}),
+          note: res.deliveryNote
+            ? `${res.deliveryNote}${cascadeSuffix}${unblockSuffix}`
+            : `${verb}${cascadeSuffix}${unblockSuffix}。`,
+        }
+      },
+    } : {}),
+    async resolveTargetChangedPaths(number: number, isPull: boolean): Promise<readonly string[]> {
+      const all = await loadCorpusItemsAsync()
+      const found = all.find(item => item.number === number && (item.kind === 'pr') === isPull)
+      if (found && found.changedPaths.length > 0) {
+        return found.changedPaths
+      }
+      if (!isPull) return []
+      const forge = options.getForge()
+      return forge ? forge.changedPaths(number).catch(() => []) : []
+    },
+    listIndexedItems: listIndexedItemsSync,
+    listConfirmedDecisions: () => {
+      const persisted = options.policyEngine.listConfirmedDecisions?.(200)
+      if (!persisted) return decisions
+      if (decisions.length === 0) return persisted
+      const seen = new Set(persisted.map(d => d.decisionId))
+      return [...persisted, ...decisions.filter(d => !seen.has(d.decisionId))]
+    },
+    listOpenGoalTickets,
+    syncLiveStates,
+    listCollaborationSignals: (): readonly TargetCollaborationSignals[] => {
+      const repoPrefix = `${(options.getRepository() || 'default/repo').toLowerCase()}:`
+      const out: TargetCollaborationSignals[] = []
+      for (const [key, entry] of liveItemMetaCache.entries()) {
+        if (!key.startsWith(repoPrefix)) continue
+        if (isTerminalState(entry.state)) continue
+        out.push(toCollaborationSignal(entry))
+      }
+      return out
+    },
+    getCollaborationSignals: (kind: 'issue' | 'pr', number: number): TargetCollaborationSignals | undefined => {
+      const hit = liveItemMetaCache.get(makeLiveCacheKey(kind, number))
+      if (!hit || isTerminalState(hit.state)) return undefined
+      return toCollaborationSignal(hit)
+    },
+    listApprovedAssignments: () => {
+      const out: {
+        readonly kind: 'issue' | 'pr'
+        readonly number: number
+        readonly assigneeLogin: string
+        readonly assignedBy?: string
+        readonly assignedAt: string
+        readonly source: 'approved_draft' | 'sa_ticket'
+      }[] = []
+      const seen = new Set<string>()
+      const approved = options.policyEngine.listDrafts('approved', 100)
+        .filter(rec => matchesActiveSource(rec.payload?.source, rec.repoKey))
+      for (const rec of approved) {
+        const op = typeof rec.payload?.op === 'string' ? rec.payload.op : undefined
+        if (op !== 'addAssignee' && rec.kind !== 'assign_reviewer') continue
+        const num = typeof rec.payload?.targetNumber === 'number'
+          ? rec.payload.targetNumber
+          : (typeof rec.payload?.number === 'number' ? rec.payload.number : undefined)
+        const login = typeof rec.payload?.login === 'string' ? rec.payload.login.trim() : ''
+        if (!num || !login) continue
+        const kind: 'issue' | 'pr' = rec.payload?.isPull ? 'pr' : 'issue'
+        const dedupKey = `${kind}:${num}:${login.toLowerCase()}`
+        if (seen.has(dedupKey)) continue
+        seen.add(dedupKey)
+        out.push({
+          kind,
+          number: num,
+          assigneeLogin: login,
+          ...(rec.resolvedBy ? { assignedBy: rec.resolvedBy } : {}),
+          assignedAt: rec.resolvedAt ?? rec.createdAt,
+          source: 'approved_draft',
+        })
+      }
+      const openSaTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
+      for (const t of openSaTickets) {
+        if (!t.assignees || t.assignees.length === 0) continue
+        const extracted = extractSaTicketThreadTargets(t)
+        if (!extracted.kind || !extracted.numbers[0]) continue
+        for (const rawLogin of t.assignees) {
+          const login = rawLogin.trim()
+          if (!login) continue
+          const dedupKey = `${extracted.kind}:${extracted.numbers[0]}:${login.toLowerCase()}`
+          if (seen.has(dedupKey)) continue
+          seen.add(dedupKey)
+          out.push({
+            kind: extracted.kind,
+            number: extracted.numbers[0],
+            assigneeLogin: login,
+            assignedAt: new Date().toISOString(),
+            source: 'sa_ticket',
+          })
+        }
+      }
+      return out
+    },
+    listActiveTakeovers,
+    async getContributorStatuses(login: string): Promise<readonly ContributorWorkItemStatus[]> {
+      const forge = options.getForge()
+      const allItems = await loadCorpusItemsAsync()
+      const authored = allItems.filter(item => item.author.toLowerCase() === login.toLowerCase())
+      // Prioritize open items first, then at most 5 recently closed/merged items so terminal state sync is visible without flooding.
+      const openAuthored = authored.filter(i => i.state === 'open').sort((a, b) => b.number - a.number)
+      const closedAuthored = authored.filter(i => isTerminalState(i.state)).sort((a, b) => b.number - a.number).slice(0, 5)
+      const items = [...openAuthored, ...closedAuthored]
+      const results: ContributorWorkItemStatus[] = []
+      let liveRefreshes = 0
+      for (const item of items) {
+        let effectiveState = item.state
+        let effectiveTitle = item.title
+        let effectiveLabels = item.labels
+        let effectiveAssignees = item.assignees
+        let effectiveMergeable = item.mergeable
+        let remediationSummary: string | undefined
+        let prReviewFeedback: ContributorWorkItemStatus['prReviewFeedback'] | undefined
+
+        if (item.state === 'open' && forge && liveRefreshes < 10) {
+          liveRefreshes += 1
+          const refreshed = await refreshLiveItemState(item.kind, item.number, {
+            authorLogin: item.author,
+            includeComments: true,
+          })
+          if (refreshed) {
+            if (refreshed.state) effectiveState = refreshed.state
+            if (refreshed.title) effectiveTitle = refreshed.title
+            if (refreshed.labels) effectiveLabels = refreshed.labels
+            if (refreshed.assignees) effectiveAssignees = refreshed.assignees
+            if (typeof refreshed.mergeable === 'boolean') effectiveMergeable = refreshed.mergeable
+            remediationSummary = refreshed.remediationSummary
+            prReviewFeedback = refreshed.prReviewFeedback
+          }
+        }
+
+        const publicRef = formatCommunityTargetRef(item.kind, item.number)
+        if (isTerminalState(effectiveState)) {
+          const isMerged = effectiveState === 'merged'
+          results.push({
+            number: item.number,
+            kind: item.kind,
+            state: effectiveState,
+            title: effectiveTitle,
+            author: item.author,
+            stage: item.kind === 'pr' ? 'P4' : 'I3',
+            statusSummary: isMerged ? 'PR 已合入 (merged)' : `${item.kind === 'pr' ? 'PR' : 'Issue'} 已关闭 (closed)`,
+            waitingReason: isMerged
+              ? '该 PR 已合入目标分支，相关评审与门禁待办已同步结单。'
+              : '该工单已在平台关闭，相关整改与评审待办已同步关闭。',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: isMerged
+              ? '无需进一步操作，可继续推进下一项社区贡献。'
+              : '当前无需进一步操作；如需继续推进可在平台重新打开或提交新工单。',
+            appealEntry: {
+              available: false,
+              instruction: '',
+            },
+            linkedGoalTicketId: publicRef,
+          })
+          continue
+        }
+
+        const lowerLabels = effectiveLabels.map(l => l.toLowerCase())
+        const isQuarantined = lowerLabels.includes('needs-human-review')
+        const checkFailed = lowerLabels.includes('issue-check-failed') || lowerLabels.includes('pr-check-failed')
+        const isDuplicate = lowerLabels.includes('duplicate')
+        const issueVerifyRaw = item.kind === 'issue' ? options.getIssueVerification?.(item.number) : undefined
+        const issueVerifyVerdict = issueVerifyRaw?.verdict?.trim().toLowerCase()
+        const isOutOfScope = issueVerifyVerdict === 'out_of_scope'
+        const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
+        const effectiveStage = (isQuarantined || checkFailed)
+          ? (item.kind === 'pr' ? 'P0' : 'I0')
+          : item.stage
+        const checkStatus = item.kind === 'pr' && forge?.checkStatus
+          ? await forge.checkStatus(item.number).catch(() => undefined)
+          : undefined
+        const cachedSaDiag = item.kind === 'pr' ? options.getCiDiagnosis?.(item.number) : undefined
+        const hasFreshSaDiag = Boolean(cachedSaDiag?.summary && (checkStatus?.state === 'failure' || !checkStatus))
+        const failedLog = item.kind === 'pr' && !hasFreshSaDiag && checkStatus?.state === 'failure' && forge?.failedCheckLogs
+          ? await forge.failedCheckLogs(item.number).catch(() => undefined)
+          : undefined
+        const redactedLogSummary = hasFreshSaDiag
+          ? redactDiagnosticText(cachedSaDiag!.summary!, 280)
+          : (failedLog ? redactDiagnosticText(failedLog.detail, 280) : undefined)
+        const mappedDiagCategory: 'flaky_infra' | 'code_failure' | 'eng_infra_fault' = cachedSaDiag?.kind === 'flaky_infra'
+          ? 'flaky_infra'
+          : cachedSaDiag?.kind === 'eng_infra_fault'
+            ? 'eng_infra_fault'
+            : 'code_failure'
+        const redactedSuggestedFix = hasFreshSaDiag && cachedSaDiag?.suggestedFix
+          ? redactDiagnosticText(cachedSaDiag.suggestedFix, 280)
+          : '结合门禁报错定位改动文件，在本地跑通单测后推送更新。'
+        const hasPrReviewAction = Boolean(prReviewFeedback && prReviewFeedback.verdict === 'changes_requested')
+        const hasPrReviewApproved = Boolean(prReviewFeedback && prReviewFeedback.verdict === 'approved')
+        const hasMergeConflict = item.kind === 'pr' && (
+          effectiveMergeable === false
+          || lowerLabels.includes('merge-conflict')
+          || lowerLabels.includes('conflict')
+        )
+        results.push({
+          number: item.number,
+          kind: item.kind,
+          state: 'open',
+          title: effectiveTitle,
+          author: item.author,
+          stage: effectiveStage,
+          statusSummary: isQuarantined
+            ? '等待人工安全复核'
+            : checkFailed
+              ? '前置规范检查未通过（待整改补充）'
+              : isDuplicate
+                ? '疑似重复单（待确认归并或复议）'
+                : isOutOfScope
+                  ? '有效性验证：已判定超出本仓范围（待核对归属）'
+                  : isVerifyInvalid
+                    ? '有效性验证：待补充有效复现依据'
+                    : hasPrReviewAction
+                      ? '收到 PR 代码评审意见（待你修改处理）'
+                      : hasPrReviewApproved
+                        ? 'PR 代码评审已通过'
+                        : prReviewFeedback ? '收到 PR 评审意见（已评论）' : `在途推进中 (${effectiveStage})`,
+          waitingReason: isQuarantined
+            ? (remediationSummary
+                ? `触发自动准入保护阈值，已转交维护者核验：${remediationSummary}`
+                : '触发自动准入保护阈值，已转交模块维护者人工核验（无需重复发帖催办）')
+            : checkFailed
+              ? (remediationSummary
+                  ? `规范检查未通过（已打标 ${lowerLabels.includes('pr-check-failed') ? 'pr-check-failed' : 'issue-check-failed'}）：${remediationSummary}`
+                  : '缺少必填环境/复现信息或模板字段，按模板编辑原帖正文后系统将自动复检')
+              : isDuplicate
+                ? (remediationSummary
+                    ? `命中相似历史单（duplicate）：${remediationSummary}`
+                    : '检测到与已有社区单据高度相似，请确认是否同根或提交独立根因说明')
+                : (isOutOfScope || isVerifyInvalid) && issueVerifyRaw?.summary
+                  ? redactDiagnosticText(issueVerifyRaw.summary, 240)
+                  : hasPrReviewAction
+                    ? `已发布 ${prReviewFeedback!.findingCount} 条 PR 评审意见（${prReviewFeedback!.reviewers.join('、')}）：${prReviewFeedback!.summary}`
+                    : hasPrReviewApproved
+                      ? `评审结论已通过（${prReviewFeedback!.reviewers.join('、')}），等待维护者最终合入`
+                      : prReviewFeedback?.verdict === 'commented'
+                        ? `已收到评审评论：${prReviewFeedback.summary}`
+                        : checkStatus?.state === 'pending'
+                          ? '常规编译已就绪，正在等待模块维护者评审与实机门禁回执'
+                          : '已分诊至对应模块队列，按维护者注意力配额有序流转中',
+          pendingApproverRoles: effectiveAssignees.length > 0
+            ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
+            : ['SIG 模块 Committer / Maintainer'],
+          missingVerificationReceipts: item.kind === 'pr' && checkStatus?.state !== 'success'
+            ? ['目标分支最新 SHA 门禁回执']
+            : [],
+          nextContributorAction: checkFailed
+            ? '请按原帖整改提示编辑标题与正文补齐必填模板要素，保存后 SA 将自动复检并继续推进'
+            : isDuplicate
+              ? '请查看关联历史单；若确属独立根因，可按下方复议入口提供反例申请 dedup-override'
+              : isOutOfScope
+                ? '请核对归属仓库并在对应项目提交，或补充证明属于本仓代码的复现依据'
+                : isVerifyInvalid
+                  ? '请按原帖有效性验证说明补充本仓可复现环境与代码证据'
+                  : hasPrReviewAction
+                    ? '请查看下方 PR 评审意见并在本地修改后推送更新，或一键发送至本地 Coding Agent 原位修复'
+                    : redactedLogSummary
+                      ? '可拉取下方脱敏 CI 诊断至本地 Coding Agent 修复后重推分支'
+                      : '当前无需额外操作，进展变更将自动同步',
+          appealEntry: {
+            available: isQuarantined || isDuplicate,
+            instruction: '若确认属于误拦或存在独立根因反例，可通过 MCP 提交结构化复议依据，请求维护者添加 guard-override / dedup-override 标签放行。',
+          },
+          linkedGoalTicketId: publicRef,
+          ...(issueVerifyRaw?.verdict ? {
+            issueVerification: {
+              verdict: issueVerifyRaw.verdict,
+              ...(issueVerifyRaw.summary ? { summary: redactDiagnosticText(issueVerifyRaw.summary, 240) } : {}),
+            },
+          } : {}),
+          ...(prReviewFeedback ? { prReviewFeedback } : {}),
+          ...(hasMergeConflict ? { mergeConflict: true } : {}),
+          ...(redactedLogSummary ? {
+            ciDiagnosis: {
+              category: mappedDiagCategory,
+              gateRuleId: (hasFreshSaDiag && cachedSaDiag?.gateRuleId) ? cachedSaDiag.gateRuleId : 'SA-CI-DOCTOR',
+              jobName: (hasFreshSaDiag && cachedSaDiag?.jobName) ? cachedSaDiag.jobName : (failedLog?.jobName ?? 'ci-gate'),
+              summary: redactedLogSummary,
+              affectedFiles: item.changedPaths.slice(0, 5),
+              suggestedFix: redactedSuggestedFix,
+              localCodingAgentCommand: `@community-collab 请拉取 PR #${item.number} 的门禁诊断与仓规契约并在本地修复`,
+            },
+          } : {}),
+        })
+      }
+      // Keep newly closed/merged items sorted after active open items
+      results.sort((a, b) => {
+        const aClosed = isTerminalState(a.state) ? 1 : 0
+        const bClosed = isTerminalState(b.state) ? 1 : 0
+        if (aClosed !== bClosed) return aClosed - bClosed
+        return b.number - a.number
+      })
+      return results
+    },
+    async getStaticMaintainerCards(): Promise<readonly MaintainerInboxCard[]> {
+      const persistedCardStates = options.policyEngine.listCardStates?.() ?? {}
+      const resolveCardState = (cardId: string) => cardStates.get(cardId) ?? persistedCardStates[cardId]
+      if (options.listMaintainerCards) {
+        const custom = await options.listMaintainerCards()
+        return custom.map(card => ({
+          ...card,
+          authorityStatus: (card.goalTicketId && options.policyEngine.isTicketTakenOver(card.goalTicketId))
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(card.cardId) ?? card.authorityStatus),
+        }))
+      }
+      const openTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
+      const compiled = options.policyEngine.getCompiled()
+      const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+      const firstNonEmpty = (...lists: ReadonlyArray<readonly string[] | undefined>): readonly string[] => {
+        for (const list of lists) {
+          if (list && list.length > 0) return list
+        }
+        return []
+      }
+      const defaultMaintainers = firstNonEmpty(
+        compiled.admission.ownersMap.get(''),
+        compiled.admission.sigRoster?.maintainers,
+        compiled.service?.rbac?.maintainers,
+        compiled.service?.rbac?.admins,
+      )
+      const corpusItems = await loadCorpusItemsAsync()
+      const matchCandidates = (routed: readonly string[], paths: readonly string[]): string[] => {
+        if (paths.length === 0 || compiled.admission.candidateCommitters.length === 0) return []
+        const out: string[] = []
+        for (const cand of compiled.admission.candidateCommitters) {
+          const mentorOk = routed.some(m => strictCase ? m === cand.mentor : m.toLowerCase() === cand.mentor.toLowerCase())
+          if (mentorOk && paths.every(p => matchesAnyGlob(cand.paths, p))) {
+            out.push(cand.gitcodeId)
+          }
+        }
+        return out
+      }
+
+      const cards: MaintainerInboxCard[] = []
+      const seenTargetKeys = new Set<string>()
+      for (const t of openTickets) {
+        const extracted = extractSaTicketThreadTargets(t)
+        // Unbound SA internal worker tickets (no community Issue/PR) are strictly internal to SA and MUST NOT be exposed.
+        if (!extracted.kind || extracted.numbers.length === 0) continue
+        const isPull = extracted.kind === 'pr'
+        const primaryNum = extracted.numbers[0]!
+        const targetKey = `${isPull ? 'pr' : 'issue'}:${primaryNum}`
+        if (seenTargetKeys.has(targetKey)) continue
+        seenTargetKeys.add(targetKey)
+        const matchingCorpus = corpusItems.filter(
+          ci => (ci.kind === 'pr') === isPull && extracted.numbers.includes(ci.number),
+        )
+        const primaryCorpus = matchingCorpus.find(ci => ci.number === primaryNum)
+        // Drop static decision card immediately once the underlying community Issue/PR is closed or merged!
+        if (isTargetKnownClosed(extracted.kind, primaryNum) || isTerminalState(primaryCorpus?.state)) continue
+
+        const targetRef = formatCommunityTargetRef(isPull ? 'pr' : 'issue', primaryNum)
+        const displayRef = formatCommunityDisplayRef(isPull ? 'pr' : 'issue', primaryNum)
+        const cardId = `CARD-${isPull ? 'PR' : 'ISSUE'}-${primaryNum}`
+        const frozen = isAnyBoundTicketTakenOver(targetRef, primaryNum, isPull)
+        const inferredFallback = t.delivery
+          ? (isPull ? 'P4' : 'I3')
+          : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
+            ? (isPull ? 'P3' : 'I2')
+            : (isPull ? 'P0' : 'I0')
+        const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+        const routed = t.assignees && t.assignees.length > 0 ? t.assignees : defaultMaintainers.slice(0, 2)
+        const boundPaths = matchingCorpus.flatMap(ci => ci.changedPaths)
+        const extraNums = extracted.numbers.length > 1
+          ? `（关联 #${extracted.numbers.slice(1).join(', #')}）`
+          : ''
+        cards.push({
+          cardId,
+          category: isPull ? 'competing_pr_selection' : 'root_cause_dedup',
+          priority: 'P1',
+          stage,
+          title: `待决 ${displayRef}：${primaryCorpus?.title ?? t.title}`,
+          rawEventsCondensed: 1,
+          savedDownstreamRuns: 1,
+          savedNpuJobs: 0,
+          summary: `社区 ${displayRef}${extraNums} 当前处于推进阶段 ${stage}，维护者可原位拍板或一键人工接管。`,
+          targetNumbers: extracted.numbers,
+          goalTicketId: targetRef,
+          routedMaintainers: routed,
+          pairedCoReviewers: matchCandidates(routed, boundPaths),
+          authorityStatus: frozen
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
+          availableActions: frozen
+            ? []
+            : isPull
+              ? ['confirm_pr_selection', 'preempt_takeover']
+              : ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+        })
+      }
+
+      // Synthesize real SA corpus-backed governance cards (quarantined guard items, duplicate candidates, competing PRs)
+      const coveredTargets = new Set<string>(
+        cards.flatMap(c => c.targetNumbers.map(n => `${c.category === 'competing_pr_selection' ? 'pr' : 'issue'}:${n}`)),
+      )
+      const routedDefault = defaultMaintainers.slice(0, 2)
+
+      // 1. Quarantined items (`needs-human-review` from SA `intake-guard`)
+      const quarantined = corpusItems.filter(ci => ci.state === 'open' && ci.labels.includes('needs-human-review'))
+      if (quarantined.length > 0) {
+        const primaryQ = quarantined[0]!
+        const cardId = `CARD-GUARD-${primaryQ.number}`
+        const nums = quarantined.map(q => q.number)
+        const targetRef = formatCommunityTargetRef(primaryQ.kind, primaryQ.number)
+        const frozen = isAnyBoundTicketTakenOver(targetRef, primaryQ.number, primaryQ.kind === 'pr')
+        cards.push({
+          cardId,
+          category: 'flood_anomaly_batch',
+          priority: 'P1',
+          stage: 'I0',
+          title: `待复核隔离单（intake-guard 命中 ${quarantined.length} 条）：#${nums.slice(0, 5).join(', #')}`,
+          rawEventsCondensed: quarantined.length,
+          savedDownstreamRuns: quarantined.length,
+          savedNpuJobs: quarantined.filter(q => q.kind === 'pr').length,
+          summary: `SA intake-guard 已为 ${quarantined.length} 条待复核投稿添加 needs-human-review 隔离标签，维护者可确认保持隔离或一键授予 guard-override 放行。`,
+          targetNumbers: nums,
+          goalTicketId: targetRef,
+          routedMaintainers: routedDefault,
+          pairedCoReviewers: [],
+          authorityStatus: frozen
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
+          availableActions: frozen ? [] : ['batch_quarantine_confirm', 'grant_guard_override', 'preempt_takeover'],
+        })
+      }
+
+      // 2. Duplicate candidates (`duplicate` label from SA `intake-dedup`)
+      const dupItems = corpusItems.filter(
+        ci => ci.state === 'open' && ci.kind === 'issue' && ci.labels.includes('duplicate') && !coveredTargets.has(`issue:${ci.number}`),
+      )
+      for (const dup of dupItems.slice(0, 5)) {
+        const cardId = `CARD-DEDUP-${dup.number}`
+        const targetRef = formatCommunityTargetRef('issue', dup.number)
+        const frozen = isAnyBoundTicketTakenOver(targetRef, dup.number, false)
+        cards.push({
+          cardId,
+          category: 'root_cause_dedup',
+          priority: 'P2',
+          stage: dup.stage,
+          title: `同根去重待拍板：Issue #${dup.number} — ${dup.title}`,
+          rawEventsCondensed: 1,
+          savedDownstreamRuns: 1,
+          savedNpuJobs: 0,
+          summary: `SA intake-dedup 已标记 Issue #${dup.number} 为候选重复单；维护者可确认归并或添加 dedup-override 保持独立跟踪。`,
+          targetNumbers: [dup.number],
+          goalTicketId: targetRef,
+          routedMaintainers: routedDefault,
+          pairedCoReviewers: matchCandidates(routedDefault, dup.changedPaths),
+          authorityStatus: frozen
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
+          availableActions: frozen ? [] : ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+        })
+      }
+
+      // 3. Competing open PRs modifying overlapping files
+      const openPrsWithPaths = corpusItems.filter(ci => ci.state === 'open' && ci.kind === 'pr' && ci.changedPaths.length > 0)
+      const pairedPrSeen = new Set<number>()
+      for (let i = 0; i < openPrsWithPaths.length; i += 1) {
+        const prA = openPrsWithPaths[i]!
+        if (pairedPrSeen.has(prA.number) || coveredTargets.has(`pr:${prA.number}`)) continue
+        const setA = new Set(prA.changedPaths)
+        const overlapping = openPrsWithPaths
+          .slice(i + 1)
+          .filter(prB => !pairedPrSeen.has(prB.number) && prB.changedPaths.some(p => setA.has(p)))
+        if (overlapping.length === 0) continue
+        const group = [prA, ...overlapping]
+        for (const item of group) pairedPrSeen.add(item.number)
+        const sharedPaths = prA.changedPaths.filter(p => overlapping.some(o => o.changedPaths.includes(p)))
+        const cardId = `CARD-COMPETING-PR-${prA.number}`
+        const targetRef = formatCommunityTargetRef('pr', prA.number)
+        const frozen = isAnyBoundTicketTakenOver(targetRef, prA.number, true)
+        cards.push({
+          cardId,
+          category: 'competing_pr_selection',
+          priority: 'P1',
+          stage: prA.stage,
+          title: `并发竞争 PR 选稿：#${group.map(g => g.number).join(' vs #')}（重叠 ${sharedPaths.length} 个文件）`,
+          rawEventsCondensed: group.length,
+          savedDownstreamRuns: group.length - 1,
+          savedNpuJobs: group.length - 1,
+          summary: `检测到 ${group.length} 个开放 PR 修改了相同文件（${sharedPaths.slice(0, 3).join(', ')}），维护者可确认主线选稿并指派主审。`,
+          targetNumbers: group.map(g => g.number),
+          goalTicketId: targetRef,
+          routedMaintainers: routedDefault,
+          pairedCoReviewers: matchCandidates(routedDefault, sharedPaths),
+          authorityStatus: frozen
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
+          availableActions: frozen ? [] : ['confirm_pr_selection', 'assign_with_co_reviewer', 'preempt_takeover'],
+        })
+      }
+
+      // 4. Contributor-submitted structured appeals (`CARD-APPEAL-...`)
+      const persistedAppeals = options.policyEngine.listAppeals?.('pending', 50) ?? []
+      const mergedAppeals = new Map<string, ContributorAppealRecord>()
+      for (const a of persistedAppeals) mergedAppeals.set(a.appealId, a)
+      for (const a of appeals.values()) {
+        if (a.status === 'pending') mergedAppeals.set(a.appealId, a)
+        else mergedAppeals.delete(a.appealId)
+      }
+      for (const appeal of mergedAppeals.values()) {
+        if (isTargetKnownClosed(appeal.kind, appeal.number)) continue
+        const targetItem = corpusItems.find(ci => ci.kind === appeal.kind && ci.number === appeal.number)
+        if (targetItem && targetItem.state !== 'open') continue
+        const cardId = `CARD-APPEAL-${appeal.kind.toUpperCase()}-${appeal.number}`
+        const targetRef = formatCommunityTargetRef(appeal.kind, appeal.number)
+        const frozen = isAnyBoundTicketTakenOver(targetRef, appeal.number, appeal.kind === 'pr')
+        const isGuard = appeal.appealType === 'guard_override'
+        cards.unshift({
+          cardId,
+          category: isGuard ? 'flood_anomaly_batch' : 'root_cause_dedup',
+          priority: 'P0',
+          stage: targetItem?.stage ?? (appeal.kind === 'pr' ? 'P0' : 'I0'),
+          title: `贡献者复议申诉：${formatCommunityDisplayRef(appeal.kind, appeal.number)}${targetItem?.title ? ` — ${targetItem.title}` : ''}`,
+          rawEventsCondensed: 1,
+          savedDownstreamRuns: 1,
+          savedNpuJobs: 0,
+          summary: `作者 @${appeal.authorLogin} 提交结构化复议（${isGuard ? '申请 guard-override 解除隔离' : '申请 dedup-override 判为独立单'}）：${appeal.reason}`,
+          ...(appeal.counterExample ? { counterExampleWarning: `贡献者反例/补充依据：${appeal.counterExample}` } : {}),
+          targetNumbers: [appeal.number],
+          goalTicketId: targetRef,
+          routedMaintainers: routedDefault,
+          pairedCoReviewers: matchCandidates(routedDefault, targetItem?.changedPaths ?? []),
+          authorityStatus: frozen
+            ? 'Taken_Over_By_Human'
+            : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
+          availableActions: frozen
+            ? []
+            : isGuard
+              ? ['grant_guard_override', 'batch_quarantine_confirm', 'preempt_takeover']
+              : ['keep_independent_decision', 'confirm_dedup_decision', 'preempt_takeover'],
+        })
+      }
+
+      return cards
+    },
+    markCardResolved(cardId, resolution) {
+      if (!cardStates.has(cardId) && cardStates.size >= 1_000) {
+        const oldestKey = cardStates.keys().next().value
+        if (oldestKey !== undefined) cardStates.delete(oldestKey)
+      }
+      cardStates.set(cardId, resolution.status)
+      liveItemMetaCache.clear()
+      cachedRecentItems = undefined
+      options.policyEngine.setCardState?.(cardId, resolution.status)
+      if (resolution.decision) {
+        options.policyEngine.saveConfirmedDecision?.(resolution.decision)
+        decisions.unshift(resolution.decision)
+        if (decisions.length > 500) decisions.length = 500
+      }
+    },
+    reconcileDraftsAfterCardDecision(input) {
+      if (typeof options.policyEngine.reconcileDraftsForCardDecision !== 'function') return []
+      return options.policyEngine.reconcileDraftsForCardDecision({
+        ...(options.getPrimarySource ? { source: options.getPrimarySource() } : {}),
+        repo: options.getRepository(),
+        targetNumbers: input.targetNumbers,
+        isPull: input.isPull,
+        scenarios: input.scenarios,
+        operatorLogin: input.operatorLogin,
+      })
+    },
+    recordAuditReceipt(receipt) {
+      options.policyEngine.saveAuditReceipt?.(receipt)
+      receipts.unshift(receipt)
+      if (receipts.length > 500) receipts.length = 500
+    },
+    listAuditReceipts: () => {
+      const persisted = options.policyEngine.listAuditReceipts?.(200)
+      if (!persisted) return receipts
+      if (receipts.length === 0) return persisted
+      const seen = new Set(persisted.map(r => r.receiptId))
+      return [...persisted, ...receipts.filter(r => !seen.has(r.receiptId))]
+    },
+    saveAppeal(appeal: ContributorAppealRecord) {
+      appeals.set(appeal.appealId, appeal)
+      options.policyEngine.saveAppeal?.(appeal)
+    },
+    listAppeals(status?: 'pending' | 'resolved') {
+      const persisted = options.policyEngine.listAppeals?.(status, 100) ?? []
+      const byId = new Map<string, ContributorAppealRecord>()
+      for (const a of persisted) byId.set(a.appealId, a)
+      for (const a of appeals.values()) {
+        if (!status || a.status === status) byId.set(a.appealId, a)
+        else byId.delete(a.appealId)
+      }
+      return [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    },
+    ackNotifications(actorLogin: string, notificationIds: readonly string[]) {
+      const norm = actorLogin.trim().toLowerCase()
+      if (!norm || notificationIds.length === 0) return
+      let set = ackedNoticesByActor.get(norm)
+      if (!set) {
+        set = new Set<string>()
+        ackedNoticesByActor.set(norm, set)
+      }
+      for (const id of notificationIds) {
+        if (id.trim()) set.add(id.trim())
+      }
+      options.policyEngine.ackNotifications?.(actorLogin, notificationIds)
+    },
+    listAckedNotificationIds(actorLogin: string) {
+      const norm = actorLogin.trim().toLowerCase()
+      if (!norm) return []
+      const persisted = options.policyEngine.listAckedNotificationIds?.(actorLogin) ?? []
+      const local = ackedNoticesByActor.get(norm)
+      if (!local || local.size === 0) return persisted
+      return [...new Set([...persisted, ...local])]
+    },
+    getOpsHealthAlerts() {
+      const alerts: {
+        readonly alertId: string
+        readonly severity: 'action_needed' | 'info'
+        readonly title: string
+        readonly summary: string
+        readonly timestamp: string
+      }[] = []
+      const eff = options.policyEngine.effectiveView()
+      const nowIso = new Date().toISOString()
+      for (const c of eff.activeCircuits ?? []) {
+        alerts.push({
+          alertId: `ops-circuit:${c.targetKey}`,
+          severity: 'action_needed',
+          title: `运维告警：策略熔断器已触发 (${c.targetKey})`,
+          summary: `${c.reason || '检测到出口异常或连续失败，该场景已自动降级保护。'}（只读知会：请前往 SA Admin Panel 3082 核查并解除熔断）`,
+          timestamp: c.trippedAt ?? nowIso,
+        })
+      }
+      if (eff.repoPolicy?.error) {
+        alerts.push({
+          alertId: `ops-repo-policy-sync:${eff.repoKey}`,
+          severity: 'action_needed',
+          title: `运维告警：.community-workflow/policy.yaml 同步失败`,
+          summary: `${eff.repoPolicy.error}（线上已自动保持 LKG 安全快照，请前往 SA Admin Panel 3082 排查）`,
+          timestamp: eff.repoPolicy.syncedAt ?? nowIso,
+        })
+      }
+      return alerts
+    },
+    async listPlatformThreadComments(number: number, isPull: boolean) {
+      const forge = options.getForge()
+      return forge ? forge.comments(number, isPull).catch(() => []) : []
+    },
+  }
+}
+
+export interface SaMcpProjectMountTarget {
+  readonly runtime: SaRuntimeLike
+  readonly policyEngine: SaPolicyEngineBridgeLike
+  readonly getForge: () => SaForgeLike | PolicyGatedForge | undefined
+  readonly getRepository: () => string
+  readonly getPrimarySource?: () => 'gitcode' | 'github'
+  readonly getGitcodeApiBase?: () => string | undefined
+  readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
+  readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
+  readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
+  readonly getIssueVerification?: (issueNumber: number) => { readonly verdict?: string; readonly summary?: string } | undefined
+  readonly getPrecheckRules?: () => HostPrecheckRules
+  readonly syncObservedItemState?: CreateSaPolicyEngineBridgeHostOptions['syncObservedItemState']
+}
+
+export interface MountSaRuntimeMcpGatewayOptions extends SaMcpProjectMountTarget {
+  readonly allowGithubAuth?: boolean
+  readonly resolveProjectTarget?: (selector: string) => SaMcpProjectMountTarget | undefined
+  readonly listProjectTargets?: () => readonly { readonly id: string; readonly repository: string; readonly platform?: 'gitcode' | 'github' }[]
+  readonly mediaDir?: string
+  readonly port?: number
+  readonly bindHost?: string
+  readonly allowedHosts?: readonly string[]
+  readonly allowDemoPersonas?: boolean
+  readonly disposers?: (() => void)[]
+  readonly lifetime?: AbortSignal
+  readonly onError?: (error: Error) => void
+}
+
+export interface MountedSaMcpGateway {
+  readonly server: Server
+  readonly host: McpGatewayHost
+  readonly service: CommunityMcpGatewayService
+  readonly bindHost: string
+  readonly port: number
+  close(): void
+  /** Gracefully closes the HTTP server (including idle/active keep-alive sockets) and resolves once the port is released. */
+  closeAsync(): Promise<void>
+}
+
+/**
+ * One-call non-intrusive mount helper for `superagent/src/app/runtime.ts`.
+ */
+export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOptions): MountedSaMcpGateway {
+  const rawPort = options.port ?? Number(process.env.COMMUNITY_MCP_PORT)
+  if (!Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+    throw new Error(`Invalid COMMUNITY_MCP_PORT: ${String(options.port ?? process.env.COMMUNITY_MCP_PORT)}`)
+  }
+  const port = rawPort
+  const bindHost = resolveGatewayBindHost(options.bindHost)
+  const allowDemo = options.allowDemoPersonas ?? (process.env.COMMUNITY_MCP_DEMO === '1')
+
+  const buildTargetBundle = (target: SaMcpProjectMountTarget) => {
+    const targetHost = createSaPolicyEngineBridgeGatewayHost({
+      getRepository: target.getRepository,
+      ...(target.getPrimarySource ? { getPrimarySource: target.getPrimarySource } : {}),
+      policyEngine: target.policyEngine,
+      getForge: target.getForge,
+      runtime: target.runtime,
+      ...(target.listCorpusItems ? { listCorpusItems: target.listCorpusItems } : {}),
+      ...(target.listMaintainerCards ? { listMaintainerCards: target.listMaintainerCards } : {}),
+      ...(target.getCiDiagnosis ? { getCiDiagnosis: target.getCiDiagnosis } : {}),
+      ...(target.getIssueVerification ? { getIssueVerification: target.getIssueVerification } : {}),
+      ...(target.getPrecheckRules ? { getPrecheckRules: target.getPrecheckRules } : {}),
+      ...(target.syncObservedItemState ? { syncObservedItemState: target.syncObservedItemState } : {}),
+    })
+    const targetAuth = new GitcodeIdentityResolver({
+      repository: target.getRepository() || 'default/repo',
+      getRepository: target.getRepository,
+      ...(target.getGitcodeApiBase ? { getGitcodeApiBase: target.getGitcodeApiBase } : {}),
+      ...(options.allowGithubAuth ? { allowGithubAuth: true } : {}),
+      ...(target.getPrimarySource ? { getPrimarySource: target.getPrimarySource } : {}),
+      allowDemoPersonas: allowDemo,
+    })
+    const targetService = new CommunityMcpGatewayService({ host: targetHost, auth: targetAuth })
+    const targetDispatcher = new McpProtocolDispatcher(targetService)
+    return { host: targetHost, service: targetService, dispatcher: targetDispatcher }
+  }
+
+  const primaryBundle = buildTargetBundle(options)
+  const { host, service, dispatcher } = primaryBundle
+  const projectBundleCache = new WeakMap<object, Map<string, { readonly service: CommunityMcpGatewayService; readonly dispatcher: McpProtocolDispatcher }>>()
+  const resolveRepoService = options.resolveProjectTarget
+    ? (selector: string) => {
+        const target = options.resolveProjectTarget!(selector)
+        if (!target) return undefined
+        const primaryRepo = options.getRepository().toLowerCase()
+        const targetRepo = target.getRepository().toLowerCase()
+        const primarySource = options.getPrimarySource?.() ?? ''
+        const targetSource = target.getPrimarySource?.() ?? ''
+        if (target.runtime === options.runtime && targetRepo === primaryRepo && targetSource === primarySource) {
+          return { service, dispatcher }
+        }
+        const subKey = `${targetSource}:${targetRepo}`
+        let perRuntime = projectBundleCache.get(target.runtime as unknown as object)
+        if (!perRuntime) {
+          perRuntime = new Map()
+          projectBundleCache.set(target.runtime as unknown as object, perRuntime)
+        }
+        const cached = perRuntime.get(subKey)
+        if (cached) return cached
+        const built = buildTargetBundle(target)
+        const entry = { service: built.service, dispatcher: built.dispatcher }
+        perRuntime.set(subKey, entry)
+        return entry
+      }
+    : undefined
+
+  const server = createGatewayHttpServer({
+    service,
+    dispatcher,
+    bindHost,
+    ...(resolveRepoService ? { resolveRepoService } : {}),
+    ...(options.listProjectTargets ? { listAvailableProjects: options.listProjectTargets } : {}),
+    ...(options.mediaDir ? { mediaDir: options.mediaDir } : {}),
+    ...(options.allowedHosts ? { allowedHosts: options.allowedHosts } : {}),
+  })
+
+  let closingPromise: Promise<void> | undefined
+  const closeAsync = (): Promise<void> => {
+    if (closingPromise) return closingPromise
+    closingPromise = new Promise<void>((resolveClose) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveClose()
+      }
+      const timer = setTimeout(done, 3_000)
+      timer.unref?.()
+      try {
+        server.close(() => done())
+        server.closeIdleConnections?.()
+        server.closeAllConnections?.()
+      } catch {
+        done()
+      }
+    })
+    return closingPromise
+  }
+  const close = () => {
+    void closeAsync()
+  }
+  // Never allow async listen/socket errors (e.g. EADDRINUSE) to become unhandled errors that crash the host SA process
+  server.on('error', (err: Error) => {
+    if (options.onError) {
+      options.onError(err)
+    } else {
+      process.stderr.write(`[mcp-gateway] HTTP server error on ${bindHost}:${port}: ${err.message}\n`)
+    }
+    close()
+  })
+  server.listen(port, bindHost)
+
+  options.disposers?.push(close)
+  options.lifetime?.addEventListener('abort', close, { once: true })
+
+  return {
+    server,
+    host,
+    service,
+    bindHost,
+    port,
+    close,
+    closeAsync,
+  }
+}

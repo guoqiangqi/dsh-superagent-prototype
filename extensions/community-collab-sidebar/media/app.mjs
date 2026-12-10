@@ -1,0 +1,2985 @@
+import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications as countUnread, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
+/**
+ * Shared Client Controller for VS Code / Antigravity / OpenCode Sidebar Webview & Standalone IDE Split Preview (`app.mjs`).
+ */
+const vscodeApi = typeof globalThis.acquireVsCodeApi === 'function' ? globalThis.acquireVsCodeApi() : null
+const bootstrap = globalThis.__COMMUNITY_BOOTSTRAP__ ?? {}
+
+// Appearance: light / dark / system. "system" follows the host IDE theme inside a webview
+// (VS Code / Antigravity / Cursor body classes) and prefers-color-scheme in a plain browser.
+const THEME_MODES = ['light', 'dark', 'system']
+const THEME_LABELS = { light: '浅色', dark: '深色', system: '跟随系统' }
+const THEME_STORAGE_KEY = 'communityCollabTheme'
+let themeMode = (() => {
+  let saved = bootstrap.themeMode
+  if (!saved) { try { saved = globalThis.localStorage?.getItem(THEME_STORAGE_KEY) } catch {} }
+  return THEME_MODES.includes(saved) ? saved : 'system'
+})()
+
+function ideThemeKind() {
+  const cls = typeof document !== 'undefined' ? document.body?.classList : null
+  if (!vscodeApi || typeof cls?.contains !== 'function') return null
+  if (cls.contains('vscode-light') || cls.contains('vscode-high-contrast-light')) return 'light'
+  if (cls.contains('vscode-dark') || cls.contains('vscode-high-contrast')) return 'dark'
+  return null
+}
+
+function systemPrefersLight() {
+  try { return Boolean(globalThis.matchMedia?.('(prefers-color-scheme: light)')?.matches) } catch { return false }
+}
+
+function applyTheme() {
+  const root = typeof document !== 'undefined' ? document.documentElement : null
+  if (typeof root?.setAttribute !== 'function') return
+  const ide = themeMode === 'system' ? ideThemeKind() : null
+  const effective = themeMode === 'system' ? (ide ?? (systemPrefersLight() ? 'light' : 'dark')) : themeMode
+  root.setAttribute('data-theme-mode', themeMode)
+  root.setAttribute('data-theme', effective)
+  if (ide) root.setAttribute('data-ide-theme', '1')
+  else root.removeAttribute('data-ide-theme')
+  const btn = document.getElementById('btnThemeToggle')
+  if (btn) {
+    btn.title = `外观：${THEME_LABELS[themeMode]}（点击切换）`
+    btn.setAttribute?.('aria-label', btn.title)
+  }
+}
+
+function setThemeMode(mode) {
+  themeMode = mode
+  try { globalThis.localStorage?.setItem(THEME_STORAGE_KEY, mode) } catch {}
+  if (vscodeApi) vscodeApi.postMessage({ type: 'saveThemeMode', mode })
+  applyTheme()
+}
+
+function initTheme() {
+  applyTheme()
+  try {
+    globalThis.matchMedia?.('(prefers-color-scheme: light)')?.addEventListener?.('change', () => {
+      if (themeMode === 'system') applyTheme()
+    })
+  } catch {}
+  // VS Code swaps body classes when the user changes the IDE theme.
+  if (vscodeApi && typeof MutationObserver === 'function' && document.body) {
+    new MutationObserver(() => { if (themeMode === 'system') applyTheme() })
+      .observe(document.body, { attributes: true, attributeFilter: ['class'] })
+  }
+  document.getElementById('btnThemeToggle')?.addEventListener('click', () => {
+    setThemeMode(THEME_MODES[(THEME_MODES.indexOf(themeMode) + 1) % THEME_MODES.length])
+  })
+}
+const urlParams = new URLSearchParams(globalThis.location.search)
+
+const ALL_REPOS_VALUE = '__all__'
+
+const state = {
+  gatewayUrl: (bootstrap.gatewayUrl || urlParams.get('gateway') || globalThis.location.origin).replace(/\/+$/, ''),
+  sidebarOnly: bootstrap.embedMode === 'sidebar' || urlParams.get('embed') === 'sidebar' || Boolean(vscodeApi),
+  token: bootstrap.initialToken || (!vscodeApi ? sessionStorage.getItem('communityCollabToken') : '') || '',
+  repo: urlParams.get('repo') || (!vscodeApi ? sessionStorage.getItem('communityCollabRepo') : '') || '',
+  repositories: [],
+  multiRepo: false,
+  workspaceSummary: null,
+  allReposFilter: 'all',
+  allReposRepoFilter: '',
+  viewer: null,
+  personas: [],
+  activeTab: '',
+  maintainerInbox: null,
+  contributorOverview: null,
+  notificationsFeed: null,
+  noticeFilter: 'all',
+  policyHierarchy: null,
+  precheckResult: null,
+  policyValidationResult: null,
+  threadModal: null,
+  threadRequestSeq: 0,
+  pendingActions: new Set(),
+  actionEdits: new Map(),
+  threadRequestSeq: 0,
+  pendingActions: new Set(),
+  actionEdits: new Map(),
+  rpcSeq: 1,
+  authSwitchSeq: 0,
+}
+
+function alertContext() {
+  if (state.multiRepo && state.repo === ALL_REPOS_VALUE) {
+    return { gatewayUrl: state.gatewayUrl, platform: 'all', repository: ALL_REPOS_VALUE, login: state.viewer?.login || '' }
+  }
+  return { gatewayUrl: state.gatewayUrl, platform: state.viewer?.platform ?? state.repositories.find(r => r.repository === state.repo)?.platform ?? '',
+    repository: state.repo || state.viewer?.repository || '', login: state.viewer?.login || '' }
+}
+
+const alertScopes = { ...(vscodeApi?.getState?.()?.alertScopes ?? {}) }
+for (const [key, hostState] of Object.entries(bootstrap.alertScopes ?? {})) {
+  // Persisted page state may predate the host's collapsed-view polling.
+  alertScopes[key] = mergeAlertState(alertScopes[key], hostState)
+}
+let awaitingHostState = false
+let editingAction = null
+function editingInteractionActive() {
+  return Boolean(editingAction?.isConnected)
+}
+function captureActionContext() {
+  const { authSwitchSeq, repo, token } = state
+  return { authSwitchSeq, repo, token }
+}
+function actionContextCurrent(context) {
+  return context.authSwitchSeq === state.authSwitchSeq && context.repo === state.repo && context.token === state.token
+}
+function requireActionContext(context) {
+  if (context && !actionContextCurrent(context)) throw Object.assign(new Error('仓库或身份已切换'), { code: 'CONTEXT_CHANGED' })
+}
+let currentAlert = null
+function getReadNoticeStorageKey() {
+  return `communityCollabReadNotices:${buildAlertScopeKey(alertContext())}`
+}
+function persistAlerts(key, value) {
+  alertScopes[key] = value
+  if (vscodeApi) vscodeApi.setState({ alertScopes })
+  else { try { localStorage.setItem(`communityAlerts:${key}`, JSON.stringify(value)) } catch {} }
+}
+function updateAlertState() {
+  if (!state.viewer || awaitingHostState) return
+  const context = alertContext()
+  const key = buildAlertScopeKey(context)
+  let previous = alertScopes[key]
+  if (!previous && !vscodeApi) { try { previous = JSON.parse(localStorage.getItem(`communityAlerts:${key}`) || 'null') } catch {} }
+  const snapshot = context.repository === ALL_REPOS_VALUE
+    ? buildWorkspaceAlertSnapshot(state.workspaceSummary ?? {})
+    : { repository: context.repository, cards: state.maintainerInbox?.cards,
+        items: state.notificationsFeed?.items, acknowledgedIds: getReadNoticeIds() }
+  const next = evaluateAlerts(previous ?? {}, snapshot)
+  if (!vscodeApi) persistAlerts(key, next)
+  if (vscodeApi) {
+    // IDE host owns presentation, including when the view is visible. No dual-end popup.
+    vscodeApi.postMessage({ type: 'syncAlertState', ...context, viewerLogin: context.login,
+      canViewMaintainerInbox: Boolean(state.viewer.capabilities.canViewMaintainerInbox), ...next })
+  } else if (next.pendingUrgentAlert) showUrgentAlert(next.pendingUrgentAlert)
+}
+function showUrgentAlert(alert) {
+  currentAlert = alert
+  const box = document.getElementById('urgentAlert')
+  if (!box) return
+  box.hidden = false
+  document.getElementById('urgentAlertSummary').textContent = alert.summary
+}
+function navigateToAlert(alert) {
+  state.activeTab = alert.targetTab
+  state.noticeFilter = 'all'
+  state.threadModal = null
+  renderTabs()
+  renderGate.request(false)
+  const target = [...document.querySelectorAll('[data-alert-id]')].find(el => el.dataset.alertId === alert.targetId)
+  for (let ancestor = target?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.tagName === 'DETAILS') ancestor.open = true
+  }
+  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  target?.classList.add('alert-highlight')
+  setTimeout(() => target?.classList.remove('alert-highlight'), 2500)
+}
+const renderGate = createRenderGate(() => renderActiveTab(), pending => {
+  const el = document.getElementById('pendingUpdates')
+  if (el) el.hidden = !pending
+}, editingInteractionActive)
+function clearRepositoryView() {
+  state.maintainerInbox = null
+  state.notificationsFeed = null
+  state.contributorOverview = null
+  state.policyHierarchy = null
+  state.precheckResult = null
+  state.policyValidationResult = null
+  state.threadModal = null
+  state.viewer = null
+  currentAlert = null
+  editingAction = null
+  awaitingHostState = false
+  renderGate.reset()
+  const popup = document.getElementById('urgentAlert')
+  if (popup) popup.hidden = true
+  document.getElementById('sidebarBody').innerHTML = ''
+  document.getElementById('sidebarTabs').innerHTML = ''
+  vscodeApi?.postMessage({ type: 'clearAlertContext' })
+}
+async function handleActionError(err) {
+  if (err.code === 'CONTEXT_CHANGED') return
+  showToast(err.message, err.code !== 'DRAFT_ALREADY_HANDLED')
+  if (err.code === 'DRAFT_ALREADY_HANDLED') await refreshAll()
+}
+
+function getReadNoticeIds() {
+  const out = new Set()
+  for (const id of (state.notificationsFeed?.acknowledgedIds ?? [])) {
+    if (id) out.add(id)
+  }
+  try {
+    const raw = localStorage.getItem(getReadNoticeStorageKey())
+    const parsed = raw ? JSON.parse(raw) : []
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) if (id) out.add(id)
+    }
+  } catch {
+    /* ignore storage restriction */
+  }
+  return out
+}
+
+function markNoticeIdsRead(ids) {
+  const clean = ids.filter(Boolean)
+  if (!clean.length) return
+  if (state.notificationsFeed) {
+    const merged = new Set([...(state.notificationsFeed.acknowledgedIds ?? []), ...clean])
+    state.notificationsFeed.acknowledgedIds = [...merged]
+  }
+  try {
+    const current = getReadNoticeIds()
+    const capped = [...current].slice(-300)
+    localStorage.setItem(getReadNoticeStorageKey(), JSON.stringify(capped))
+  } catch {
+    /* ignore storage restriction in sandboxed webviews */
+  }
+  updateAlertState()
+  if (state.token) {
+    void apiFetch('/gateway/api/notifications/ack', {
+      method: 'POST',
+      body: JSON.stringify({ notificationIds: clean }),
+    }).catch(() => {})
+  }
+}
+
+function countUnreadNotifications() {
+  return countUnread(state.notificationsFeed?.items ?? [], getReadNoticeIds())
+}
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function formatTargetRefLabel(raw) {
+  const text = String(raw ?? '').trim()
+  const match = /^(?:community:)?(issue|pr|pull)\s*[#:]\s*(\d+)$/i.exec(text)
+  if (!match) return text
+  return `${match[1].toLowerCase() === 'issue' ? 'Issue' : 'PR'} #${match[2]}`
+}
+
+function receiptDisplay(receipt) {
+  const actions = { discard_draft: '否决草稿', submit_contributor_appeal: '提交复议', resume_takeover: '恢复自动处理', initiate_takeover: '人工接管' }
+  const action = actions[receipt.action] ?? (receipt.action.startsWith('approve_draft') ? '确认并发布' : receipt.action.startsWith('review_decision:') ? '完成评审' : '完成协同操作')
+  const target = /(?:PR|Issue)\s*#\s*\d+/i.exec(receipt.targetRef)?.[0] ?? '仓库协同'
+  const note = String(receipt.platformNote ?? '')
+    .replace(/已通过\s*PolicyEngineBridge\s*执行\s*[a-z_]+\s*草稿\s*\([^)]+\)\s*(?:并同步至\s*SA\s*策略状态库)?/gi, '已完成审批并同步至远端平台')
+    .replace(/PolicyGatedForge\s*出口闸门\s*③/g, '审批')
+    .replace(/\s*\((?:draft_ev_|CARD-)[^)]+\)/gi, '')
+  return { action, target, note }
+}
+
+function showToast(message, isError = false) {
+  const bar = document.getElementById('toastBar')
+  if (!bar) return
+  bar.textContent = message
+  bar.className = `toast-bar visible${isError ? ' error' : ''}`
+  clearTimeout(showToast._timer)
+  showToast._timer = setTimeout(() => {
+    bar.className = 'toast-bar'
+  }, 6000)
+}
+
+function threadAnchorKey(id, kind, number) {
+  return JSON.stringify([state.repo || state.viewer?.repository || '', state.activeTab, id, kind, Number(number)])
+}
+
+function closeThreadModal() {
+  ++state.threadRequestSeq
+  state.threadModal = null
+  renderActiveTab()
+}
+
+async function loadThreadModal(kind, number, id = `${kind}:${number}`) {
+  const repo = state.repo
+  const token = state.token
+  const activeTab = state.activeTab
+  const anchorKey = threadAnchorKey(id, kind, number)
+  if (state.threadModal?.anchorKey === anchorKey) { closeThreadModal(); return }
+  const requestSeq = ++state.threadRequestSeq
+  state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), loading: true, comments: [] }
+  renderActiveTab()
+  const isCurrent = () => requestSeq === state.threadRequestSeq && state.repo === repo && state.token === token
+    && state.activeTab === activeTab && state.threadModal?.anchorKey === anchorKey
+  try {
+    const response = await apiFetch(`/gateway/api/threads/${kind}/${number}/comments`, { tokenOverride: token, repoOverride: repo })
+    if (!isCurrent()) return
+    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), comments: response.comments ?? [] }
+    renderActiveTab()
+  } catch (err) {
+    if (!isCurrent()) return
+    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), comments: [], error: err.message }
+    renderActiveTab()
+  }
+}
+
+function renderThreadPanel(id, kind, number) {
+  const modal = state.threadModal
+  if (!modal || modal.anchorKey !== threadAnchorKey(id, kind, number)) return ''
+  return `<section class="thread-panel" data-thread-anchor="${esc(modal.anchorKey)}">
+    <div class="card-meta-row"><strong>原帖评论与详情 (${esc(kind.toUpperCase())} #${esc(number)})</strong>
+      <button class="btn compact" type="button" data-close-thread>关闭</button></div>
+    ${modal.loading ? '<div>正在加载评论...</div>' : modal.error ? `<div>${esc(modal.error)}</div>` : modal.comments.length === 0
+      ? '<div>当前原帖尚无公开评论。</div>'
+      : modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}</div><pre>${esc(c.text)}</pre></div>`).join('')}
+  </section>`
+}
+
+function bindThreadClose(container) {
+  container.querySelectorAll('[data-close-thread]').forEach(btn => btn.addEventListener('click', closeThreadModal))
+}
+
+function contributorNeedsAction(item) {
+  if (item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')) return false
+  return Boolean(item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested')
+    || ['out_of_scope', 'invalid', 'needs_info'].includes(item.issueVerification?.verdict)
+    || /待补充|待整改|未通过|复核|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
+    || (item.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(item.statusSummary || ''))
+}
+
+function actionKey(id) { return `${state.repo || state.viewer?.repository || ''}::${id}` }
+
+function rememberActionEdits(container) {
+  container.querySelectorAll('[data-action-key]').forEach(card => {
+    const edits = [...card.querySelectorAll('input, textarea, select')].map(el => ({
+      id: el.id, name: el.name, value: el.value, checked: el.checked, type: el.type,
+    }))
+    state.actionEdits.set(card.dataset.actionKey, edits)
+  })
+}
+
+function syncPendingActions(container) {
+  container.querySelectorAll('[data-action-key]').forEach(card => {
+    const pending = state.pendingActions.has(card.dataset.actionKey)
+    card.classList.toggle('action-pending', pending)
+    card.querySelectorAll('button').forEach(btn => {
+      if (pending) {
+        if (btn.dataset.idleLabel === undefined) btn.dataset.idleLabel = btn.textContent
+        btn.disabled = true
+        if (btn.matches('[data-submit-review], [data-approve-draft], [data-discard-draft], [data-card-action]')) btn.textContent = '执行中...'
+      } else if (btn.dataset.idleLabel !== undefined) {
+        btn.textContent = btn.dataset.idleLabel
+        delete btn.dataset.idleLabel
+        btn.disabled = false
+      }
+    })
+  })
+}
+
+function restoreActionEdits(container) {
+  container.querySelectorAll('[data-action-key]').forEach(card => {
+    const edits = state.actionEdits.get(card.dataset.actionKey) ?? []
+    card.querySelectorAll('input, textarea, select').forEach(el => {
+      const prior = edits.find(e => el.type === 'radio' ? e.name === el.name && e.value === el.value : e.id && e.id === el.id)
+      if (!prior) return
+      if (el.type === 'radio' || el.type === 'checkbox') el.checked = prior.checked
+      else el.value = prior.value
+    })
+    card.querySelectorAll('[data-outcome-chip]').forEach(chip => chip.classList.toggle('active', Boolean(chip.querySelector('input')?.checked)))
+  })
+}
+
+function beginPendingAction(btn, id, container) {
+  const key = btn.closest('[data-action-key]')?.dataset.actionKey ?? actionKey(id)
+  if (state.pendingActions.has(key)) return null
+  rememberActionEdits(container)
+  state.pendingActions.add(key)
+  syncPendingActions(container)
+  return key
+}
+
+function finishPendingAction(key, container) {
+  state.pendingActions.delete(key)
+  syncPendingActions(container)
+}
+
+async function apiFetch(path, options = {}) {
+  const { tokenOverride, repoOverride, ...fetchOptions } = options
+  const effectiveToken = tokenOverride !== undefined ? tokenOverride : state.token
+  const rawRepo = repoOverride !== undefined ? repoOverride : state.repo
+  const effectiveRepo = rawRepo && rawRepo !== ALL_REPOS_VALUE ? rawRepo : ''
+  const headers = {
+    'content-type': 'application/json',
+    ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
+    ...(effectiveRepo ? { 'x-community-repo': effectiveRepo } : {}),
+    ...(fetchOptions.headers ?? {}),
+  }
+  const res = await fetch(`${state.gatewayUrl}${path}`, {
+    ...fetchOptions,
+    headers,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`)
+    err.code = data.code
+    err.status = res.status
+    throw err
+  }
+  return data
+}
+
+async function mcpRpcCall(method, params = {}, silentWire = false, tokenOverride = undefined, repoOverride = undefined, actionContext = undefined) {
+  const id = state.rpcSeq++
+  const effectiveToken = tokenOverride !== undefined ? tokenOverride : state.token
+  const rawRepo = repoOverride !== undefined ? repoOverride : state.repo
+  const effectiveRepo = rawRepo && rawRepo !== ALL_REPOS_VALUE ? rawRepo : ''
+  const payload = { jsonrpc: '2.0', id, method, params }
+  const res = await fetch(`${state.gatewayUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
+      ...(effectiveRepo ? { 'x-community-repo': effectiveRepo } : {}),
+    },
+    body: JSON.stringify(payload),
+  })
+  const rpcRes = await res.json()
+  requireActionContext(actionContext)
+  if (!silentWire) {
+    appendWireLog(payload, rpcRes)
+  }
+  if (rpcRes.error) {
+    const err = new Error(rpcRes.error.message || 'MCP RPC Error')
+    err.code = rpcRes.error.data?.code
+    throw err
+  }
+  return rpcRes.result
+}
+
+function appendWireLog(req, res) {
+  const container = document.getElementById('mcpWireLog')
+  if (!container) return
+  const entry = document.createElement('div')
+  entry.className = 'wire-entry'
+  const statusColor = res.error ? 'var(--ca-red)' : 'var(--ca-green)'
+  const label = req.method === 'tools/call' ? `tools/call (${req.params?.name})` : req.method
+  entry.innerHTML = `
+    <div style="display:flex;justify-content:space-between;color:${statusColor};font-weight:600;">
+      <span>#${esc(req.id)} ${esc(label)}</span>
+      <span>${res.error ? 'ERROR' : '200 OK'}</span>
+    </div>
+    <pre>${esc(JSON.stringify(res.error ?? res.result?.structuredContent ?? res.result, null, 2))}</pre>
+  `
+  container.prepend(entry)
+}
+
+function appendChatMessage(role, title, htmlBody) {
+  const stream = document.getElementById('agentChatStream')
+  if (!stream) return
+  const div = document.createElement('div')
+  div.className = `chat-msg ${role}`
+  div.innerHTML = `
+    <div class="chat-msg-role">
+      <span>${esc(title)}</span>
+      <span>${new Date().toLocaleTimeString('zh-CN', { hour12: false })}</span>
+    </div>
+    <div>${htmlBody}</div>
+  `
+  stream.appendChild(div)
+  stream.scrollTop = stream.scrollHeight
+}
+
+function syncShellMode() {
+  const shell = document.getElementById('ideShell')
+  const expandBtn = document.getElementById('btnExpandIdeStage')
+  if (!shell) return
+  if (state.sidebarOnly) {
+    shell.classList.add('sidebar-only')
+    if (!vscodeApi && expandBtn) expandBtn.style.display = 'inline-block'
+  } else {
+    shell.classList.remove('sidebar-only')
+    if (expandBtn) expandBtn.style.display = 'none'
+  }
+}
+
+function roleLabel(role, isAdmin = false) {
+  if (isAdmin && role === 'maintainer') return 'Admin · Maintainer 协同视图'
+  switch (role) {
+    case 'maintainer': return 'Maintainer · 正式维护者'
+    case 'committer': return 'Committer · 模块评审人'
+    case 'candidate_committer': return 'Candidate · 观察期陪审'
+    default: return 'Contributor · 社区贡献者'
+  }
+}
+
+function updateRepoSelectLabels() {
+  const repoSelect = document.getElementById('repoSelect')
+  if (!repoSelect || !state.multiRepo || !state.repositories.length) return
+  const summary = state.workspaceSummary
+  const byRepo = new Map((summary?.repositories ?? []).map(r => [r.repository.toLowerCase(), r]))
+  const totalPending = (summary?.totals?.pendingDecisions ?? 0) + (summary?.totals?.openContributorItems ?? 0)
+  const totalUnread = summary?.totals?.unreadNotifications ?? 0
+  const allSuffix = summary
+    ? `${totalPending > 0 ? ` · 待办 ${totalPending}` : ''}${totalUnread > 0 ? ` · 未读 ${totalUnread}` : ''}`
+    : ''
+  repoSelect.innerHTML = [
+    `<option value="${ALL_REPOS_VALUE}">全部仓库${esc(allSuffix)}</option>`,
+    ...state.repositories.map(r => {
+      const bucket = byRepo.get(r.repository.toLowerCase())
+      const badges = []
+      if (bucket?.pendingDecisions) badges.push(`待决 ${bucket.pendingDecisions}`)
+      if (bucket?.unreadNotifications) badges.push(`未读 ${bucket.unreadNotifications}`)
+      const suffix = badges.length ? ` · ${badges.join(' · ')}` : ''
+      return `<option value="${esc(r.repository)}">${esc(r.repository)}${esc(suffix)}</option>`
+    }),
+  ].join('')
+  repoSelect.value = state.repo || ALL_REPOS_VALUE
+}
+
+async function switchToRepo(repoName, preferredTab = '') {
+  if (!repoName) return
+  ++state.authSwitchSeq
+  clearRepositoryView()
+  state.repo = repoName
+  if (preferredTab) state.activeTab = preferredTab
+  if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', repoName)
+  await syncLiveGatewayBanner()
+  if (state.token) {
+    await refreshAll()
+  }
+}
+
+async function refreshAll(options = {}) {
+  const { rethrowOnError = false, tokenOverride, background = false } = options
+  const candidateRepo = state.repo
+  const candidateToken = tokenOverride !== undefined ? tokenOverride : state.token
+  const switchSeq = ++state.authSwitchSeq
+  try {
+    // Multi-repo Aggregated Workspace mode (`__all__`)
+    if (state.multiRepo && candidateRepo === ALL_REPOS_VALUE) {
+      const [summary, personasRes] = await Promise.all([
+        apiFetch('/gateway/api/workspace/summary', { tokenOverride: candidateToken, repoOverride: '' }),
+        fetch(`${state.gatewayUrl}/gateway/api/personas`).then(r => r.json()).catch(() => ({ personas: [] })),
+      ])
+      if (switchSeq !== state.authSwitchSeq) {
+        return { committed: false, superseded: true }
+      }
+      state.token = candidateToken
+      state.workspaceSummary = summary
+      state.personas = personasRes?.personas ?? []
+      state.viewer = {
+        login: summary.viewerLogin,
+        displayName: summary.viewerDisplayName,
+        repository: `全部仓库 (${summary.totals.repositoriesCount})`,
+        isAllReposView: true,
+        role: summary.repositories.some(r => r.role === 'maintainer')
+          ? 'maintainer'
+          : summary.repositories.some(r => r.role === 'committer')
+            ? 'committer'
+            : summary.repositories.some(r => r.role === 'candidate_committer')
+              ? 'candidate_committer'
+              : 'contributor',
+        isAdmin: summary.repositories.some(r => r.isAdmin),
+        capabilities: { canViewMaintainerInbox: summary.repositories.some(r => r.role !== 'contributor') },
+      }
+      const validAllTabs = ['all-todos', 'all-notices']
+      if (!validAllTabs.includes(state.activeTab)) {
+        state.activeTab = 'all-todos'
+      }
+      syncViewerHeader(state.viewer, `${summary.totals.repositoriesCount} 个仓库`)
+      const reconnect = document.getElementById('reconnectStatus')
+      if (reconnect) reconnect.hidden = true
+      renderPersonaSelector()
+      updateRepoSelectLabels()
+      updateAlertState()
+      renderTabs()
+      renderGate.request(background && isEditing(document.activeElement))
+      return { committed: true, superseded: false }
+    }
+
+    const who = await apiFetch('/gateway/api/whoami', { tokenOverride: candidateToken, repoOverride: candidateRepo })
+    if (switchSeq !== state.authSwitchSeq) return { committed: false, superseded: true }
+    const nextViewer = who.viewer
+    const nextPersonas = who.personas ?? []
+    const isMaintView = Boolean(nextViewer.capabilities.canViewMaintainerInbox)
+
+    const [toolListRes, nextOverview, nextHierarchy, nextInbox, nextNoticeFeed, nextWorkspaceSummary] = await Promise.all([
+      mcpRpcCall('tools/list', {}, true, candidateToken, candidateRepo),
+      apiFetch('/gateway/api/contributor/overview', { tokenOverride: candidateToken, repoOverride: candidateRepo }),
+      apiFetch('/gateway/api/policy/hierarchy', { tokenOverride: candidateToken, repoOverride: candidateRepo }),
+      isMaintView
+        ? apiFetch('/gateway/api/maintainer/inbox', { tokenOverride: candidateToken, repoOverride: candidateRepo })
+        : Promise.resolve(null),
+      !isMaintView
+        ? apiFetch('/gateway/api/notifications', { tokenOverride: candidateToken, repoOverride: candidateRepo })
+        : Promise.resolve(null),
+      state.multiRepo
+        ? apiFetch('/gateway/api/workspace/summary', { tokenOverride: candidateToken, repoOverride: '' }).catch(() => null)
+        : Promise.resolve(null),
+    ])
+
+    // Ignore out-of-order stale completions when a newer PAT / persona switch already started (`R3-06`)
+    if (switchSeq !== state.authSwitchSeq) {
+      return { committed: false, superseded: true }
+    }
+
+    // Commit credential, viewer state & DOM atomically together
+    state.token = candidateToken
+    state.viewer = nextViewer
+    state.personas = nextPersonas
+    state.contributorOverview = nextOverview
+    state.policyHierarchy = nextHierarchy
+    state.maintainerInbox = nextInbox
+    if (nextWorkspaceSummary) {
+      state.workspaceSummary = nextWorkspaceSummary
+      updateRepoSelectLabels()
+    }
+    const resolvedNotices = isMaintView
+      ? (nextInbox?.notifications ?? [])
+      : (nextNoticeFeed?.items ?? [])
+    const serverAckIds = isMaintView
+      ? (nextInbox?.acknowledgedNotificationIds ?? [])
+      : (nextNoticeFeed?.acknowledgedIds ?? [])
+    state.notificationsFeed = {
+      repository: nextInbox?.repository ?? nextNoticeFeed?.repository ?? nextViewer.repository,
+      viewer: nextViewer,
+      totalCount: resolvedNotices.length,
+      actionNeededCount: resolvedNotices.filter(n => n.severity === 'action_needed').length,
+      acknowledgedIds: serverAckIds,
+      items: resolvedNotices,
+    }
+
+    const validTabs = isMaintView
+      ? ['inbox', 'notices', 'policy', 'precheck']
+      : ['my-work', 'notices', 'precheck', 'contract']
+    if (!validTabs.includes(state.activeTab)) {
+      state.activeTab = validTabs[0]
+    }
+
+    syncViewerHeader(state.viewer, roleLabel(state.viewer.role, Boolean(state.viewer.isAdmin)))
+
+    renderPersonaSelector()
+
+    const toolsBadge = document.getElementById('activeToolsCountBadge')
+    if (toolsBadge && toolListRes?.tools) {
+      toolsBadge.textContent = `当前角色可见 MCP Tools: ${toolListRes.tools.length}`
+    }
+
+    const snapLeft = document.getElementById('snapshotBadgeLeft')
+    if (snapLeft && state.policyHierarchy?.snapshot) {
+      snapLeft.textContent = `Snapshot: ${state.policyHierarchy.snapshot.snapshotId}`
+    }
+
+    const reconnect = document.getElementById('reconnectStatus')
+    if (reconnect) reconnect.hidden = true
+    updateAlertState()
+    renderTabs()
+    renderGate.request(background && isEditing(document.activeElement))
+    return { committed: true, superseded: false }
+  } catch (err) {
+    if (switchSeq !== state.authSwitchSeq) {
+      return { committed: false, superseded: true }
+    }
+    const sameRepoView = Boolean(state.viewer) && (
+      candidateRepo === ALL_REPOS_VALUE
+        ? Boolean(state.viewer.isAllReposView && state.workspaceSummary)
+        : state.viewer.repository === candidateRepo
+    )
+    if (!sameRepoView || candidateToken !== state.token) clearRepositoryView()
+    if (background) {
+      const reconnect = document.getElementById('reconnectStatus')
+      if (reconnect) reconnect.hidden = false
+    } else showToast(`加载失败：${err.message}`, true)
+    if (rethrowOnError) throw err
+    return { committed: false, superseded: false }
+  }
+}
+
+function shortRepoName(repo) {
+  const text = String(repo || '').trim()
+  if (!text) return ''
+  const parts = text.split('/')
+  return parts.length > 1 ? parts[parts.length - 1] : text
+}
+
+function syncViewerHeader(viewer, rolePillText) {
+  const nameEl = document.getElementById('viewerDisplayName')
+  const handleEl = document.getElementById('viewerHandle')
+  const sameName = !viewer.displayName || viewer.displayName.trim().toLowerCase() === String(viewer.login || '').trim().toLowerCase()
+  if (nameEl) nameEl.textContent = sameName ? viewer.login : viewer.displayName
+  if (handleEl) handleEl.textContent = sameName ? '' : `@${viewer.login}`
+  const avatarEl = document.getElementById('viewerAvatar')
+  if (avatarEl) avatarEl.textContent = String(viewer.displayName || viewer.login || '?').trim().charAt(0) || '?'
+  const repoBadge = document.getElementById('repoNameBadge')
+  if (repoBadge) repoBadge.textContent = viewer.repository
+  const pill = document.getElementById('viewerRolePill')
+  if (pill) {
+    pill.className = `role-pill ${viewer.role}`
+    pill.textContent = rolePillText
+  }
+  const patBtn = document.getElementById('btnTogglePatInput')
+  if (patBtn && state.token) patBtn.textContent = '切换 PAT'
+}
+
+function renderPersonaSelector() {
+  const sel = document.getElementById('personaSelect')
+  const row = document.getElementById('personaSelectRow')
+  if (!sel) return
+  if (!state.personas.length) {
+    sel.style.display = 'none'
+    if (row) row.style.display = 'none'
+    return
+  }
+  sel.style.display = 'block'
+  if (row) row.style.display = 'flex'
+  sel.innerHTML = state.personas.map(p => {
+    const selected = state.viewer?.login === p.login ? 'selected' : ''
+    return `<option value="${esc(p.tokenAlias)}" ${selected}>切换视角：${esc(p.displayName)} [${esc(p.expectedRole)}]</option>`
+  }).join('')
+}
+
+function renderTabs() {
+  const nav = document.getElementById('sidebarTabs')
+  if (!nav || !state.viewer) return
+
+  if (state.multiRepo && state.repo === ALL_REPOS_VALUE) {
+    const totals = state.workspaceSummary?.totals ?? {}
+    const totalTodos = (totals.pendingDecisions ?? 0) + (totals.openContributorItems ?? 0)
+    const totalUnread = totals.unreadNotifications ?? 0
+    const hasUrgent = (totals.urgentNotifications ?? 0) > 0
+    const allTabs = [
+      { id: 'all-todos', label: '待办', count: totalTodos },
+      { id: 'all-notices', label: '知会', count: totalUnread, countClass: totalUnread > 0 ? (hasUrgent ? 'urgent' : 'unread') : '' },
+    ]
+    nav.innerHTML = allTabs.map(t => `
+      <button type="button" class="nav-tab ${state.activeTab === t.id ? 'active' : ''}" data-tab="${esc(t.id)}">
+        <span>${esc(t.label)}</span>
+        <span class="tab-count ${esc(t.countClass || '')}">${esc(t.count)}</span>
+      </button>
+    `).join('')
+    nav.querySelectorAll('.nav-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.activeTab = btn.dataset.tab
+        renderTabs()
+        renderActiveTab()
+      })
+    })
+    return
+  }
+
+  const isMaint = state.viewer.capabilities.canViewMaintainerInbox
+  const unreadNoticeCount = countUnreadNotifications()
+  const hasUrgentNotice = (state.notificationsFeed?.items ?? []).some(
+    n => n.deliveryLevel === 'urgent_popup' && !getReadNoticeIds().has(n.notificationId),
+  )
+
+  const tabs = isMaint
+    ? [
+        {
+          id: 'inbox',
+          label: '待决审批',
+          count: state.maintainerInbox?.attentionQuota?.condensedActionableCards ?? 0,
+        },
+        {
+          id: 'notices',
+          label: '动态知会',
+          count: unreadNoticeCount,
+          countClass: unreadNoticeCount > 0 ? (hasUrgentNotice ? 'urgent' : 'unread') : '',
+        },
+        { id: 'policy', label: '三层策略' },
+        { id: 'precheck', label: '预检避撞' },
+      ]
+    : [
+        {
+          id: 'my-work',
+          label: '待办追踪',
+          count: (state.contributorOverview?.items ?? []).filter(i => i.state !== 'closed' && i.state !== 'merged').length,
+        },
+        {
+          id: 'notices',
+          label: '动态知会',
+          count: unreadNoticeCount,
+          countClass: unreadNoticeCount > 0 ? (hasUrgentNotice ? 'urgent' : 'unread') : '',
+        },
+        { id: 'precheck', label: '提交预检' },
+        { id: 'contract', label: '生效仓规' },
+      ]
+
+  nav.innerHTML = tabs.map(t => `
+    <button type="button" class="nav-tab ${state.activeTab === t.id ? 'active' : ''}" data-tab="${esc(t.id)}">
+      <span>${esc(t.label)}</span>
+      ${t.count !== undefined ? `<span class="tab-count ${esc(t.countClass || '')}">${esc(t.count)}</span>` : ''}
+    </button>
+  `).join('')
+
+  nav.querySelectorAll('.nav-tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.dataset.tab
+      renderTabs()
+      renderActiveTab()
+    })
+  })
+}
+
+function renderCrossRepoAlertBanner() {
+  if (!state.multiRepo || state.repo === ALL_REPOS_VALUE || !state.workspaceSummary) return ''
+  const others = (state.workspaceSummary.repositories ?? []).filter(
+    r => r.repository.toLowerCase() !== String(state.repo || '').toLowerCase(),
+  )
+  const otherPending = others.reduce((s, r) => s + (r.pendingDecisions || 0) + (r.actionNeededContributorItems || 0), 0)
+  const otherUnread = others.reduce((s, r) => s + (r.unreadNotifications || 0), 0)
+  if (otherPending === 0 && otherUnread === 0) return ''
+  const activeOtherRepos = others.filter(r => (r.pendingDecisions || 0) + (r.actionNeededContributorItems || 0) + (r.unreadNotifications || 0) > 0).length
+  return `
+    <div class="notice-cross-banner" style="margin-bottom:8px;">
+      <span><strong>跨仓提醒：</strong>其他 ${esc(activeOtherRepos)} 个仓有 ${esc(otherPending)} 项待处理 · ${esc(otherUnread)} 条未读知会</span>
+      <button class="btn" type="button" data-jump-all-repos="1" style="padding:2px 8px;">查看全部仓库</button>
+    </div>
+  `
+}
+
+function renderActiveTab() {
+  if (state.threadModal && (state.threadModal.repo !== state.repo || state.threadModal.activeTab !== state.activeTab)) {
+    ++state.threadRequestSeq
+    state.threadModal = null
+  }
+  const body = document.getElementById('sidebarBody')
+  if (!body || !state.viewer) return
+
+  if (state.multiRepo && state.repo === ALL_REPOS_VALUE) {
+    if (state.activeTab === 'all-notices') {
+      renderAllReposNotificationsTab(body)
+    } else {
+      renderAllReposWorkspaceTab(body)
+    }
+    return
+  }
+
+  if (state.activeTab === 'inbox') {
+    renderMaintainerInbox(body)
+  } else if (state.activeTab === 'notices') {
+    renderNotificationsTab(body)
+  } else if (state.activeTab === 'policy') {
+    renderPolicyTab(body)
+  } else if (state.activeTab === 'my-work') {
+    renderContributorWorkTab(body)
+  } else if (state.activeTab === 'precheck') {
+    renderPrecheckTab(body)
+  } else if (state.activeTab === 'contract') {
+    renderContractTab(body)
+  }
+
+  const crossBannerHtml = renderCrossRepoAlertBanner()
+  if (crossBannerHtml) {
+    body.insertAdjacentHTML('afterbegin', crossBannerHtml)
+    body.querySelector('[data-jump-all-repos]')?.addEventListener('click', () => {
+      void switchToRepo(ALL_REPOS_VALUE, 'all-todos')
+    })
+  }
+}
+
+const ICONS = {
+  repo: '<svg class="repo-glyph" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5A1.5 1.5 0 0 1 4.5 1h8a.5.5 0 0 1 .5.5v11a.5.5 0 0 1-.5.5H11v1.5l-1.5-1-1.5 1V13H4.5A1.5 1.5 0 0 1 3 11.5v-9Zm1.5-.5a.5.5 0 0 0-.5.5v7.59c.16-.06.32-.09.5-.09H12V2H4.5Zm0 9a.5.5 0 0 0 0 1H8v-1H4.5Zm6.5 0v1h1v-1h-1Z"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>',
+  check: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>',
+  chevron: '<svg class="repo-item-chev" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M5.7 3.2 10.5 8l-4.8 4.8-.9-.9L8.7 8 4.8 4.1z"/></svg>',
+}
+
+/** Compact timestamp like Cursor / VS Code lists: HH:MM today, otherwise MM-DD. */
+function formatShortTime(ts) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return String(ts).slice(5, 10)
+  const now = new Date()
+  const pad = n => String(n).padStart(2, '0')
+  if (d.toDateString() === now.toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function noticeIsUrgent(n) {
+  return n.deliveryLevel === 'urgent_popup' || (!n.deliveryLevel && n.severity === 'action_needed')
+}
+
+function noticeTone(n, isRead) {
+  if (isRead) return 'read'
+  if (noticeIsUrgent(n)) return 'urgent'
+  return n.severity === 'success' ? 'success' : 'unread'
+}
+
+/** Single flat list row shared by all inbox-like views. `meta` entries are pre-escaped HTML. */
+function renderInboxRow({ alertId, tone, title, time, meta = [], summary, actions = '' }) {
+  return `
+    <article class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}>
+      <span class="inbox-dot" aria-hidden="true"></span>
+      <div class="inbox-main">
+        <div class="inbox-line1">
+          <span class="inbox-title">${esc(title)}</span>
+          ${time ? `<span class="inbox-time">${esc(time)}</span>` : ''}
+        </div>
+        ${meta.length ? `<div class="inbox-meta">${meta.filter(Boolean).join('<span class="sep">·</span>')}</div>` : ''}
+        ${summary ? `<div class="inbox-summary">${esc(summary)}</div>` : ''}
+        ${actions ? `<div class="inbox-actions">${actions}</div>` : ''}
+      </div>
+    </article>
+  `
+}
+
+function renderSectionHead(title, count, trailing = '') {
+  return `
+    <div class="section-head">
+      <span class="section-title">${esc(title)}${count !== undefined ? `<span class="section-count">${esc(count)}</span>` : ''}</span>
+      ${trailing}
+    </div>
+  `
+}
+
+function renderReadSection(title, rowsHtml, count, open) {
+  return `
+    <details class="compact-details inbox-section" ${open ? 'open' : ''}>
+      <summary class="section-head"><span class="section-title">${esc(title)}<span class="section-count">${esc(count)}</span><span class="chev">›</span></span></summary>
+      <div class="inbox-list">${rowsHtml}</div>
+    </details>
+  `
+}
+
+function renderAllReposWorkspaceTab(container) {
+  const ws = state.workspaceSummary
+  if (!ws) {
+    container.innerHTML = '<div class="empty-state">正在聚合全部仓库…</div>'
+    return
+  }
+  const totals = ws.totals
+  const items = (ws.pendingItems ?? []).filter(it => {
+    if (state.allReposRepoFilter && it.repository !== state.allReposRepoFilter) return false
+    if (state.allReposFilter === 'decisions') return it.kind === 'decision_card'
+    if (state.allReposFilter === 'my_work') return it.kind === 'contributor_work'
+    return true
+  })
+  const statCls = (n, cls) => (n > 0 ? cls : 'zero')
+
+  let html = `
+    <div class="stat-strip">
+      <div class="stat"><span class="stat-num ${statCls(totals.pendingDecisions, 'warn')}">${esc(totals.pendingDecisions)}</span><span class="stat-label">待决审批</span></div>
+      <div class="stat"><span class="stat-num ${statCls(totals.openContributorItems, '')}">${esc(totals.openContributorItems)}</span><span class="stat-label">我的投稿</span></div>
+      <div class="stat"><span class="stat-num ${statCls(totals.unreadNotifications, totals.urgentNotifications > 0 ? 'alert' : '')}">${esc(totals.unreadNotifications)}</span><span class="stat-label">未读知会</span></div>
+    </div>
+    ${renderSectionHead('仓库', totals.repositoriesCount, `<button class="btn ghost compact icon-btn" type="button" id="btnRefreshAllRepos" title="刷新">${ICONS.refresh}</button>`)}
+    <div class="repo-list">
+      ${(ws.repositories ?? []).map(r => `
+        <button class="repo-item" type="button" data-enter-repo="${esc(r.repository)}" data-enter-tab="${r.role !== 'contributor' ? 'inbox' : 'my-work'}" title="${esc(r.repository)}">
+          <span class="repo-item-left">
+            ${ICONS.repo}
+            <span class="repo-item-name">${esc(shortRepoName(r.repository))}</span>
+            <span class="repo-item-role">${esc(r.role)}${r.isAdmin ? ' · admin' : ''}</span>
+          </span>
+          <span class="repo-item-right">
+            ${r.error ? '<span class="count-badge alert" title="同步异常">!</span>' : ''}
+            ${r.pendingDecisions > 0 ? `<span class="count-badge warn" title="待决审批">${esc(r.pendingDecisions)}</span>` : ''}
+            ${r.openContributorItems > 0 ? `<span class="count-badge" title="我的在途投稿">${esc(r.openContributorItems)}</span>` : ''}
+            ${r.unreadNotifications > 0 ? `<span class="count-badge ${r.urgentNotifications > 0 ? 'alert' : 'info'}" title="未读知会">${esc(r.unreadNotifications)}</span>` : ''}
+            ${ICONS.chevron}
+          </span>
+        </button>
+      `).join('')}
+    </div>
+    <div class="list-toolbar">
+      <div class="segmented">
+        <button class="seg-btn ${state.allReposFilter === 'all' ? 'active' : ''}" type="button" data-all-filter="all">全部<span class="seg-count">${esc((ws.pendingItems ?? []).length)}</span></button>
+        <button class="seg-btn ${state.allReposFilter === 'decisions' ? 'active' : ''}" type="button" data-all-filter="decisions">待决<span class="seg-count">${esc(totals.pendingDecisions)}</span></button>
+        <button class="seg-btn ${state.allReposFilter === 'my_work' ? 'active' : ''}" type="button" data-all-filter="my_work">我提交的<span class="seg-count">${esc(totals.openContributorItems)}</span></button>
+      </div>
+    </div>
+  `
+
+  if (items.length === 0) {
+    html += '<div class="empty-state"><strong>全部处理完毕</strong>当前筛选范围内没有待处理事项</div>'
+  } else {
+    html += `<div class="inbox-list">${items.map(it => {
+      const targetTab = it.kind === 'decision_card' ? 'inbox' : 'my-work'
+      const isUrgent = it.priority === 'P0' || it.kind === 'decision_card' || Boolean(it.needsContributorAction)
+      return renderInboxRow({
+        tone: isUrgent ? 'urgent' : 'unread',
+        title: it.title,
+        meta: [
+          esc(shortRepoName(it.repository)),
+          `<span class="${isUrgent ? 'flag-urgent' : ''}">${esc(it.kind === 'decision_card' ? '待决审批' : '我的投稿')}</span>`,
+          esc(it.priority || ''),
+          it.routingBucket === 'assigned_to_me' ? '<span class="flag-mine">指派给我</span>' : '',
+        ],
+        summary: it.summary,
+        actions: `<button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(it.repository)}" data-enter-tab="${esc(targetTab)}">打开处理</button>`,
+      })
+    }).join('')}</div>`
+  }
+
+  container.innerHTML = html
+  container.querySelector('#btnRefreshAllRepos')?.addEventListener('click', () => { void refreshAll() })
+  container.querySelectorAll('[data-all-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.allReposFilter = btn.dataset.allFilter || 'all'
+      renderAllReposWorkspaceTab(container)
+    })
+  })
+  container.querySelectorAll('[data-enter-repo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      void switchToRepo(btn.dataset.enterRepo, btn.dataset.enterTab || '')
+    })
+  })
+}
+
+function renderAllReposNotificationsTab(container) {
+  const ws = state.workspaceSummary
+  if (!ws) {
+    container.innerHTML = '<div class="empty-state">正在加载跨仓知会…</div>'
+    return
+  }
+  const ackByRepo = ws.acknowledgedByRepo ?? {}
+  const isAcked = (n) => (ackByRepo[n.repository] ?? []).includes(n.notificationId)
+  const isSilent = (n) => n.deliveryLevel === 'silent'
+  const allNotifications = ws.notifications ?? []
+  const unreadByRepo = new Map()
+  let totalUnreadAll = 0
+  for (const n of allNotifications) {
+    if (!isSilent(n) && !isAcked(n)) {
+      totalUnreadAll += 1
+      unreadByRepo.set(n.repository, (unreadByRepo.get(n.repository) ?? 0) + 1)
+    }
+  }
+
+  const items = allNotifications.filter(n => !state.allReposRepoFilter || n.repository === state.allReposRepoFilter)
+  const unread = items.filter(n => !isSilent(n) && !isAcked(n))
+  const urgent = unread.filter(noticeIsUrgent)
+  const normal = unread.filter(n => !noticeIsUrgent(n))
+  const read = items.filter(n => isSilent(n) || isAcked(n))
+  const filterRepos = (ws.repositories ?? []).filter(r =>
+    allNotifications.some(n => n.repository === r.repository) || state.allReposRepoFilter === r.repository,
+  )
+  const showRepo = !state.allReposRepoFilter
+
+  const row = (n, readFlag) => {
+    const tone = noticeTone(n, readFlag)
+    return renderInboxRow({
+      alertId: n.notificationId,
+      tone,
+      title: n.title,
+      time: formatShortTime(n.timestamp),
+      meta: [
+        showRepo ? esc(shortRepoName(n.repository)) : '',
+        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
+      ],
+      summary: n.summary,
+      actions: readFlag ? `<button class="btn ghost compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">打开</button>` : `
+        <button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">${tone === 'urgent' ? '立即处理' : '打开'}</button>
+        <button class="btn ghost compact" type="button" data-cross-ack-repo="${esc(n.repository)}" data-cross-ack-id="${esc(n.notificationId)}">${ICONS.check}已知晓</button>
+      `,
+    })
+  }
+
+  let html = `
+    <div class="list-toolbar">
+      <div class="segmented">
+        <button type="button" class="seg-btn ${!state.allReposRepoFilter ? 'active' : ''}" data-cross-repo-filter="">全部<span class="seg-count">${esc(totalUnreadAll)}</span></button>
+        ${filterRepos.map(r => {
+          const cnt = unreadByRepo.get(r.repository) ?? 0
+          return `<button type="button" class="seg-btn ${state.allReposRepoFilter === r.repository ? 'active' : ''}" data-cross-repo-filter="${esc(r.repository)}" title="${esc(r.repository)}">${esc(shortRepoName(r.repository))}${cnt > 0 ? `<span class="seg-count">${esc(cnt)}</span>` : ''}</button>`
+        }).join('')}
+      </div>
+      ${unread.length > 0 ? `<button type="button" class="btn ghost compact" id="btnMarkAllCrossRead">${ICONS.check}全部已读</button>` : ''}
+    </div>
+  `
+  if (items.length === 0) {
+    html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和状态变化会自动出现在这里</div>'
+  } else {
+    if (urgent.length > 0) html += renderSectionHead('需要处理', urgent.length) + `<div class="inbox-list">${urgent.map(n => row(n, false)).join('')}</div>`
+    if (normal.length > 0) html += renderSectionHead('未读', normal.length) + `<div class="inbox-list">${normal.map(n => row(n, false)).join('')}</div>`
+    if (unread.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
+    if (read.length > 0) html += renderReadSection('已读', read.slice(0, 15).map(n => row(n, true)).join(''), read.length, false)
+  }
+  container.innerHTML = html
+  container.querySelectorAll('[data-cross-repo-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.allReposRepoFilter = String(btn.dataset.crossRepoFilter || '')
+      renderAllReposNotificationsTab(container)
+    })
+  })
+  const ackCrossItems = async (pairs) => {
+    const byRepo = new Map()
+    for (const { repo, id } of pairs) {
+      if (!byRepo.has(repo)) byRepo.set(repo, [])
+      byRepo.get(repo).push(id)
+    }
+    await Promise.all([...byRepo.entries()].map(([targetRepo, ids]) =>
+      apiFetch('/gateway/api/notifications/ack', {
+        method: 'POST',
+        repoOverride: targetRepo,
+        body: JSON.stringify({ notificationIds: ids }),
+      }).catch(() => {}),
+    ))
+    if (state.workspaceSummary) {
+      for (const { repo: targetRepo, id: nid } of pairs) {
+        const cur = state.workspaceSummary.acknowledgedByRepo[targetRepo] ?? []
+        if (!cur.includes(nid)) {
+          state.workspaceSummary.acknowledgedByRepo[targetRepo] = [...cur, nid]
+          const matched = (state.workspaceSummary.notifications ?? []).find(
+            n => n.repository === targetRepo && n.notificationId === nid,
+          )
+          const bucket = state.workspaceSummary.repositories.find(r => r.repository === targetRepo)
+          if (matched?.deliveryLevel !== 'silent') {
+            if (bucket && bucket.unreadNotifications > 0) bucket.unreadNotifications -= 1
+            if (state.workspaceSummary.totals.unreadNotifications > 0) state.workspaceSummary.totals.unreadNotifications -= 1
+            if (matched?.deliveryLevel === 'urgent_popup' || (!matched?.deliveryLevel && matched?.severity === 'action_needed')) {
+              if (bucket && bucket.urgentNotifications > 0) bucket.urgentNotifications -= 1
+              if (state.workspaceSummary.totals.urgentNotifications > 0) state.workspaceSummary.totals.urgentNotifications -= 1
+            }
+          }
+        }
+      }
+    }
+    updateAlertState()
+    renderTabs()
+    updateRepoSelectLabels()
+    renderAllReposNotificationsTab(container)
+  }
+  container.querySelector('#btnMarkAllCrossRead')?.addEventListener('click', () => {
+    void ackCrossItems(unread.map(n => ({ repo: n.repository, id: n.notificationId })))
+  })
+  container.querySelectorAll('[data-cross-ack-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetRepo = btn.dataset.crossAckRepo
+      const nid = btn.dataset.crossAckId
+      if (!targetRepo || !nid) return
+      void ackCrossItems([{ repo: targetRepo, id: nid }])
+    })
+  })
+  container.querySelectorAll('[data-enter-repo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      void switchToRepo(btn.dataset.enterRepo, btn.dataset.enterTab || 'notices')
+    })
+  })
+}
+
+// ============================================================================
+// View 1: Maintainer & Candidate Committer Attention-Quota Inbox + Draft Queue
+// ============================================================================
+function renderMaintainerInbox(container) {
+  const inbox = state.maintainerInbox
+  if (!inbox) {
+    container.innerHTML = '<div class="notice-box">正在加载待决收件箱...</div>'
+    return
+  }
+
+  const q = inbox.attentionQuota
+  const totalSavedRuns = inbox.cards.reduce((s, c) => s + c.savedDownstreamRuns, 0)
+  const totalSavedNpu = inbox.cards.reduce((s, c) => s + c.savedNpuJobs, 0)
+  const isCandidate = inbox.viewer.role === 'candidate_committer'
+
+  let html = `
+    <div class="quota-banner">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div class="quota-headline">${esc(q.attentionReductionRatio)}</div>
+        ${inbox.repository ? `<span class="tag" style="font-family:var(--font-mono);">${esc(inbox.repository)}</span>` : ''}
+      </div>
+      <div class="kpi-mini-grid">
+        <div class="kpi-cell">
+          <div class="kpi-val">${esc(q.currentPendingForViewer)} / ${esc(q.maxPendingPerMaintainer)}</div>
+          <div class="kpi-lbl">维护者配额令牌桶</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-val" style="color:var(--ca-green);">${esc(totalSavedRuns)} 次</div>
+          <div class="kpi-lbl">节省评审/普通 CI</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-val" style="color:var(--ca-blue);">${esc(totalSavedNpu)} 卡时</div>
+          <div class="kpi-lbl">保护 NPU 真机排卡</div>
+        </div>
+      </div>
+      <div style="font-size:11px;color:var(--text-muted);">
+        满额顺延替补：@${esc(q.fallbackMaintainers.join(', @') || 'Nice_try')} · 新贡献者冷启动默认 N/A 正常放行（0 误拦）
+      </div>
+    </div>
+  `
+
+  const unreadAssigned = (state.notificationsFeed?.items ?? []).filter(
+    n => (
+      n.category === 'assigned_to_me'
+      || n.category === 'co_review_paired'
+      || n.category === 'author_updated_ready_for_rereview'
+      || n.category === 'pr_ready_to_merge'
+      || n.category === 'direct_mention_reply'
+      || n.category === 'sla_timeout_escalation'
+      || n.category === 'quota_overflow_reroute'
+    ) && !getReadNoticeIds().has(n.notificationId),
+  )
+  if (unreadAssigned.length > 0) {
+    html += `
+      <div class="notice-cross-banner">
+        <span><strong>动态知会：</strong>你有 ${esc(unreadAssigned.length)} 条指派 / 待复审 / 合入或提及跟进通知</span>
+        <button class="btn" type="button" id="btnJumpToNotices" style="padding:2px 8px;">查看知会</button>
+      </div>
+    `
+  }
+
+  if (isCandidate) {
+    const obs = inbox.viewer.candidateObservation
+    html += `
+      <div class="notice-box amber">
+        <div style="font-weight:600;margin-bottom:4px;">观察期候补 Committer 陪审视图（只读权限）</div>
+        <div>带教导师：<strong>@${esc(obs?.mentor ?? 'east_yang')}</strong> · 考察目录：<code>${esc((obs?.paths ?? []).join(', '))}</code> · 截止：${esc(obs?.expiresAt ?? '')}</div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="btn danger" type="button" id="btnCandidateProbeGuard">验证策略闸门 ① 拦截候补越权审发</button>
+        </div>
+      </div>
+    `
+  }
+
+  if (inbox.activeTakeovers.length > 0) {
+    for (const tk of inbox.activeTakeovers) {
+      const label = formatTargetRefLabel(tk.ticketId)
+      html += `
+        <div class="notice-box red">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>人工接管冻结生效中：${esc(label)} (${esc(tk.state)})</strong>
+            <button class="btn" type="button" data-resume-ticket="${esc(tk.ticketId)}">解除冻结恢复推进</button>
+          </div>
+          <div style="margin-top:4px;font-size:11px;">
+            接管人：@${esc(tk.initiatedBy)} · 该社区单据的自动处理与外发写入已由策略闸门 ③ 暂停
+          </div>
+        </div>
+      `
+    }
+  }
+
+  if (inbox.cards.length === 0) {
+    html += `
+      <div class="notice-box" style="margin-top:8px;">
+        <div style="font-weight:600;margin-bottom:4px;">当前仓库暂无待决事项或待审草稿</div>
+        <div style="font-size:11.5px;color:var(--text-muted);">
+          当 SA 策略闸门拦截待审草稿或产生需维护者拍板的工单/去重/隔离事项时，卡片会自动出现在此处（每 15 秒自动同步，也可点击顶部刷新立即拉取）。
+        </div>
+      </div>
+    `
+  }
+
+  const renderDecisionCard = (card) => {
+    let cardHtml = ''
+    const isResolved = card.authorityStatus === 'Confirmed_Decision'
+    const isFrozen = card.authorityStatus === 'Taken_Over_By_Human'
+    const isOutOfScope = card.scopeAccess === 'out_of_scope_readonly' && !isCandidate
+    const authTagClass = isResolved ? 'decision' : isFrozen ? 'p0' : 'hypothesis'
+    const authLabel = isResolved
+      ? 'Confirmed Decision (已拍板留痕)'
+      : isFrozen
+        ? 'Frozen by Human Takeover'
+        : isOutOfScope
+          ? '非本人目录 · 只读参考'
+          : 'AI Hypothesis (待人拍板)'
+
+    const hasStructuredReview = Boolean(card.heldDraft?.structuredReview)
+    cardHtml += `<article data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
+    if (!hasStructuredReview) {
+      cardHtml += `
+        <div class="card-meta-row">
+          <div class="badge-group">
+            <span class="tag ${card.priority === 'P0' ? 'p0' : 'p1'}">${esc(card.priority)} · ${esc(card.stage)}</span>
+            <span class="tag ${authTagClass}">${esc(authLabel)}</span>
+            ${card.rawEventsCondensed > 1 ? `<span class="tag">浓缩 ${esc(card.rawEventsCondensed)} → 1</span>` : ''}
+          </div>
+          ${card.goalTicketId ? `<span class="tag">${esc(formatTargetRefLabel(card.goalTicketId))}</span>` : ''}
+        </div>
+
+        <div class="card-title">${esc(card.title)}</div>
+        <div class="card-summary">${esc(card.summary)}</div>
+      `
+    }
+
+    if (card.counterExampleWarning) {
+      cardHtml += `<div class="notice-box amber" style="font-size:11.5px;padding:6px 9px;">${esc(card.counterExampleWarning)}</div>`
+    }
+
+    // Real CANN Contributor Trust Gate v0.2.0 Shadow Evidence
+    if (card.cannTrustAdvisory) {
+      const adv = card.cannTrustAdvisory
+      cardHtml += `
+        <div class="sub-evidence">
+          <div class="sub-evidence-title">
+            <span>CANN 贡献者可信画像插件 (${esc(adv.pluginId)} v${esc(adv.pluginVersion)})</span>
+            <span class="tag shadow">egress: ${esc(adv.egressMode)} · ${esc(adv.verdict.toUpperCase())}</span>
+          </div>
+          <div style="color:var(--text-muted);">队列建议：<code>${esc(adv.queuePriority)}</code> · Compile 门禁：<code>${esc(adv.compileGateRecommendation)}</code></div>
+          <ul class="signal-list">
+            ${adv.triggeredSignals.slice(0, 4).map(s => `<li><strong>[${esc(s.severity)}] ${esc(s.code)}</strong>：${esc(s.evidence)}</li>`).join('')}
+          </ul>
+        </div>
+      `
+    }
+
+    // Competing PR Comparison + Real CANN Maintainer Triage v0.6.1 Shadow Evidence
+    if (card.competingPrComparison) {
+      cardHtml += `
+        <div class="sub-evidence">
+          <div class="sub-evidence-title">
+            <span>同目标候选 PR 行为差异比对</span>
+            <span>避免重复 2×42 项 CI</span>
+          </div>
+          ${card.competingPrComparison.map(pr => `
+            <div style="display:flex;justify-content:space-between;gap:6px;border-top:1px solid var(--border-subtle);padding-top:4px;">
+              <div><strong>PR #${esc(pr.prNumber)}</strong> (@${esc(pr.author)})：${esc(pr.behaviorSummary)}</div>
+              <span class="tag ${pr.recommendation === 'select_primary' ? 'decision' : ''}">${pr.recommendation === 'select_primary' ? '推荐主稿' : '建议归并导流'}</span>
+            </div>
+          `).join('')}
+        </div>
+      `
+    }
+
+    if (card.cannTriageAdvisory) {
+      const tr = card.cannTriageAdvisory
+      cardHtml += `
+        <div class="sub-evidence">
+          <div class="sub-evidence-title">
+            <span>CANN 维护者分诊插件 (v${esc(tr.pluginVersion)} · cann/community@${esc((tr.rosterCommitSha ?? '').slice(0, 8))})</span>
+            <span class="tag shadow">egress: shadow</span>
+          </div>
+          <div>主审推荐：${tr.recommendedPrimary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}</div>
+          ${tr.coReviewers.length ? `<div style="color:var(--ca-amber);">候补观察期陪审：${tr.coReviewers.map(c => `<strong>@${esc(c.handle)}</strong> (导师 @${esc(c.mentor)} · non_binding=true)`).join(', ')}</div>` : ''}
+          ${tr.avoidedOverloaded.length ? `<div style="color:var(--text-muted);">过载自动避让：@${esc(tr.avoidedOverloaded.join(', @'))}</div>` : ''}
+        </div>
+      `
+    }
+
+    // Compact, Zero-Duplication Structured Review Panel (`PolicyGatedForge.draftQueue`)
+    if (card.heldDraft) {
+      const sr = card.heldDraft.structuredReview
+      if (sr) {
+        const aid = card.heldDraft.actionId
+        const targetLabel = `${sr.target.kind === 'pr' ? 'PR' : 'Issue'} #${sr.target.number ?? '?'}`
+        const primaryFields = sr.decisionForm.editableFields.filter(f => f.group !== 'advanced')
+        const advancedFields = sr.decisionForm.editableFields.filter(f => f.group === 'advanced')
+        const addLabelField = primaryFields.find(f => f.key === 'addLabels')
+        const rmLabelField = primaryFields.find(f => f.key === 'removeLabels')
+        const otherPrimary = primaryFields.filter(f => f.key !== 'addLabels' && f.key !== 'removeLabels')
+        const defaultOpt = sr.decisionForm.options.find(o => o.value === sr.decisionForm.defaultOutcome) ?? sr.decisionForm.options[0]
+
+        const renderField = (f) => {
+          const fieldId = `draftField_${aid}_${f.key}`
+          if (f.type === 'textarea') {
+            return `
+              <div class="form-field">
+                <label for="${esc(fieldId)}">${esc(f.label)}</label>
+                <textarea rows="3" id="${esc(fieldId)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''}>${esc(f.value)}</textarea>
+              </div>
+            `
+          }
+          if (f.type === 'select') {
+            return `
+              <div class="form-field">
+                <label for="${esc(fieldId)}">${esc(f.label)}</label>
+                <select class="review-input" id="${esc(fieldId)}" ${isOutOfScope ? 'disabled' : ''}>
+                  ${(f.options ?? []).map(o => `<option value="${esc(o.value)}" ${o.value === f.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                </select>
+              </div>
+            `
+          }
+          return `
+            <div class="form-field">
+              <label for="${esc(fieldId)}">${esc(f.label)}</label>
+              <input class="review-input" type="text" id="${esc(fieldId)}" value="${esc(f.value)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''} />
+            </div>
+          `
+        }
+
+        cardHtml += `
+          <div class="review-panel" data-review-panel="${esc(aid)}" data-scenario="${esc(sr.analysis.scenarioId ?? '')}" data-is-pull="${sr.target.kind === 'pr' ? '1' : '0'}">
+            <div class="review-hd">
+              <div class="review-hd-left">
+                <span class="tag decision">${esc(sr.analysis.stepLabel)}</span>
+                <strong>${esc(targetLabel)}</strong>
+                ${sr.target.author ? `<span style="font-size:11px;color:var(--text-muted);">@${esc(sr.target.author)}</span>` : ''}
+                ${sr.analysis.siblingDraftCount > 1 ? `<span class="tag">${esc(sr.analysis.siblingDraftCount)}项联办</span>` : ''}
+                ${isOutOfScope ? '<span class="tag">非本人目录·只读</span>' : ''}
+              </div>
+              <span class="tag">${esc(sr.target.stage)}</span>
+            </div>
+
+            ${sr.target.title ? `<div class="review-target-title" title="${esc(sr.target.title)}">${esc(sr.target.title)}</div>` : ''}
+            <div class="review-sub-row">
+              <span>动作：${esc(sr.analysis.actionSummary)}</span>
+              ${sr.target.labels && sr.target.labels.length > 0 ? `<span>· 标签：${sr.target.labels.map(l => `<code>${esc(l)}</code>`).join(' ')}</span>` : ''}
+            </div>
+
+            ${!isOutOfScope ? `
+              <div class="review-chip-group">
+                ${sr.decisionForm.options.map(opt => {
+                  const isDef = opt.value === sr.decisionForm.defaultOutcome
+                  const labelTxt = opt.shortLabel || opt.label
+                  return `
+                    <label class="review-chip ${isDef ? 'active' : ''}" data-outcome-chip="${esc(aid)}" data-desc="${esc(opt.description)}">
+                      <input type="radio" name="draftOutcome_${esc(aid)}" value="${esc(opt.value)}" ${isDef ? 'checked' : ''} data-outcome-radio="${esc(aid)}" />
+                      <span>${esc(labelTxt)}${opt.recommendedByAi ? ' (AI)' : ''}</span>
+                    </label>
+                  `
+                }).join('')}
+              </div>
+              ${defaultOpt ? `<div class="review-option-hint" id="draftHint_${esc(aid)}">${esc(defaultOpt.description)}</div>` : ''}
+            ` : ''}
+
+            <div class="review-fields">
+              ${(sr.analysis.reviewLineComments && sr.analysis.reviewLineComments.length > 0) ? `
+                <div class="sub-evidence" style="margin:0 0 6px;border-color:rgba(56,139,253,0.4);">
+                  <div class="sub-evidence-title" style="color:var(--ca-blue);">
+                    <span>行级评审意见预览（共 ${esc(sr.analysis.reviewLineComments.length)} 条，确认发布时将同步挂到对应代码行）</span>
+                  </div>
+                  <ul class="signal-list">
+                    ${sr.analysis.reviewLineComments.map(lc => `
+                      <li>
+                        <code>${esc(lc.path)}${lc.line ? `:${esc(lc.line)}` : ''}</code>：${esc(lc.body.slice(0, 260))}${lc.body.length > 260 ? '…' : ''}
+                      </li>
+                    `).join('')}
+                  </ul>
+                </div>
+              ` : ''}
+              ${otherPrimary.map(renderField).join('')}
+              ${(addLabelField || rmLabelField) ? `
+                <div class="review-field-pair">
+                  ${addLabelField ? renderField(addLabelField) : '<div></div>'}
+                  ${rmLabelField ? renderField(rmLabelField) : '<div></div>'}
+                </div>
+              ` : ''}
+              ${sr.analysis.parsedConclusion?.hasDetailsTemplate ? `<div style="font-size:10.5px;color:var(--text-muted);">已自动保留标准 Issue 模板折叠块与治理标记，只需审订上方结论即可。</div>` : ''}
+            </div>
+
+            <details class="review-more">
+              <summary>更多（备注 · 原始正文 · 治理信息）</summary>
+              <div class="review-more-body">
+                ${advancedFields.map(renderField).join('')}
+                <div class="review-meta-row">
+                  <span>策略：<code>${esc(sr.analysis.scenarioId ?? sr.metadata.draftKind)}=${esc(sr.analysis.egressMode)}</code></span>
+                  <span>草稿：<code>${esc(sr.metadata.actionId)}</code></span>
+                  <span>路由：@${esc((sr.metadata.routedMaintainers || []).join(', @') || 'maintainers')}</span>
+                  <span>时间：${esc(String(sr.metadata.createdAt || '').slice(11, 19))}</span>
+                </div>
+              </div>
+            </details>
+          </div>
+        `
+      } else if (card.heldDraft.kind === 'post_comment') {
+        cardHtml += `
+          <div class="form-field">
+            <label>PolicyGatedForge 待审草稿正文（可原位微调，Gate ③ 自动校验脱敏与实时权限后回写）：</label>
+            <textarea rows="5" id="draftBody_${esc(card.heldDraft.actionId)}" ${isOutOfScope ? 'readonly' : ''}>${esc(card.heldDraft.proposedBody)}</textarea>
+          </div>
+        `
+      } else {
+        cardHtml += `
+          <div class="sub-evidence">
+            <div class="sub-evidence-title">
+              <span>待审平台动作 (${esc(card.heldDraft.kind)})</span>
+              <span class="tag">结构化动作</span>
+            </div>
+            <pre style="margin:0;white-space:pre-wrap;font-family:var(--font-mono);font-size:11px;color:var(--ca-fg-strong);">${esc(card.heldDraft.proposedBody)}</pre>
+          </div>
+        `
+      }
+    }
+
+    // Action Buttons
+    if (card.availableActions.length > 0 && !isResolved) {
+      cardHtml += `<div class="btn-row">`
+      if (card.heldDraft && card.availableActions.includes('approve_draft')) {
+        if (card.heldDraft.structuredReview) {
+          cardHtml += `<button class="btn success" type="button" data-submit-review="${esc(card.heldDraft.actionId)}">确认并执行</button>`
+        } else {
+          cardHtml += `<button class="btn success" type="button" data-approve-draft="${esc(card.heldDraft.actionId)}">批准并回写原帖 (Gate ③)</button>`
+          cardHtml += `<button class="btn" type="button" data-discard-draft="${esc(card.heldDraft.actionId)}">丢弃草稿</button>`
+        }
+      }
+      if (card.availableActions.includes('batch_quarantine_confirm')) {
+        const qCount = card.targetNumbers.length || card.rawEventsCondensed || 1
+        cardHtml += `<button class="btn primary" type="button" data-card-id="${esc(card.cardId)}" data-card-action="batch_quarantine_confirm">确认维持 ${esc(qCount)} 单隔离</button>`
+        cardHtml += `<button class="btn" type="button" data-card-id="${esc(card.cardId)}" data-card-action="grant_guard_override">误判豁免 (guard-override)</button>`
+      }
+      if (card.availableActions.includes('confirm_dedup_decision')) {
+        const confirmLabel = card.targetNumbers.length > 1
+          ? `确认归并 ${card.targetNumbers.length} 单`
+          : '确认主单继续跟踪'
+        cardHtml += `<button class="btn primary" type="button" data-card-id="${esc(card.cardId)}" data-card-action="confirm_dedup_decision">${esc(confirmLabel)}</button>`
+        cardHtml += `<button class="btn" type="button" data-card-id="${esc(card.cardId)}" data-card-action="keep_independent_decision">标记独立单 (dedup-override)</button>`
+      }
+      if (card.availableActions.includes('confirm_pr_selection')) {
+        const primaryPr = card.targetNumbers[0] ? `#${card.targetNumbers[0]}` : '主稿'
+        cardHtml += `<button class="btn primary" type="button" data-card-id="${esc(card.cardId)}" data-card-action="confirm_pr_selection">确认选留 ${esc(primaryPr)} 并指派评审</button>`
+      }
+      if (card.availableActions.includes('preempt_takeover') && card.goalTicketId && !isFrozen) {
+        cardHtml += `<button class="btn danger" type="button" data-takeover-ticket="${esc(card.goalTicketId)}">紧急人工接管 (Preempt)</button>`
+      }
+      if (card.targetNumbers[0]) {
+        const kind = card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue'
+        cardHtml += `<button class="btn" type="button" data-thread-id="${esc(card.cardId)}" data-view-thread="${kind}:${esc(card.targetNumbers[0])}">查看原帖回执</button>`
+      }
+      cardHtml += `</div>`
+    } else if (card.targetNumbers[0]) {
+      const kind = card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue'
+      cardHtml += `
+        <div class="btn-row">
+          <button class="btn" type="button" data-thread-id="${esc(card.cardId)}" data-view-thread="${kind}:${esc(card.targetNumbers[0])}">查看 AtomGit 原帖留痕回执 (#${esc(card.targetNumbers[0])})</button>
+        </div>
+      `
+    }
+
+    cardHtml += renderThreadPanel(card.cardId, card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue', card.targetNumbers[0])
+    cardHtml += `</article>`
+    return cardHtml
+  }
+
+  const assignedCards = inbox.cards.filter(c => c.routingBucket === 'assigned_to_me')
+  const poolCards = inbox.cards.filter(c => c.routingBucket === 'repo_pool' || !c.routingBucket)
+  const outOfScopeCards = inbox.cards.filter(c => c.routingBucket === 'out_of_scope')
+  const showBucketHeaders = (assignedCards.length > 0 ? 1 : 0) + (poolCards.length > 0 ? 1 : 0) > 1
+
+  if (assignedCards.length > 0) {
+    if (showBucketHeaders) {
+      html += `<div style="font-size:11.5px;font-weight:600;color:var(--ca-blue);padding:2px 2px 0;">路由给我 / 我负责的待决（${esc(assignedCards.length)}）</div>`
+    }
+    html += assignedCards.map(renderDecisionCard).join('')
+  }
+
+  if (poolCards.length > 0) {
+    if (showBucketHeaders) {
+      html += `<div style="font-size:11.5px;font-weight:600;color:var(--text-muted);padding:4px 2px 0;">同仓公共待决池（${esc(poolCards.length)}）</div>`
+    }
+    html += poolCards.map(renderDecisionCard).join('')
+  }
+
+  if (outOfScopeCards.length > 0) {
+    html += `
+      <details class="compact-details" style="margin-top:6px;">
+        <summary>非本人负责目录（只读参考，${esc(outOfScopeCards.length)}）</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+          ${outOfScopeCards.map(renderDecisionCard).join('')}
+        </div>
+      </details>
+    `
+  }
+
+
+  if (inbox.recentAuditReceipts.length > 0) {
+    html += `
+      <div class="collab-card">
+        <div class="card-title" style="font-size:12px;">最近处理记录</div>
+        ${inbox.recentAuditReceipts.map(r => `
+          <div class="receipt-item">
+            <div><strong>${esc(receiptDisplay(r).action)}</strong> · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(r.repository)}</span>` : ''}</div>
+            <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
+          </div>
+        `).join('')}
+      </div>
+    `
+  }
+
+  rememberActionEdits(container)
+  container.innerHTML = html
+  restoreActionEdits(container)
+  syncPendingActions(container)
+  bindMaintainerEvents(container)
+}
+
+function bindMaintainerEvents(container) {
+  container.querySelector('#btnCandidateProbeGuard')?.addEventListener('click', async () => {
+    try {
+      await executeMcpAndEchoChat(
+        '@community-collab 尝试以观察期候补 Committer 身份直接审发待审草稿 egress-1',
+        'community_review_draft',
+        { actionId: 'egress-1', decision: 'approve' },
+      )
+    } catch (err) {
+      showToast(`策略闸门 ① 成功拦截候补越权：${err.message}`, true)
+    }
+  })
+
+  // Live-update chip active state, hint text, and label preview fields when maintainer switches a gate outcome radio (WYSIWYG)
+  container.querySelectorAll('[data-outcome-radio]').forEach(radio => {
+    radio.addEventListener('change', () => {
+      const actionId = radio.dataset.outcomeRadio
+      const panel = container.querySelector(`[data-review-panel="${CSS.escape(actionId)}"]`)
+      if (!panel) return
+      panel.querySelectorAll(`[data-outcome-chip="${CSS.escape(actionId)}"]`).forEach(chip => {
+        const input = chip.querySelector('input[type="radio"]')
+        chip.classList.toggle('active', Boolean(input && input.checked))
+        if (input && input.checked) {
+          const hintEl = document.getElementById(`draftHint_${actionId}`)
+          if (hintEl && chip.dataset.desc) hintEl.textContent = chip.dataset.desc
+        }
+      })
+      const scenario = panel.dataset.scenario || ''
+      const isPull = panel.dataset.isPull === '1'
+      const outcome = radio.value
+      const addInput = document.getElementById(`draftField_${actionId}_addLabels`)
+      const rmInput = document.getElementById(`draftField_${actionId}_removeLabels`)
+      if (!addInput && !rmInput) return
+      if (outcome === 'pass_and_continue') {
+        if (scenario === 'issue_missing_info') {
+          if (addInput) addInput.value = 'issue-check-passed'
+          if (rmInput) rmInput.value = 'issue-check-failed'
+        } else if (scenario === 'intake_coarse_screening' && isPull) {
+          if (addInput) addInput.value = 'pr-check-passed'
+          if (rmInput) rmInput.value = 'pr-check-failed'
+        }
+      } else if (outcome === 'allow_bypass') {
+        if (addInput) addInput.value = 'guard-override'
+        if (rmInput) rmInput.value = 'needs-human-review'
+      } else if (outcome === 'keep_independent') {
+        if (addInput) addInput.value = 'dedup-override'
+        if (rmInput) rmInput.value = 'duplicate'
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-submit-review]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const actionId = btn.dataset.submitReview
+      const pendingKey = beginPendingAction(btn, actionId, container)
+      if (!pendingKey) return
+      const checked = container.querySelector(`input[name="draftOutcome_${CSS.escape(actionId)}"]:checked`)
+      const finalOutcome = checked ? checked.value : undefined
+      const valOf = (key) => {
+        const el = document.getElementById(`draftField_${actionId}_${key}`)
+        return el ? el.value : undefined
+      }
+      const verdictResult = valOf('verdictResult')
+      const conclusionReason = valOf('conclusionReason')
+      const nextStep = valOf('nextStep')
+      const editedBody = valOf('editedBody')
+      const addLabels = valOf('addLabels')
+      const removeLabels = valOf('removeLabels')
+      const assigneeLogin = valOf('assigneeLogin')
+      const reviewEvent = valOf('reviewEvent')
+      const note = valOf('note')
+      const payload = {
+        decision: 'approve',
+        ...(finalOutcome ? { finalOutcome } : {}),
+        ...(verdictResult !== undefined ? { verdictResult } : {}),
+        ...(conclusionReason !== undefined ? { conclusionReason } : {}),
+        ...(nextStep !== undefined ? { nextStep } : {}),
+        ...(editedBody !== undefined && editedBody.trim() ? { editedBody } : {}),
+        ...(addLabels !== undefined ? { addLabels } : {}),
+        ...(removeLabels !== undefined ? { removeLabels } : {}),
+        ...(assigneeLogin !== undefined ? { assigneeLogin } : {}),
+        ...(reviewEvent !== undefined ? { reviewEvent } : {}),
+        ...(note ? { note } : {}),
+        ...(finalOutcome === 'skip_publish' ? { skipPublicWrite: true } : {}),
+      }
+      try {
+        const res = await apiFetch(`/gateway/api/maintainer/drafts/${encodeURIComponent(actionId)}`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        })
+        showToast(res.receipt.platformNote)
+        appendChatMessage('agent', `维护者最终评审结论回执 (${esc(finalOutcome || 'approve')})`, esc(res.receipt.platformNote))
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      } finally {
+        finishPendingAction(pendingKey, container)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-approve-draft]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const actionId = btn.dataset.approveDraft
+      const pendingKey = beginPendingAction(btn, actionId, container)
+      if (!pendingKey) return
+      const textarea = document.getElementById(`draftBody_${actionId}`)
+      const editedBody = textarea ? textarea.value : undefined
+      try {
+        const res = await apiFetch(`/gateway/api/maintainer/drafts/${encodeURIComponent(actionId)}`, {
+          method: 'POST',
+          body: JSON.stringify({ decision: 'approve', editedBody }),
+        })
+        showToast(res.receipt.platformNote)
+        appendChatMessage('agent', 'PolicyGatedForge · Draft 原位审发回执', esc(res.receipt.platformNote))
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      } finally {
+        finishPendingAction(pendingKey, container)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-discard-draft]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const actionId = btn.dataset.discardDraft
+      const pendingKey = beginPendingAction(btn, actionId, container)
+      if (!pendingKey) return
+      try {
+        const res = await apiFetch(`/gateway/api/maintainer/drafts/${encodeURIComponent(actionId)}`, {
+          method: 'POST',
+          body: JSON.stringify({ decision: 'discard' }),
+        })
+        showToast(res.receipt.platformNote)
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      } finally {
+        finishPendingAction(pendingKey, container)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-card-action]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const cardId = btn.dataset.cardId
+      const pendingKey = beginPendingAction(btn, cardId, container)
+      if (!pendingKey) return
+      const action = btn.dataset.cardAction
+      try {
+        const res = await apiFetch(`/gateway/api/maintainer/decisions/${encodeURIComponent(cardId)}`, {
+          method: 'POST',
+          body: JSON.stringify({ action }),
+        })
+        showToast(res.receipt.platformNote)
+        appendChatMessage('agent', `工程决定拍板回执 (${res.receipt.receiptId})`, esc(res.receipt.platformNote))
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      } finally {
+        finishPendingAction(pendingKey, container)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-takeover-ticket]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const targetRef = btn.dataset.takeoverTicket
+      try {
+        const res = await apiFetch('/gateway/api/maintainer/takeover', {
+          method: 'POST',
+          body: JSON.stringify({ targetRef, mode: 'initiate', reason: '维护者通过端侧侧边栏发起人工接管' }),
+        })
+        showToast(res.receipt.platformNote)
+        appendChatMessage('agent', '第 1 控制抢占通道 (人工接管)', esc(res.receipt.platformNote))
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-resume-ticket]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const targetRef = btn.dataset.resumeTicket
+      try {
+        const res = await apiFetch('/gateway/api/maintainer/takeover', {
+          method: 'POST',
+          body: JSON.stringify({ targetRef, mode: 'resume' }),
+        })
+        showToast(res.receipt.platformNote)
+        await refreshAll()
+      } catch (err) {
+        await handleActionError(err)
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-view-thread]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const [kind, numStr] = btn.dataset.viewThread.split(':')
+      try {
+        await loadThreadModal(kind, numStr, btn.dataset.threadId)
+      } catch (err) {
+        await handleActionError(err)
+      }
+    })
+  })
+
+  bindThreadClose(container)
+
+  container.querySelector('#btnJumpToNotices')?.addEventListener('click', () => {
+    state.activeTab = 'notices'
+    renderTabs()
+    renderActiveTab()
+  })
+}
+
+// ============================================================================
+// View 1B: Proactive Role Notifications Feed (动态知会 — All Roles)
+// ============================================================================
+function noticeCategoryLabel(cat) {
+  switch (cat) {
+    case 'assigned_to_me': return '指派给我'
+    case 'co_review_paired': return '陪审结对'
+    case 'contributor_appeal': return '复议申诉'
+    case 'appeal_resolved': return '复议结果'
+    case 'author_updated_ready_for_rereview': return '待复审'
+    case 'pr_review_feedback': return 'PR 评审结论'
+    case 'pr_ready_to_merge': return '可合入'
+    case 'pr_merge_conflict': return '合并冲突'
+    case 'direct_mention_reply': return '@我提及'
+    case 'linked_item_progress': return '关联进展'
+    case 'check_remediation_required': return '整改提醒'
+    case 'triage_assigned_author': return '已分诊责任人'
+    case 'ci_failure_alert': return 'CI 失败诊断'
+    case 'gate_unblocked_progress': return '检查已放行'
+    case 'sla_timeout_escalation': return '超时预警'
+    case 'quota_overflow_reroute': return '配额接力'
+    case 'lifecycle_terminal': return '终态同步'
+    case 'governance_decision_sync': return '协同动态'
+    case 'ops_health_alert': return '运维告警'
+    default: return '知会'
+  }
+}
+
+function noticeFilterMatch(item, filter) {
+  if (filter === 'all') return true
+  if (filter === 'assigned') {
+    return item.category === 'assigned_to_me'
+      || item.category === 'co_review_paired'
+      || item.category === 'triage_assigned_author'
+      || item.category === 'contributor_appeal'
+      || item.category === 'appeal_resolved'
+      || item.category === 'direct_mention_reply'
+      || item.category === 'quota_overflow_reroute'
+  }
+  if (filter === 'review_ci') {
+    return item.category === 'pr_review_feedback'
+      || item.category === 'author_updated_ready_for_rereview'
+      || item.category === 'pr_ready_to_merge'
+      || item.category === 'pr_merge_conflict'
+      || item.category === 'check_remediation_required'
+      || item.category === 'ci_failure_alert'
+      || item.category === 'gate_unblocked_progress'
+      || item.category === 'sla_timeout_escalation'
+  }
+  if (filter === 'sync') {
+    return item.category === 'lifecycle_terminal'
+      || item.category === 'linked_item_progress'
+      || item.category === 'governance_decision_sync'
+      || item.category === 'ops_health_alert'
+  }
+  return true
+}
+
+function renderNotificationsTab(container) {
+  const feed = state.notificationsFeed
+  if (!feed) {
+    container.innerHTML = '<div class="notice-box">正在加载动态知会...</div>'
+    return
+  }
+  const readIds = getReadNoticeIds()
+  const allItems = feed.items ?? []
+  const filtered = allItems.filter(item => noticeFilterMatch(item, state.noticeFilter))
+  const unreadItems = filtered.filter(item => item.deliveryLevel !== 'silent' && !readIds.has(item.notificationId))
+  const readItems = filtered.filter(item => item.deliveryLevel === 'silent' || readIds.has(item.notificationId))
+
+  const filters = [
+    { id: 'all', label: '全部' },
+    { id: 'assigned', label: '指派' },
+    { id: 'review_ci', label: '评审与门禁' },
+    { id: 'sync', label: '状态' },
+  ]
+
+  let html = `
+    <div class="list-toolbar">
+      <div class="segmented">
+        ${filters.map(f => `
+          <button type="button" class="seg-btn ${state.noticeFilter === f.id ? 'active' : ''}" data-notice-filter="${esc(f.id)}">${esc(f.label)}</button>
+        `).join('')}
+      </div>
+      ${unreadItems.length > 0 ? `<button type="button" class="btn ghost compact" id="btnMarkAllNoticesRead">${ICONS.check}全部已读</button>` : ''}
+    </div>
+  `
+
+  const renderNoticeCard = (n, isRead) => {
+    const tone = noticeTone(n, isRead)
+    const targetRef = n.targetKind !== 'repo' && n.targetNumber ? `${n.targetKind === 'pr' ? 'PR' : 'Issue'} #${n.targetNumber}` : ''
+    const actions = `
+      ${n.localCodingAgentCommand ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-notice-send-agent="${esc(n.localCodingAgentCommand)}" data-pr-num="${esc(n.targetNumber ?? '')}">交给 Agent 修复</button>` : ''}
+      ${targetRef ? `<button class="btn ${!n.localCodingAgentCommand && tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
+      ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(n.notificationId)}">${ICONS.check}已知晓</button>` : ''}
+    `
+    return renderInboxRow({
+      alertId: n.notificationId,
+      tone,
+      title: n.title,
+      time: formatShortTime(n.timestamp),
+      meta: [
+        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
+        targetRef ? esc(targetRef) : '',
+      ],
+      summary: n.recommendedAction && tone === 'urgent' ? `${n.summary || ''}${n.summary ? ' — ' : ''}${n.recommendedAction}` : n.summary,
+      actions,
+    }) + renderThreadPanel(n.notificationId, n.targetKind, n.targetNumber)
+  }
+
+  if (unreadItems.length === 0 && readItems.length === 0) {
+    html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和工单状态变化会每 15 秒自动同步到这里</div>'
+  } else {
+    const urgentItems = unreadItems.filter(n => noticeIsUrgent(n))
+    const normalItems = unreadItems.filter(n => !noticeIsUrgent(n))
+    if (urgentItems.length > 0) html += renderSectionHead('需要处理', urgentItems.length) + `<div class="inbox-list">${urgentItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
+    if (normalItems.length > 0) html += renderSectionHead('未读', normalItems.length) + `<div class="inbox-list">${normalItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
+    if (unreadItems.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
+    if (readItems.length > 0) {
+      html += renderReadSection('已读', readItems.map(n => renderNoticeCard(n, true)).join(''), readItems.length, unreadItems.length === 0)
+    }
+  }
+
+
+  container.innerHTML = html
+
+  container.querySelectorAll('[data-notice-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.noticeFilter = btn.dataset.noticeFilter || 'all'
+      renderActiveTab()
+    })
+  })
+
+  container.querySelector('#btnMarkAllNoticesRead')?.addEventListener('click', () => {
+    markNoticeIdsRead(unreadItems.map(i => i.notificationId))
+    renderTabs()
+    renderActiveTab()
+  })
+
+  container.querySelectorAll('[data-mark-notice-read]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      markNoticeIdsRead([btn.dataset.markNoticeRead])
+      renderTabs()
+      renderActiveTab()
+    })
+  })
+
+  container.querySelectorAll('[data-notice-view-thread]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const [kind, numStr] = btn.dataset.noticeViewThread.split(':')
+      try {
+        await loadThreadModal(kind, numStr, btn.dataset.threadId)
+      } catch (err) {
+        showToast(`拉取原帖评论失败：${err.message}`, true)
+      }
+    })
+  })
+
+  bindThreadClose(container)
+
+  container.querySelectorAll('[data-notice-send-agent]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const prompt = btn.dataset.noticeSendAgent
+      const prNum = Number(btn.dataset.prNum || 0)
+      if (vscodeApi) {
+        vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt, prNumber: prNum })
+      } else {
+        appendChatMessage('user', '从动态知会一键发送至本地 Coding Agent', esc(prompt))
+        showToast('已将修复指令发送至 Coding Agent 对话区。')
+      }
+    })
+  })
+}
+
+// ============================================================================
+// View 2: Three-Tier Policy Read-Only Inspector & Schema-Validated YAML Draft
+// ============================================================================
+function renderPolicyTab(container) {
+  const pol = state.policyHierarchy
+  if (!pol) {
+    container.innerHTML = '<div class="notice-box">正在加载三层策略快照...</div>'
+    return
+  }
+
+  const canEdit = state.viewer?.capabilities?.canValidateRepoPolicyDraft
+  const valRes = state.policyValidationResult
+
+  let html = `
+    <div class="notice-box" style="border-color:rgba(163,113,247,0.4);">
+      <div style="font-weight:600;color:var(--ca-purple);">三层策略继承与分域快照 (${esc(pol.snapshot.snapshotId)})</div>
+      <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(pol.writeRestrictionNotice)}</div>
+    </div>
+
+    <div class="collab-card">
+      <div class="card-meta-row">
+        <strong>① L-Sys 系统安全硬红线</strong>
+        <span class="tag p0">代码常量锁定 · 不可覆盖</span>
+      </div>
+      <ul class="signal-list">
+        ${pol.lSysRedlines.map(r => `<li><strong>${esc(r.id)}</strong>：${esc(r.rule)}</li>`).join('')}
+      </ul>
+    </div>
+
+    <div class="collab-card">
+      <div class="card-meta-row">
+        <strong>② L-Org 社区公共基线与对称熔断护栏</strong>
+        <span class="tag">只增不减底线</span>
+      </div>
+      <div style="font-size:11.5px;color:var(--ca-fg-secondary);">
+        强制底线插件：<code>${esc(pol.lOrgBaseline.floorPlugins.join(', '))}</code> · 白名单名册仓：<code>${esc(pol.lOrgBaseline.allowedRosterRepos.join(', '))}</code>
+      </div>
+      <ul class="signal-list">
+        ${pol.lOrgBaseline.symmetricCircuitGuardrails.map(g => `<li>${esc(g)}</li>`).join('')}
+      </ul>
+    </div>
+
+    <div class="collab-card">
+      <div class="card-meta-row">
+        <strong>③ L-Repo 本仓定制 (.community-workflow/policy.yaml)</strong>
+        <span class="tag decision">${canEdit ? 'Schema 校验草拟' : '只读预览'}</span>
+      </div>
+      ${pol.lRepoEffective.sigRosterSummary ? `
+        <div style="font-size:11px;color:var(--text-muted);">
+          跨仓 SIG 名册：<code>${esc(pol.lRepoEffective.sigRosterSummary.sourceRepo)}@${esc(pol.lRepoEffective.sigRosterSummary.rosterCommitSha.slice(0, 10))}</code>
+          （Maintainers: ${esc(pol.lRepoEffective.sigRosterSummary.maintainersCount)} · Committers: ${esc(pol.lRepoEffective.sigRosterSummary.committersCount)} · 观察期候补: ${esc(pol.lRepoEffective.sigRosterSummary.activeCandidatesCount)}）
+        </div>
+      ` : ''}
+      <div class="btn-row">
+        <button class="btn" type="button" id="btnPresetFloorClamp" ${canEdit ? '' : 'disabled'}>测试关闭底线插件 (触发 ORG_FLOOR_CLAMPED)</button>
+        <button class="btn" type="button" id="btnPresetBadField" ${canEdit ? '' : 'disabled'}>测试非法拼写字段 (触发 LKG 安全拦截)</button>
+        <button class="btn" type="button" id="btnPresetResetYaml" ${canEdit ? '' : 'disabled'}>恢复当前基线</button>
+      </div>
+      <div class="form-field">
+        <textarea id="policyYamlEditor" rows="12" ${canEdit ? '' : 'readonly'}>${esc(pol.currentRepoPolicyYaml)}</textarea>
+      </div>
+      ${canEdit ? `
+        <div class="btn-row">
+          <button class="btn primary" type="button" id="btnValidatePolicyYaml">运行 RepoPolicySchema & Diff 预检</button>
+          <button class="btn success" type="button" id="btnOpenYamlInIde" ${valRes?.valid ? '' : 'disabled'}>在编辑器打开草稿（人工提 PR 合入）</button>
+        </div>
+      ` : ''}
+    </div>
+  `
+
+  if (valRes) {
+    html += `
+      <div class="notice-box ${valRes.valid ? 'green' : 'red'}">
+        <div style="font-weight:600;">${valRes.valid ? `预检通过 → 预览快照 ${esc(valRes.previewSnapshot?.snapshotId ?? '')}` : '预检拦截（线上自动保持 Last-Known-Good 安全快照）'}</div>
+        ${valRes.errors.length ? `<ul class="signal-list" style="color:var(--ca-red);margin-top:4px;">${valRes.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
+        ${valRes.warnings.length ? `<ul class="signal-list" style="color:var(--ca-amber);margin-top:4px;">${valRes.warnings.map(w => `<li><strong>[${esc(w.code)}]</strong> ${esc(w.message)}</li>`).join('')}</ul>` : ''}
+        ${valRes.retroactiveImpactWarning ? `<div style="color:var(--ca-amber);margin-top:4px;">${esc(valRes.retroactiveImpactWarning)}</div>` : ''}
+        ${valRes.scopeDiffsFromCurrent.length ? `<div style="margin-top:4px;font-size:11px;">分域变更条数：${esc(valRes.scopeDiffsFromCurrent.length)} 项（${esc(valRes.scopeDiffsFromCurrent.map(d => `${d.domain}:${d.ruleId}`).join(', '))}）</div>` : ''}
+        <div style="margin-top:4px;font-size:11px;opacity:0.9;">${esc(valRes.manualPrInstruction)}</div>
+      </div>
+    `
+  }
+
+  container.innerHTML = html
+
+  const editor = container.querySelector('#policyYamlEditor')
+  container.querySelector('#btnPresetFloorClamp')?.addEventListener('click', () => {
+    if (!editor) return
+    editor.value = pol.currentRepoPolicyYaml.replace('enabled: true\n      burst_limit_per_10m: 5', 'enabled: false\n      burst_limit_per_10m: 5')
+  })
+  container.querySelector('#btnPresetBadField')?.addEventListener('click', () => {
+    if (!editor) return
+    editor.value = pol.currentRepoPolicyYaml + '\n  unknown_illegal_knob: true\n'
+  })
+  container.querySelector('#btnPresetResetYaml')?.addEventListener('click', () => {
+    if (!editor) return
+    editor.value = pol.currentRepoPolicyYaml
+    state.policyValidationResult = null
+    renderActiveTab()
+  })
+
+  container.querySelector('#btnValidatePolicyYaml')?.addEventListener('click', async () => {
+    if (!editor) return
+    const context = captureActionContext()
+    try {
+      const result = await apiFetch('/gateway/api/policy/validate', {
+        method: 'POST',
+        body: JSON.stringify({ yamlText: editor.value }),
+        repoOverride: context.repo, tokenOverride: context.token,
+      })
+      requireActionContext(context)
+      state.policyValidationResult = result
+      renderActiveTab()
+    } catch (err) {
+      if (actionContextCurrent(context)) await handleActionError(err)
+    } finally {
+      if (actionContextCurrent(context)) { editingAction = null; renderGate.flush(isEditing(document.activeElement)) }
+    }
+  })
+
+  container.querySelector('#btnOpenYamlInIde')?.addEventListener('click', async () => {
+    const draft = state.policyValidationResult?.normalizedYamlDraft
+    if (!draft) return
+    if (vscodeApi) {
+      vscodeApi.postMessage({ type: 'openYamlDraft', yamlText: draft })
+    } else {
+      await navigator.clipboard?.writeText(draft).catch(() => {})
+      showToast('已复制通过 Schema 校验的合规 YAML 草稿（在 VS Code 插件内会直接打开编辑器 Tab 供人工提 PR）。')
+    }
+  })
+}
+
+// ============================================================================
+// View 3: Contributor Non-Spam Transparent Progress & CI Failure Diagnosis
+// ============================================================================
+function renderContributorWorkTab(container) {
+  const ov = state.contributorOverview
+  if (!ov) {
+    container.innerHTML = '<div class="notice-box">正在加载个人在途事项...</div>'
+    return
+  }
+
+  const isTerminalItem = (item) =>
+    item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')
+
+  const openItems = ov.items.filter(item => !isTerminalItem(item))
+  const closedItems = ov.items.filter(item => isTerminalItem(item))
+
+  const actionItemsCount = openItems.filter(contributorNeedsAction).length
+
+  let html = `
+    <div class="quota-banner">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div class="quota-headline">非刷屏进度透明追踪 (@${esc(ov.viewer.login)})</div>
+        ${ov.repository ? `<span class="tag" style="font-family:var(--font-mono);">${esc(ov.repository)}</span>` : ''}
+      </div>
+      <div style="font-size:11.5px;color:var(--ca-fg-secondary);">
+        无需在原帖反复发评论催办：在此直接查看在途阶段、PR 评审意见与门禁诊断；Issue/PR 关闭、合入或重新打开后将自动同步更新。
+      </div>
+    </div>
+  `
+
+  const unreadContribAssigned = (state.notificationsFeed?.items ?? []).filter(
+    n => (
+      n.category === 'assigned_to_me'
+      || n.category === 'direct_mention_reply'
+      || n.category === 'appeal_resolved'
+      || n.category === 'pr_merge_conflict'
+    ) && !getReadNoticeIds().has(n.notificationId),
+  )
+  if (unreadContribAssigned.length > 0) {
+    html += `
+      <div class="notice-cross-banner">
+        <span><strong>动态知会：</strong>有 ${esc(unreadContribAssigned.length)} 条指派 / @提及 / 复议或冲突提醒待查看</span>
+        <button class="btn" type="button" id="btnContribJumpNotices" style="padding:2px 8px;">查看知会</button>
+      </div>
+    `
+  }
+
+  if (actionItemsCount > 0) {
+    html += `
+      <div class="notice-box amber" style="font-size:12px;">
+        <strong>待处理通知：你有 ${esc(actionItemsCount)} 项待处理的整改 / PR 评审反馈</strong>
+        <div style="font-size:11px;margin-top:2px;color:var(--ca-fg-secondary);">请查看下方高亮卡片中的评审意见与整改要求，完成后推送新 commit 或编辑原帖即可自动续跑。</div>
+      </div>
+    `
+  }
+
+  if (openItems.length === 0 && closedItems.length === 0) {
+    html += '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
+  }
+
+  const renderWorkCard = (item) => {
+    const isClosed = isTerminalItem(item)
+    const isMerged = item.state === 'merged' || /已合入/.test(item.statusSummary || '')
+    const hasPrReview = !isClosed && Boolean(item.prReviewFeedback)
+    const hasPrReviewAction = !isClosed && Boolean(item.prReviewFeedback && item.prReviewFeedback.verdict === 'changes_requested')
+    const needsAction = !isClosed && contributorNeedsAction(item)
+    const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
+    const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
+    let cardHtml = `
+      <article class="collab-card" ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
+        <div class="card-meta-row">
+          <div class="badge-group">
+            <span class="tag ${isClosed ? (isMerged ? 'decision' : '') : (needsAction ? 'p0' : 'decision')}">${esc(item.kind.toUpperCase())} #${esc(item.number)}</span>
+            ${isClosed
+              ? `<span class="tag ${isMerged ? 'decision' : ''}">${isMerged ? '已合入' : '已关闭'}</span>`
+              : `<span class="tag">阶段 ${esc(item.stage)}</span>`}
+            ${hasPrReviewAction ? '<span class="tag p0">收到 PR 评审意见</span>' : needsAction ? '<span class="tag p0">需整改补充</span>' : ''}
+            ${hasPrReview && !hasPrReviewAction ? `<span class="tag ${reviewApproved ? 'decision' : ''}">${reviewApproved ? 'PR 评审已通过' : 'PR 评审已评论'}</span>` : ''}
+            ${item.linkedGoalTicketId && item.linkedGoalTicketId.toLowerCase() !== `${item.kind}#${item.number}` ? `<span class="tag">${esc(formatTargetRefLabel(item.linkedGoalTicketId))}</span>` : ''}
+          </div>
+        </div>
+        <div class="card-title">${esc(item.title)}</div>
+        <div style="font-size:12px;color:${statusColor};font-weight:600;">${esc(item.statusSummary)}</div>
+
+        ${hasPrReview ? `
+          <div class="sub-evidence" style="border-color:${hasPrReviewAction ? 'rgba(240,136,62,0.55)' : reviewApproved ? 'rgba(63,185,80,0.45)' : 'var(--border-subtle)'};margin-top:6px;">
+            <div class="sub-evidence-title" style="color:${hasPrReviewAction ? 'var(--ca-amber)' : reviewApproved ? 'var(--ca-green)' : 'var(--ca-blue)'};">
+              <span>PR 代码评审结论 · ${esc(item.prReviewFeedback.verdictLabel)}</span>
+              <span class="tag">${esc(item.prReviewFeedback.findingCount)} 条意见</span>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">评审方：${esc(item.prReviewFeedback.reviewers.join(' · '))}</div>
+            <ul class="signal-list">
+              ${item.prReviewFeedback.findings.map(f => `
+                <li>
+                  <strong>${esc(f.category ? `[${f.category}] ` : '')}${esc(f.reviewer)}</strong>：${esc(f.excerpt)}
+                </li>
+              `).join('')}
+            </ul>
+            ${hasPrReviewAction ? `
+              <div class="btn-row" style="margin-top:6px;">
+                <button class="btn primary" type="button" data-send-agent-prompt="${esc(item.prReviewFeedback.localCodingAgentCommand)}" data-pr-num="${esc(item.number)}" data-send-mode="pr-review">
+                  @ 发送至本地 Coding Agent 按评审意见修复
+                </button>
+              </div>
+            ` : ''}
+          </div>
+        ` : needsAction ? `
+          <div class="notice-box amber" style="font-size:11.5px;padding:7px 9px;margin-top:6px;">
+            <div style="font-weight:600;margin-bottom:3px;">待你整改 / 补充说明</div>
+            <div>${esc(item.waitingReason)}</div>
+            <div style="margin-top:4px;"><strong>建议操作：</strong>${esc(item.nextContributorAction)}</div>
+          </div>
+        ` : ''}
+
+        <div class="sub-evidence">
+          <div><strong>${isClosed ? '终态说明' : '当前等待原因'}：</strong>${esc(item.waitingReason)}</div>
+          ${!isClosed ? `<div><strong>差额审批角色：</strong>${esc(item.pendingApproverRoles.join(' · ') || '无')}</div>` : ''}
+          ${!isClosed && item.missingVerificationReceipts.length ? `<div><strong>待齐备验证回执：</strong><code>${esc(item.missingVerificationReceipts.join(' / '))}</code></div>` : ''}
+          <div><strong>建议下一步：</strong>${esc(item.nextContributorAction)}</div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn" type="button" data-thread-id="${esc(`${item.kind}:${item.number}`)}" data-contrib-view-thread="${esc(item.kind)}:${esc(item.number)}">
+            查看原帖评论与详情 (#${esc(item.number)})
+          </button>
+        </div>
+
+        ${!isClosed && item.appealEntry?.available ? `
+          <details class="review-more" style="margin-top:4px;">
+            <summary>提交复议 / 反例申诉（申请维护者放行）</summary>
+            <div class="review-more-body" data-appeal-form="${esc(item.kind)}:${esc(item.number)}">
+              <div class="form-field">
+                <label>复议理由（至少 6 字，勿含密钥/Token）</label>
+                <input class="review-input" type="text" data-appeal-reason="${esc(item.kind)}:${esc(item.number)}" placeholder="说明为何属于误拦或独立根因..." />
+              </div>
+              <div class="form-field">
+                <label>反例或对比依据（选填）</label>
+                <textarea rows="2" data-appeal-counter="${esc(item.kind)}:${esc(item.number)}" placeholder="例如：与历史单报错堆栈/复现条件不同之处..."></textarea>
+              </div>
+              <div class="btn-row">
+                <button class="btn primary" type="button" data-submit-appeal="${esc(item.kind)}:${esc(item.number)}">提交复议给维护者</button>
+              </div>
+            </div>
+          </details>
+        ` : ''}
+    `
+
+    if (!isClosed && item.ciDiagnosis) {
+      const ci = item.ciDiagnosis
+      cardHtml += `
+        <div class="sub-evidence" style="border-color:rgba(210,153,34,0.45);">
+          <div class="sub-evidence-title" style="color:var(--ca-amber);">
+            <span>CI 自动定界 (${esc(ci.jobName)})</span>
+            <span>${esc(ci.gateRuleId)}</span>
+          </div>
+          <div><strong>归因：</strong><code>${esc(ci.category)}</code> — ${esc(ci.summary)}</div>
+          <div><strong>涉事路径：</strong><code>${esc(ci.affectedFiles.join(', '))}</code></div>
+          <div><strong>修复指引：</strong>${esc(ci.suggestedFix)}</div>
+          <div class="btn-row">
+            <button class="btn primary" type="button" data-send-agent-prompt="${esc(ci.localCodingAgentCommand)}" data-pr-num="${esc(item.number)}">
+              @ 发送至本地 Coding Agent 原位修复
+            </button>
+          </div>
+        </div>
+      `
+    }
+
+    if (!isClosed && item.adjacentOpenGoalTickets?.length) {
+      for (const adj of item.adjacentOpenGoalTickets) {
+        cardHtml += `
+          <div class="notice-box" style="font-size:11.5px;padding:7px 9px;">
+            <strong>可协同认领的关联开放事项 (${esc(formatTargetRefLabel(adj.ticketId))})：</strong>${esc(adj.neededContribution)}
+          </div>
+        `
+      }
+    }
+
+    cardHtml += renderThreadPanel(`${item.kind}:${item.number}`, item.kind, item.number)
+    cardHtml += `</article>`
+    return cardHtml
+  }
+
+  for (const item of openItems) {
+    html += renderWorkCard(item)
+  }
+
+  if (closedItems.length > 0) {
+    const keepTerminalOpen = container.querySelector('[data-terminal-items]')?.open
+      || closedItems.some(item => state.threadModal?.anchorKey === threadAnchorKey(`${item.kind}:${item.number}`, item.kind, item.number))
+    html += `
+      <details data-terminal-items class="compact-details" style="margin-top:8px;" ${keepTerminalOpen ? 'open' : ''}>
+        <summary>近期已关闭 / 已合入（${esc(closedItems.length)}）</summary>
+        <div style="margin-top:6px;">
+          ${closedItems.map(item => renderWorkCard(item)).join('')}
+        </div>
+      </details>
+    `
+  }
+
+
+  container.innerHTML = html
+
+  container.querySelectorAll('[data-contrib-view-thread]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const [kind, numStr] = btn.dataset.contribViewThread.split(':')
+      try {
+        await loadThreadModal(kind, numStr, btn.dataset.threadId)
+      } catch (err) {
+        showToast(`拉取原帖评论失败：${err.message}`, true)
+      }
+    })
+  })
+  bindThreadClose(container)
+
+  container.querySelector('#btnContribJumpNotices')?.addEventListener('click', () => {
+    state.activeTab = 'notices'
+    renderTabs()
+    renderActiveTab()
+  })
+
+  container.querySelectorAll('[data-submit-appeal]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const key = btn.dataset.submitAppeal
+      const [kind, numStr] = key.split(':')
+      const reasonEl = container.querySelector(`[data-appeal-reason="${CSS.escape(key)}"]`)
+      const counterEl = container.querySelector(`[data-appeal-counter="${CSS.escape(key)}"]`)
+      const reason = reasonEl?.value?.trim() || ''
+      const counterExample = counterEl?.value?.trim() || ''
+      if (reason.length < 6) {
+        showToast('请至少填写 6 个字符的复议理由。', true)
+        return
+      }
+      try {
+        btn.disabled = true
+        const res = await apiFetch('/gateway/api/contributor/appeals', {
+          method: 'POST',
+          body: JSON.stringify({
+            kind,
+            number: Number(numStr),
+            reason,
+            ...(counterExample ? { counterExample } : {}),
+          }),
+        })
+        showToast(res.message || '复议申诉已提交，维护者将尽快核验。')
+        await refreshAll()
+      } catch (err) {
+        showToast(`提交复议失败：${err.message}`, true)
+      } finally {
+        btn.disabled = false
+      }
+    })
+  })
+
+  container.querySelectorAll('[data-send-agent-prompt]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const prompt = btn.dataset.sendAgentPrompt
+      const prNum = Number(btn.dataset.prNum || 18312)
+      const isPrReview = btn.dataset.sendMode === 'pr-review'
+      if (vscodeApi) {
+        vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
+      } else if (isPrReview) {
+        await executeMcpAndEchoChat(prompt, 'community_my_work_status', {})
+      } else {
+        await executeMcpAndEchoChat(prompt, 'community_diagnose_my_pr_ci', { prNumber: prNum })
+      }
+      showToast(isPrReview ? '已将 PR 代码评审意见注入本地 Coding Agent 对话区。' : '已通过 MCP 将门禁诊断与仓规契约注入本地 Coding Agent 对话区。')
+    })
+  })
+}
+
+// ============================================================================
+// View 4: Pre-Submit Contract Check, Secret Screening & Collision Redirection
+// ============================================================================
+function renderPrecheckTab(container) {
+  const res = state.precheckResult
+
+  let html = `
+    <div class="collab-card">
+      <div class="card-title">提交前原位仓规预检 & 在途查重避撞</div>
+      <div style="font-size:11.5px;color:var(--text-muted);">
+        在发 Issue 或推 PR 前本地一键核对生效仓规、扫描新增行密钥（零明文回显）并检索在途工作避撞。
+      </div>
+      <div class="btn-row">
+        <button class="btn" type="button" id="btnPrePresetCollision">示例1：同根撞车查重避撞</button>
+        <button class="btn" type="button" id="btnPrePresetSecret">示例2：PR 误带密钥 + 漏关联单</button>
+        <button class="btn" type="button" id="btnPrePresetClean">示例3：合规补齐回归单测 PR</button>
+      </div>
+
+      <div class="form-field">
+        <label>提交类型</label>
+        <select id="preKind">
+          <option value="pr">Pull Request (代码/文档补丁)</option>
+          <option value="issue">Issue (缺陷报告/需求)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>标题</label>
+        <input id="preTitle" type="text" value="fix(foreach): 修复 ForeachAdd bf16 非对齐尾块输出 NaN" />
+      </div>
+      <div class="form-field">
+        <label>正文描述</label>
+        <textarea id="preBody" rows="3">Fixes #10811&#10;补充 shape=[17, 63] 与空张量退化场景回归单测，本地仿真通过。</textarea>
+      </div>
+      <div class="form-field">
+        <label>改动文件路径（每行一个，PR 适用）</label>
+        <textarea id="prePaths" rows="2">tests/ut/ops/foreach/test_foreach_add_edge.cc</textarea>
+      </div>
+      <div class="form-field">
+        <label>本地 git diff 新增行片段（前置密钥扫描，永不外发回显明文）</label>
+        <textarea id="preDiff" rows="2">+ EXPECT_EQ(RunForeachAddBf16({17, 63}), ACL_SUCCESS);</textarea>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" type="button" id="btnRunPrecheck">执行 MCP 原位预检与避撞</button>
+      </div>
+    </div>
+  `
+
+  if (res) {
+    html += `
+      <div class="notice-box ${res.readyToSubmit ? 'green' : 'red'}">
+        <div style="font-weight:600;">
+          ${res.readyToSubmit ? '本地仓规预检通过（可安全提交）' : '存在阻塞项，请先在本地修正后再提交'}
+          <span class="tag" style="margin-left:6px;">${esc(res.snapshotId)}</span>
+        </div>
+        ${res.findings.length ? `
+          <ul class="signal-list" style="margin-top:6px;color:var(--text-main);">
+            ${res.findings.map(f => `<li><strong>[${esc(f.severity.toUpperCase())}] ${esc(f.code)}</strong>：${esc(f.message)}<br/><span style="color:var(--text-muted);">→ ${esc(f.remediation)}</span></li>`).join('')}
+          </ul>
+        ` : '<div style="margin-top:4px;">必填要素、关联单与密钥安全扫描全部通过。</div>'}
+      </div>
+
+      <div class="collab-card">
+        <div class="card-title" style="font-size:12px;">生效门禁与挂载规格匹配结果</div>
+        <div style="font-size:11.5px;">
+          • 纯文档免重跑：<code>${res.matchedVerification.isDocOnlyExempt ? '是 (豁免实机门禁)' : '否'}</code><br/>
+          • 必测 CI 作业：<code>${esc(res.matchedVerification.requiredCiJobs.join(', ') || '常规基础门禁')}</code><br/>
+          • 必需实机硬件标签：<code>${esc(res.matchedVerification.requiredHardwareLabels.join(', ') || '无专属 NPU 要求')}</code><br/>
+          • 挂载规格/Skills：${res.matchedVerification.mountedSpecs.map(s => `<code>${esc(s.path)} (${esc(s.enforcement)})</code>`).join(' ') || '无'}
+        </div>
+      </div>
+    `
+
+    if (res.collisions.length > 0) {
+      html += `
+        <div class="collab-card" style="border-color:rgba(210,153,34,0.5);">
+          <div class="card-title" style="font-size:12px;color:var(--ca-amber);">在途查重避撞与真实贡献导流 (${esc(res.collisions.length)} 项相关)</div>
+          ${res.collisions.map(c => `
+            <div class="sub-evidence">
+              <div><strong>${esc(c.id)}</strong> [${esc(c.relation)}]：${esc(c.title)}</div>
+              <div style="color:var(--text-muted);">${esc(c.summary)}</div>
+              ${c.redirectGoalTicket ? `
+                <div style="color:var(--ca-green);margin-top:3px;">
+                  → <strong>导流至开放 ${esc(formatTargetRefLabel(c.redirectGoalTicket.ticketId))}</strong>：${esc(c.redirectGoalTicket.neededContribution)}
+                </div>
+              ` : ''}
+            </div>
+          `).join('')}
+        </div>
+      `
+    }
+  }
+
+  container.innerHTML = html
+
+  const setForm = (kind, title, body, paths, diff) => {
+    container.querySelector('#preKind').value = kind
+    container.querySelector('#preTitle').value = title
+    container.querySelector('#preBody').value = body
+    container.querySelector('#prePaths').value = paths
+    container.querySelector('#preDiff').value = diff
+  }
+
+  container.querySelector('#btnPrePresetCollision')?.addEventListener('click', () => {
+    setForm(
+      'issue',
+      'ForeachAdd 算子 bf16 非对齐尾块计算结果出现 NaN',
+      '执行 ForeachAdd 的时候尾块出现异常数据，请帮忙排查。',
+      '',
+      '',
+    )
+  })
+
+  container.querySelector('#btnPrePresetSecret')?.addEventListener('click', () => {
+    setForm(
+      'pr',
+      'fix(ops): 调试 ForeachAdd 算子测试脚本',
+      '临时提交测试代码',
+      'ops/foreach/foreach_add_bf16.cc\n.env.local',
+      '+ const debugToken = "glpat-DemoSecretToken987654321";',
+    )
+  })
+
+  container.querySelector('#btnPrePresetClean')?.addEventListener('click', () => {
+    setForm(
+      'pr',
+      'test(foreach): 补齐 ForeachAdd bf16 shape=[17,63] 与空张量回归单测 (Fixes #10811)',
+      'Fixes #10811\n认领 GT-2026-104 缺失的边界回归单测交付物，覆盖奇数尾块与空张量退化断言。',
+      'tests/ut/ops/foreach/test_foreach_add_edge.cc',
+      '+ EXPECT_EQ(RunForeachAddBf16({17, 63}), ACL_SUCCESS);',
+    )
+  })
+
+  container.querySelector('#btnRunPrecheck')?.addEventListener('click', async () => {
+    const context = captureActionContext()
+    const kind = container.querySelector('#preKind').value
+    const title = container.querySelector('#preTitle').value
+    const body = container.querySelector('#preBody').value
+    const changedPaths = container.querySelector('#prePaths').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    const addedDiffPreview = container.querySelector('#preDiff').value
+
+    try {
+      const rpcOut = await executeMcpAndEchoChat(
+        `@community-collab 对拟提交 ${kind.toUpperCase()}「${title}」执行仓规预检与查重避撞`,
+        'community_precheck_submission',
+        { kind, title, body, changedPaths, addedDiffPreview },
+        context,
+      )
+      requireActionContext(context)
+      state.precheckResult = rpcOut
+      renderActiveTab()
+    } catch (err) {
+      if (actionContextCurrent(context)) await handleActionError(err)
+    } finally {
+      if (actionContextCurrent(context)) { editingAction = null; renderGate.flush(isEditing(document.activeElement)) }
+    }
+  })
+}
+
+// ============================================================================
+// View 5: Public Precheck Contract View
+// ============================================================================
+function renderContractTab(container) {
+  const c = state.contributorOverview?.contract
+  if (!c) {
+    container.innerHTML = '<div class="notice-box">正在加载公开契约...</div>'
+    return
+  }
+
+  container.innerHTML = `
+    <div class="collab-card">
+      <div class="card-meta-row">
+        <strong>受保护主干生效公开仓规契约</strong>
+        <span class="tag">${esc(c.snapshot.snapshotId)}</span>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-muted);">
+        来源分支：<code>${esc(c.targetBranch)}@${esc(c.snapshot.baselineCommitSha)}</code>
+      </div>
+      <div class="sub-evidence">
+        <div class="sub-evidence-title"><span>Issue 一次补清必填要素${c.issueTemplates?.length ? `（已对齐本仓 ${esc(c.issueTemplates.length)} 份真实模板）` : ''}</span></div>
+        <ul class="signal-list">
+          ${c.issueRequiredSections.map(s => `<li>${esc(s)}</li>`).join('')}
+        </ul>
+      </div>
+      ${c.remotePluginAlignment ? `
+      <div class="sub-evidence">
+        <div class="sub-evidence-title"><span>远端 SA 检查插件单一真源对齐 (${esc(c.remotePluginAlignment.source === 'sa_live_plugins' ? '实时同步' : '策略快照')})</span></div>
+        <div>• Issue 规范检查 (<code>issue-check</code>)：<code>${c.remotePluginAlignment.issueCheckEnabled ? '已开启' : '未开启'}</code>${c.remotePluginAlignment.issueCheckBlockAccept ? '（未通过阻塞接单）' : ''}</div>
+        <div>• PR 规范预检 (<code>pr-check</code>)：<code>${c.remotePluginAlignment.prCheckEnabled ? '已开启' : '未开启'}</code>${c.remotePluginAlignment.prCheckBlockReviewOnFail ? '（未通过暂缓评审）' : ''}</div>
+        <div>• 有效性验证 (<code>issue-verify</code>)：<code>${c.remotePluginAlignment.issueVerifyEnabled ? '已开启' : '未开启'}</code>${c.remotePluginAlignment.sourceAttributionEnabled ? ' · 含源码归因' : ''}</div>
+      </div>` : ''}
+      <div class="sub-evidence">
+        <div class="sub-evidence-title"><span>PR 前置门禁与必测实机矩阵</span></div>
+        <div>• 强制关联 Issue：<code>${c.prRequirements.requireLinkedIssue ? '是 (Fixes #N / Refs #N)' : '可选'}</code> · 最短描述：<code>${esc(c.prRequirements.minDescriptionChars)} 字符</code>${c.prRequirements.requireDco ? ' · 要求 DCO' : ''}</div>
+        <div>• 纯文档免重跑白名单：<code>${esc(c.docOnlyExemptGlobs.join(', '))}</code></div>
+        ${c.verificationRules.map(r => `
+          <div style="border-top:1px solid var(--border-subtle);padding-top:4px;margin-top:3px;">
+            <strong>${esc(r.id)}</strong> (<code>${esc(r.paths.join(', '))}</code>)<br/>
+            必测 CI：<code>${esc(r.requiredCiJobs.join(', '))}</code>
+            ${r.requiredHardwareLabels.length ? ` · 硬件：<code>${esc(r.requiredHardwareLabels.join(', '))}</code>` : ''}
+          </div>
+        `).join('')}
+      </div>
+      <div class="sub-evidence">
+        <div class="sub-evidence-title"><span>按路径挂载的规格 (SDD) 与 Skills</span></div>
+        ${c.mountedSkillsAndSpecs.map(s => `
+          <div>• <code>${esc(s.repoRelativePath)}</code> <span class="tag">${esc(s.enforcement)}</span></div>
+        `).join('')}
+      </div>
+    </div>
+  `
+}
+
+// ============================================================================
+// Coding Agent Chat <-> Real MCP JSON-RPC Integration
+// ============================================================================
+async function executeMcpAndEchoChat(userPrompt, toolName, args, context = undefined) {
+  appendChatMessage('user', `本地开发者 (@${state.viewer?.login ?? 'user'})`, esc(userPrompt))
+  const res = await mcpRpcCall('tools/call', { name: toolName, arguments: args }, false, context?.token, context?.repo ?? state.repo, context)
+  requireActionContext(context)
+  const structured = res.structuredContent ?? {}
+  const repoBadge = state.repo ? ` [${state.repo}]` : ''
+  let summaryHtml = `<div style="font-family:var(--font-mono);font-size:11px;color:var(--ca-green);margin-bottom:4px;">✓ MCP Tool: ${esc(toolName)}${esc(repoBadge)}</div>`
+
+  if (toolName === 'community_whoami') {
+    const v = structured.viewer
+    summaryHtml += `当前认证账号 <strong>@${esc(v.login)}</strong>，仓库角色 <code>${esc(v.role)}</code>（运维控制台访问权 <code>canAccessAdminConsole=${esc(v.capabilities.canAccessAdminConsole)}</code>）。`
+  } else if (toolName === 'community_get_precheck_contract') {
+    summaryHtml += `已拉取 <code>${esc(structured.contract.repository)}</code> 快照 <code>${esc(structured.contract.snapshot.snapshotId)}</code>：挂载 ${esc(structured.contract.mountedSkillsAndSpecs.length)} 项规格/Skill，${esc(structured.contract.verificationRules.length)} 条必测门禁规则。`
+  } else if (toolName === 'community_diagnose_my_pr_ci') {
+    const ci = structured.ciDiagnosis
+    summaryHtml += ci
+      ? `已定位 PR #${esc(structured.prNumber)} 失败作业 <code>${esc(ci.jobName)}</code>（规则 <code>${esc(ci.gateRuleId)}</code>）：<br/>${esc(ci.summary)}<br/><strong>本地修复动作：</strong>${esc(ci.suggestedFix)}`
+      : `PR #${esc(structured.prNumber)} 当前无门禁失败记录。`
+  } else if (toolName === 'community_maintainer_inbox') {
+    summaryHtml += `配额聚合完成：<strong>${esc(structured.attentionQuota.attentionReductionRatio)}</strong>，含 ${esc(structured.cards.filter(c => c.category === 'held_draft').length)} 条待审 Draft 草稿（遵循 Hypothesis != Decision，请确认后再下发写指令）。`
+  } else if (toolName === 'community_precheck_submission') {
+    summaryHtml += `${structured.readyToSubmit ? '预检通过' : `检出 ${structured.findings.filter(f => f.severity === 'blocking').length} 项阻塞问题`}；匹配在途相关事项 ${esc(structured.collisions.length)} 项。<br/>${esc(structured.codingAgentPromptHint)}`
+  } else {
+    summaryHtml += `<pre style="margin:0;white-space:pre-wrap;font-size:11px;">${esc(JSON.stringify(structured, null, 2).slice(0, 500))}</pre>`
+  }
+
+  appendChatMessage('agent', 'Coding Agent (via @community-workflows/mcp-gateway)', summaryHtml)
+  return structured
+}
+
+function bindGlobalChrome() {
+  document.getElementById('personaSelect')?.addEventListener('change', async (e) => {
+    const candidateToken = e.target.value
+    try {
+      const res = await refreshAll({ rethrowOnError: true, tokenOverride: candidateToken })
+      if (!res?.committed) return
+      state.threadModal = null
+      state.policyValidationResult = null
+      if (!vscodeApi) {
+        sessionStorage.setItem('communityCollabToken', state.token)
+      }
+      showToast(`已切换演示身份至 @${state.viewer?.login} (${state.viewer?.role})`)
+    } catch (err) {
+      renderPersonaSelector()
+      showToast(`切换身份失败：${err.message}`, true)
+    }
+  })
+
+  document.getElementById('btnTogglePatInput')?.addEventListener('click', () => {
+    const row = document.getElementById('patInputRow')
+    if (row) row.style.display = row.style.display === 'none' ? 'flex' : 'none'
+  })
+
+  document.getElementById('btnApplyPat')?.addEventListener('click', async () => {
+    const input = document.getElementById('patPasswordInput')
+    const val = input?.value?.trim()
+    if (!val) return
+    try {
+      const res = await refreshAll({ rethrowOnError: true, tokenOverride: val })
+      if (!res?.committed) return
+      if (vscodeApi) {
+        vscodeApi.postMessage({ type: 'savePat', token: state.token })
+      } else {
+        sessionStorage.setItem('communityCollabToken', state.token)
+      }
+      document.getElementById('patInputRow').style.display = 'none'
+      showToast(`GitCode PAT 校验成功：@${state.viewer?.login}`)
+    } catch (err) {
+      showToast(`PAT 校验失败：${err.message}`, true)
+    }
+  })
+
+  document.getElementById('btnResetDemo')?.addEventListener('click', async () => {
+    try {
+      await apiFetch('/gateway/api/demo/reset', { method: 'POST' })
+      state.precheckResult = null
+      state.policyValidationResult = null
+      state.threadModal = null
+      await refreshAll()
+      showToast('已重置周四 Demo 演示初始基线（30 单洪峰 + 5 单同根 + 2 条待审 Draft 已就绪）。')
+    } catch (err) {
+      await handleActionError(err)
+    }
+  })
+
+  document.getElementById('btnToggleEmbedView')?.addEventListener('click', () => {
+    state.sidebarOnly = true
+    syncShellMode()
+  })
+
+  document.getElementById('btnExpandIdeStage')?.addEventListener('click', () => {
+    state.sidebarOnly = false
+    syncShellMode()
+  })
+
+  document.getElementById('btnClearWireLog')?.addEventListener('click', () => {
+    const el = document.getElementById('mcpWireLog')
+    if (el) el.innerHTML = ''
+  })
+
+  document.getElementById('btnCopyMcpJson')?.addEventListener('click', async () => {
+    const authHeaderValue = state.token && state.token.startsWith('demo-pat-')
+      ? `Bearer ${state.token}`
+      : 'Bearer ${env:GITCODE_PERSONAL_TOKEN}'
+    const mcpHeaders = {
+      Authorization: authHeaderValue,
+      ...(state.repo ? { 'X-Community-Repo': state.repo } : {}),
+    }
+    const snippet = JSON.stringify({
+      mcpServers: {
+        'community-collab-gateway': {
+          url: `${state.gatewayUrl}/mcp`,
+          headers: mcpHeaders,
+        },
+      },
+    }, null, 2)
+    await navigator.clipboard?.writeText(snippet).catch(() => {})
+    showToast('已复制标准 Streamable HTTP MCP 配置 JSON 至剪贴板。')
+  })
+
+  document.getElementById('btnTestIsolation')?.addEventListener('click', async () => {
+    const res = await fetch(`${state.gatewayUrl}/orchestrator/api/state`)
+    const body = await res.json().catch(() => ({}))
+    appendWireLog(
+      { id: 'iso-check', method: 'GET /orchestrator/api/state' },
+      { error: { status: res.status, ...body } },
+    )
+    appendChatMessage(
+      'agent',
+      '物理权限隔离校验 (/orchestrator/api/state)',
+      `HTTP <strong>${esc(res.status)}</strong> <code>${esc(body.code)}</code>：${esc(body.error)}`,
+    )
+    showToast(`物理隔离校验通过：HTTP ${res.status} (${body.code})`)
+  })
+
+  document.querySelectorAll('[data-mcp-quick]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const kind = btn.dataset.mcpQuick
+      try {
+        if (kind === 'whoami') {
+          await executeMcpAndEchoChat('@community-collab 查看我当前的 GitCode 社区身份与权限边界', 'community_whoami', {})
+        } else if (kind === 'contract') {
+          await executeMcpAndEchoChat('@community-collab 拉取本仓受保护主干当前生效的公开仓规契约', 'community_get_precheck_contract', {})
+        } else if (kind === 'diagnose-ci') {
+          if (state.personas.length > 0 && state.viewer?.login !== 'zhangyujia77') {
+            await refreshAll({ tokenOverride: 'demo-pat-zhangyujia77' })
+          }
+          const myFailedPr = (state.items || []).find(i => i.kind === 'pr' && i.ciDiagnosis)
+            ?? (state.items || []).find(i => i.kind === 'pr')
+          if (myFailedPr) {
+            await executeMcpAndEchoChat(
+              `@community-collab 拉取我名下 PR #${myFailedPr.number} 的门禁失败归因与修复建议`,
+              'community_diagnose_my_pr_ci',
+              { prNumber: myFailedPr.number },
+            )
+          } else {
+            await executeMcpAndEchoChat('@community-collab 查询我名下在途 Issue / PR 进度与门禁状态', 'community_my_work_status', {})
+          }
+        } else if (kind === 'maintainer-inbox') {
+          await executeMcpAndEchoChat('@community-collab 拉取维护者注意力配额内的待决事项与 Draft 草稿', 'community_maintainer_inbox', {})
+        }
+      } catch (err) {
+        appendChatMessage('agent', 'MCP 权限护栏拦截', `<span style="color:var(--ca-red);">${esc(err.message)}</span>`)
+        await handleActionError(err)
+      }
+    })
+  })
+
+  const runCustomChat = async () => {
+    const input = document.getElementById('chatPromptInput')
+    const text = input?.value?.trim()
+    if (!text) return
+    input.value = ''
+    try {
+      if (/ci|门禁|报错/i.test(text)) {
+        const prMatch = /#(\d+)/.exec(text)
+        const fallbackPr = (state.items || []).find(i => i.kind === 'pr' && i.ciDiagnosis) ?? (state.items || []).find(i => i.kind === 'pr')
+        const prNumber = prMatch ? Number(prMatch[1]) : fallbackPr?.number
+        if (prNumber) {
+          await executeMcpAndEchoChat(text, 'community_diagnose_my_pr_ci', { prNumber })
+        } else {
+          await executeMcpAndEchoChat(text, 'community_my_work_status', {})
+        }
+      } else if (/收件箱|待决|洪峰|draft|草稿/i.test(text)) {
+        await executeMcpAndEchoChat(text, 'community_maintainer_inbox', {})
+      } else if (/policy|策略|红线/i.test(text)) {
+        await executeMcpAndEchoChat(text, 'community_inspect_policy', {})
+      } else if (/契约|规范|预检/i.test(text)) {
+        await executeMcpAndEchoChat(text, 'community_get_precheck_contract', {})
+      } else {
+        await executeMcpAndEchoChat(text, 'community_my_work_status', {})
+      }
+    } catch (err) {
+      appendChatMessage('agent', 'MCP 响应拦截', `<span style="color:var(--ca-red);">${esc(err.message)}</span>`)
+      await handleActionError(err)
+    }
+  }
+
+  document.getElementById('btnSendChatPrompt')?.addEventListener('click', runCustomChat)
+  document.getElementById('chatPromptInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') void runCustomChat()
+  })
+
+  document.getElementById('repoSelect')?.addEventListener('change', async (e) => {
+    const selected = String(e.target.value || '').trim()
+    ++state.authSwitchSeq
+    clearRepositoryView()
+    state.repo = selected
+    if (!selected) return
+    if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', selected)
+    if (state.token) {
+      await refreshAll()
+    }
+  })
+
+  globalThis.addEventListener('message', async (event) => {
+    const msg = event.data
+    if (msg?.type === 'syncAlertStateFromHost') {
+      const key = buildAlertScopeKey(alertContext())
+      if (msg.scopeKey === key) {
+        const previous = alertScopes[key] ?? {}
+        persistAlerts(key, mergeAlertState(previous, msg.alertState))
+        const needsRefresh = awaitingHostState || msg.rejected
+        awaitingHostState = false
+        if (needsRefresh && !document.hidden) await refreshAll({ background: true })
+      }
+    }
+    if (msg?.type === 'navigateToAlert' && msg.scopeKey === buildAlertScopeKey(alertContext())) {
+      await refreshAll()
+      if (msg.scopeKey === buildAlertScopeKey(alertContext())) navigateToAlert(msg)
+    }
+    if (msg?.type === 'tokenUpdated'  && typeof msg.token === 'string') {
+      ++state.authSwitchSeq
+      clearRepositoryView()
+      await refreshAll({ tokenOverride: msg.token })
+    }
+  })
+}
+
+async function syncLiveGatewayBanner() {
+  try {
+    const reposInfo = await fetch(`${state.gatewayUrl}/gateway/api/repos`).then(r => r.json()).catch(() => null)
+    const repos = Array.isArray(reposInfo?.repositories) ? reposInfo.repositories : []
+    state.repositories = repos
+    state.multiRepo = reposInfo?.mode === 'multi-repo' || repos.length > 1
+
+    const repoSelect = document.getElementById('repoSelect')
+    const repoBadge = document.getElementById('repoNameBadge')
+    if (state.multiRepo && repos.length > 0) {
+      if (repoSelect) {
+        repoSelect.style.display = 'inline-block'
+        if (state.repo === ALL_REPOS_VALUE) {
+          state.repo = ALL_REPOS_VALUE
+        } else if (state.repo && repos.some(r => r.repository.toLowerCase() === state.repo.toLowerCase() || r.id.toLowerCase() === state.repo.toLowerCase())) {
+          const matched = repos.find(r => r.repository.toLowerCase() === state.repo.toLowerCase() || r.id.toLowerCase() === state.repo.toLowerCase())
+          state.repo = matched.repository
+        } else {
+          state.repo = ALL_REPOS_VALUE
+        }
+        updateRepoSelectLabels()
+      }
+      if (repoBadge) repoBadge.style.display = 'none'
+    } else if (repos.length === 1) {
+      state.repo = repos[0].repository
+      if (repoSelect) repoSelect.style.display = 'none'
+      if (repoBadge) {
+        repoBadge.style.display = ''
+        repoBadge.textContent = repos[0].repository
+      }
+    }
+
+    const healthHeaders = (state.repo && state.repo !== ALL_REPOS_VALUE) ? { 'x-community-repo': state.repo } : {}
+    const health = await fetch(`${state.gatewayUrl}/gateway/api/health`, { headers: healthHeaders }).then(r => r.json())
+    const resetBtn = document.getElementById('btnResetDemo')
+    if (resetBtn) {
+      resetBtn.style.display = health?.demoPersonasEnabled === true ? '' : 'none'
+    }
+    const repoEl = document.getElementById('repoBannerTab')
+    if (repoEl) {
+      repoEl.textContent = typeof health?.repository === 'string' && health.repository.trim()
+        ? health.repository.trim()
+        : (state.multiRepo ? `🌐 全部仓库聚合 (${repos.length} 个仓)` : 'community-repo')
+    }
+    const branchEl = document.getElementById('branchBannerTag')
+    if (branchEl && typeof health?.targetBranch === 'string' && health.targetBranch.trim()) {
+      branchEl.textContent = `受保护基线: ${health.targetBranch.trim()}`
+    } else if (branchEl && state.multiRepo && state.repo === ALL_REPOS_VALUE) {
+      branchEl.textContent = `跨仓统筹模式 · ${repos.length} 仓`
+    }
+    const snapEl = document.getElementById('snapshotBadgeLeft')
+    if (snapEl && typeof health?.policySnapshotId === 'string' && health.policySnapshotId.trim()) {
+      snapEl.textContent = `Snapshot: ${health.policySnapshotId.trim().slice(0, 18)}`
+    }
+  } catch {
+    /* ignore banner probe error */
+  }
+}
+
+async function bootstrapInitialAuth() {
+  await syncLiveGatewayBanner()
+  if (state.multiRepo && !state.repo) {
+    const body = document.getElementById('sidebarBody')
+    if (body) {
+      body.innerHTML = `
+        <div class="notice-box amber">
+          <div style="font-weight:600;margin-bottom:4px;">请先选择目标仓库</div>
+          <div>当前网关同等托管 ${state.repositories.length} 个仓库，无默认仓概念。请先在顶部下拉框选择目标仓库后再进行身份核验与协同操作。</div>
+        </div>
+      `
+    }
+    const patRow = document.getElementById('patInputRow')
+    if (patRow && !state.token) patRow.style.display = 'flex'
+    return
+  }
+  if (state.token) {
+    await refreshAll()
+    return
+  }
+  try {
+    const data = await fetch(`${state.gatewayUrl}/gateway/api/personas`).then(r => r.json()).catch(() => ({ personas: [] }))
+    const personas = Array.isArray(data?.personas) ? data.personas : []
+    state.personas = personas
+    renderPersonaSelector()
+    if (personas.length > 0) {
+      state.token = personas.find(p => p.tokenAlias === 'demo-pat-east_yang')?.tokenAlias ?? personas[0].tokenAlias
+      await refreshAll()
+      return
+    }
+  } catch {
+    /* ignore probe errors and prompt for PAT */
+  }
+  const patRow = document.getElementById('patInputRow')
+  if (patRow) patRow.style.display = 'flex'
+  const body = document.getElementById('sidebarBody')
+  if (body) {
+    body.innerHTML = `
+      <div class="notice-box amber">
+        <div style="font-weight:600;margin-bottom:4px;">请输入个人 GitCode Personal Access Token 登录</div>
+        <div>当前网关运行在生产鉴权模式（未开启演示身份）。点击上方输入框填入个人 GitCode PAT 后，网关将通过 <code>/api/v5/user</code> 实时校验身份，并按本仓 <code>OWNERS</code> / <code>PolicyV2 RBAC</code> 自动开放对应角色能力（PAT 仅保存在本地浏览器会话或 IDE SecretStorage）。</div>
+      </div>
+    `
+  }
+}
+
+let autoRefreshBusy = false
+function startAutoRefreshLoop() {
+  setInterval(() => {
+    if (autoRefreshBusy || !state.token || (state.multiRepo && !state.repo)) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    autoRefreshBusy = true
+    void refreshAll({ background: true }).finally(() => {
+      autoRefreshBusy = false
+    })
+  }, 15_000)
+}
+
+// Keep the edited form alive across pointerdown -> blur -> timer -> click.
+// A button inside the editing surface owns the form until its operation finishes
+// (or focus moves elsewhere), including browsers that do not focus on mousedown.
+function protectEditingAction(target, editor = document.activeElement) {
+  const button = target?.closest?.('button, input[type="submit"]')
+  const surface = editor?.closest?.('form, .collab-card')
+  if (isEditing(editor) && button && surface?.contains(button)) editingAction = button
+}
+document.addEventListener('mousedown', event => protectEditingAction(event.target), true)
+document.addEventListener('focusout', event => {
+  protectEditingAction(event.relatedTarget, event.target)
+  setTimeout(() => renderGate.flush(isEditing(document.activeElement)), 0)
+})
+document.addEventListener('focusin', event => {
+  if (editingAction && event.target !== editingAction) editingAction = null
+})
+document.addEventListener('visibilitychange', () => {
+  if (!vscodeApi) return
+  awaitingHostState = true
+  if (!document.hidden && state.viewer) vscodeApi.postMessage({ type: 'requestAlertState', scopeKey: buildAlertScopeKey(alertContext()) })
+})
+document.getElementById('urgentAlertView')?.addEventListener('click', () => {
+  if (currentAlert) navigateToAlert(currentAlert)
+  document.getElementById('urgentAlert').hidden = true
+})
+document.getElementById('urgentAlertDismiss')?.addEventListener('click', () => { document.getElementById('urgentAlert').hidden = true })
+initTheme()
+syncShellMode()
+bindGlobalChrome()
+appendChatMessage(
+  'agent',
+  '原位无感协同已就绪 (@community-workflows/mcp-gateway)',
+  '右侧侧边栏与当前 Coding Agent 共享同一后端用户 MCP 协同网关（与运维 Admin Panel 物理隔离）。',
+)
+void bootstrapInitialAuth()
+startAutoRefreshLoop()

@@ -4,6 +4,7 @@ import type { CorpusItem } from '../analysis/retrieve.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import { reviewWorktree } from '../plugins/review/claude.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
+import { unwrapTwinProvenance } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
@@ -64,11 +65,17 @@ function people(item: RawItem): { login: string }[] {
   const logins = [...new Set(listed.flatMap(person => person?.login ? [person.login] : []))]
   return logins.map(login => ({ login }))
 }
-function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
+function itemOf(raw: RawItem, number: number, pull: boolean, agentLogin?: string, trustedMirrorBots?: readonly string[]): ForgeItem {
   const num = Number(raw.number ?? number)
+  const prov = unwrapTwinProvenance({
+    rawLogin: raw.user?.login || 'ghost',
+    body: raw.body,
+    ...(agentLogin ? { agentLogin } : {}),
+    ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
+  })
   return {
     number: Number.isFinite(num) && num > 0 ? num : number, title: raw.title ?? '', body: raw.body ?? '', state: gitcodeState(raw.state),
-    user: { login: raw.user?.login || 'ghost' },
+    user: { login: prov.effectiveLogin || 'ghost' },
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
     ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
@@ -82,7 +89,7 @@ function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
     ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
   }
 }
-function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
+function commentsOf(rows: readonly RawComment[], agentLogin?: string, trustedMirrorBots?: readonly string[]): ForgeComment[] {
   const seen = new Set<number>()
   const walk = (list: readonly RawComment[], parent?: number): ForgeComment[] => list.flatMap(row => {
     const id = commentId(row.id)
@@ -90,8 +97,16 @@ function commentsOf(rows: readonly RawComment[]): ForgeComment[] {
     const at = row.updated_at ?? row.created_at
     const line = row.line ?? row.new_line ?? row.old_line
     const where = row.path ? `${row.path}${line != null ? `:${line}` : ''}\n` : ''
-    const own = row.user?.login && row.body && !seen.has(id)
-      ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor: row.user.login, text: `${where}${row.body}`,
+    const actor = row.user?.login
+      ? unwrapTwinProvenance({
+          rawLogin: row.user.login,
+          body: row.body,
+          ...(agentLogin ? { agentLogin } : {}),
+          ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
+        }).effectiveLogin
+      : ''
+    const own = actor && row.body && !seen.has(id)
+      ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor, text: `${where}${row.body}`,
           ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
       : []
     if (own.length) seen.add(id)
@@ -111,11 +126,12 @@ export class GitcodeForge implements Forge {
   private readonly owner: string
   private readonly repo: string
   private readonly token: string
+  private readonly trustedMirrorBots: readonly string[]
   private readonly externalCache: ExternalFileCache
   constructor(
     private readonly client: GitcodeClient,
     readonly login: string,
-    target?: { repository?: string; token?: string },
+    target?: { repository?: string; token?: string; trustedMirrorBots?: readonly string[] },
     externalCache?: ExternalFileCache,
   ) {
     this.repository = target?.repository ?? ''
@@ -123,17 +139,18 @@ export class GitcodeForge implements Forge {
     this.owner = owner
     this.repo = repo
     this.token = target?.token ?? ''
+    this.trustedMirrorBots = target?.trustedMirrorBots ?? []
     this.externalCache = externalCache ?? new ExternalFileCache()
   }
   async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
     const raw = await this.client.get<RawItem>(pull ? `pulls/${number}` : `issues/${number}`, signal)
-    return itemOf(raw, number, pull)
+    return itemOf(raw, number, pull, this.login, this.trustedMirrorBots)
   }
   async comments(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeComment[]> {
     const rows = pull
       ? await this.client.list(`pulls/${number}/comments`, {}, signal)
       : await this.client.list(`issues/${number}/comments`, {}, signal)
-    return commentsOf(rows as RawComment[])
+    return commentsOf(rows as RawComment[], this.login, this.trustedMirrorBots)
   }
   async changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
     const files = await this.client.list(`pulls/${number}/files`, {}, signal)
@@ -260,15 +277,22 @@ export class GitcodeForge implements Forge {
     const toItem = (raw: ExtendedRaw, pull: boolean): CorpusItem => {
       const normalized = gitcodeState(raw.state)
       const state = pull && (raw.state ?? '').toLowerCase() === 'merged' ? 'merged' : normalized === 'open' ? 'open' : 'closed'
+      const prov = unwrapTwinProvenance({
+        rawLogin: raw.user?.login ?? '',
+        body: raw.body,
+        ...(this.login ? { agentLogin: this.login } : {}),
+        ...(this.trustedMirrorBots.length ? { trustedMirrorBots: this.trustedMirrorBots } : {}),
+      })
+      const assigneeLogins = people(raw).map(p => p.login).filter(Boolean)
       return {
         number: Number(raw.number ?? 0),
         pull,
         title: raw.title ?? '',
         body: raw.body ?? '',
         state,
-        author: raw.user?.login ?? '',
+        author: prov.effectiveLogin,
         labels: (raw.labels ?? []).flatMap(label => typeof label === 'string' ? [label] : label.name ? [label.name] : []),
-        ...(people(raw).length ? { assignees: people(raw).map(p => p.login).filter(Boolean) } : {}),
+        ...(assigneeLogins.length ? { assignees: assigneeLogins } : {}),
         ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }

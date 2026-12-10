@@ -88,5 +88,6 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     ...deps.delegate ? { delegate: (trigger: Trigger) => deps.delegate!(trigger) } : {},
     noteMerge: (number, actor, text, at, source) => deps.noteMerge?.(number, actor, text, at, source),
     askMerge: (number, source) => deps.askMerge?.(number, source),
+    ...(typeof deps.sources.onPoke === 'function' ? { onPoke: (listener: () => void) => deps.sources.onPoke(kind.kind, listener) } : {}),
   }
 }

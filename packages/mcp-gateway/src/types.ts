@@ -1,0 +1,558 @@
+/**
+ * Core contracts for `@community-workflows/mcp-gateway` (L2 User MCP Collaboration Gateway).
+ *
+ * Enforces `architecture.md` §1.2 & §3.1 (L2) invariants:
+ * - Strict physical permission isolation from the Administrator Operations Console (`Admin Panel`);
+ * - Only exposes Contributor and Maintainer (plus observation-period Candidate Committer) capabilities;
+ * - Zero leakage of internal reputation scores / trust tiers to public comments or contributor endpoints;
+ * - Zero automated modification or push of `.community-workflow/policy.yaml` (`SA-COMP-06`).
+ */
+import type {
+  CandidateCommitterRecord,
+  CompiledPolicy,
+  EgressMode,
+  PolicyScopeDiff,
+  PolicySnapshot,
+  PolicyTraceMeta,
+  ScenarioId,
+  TakeoverSession,
+  WorkflowStage,
+} from '../../policy-engine/src/index.ts'
+
+/** Single canonical package version shared by MCP `initialize`, `GET /mcp`, and `/gateway/api/health` (`R3-07`). */
+export const MCP_GATEWAY_VERSION = '0.2.4'
+
+/** User-plane roles resolved from GitCode PAT + repository OWNERS / `cann/community` SIG roster. */
+export type CommunityUserRole =
+  | 'contributor'
+  | 'candidate_committer'
+  | 'committer'
+  | 'maintainer'
+
+export interface ResolvedCommunityIdentity {
+  readonly login: string
+  readonly displayName: string
+  readonly platform: 'gitcode' | 'atomgit'
+  readonly repository: string
+  readonly role: CommunityUserRole
+  /** True when matched in PolicyV2 `service.rbac.admins` (read-only indicator; Admin Panel remains physically isolated). */
+  readonly isAdmin?: boolean
+  readonly authMode: 'gitcode_pat_verified' | 'demo_persona'
+  /** Populated when `role === 'candidate_committer'`. */
+  readonly candidateObservation?: CandidateCommitterRecord
+  readonly capabilities: {
+    readonly canPrecheckContract: boolean
+    readonly canQueryOwnProgress: boolean
+    readonly canViewMaintainerInbox: boolean
+    readonly canViewCandidateCoReview: boolean
+    readonly canApproveDraftAndDecision: boolean
+    readonly canInitiatePreemptTakeover: boolean
+    readonly canValidateRepoPolicyDraft: boolean
+    /** Always `false` on user MCP gateway — Admin Panel is physically isolated (`architecture.md` §3.1). */
+    readonly canAccessAdminConsole: false
+  }
+}
+
+export interface RepoIssueTemplateSummary {
+  readonly fileName: string
+  readonly name: string
+  readonly titlePrefix?: string
+  readonly requiredFields: readonly string[]
+}
+
+export interface PublicRepoPrecheckContract {
+  readonly repository: string
+  readonly targetBranch: string
+  readonly snapshot: PolicySnapshot
+  readonly issueRequiredSections: readonly string[]
+  /** Live repository Issue templates parsed from `.gitcode/ISSUE_TEMPLATE` / `.github/ISSUE_TEMPLATE` when available. */
+  readonly issueTemplates?: readonly RepoIssueTemplateSummary[]
+  readonly prRequirements: {
+    readonly requireLinkedIssue: boolean
+    readonly minDescriptionChars: number
+    readonly blockSecretsAndSensitiveFiles: boolean
+    readonly conflictWarningEnabled: boolean
+    readonly requireDco?: boolean
+    readonly maxChangedFiles?: number
+  }
+  /** Live alignment snapshot showing exact remote SA check/verify plugin settings enforced on this repository. */
+  readonly remotePluginAlignment?: {
+    readonly source: 'sa_live_plugins' | 'compiled_policy_fallback'
+    readonly issueCheckEnabled: boolean
+    readonly issueCheckBlockAccept: boolean
+    readonly prCheckEnabled: boolean
+    readonly prCheckBlockReviewOnFail: boolean
+    readonly issueVerifyEnabled: boolean
+    readonly sourceAttributionEnabled: boolean
+    readonly sandboxVerifyEnabled: boolean
+  }
+  readonly mountedSkillsAndSpecs: CompiledPolicy['orchestration']['skillsAndSpecs']
+  readonly verificationRules: CompiledPolicy['verification']['rules']
+  readonly docOnlyExemptGlobs: readonly string[]
+}
+
+export interface PrecheckFinding {
+  readonly severity: 'blocking' | 'warning' | 'info'
+  readonly code: string
+  readonly message: string
+  readonly remediation: string
+}
+
+export interface CollisionCandidate {
+  readonly kind: 'issue' | 'pr' | 'decision'
+  readonly id: string
+  readonly number?: number
+  readonly title: string
+  readonly state: string
+  readonly relation: 'exact_duplicate_risk' | 'same_root_cause_active' | 'overlapping_files' | 'confirmed_decision'
+  readonly summary: string
+  readonly redirectGoalTicket?: {
+    readonly ticketId: string
+    readonly title: string
+    readonly neededContribution: string
+  }
+}
+
+export interface PrecheckSubmissionInput {
+  readonly kind: 'issue' | 'pr'
+  readonly title: string
+  readonly body: string
+  readonly targetBranch?: string
+  readonly changedPaths?: readonly string[]
+  /** Optional added lines (`+`) from local git diff for client-side secret pre-screening (never echoed back raw). */
+  readonly addedDiffPreview?: string
+}
+
+export interface PrecheckSubmissionResult {
+  readonly repository: string
+  readonly snapshotId: string
+  readonly readyToSubmit: boolean
+  readonly findings: readonly PrecheckFinding[]
+  readonly matchedVerification: {
+    readonly isDocOnlyExempt: boolean
+    readonly requiredCiJobs: readonly string[]
+    readonly requiredHardwareLabels: readonly string[]
+    readonly mountedSpecs: readonly { readonly id: string; readonly path: string; readonly enforcement: 'advisory' | 'enforced' }[]
+  }
+  readonly collisions: readonly CollisionCandidate[]
+  readonly codingAgentPromptHint: string
+}
+
+export interface ContributorWorkItemStatus {
+  readonly number: number
+  readonly kind: 'issue' | 'pr'
+  readonly state?: 'open' | 'closed' | 'merged'
+  readonly title: string
+  readonly author: string
+  readonly stage: WorkflowStage
+  readonly statusSummary: string
+  /** Transparent non-spam waiting reason (`architecture.md` §4.1). */
+  readonly waitingReason: string
+  readonly pendingApproverRoles: readonly string[]
+  readonly missingVerificationReceipts: readonly string[]
+  readonly nextContributorAction: string
+  readonly appealEntry: {
+    readonly available: boolean
+    readonly instruction: string
+  }
+  readonly linkedGoalTicketId?: string
+  readonly adjacentOpenGoalTickets?: readonly {
+    readonly ticketId: string
+    readonly title: string
+    readonly neededContribution: string
+  }[]
+  readonly ciDiagnosis?: {
+    readonly category: 'flaky_infra' | 'code_failure' | 'eng_infra_fault'
+    readonly gateRuleId: string
+    readonly jobName: string
+    readonly summary: string
+    readonly affectedFiles: readonly string[]
+    readonly suggestedFix: string
+    readonly localCodingAgentCommand: string
+  }
+  /** Published PR code review conclusion & actionable findings routed to the PR author in their sidebar inbox. */
+  readonly prReviewFeedback?: {
+    readonly revisionFingerprint?: string
+    readonly verdict: 'changes_requested' | 'commented' | 'approved'
+    readonly verdictLabel: string
+    readonly reviewers: readonly string[]
+    readonly findingCount: number
+    readonly summary: string
+    readonly findings: readonly {
+      readonly reviewer: string
+      readonly category?: string
+      readonly excerpt: string
+      readonly updatedAt?: string
+    }[]
+    readonly localCodingAgentCommand: string
+  }
+  /** Optional SA `issue-verify` outcome (e.g. `out_of_scope`, `invalid`, `needs_info`, `valid`). */
+  readonly issueVerification?: {
+    readonly verdict: string
+    readonly summary?: string
+  }
+  /** True when live PR metadata or labels indicate merge conflicts against the target branch. */
+  readonly mergeConflict?: boolean
+}
+
+export interface CannTrustAdvisorySummary {
+  readonly pluginId: 'dsh-community-contributor-trust-gate'
+  readonly pluginVersion: string
+  readonly authority: 'Hypothesis'
+  readonly egressMode: 'shadow'
+  readonly verdict: 'intercept' | 'defer' | 'admit'
+  readonly queuePriority: string
+  readonly compileGateRecommendation: string
+  readonly contributorArchetype: string
+  readonly triggeredSignals: readonly { readonly code: string; readonly severity: string; readonly evidence: string }[]
+  readonly coldStartProtected: boolean
+}
+
+export interface CannTriageAdvisorySummary {
+  readonly pluginId: 'dsh-community-maintainer-triage'
+  readonly pluginVersion: string
+  readonly authority: 'Hypothesis'
+  readonly egressMode: 'shadow'
+  readonly rosterCommitSha?: string | null
+  readonly recommendedPrimary: readonly {
+    readonly handle: string
+    readonly tier: string
+    readonly role: string
+    readonly mentorPaired: boolean
+    readonly rationale: string
+  }[]
+  readonly coReviewers: readonly {
+    readonly handle: string
+    readonly mentor: string
+    readonly nonBinding: true
+    readonly expiresAt: string
+  }[]
+  readonly avoidedOverloaded: readonly string[]
+  readonly executiveSummary: string
+}
+
+export interface DraftDecisionOverrideInput {
+  readonly finalOutcome?: string
+  readonly addLabels?: string
+  readonly removeLabels?: string
+  readonly assigneeLogin?: string
+  readonly reviewEvent?: string
+  readonly verdictResult?: string
+  readonly conclusionReason?: string
+  readonly nextStep?: string
+  readonly note?: string
+  readonly skipPublicWrite?: boolean
+}
+
+export interface StructuredDraftReview {
+  /** 1. 决策对象 */
+  readonly target: {
+    readonly repository: string
+    readonly source: 'gitcode' | 'github'
+    readonly kind: 'issue' | 'pr'
+    readonly number?: number
+    readonly title?: string
+    readonly author?: string
+    readonly labels?: readonly string[]
+    readonly stage: WorkflowStage
+  }
+  /** 2. 决策内容（程序分析结果与拟执行动作） */
+  readonly analysis: {
+    readonly stepId: string
+    readonly stepLabel: string
+    readonly scenarioId?: ScenarioId
+    readonly egressMode: string
+    readonly programVerdictLabel: string
+    readonly actionSummary: string
+    readonly siblingDraftCount: number
+    /** Parsed structured conclusion fields from AI's generated report when available. */
+    readonly parsedConclusion?: {
+      readonly heading?: string
+      readonly checkName?: string
+      readonly verdict?: string
+      readonly reason?: string
+      readonly nextStep?: string
+      readonly hasDetailsTemplate?: boolean
+    }
+    /** Line-level file/line review comments carried inside a `publishReview` draft so maintainers never approve blind. */
+    readonly reviewLineComments?: readonly {
+      readonly path: string
+      readonly line?: number
+      readonly body: string
+    }[]
+  }
+  /** 3. 决策项（预填程序分析结论，维护者可直接修改） */
+  readonly decisionForm: {
+    readonly defaultOutcome: string
+    readonly options: readonly {
+      readonly value: string
+      readonly label: string
+      readonly shortLabel?: string
+      readonly description: string
+      readonly recommendedByAi?: boolean
+      readonly unblocksFlow?: boolean
+      readonly skipPublicWrite?: boolean
+    }[]
+    readonly editableFields: readonly {
+      readonly key: 'verdictResult' | 'conclusionReason' | 'nextStep' | 'editedBody' | 'addLabels' | 'removeLabels' | 'assigneeLogin' | 'reviewEvent' | 'note'
+      readonly label: string
+      readonly type: 'textarea' | 'text' | 'select'
+      readonly value: string
+      readonly placeholder?: string
+      readonly group?: 'primary' | 'advanced'
+      readonly options?: readonly { readonly value: string; readonly label: string }[]
+    }[]
+  }
+  /** 4. 其他必要信息 */
+  readonly metadata: {
+    readonly actionId: string
+    readonly draftKind: string
+    readonly routedMaintainers: readonly string[]
+    readonly createdAt: string
+  }
+}
+
+export interface MaintainerInboxCard {
+  readonly cardId: string
+  readonly category: 'flood_anomaly_batch' | 'root_cause_dedup' | 'competing_pr_selection' | 'held_draft' | 'ci_infra_escalation'
+  readonly priority: 'P0' | 'P1' | 'P2'
+  readonly stage: WorkflowStage
+  readonly title: string
+  readonly rawEventsCondensed: number
+  readonly savedDownstreamRuns: number
+  readonly savedNpuJobs: number
+  readonly summary: string
+  readonly targetNumbers: readonly number[]
+  readonly goalTicketId?: string
+  readonly routedMaintainers: readonly string[]
+  readonly pairedCoReviewers: readonly string[]
+  readonly authorityStatus: 'Hypothesis_Pending_Human_Decision' | 'Confirmed_Decision' | 'Taken_Over_By_Human'
+  /** Directory-scope write eligibility for the current viewer (`committer` sees out-of-scope cards as read-only). */
+  readonly scopeAccess?: 'authorized' | 'out_of_scope_readonly'
+  /** Per-viewer attention routing bucket so each maintainer focuses on their own routed/assigned items first. */
+  readonly routingBucket?: 'assigned_to_me' | 'repo_pool' | 'out_of_scope'
+  readonly counterExampleWarning?: string
+  readonly competingPrComparison?: readonly {
+    readonly prNumber: number
+    readonly author: string
+    readonly headSha: string
+    readonly behaviorSummary: string
+    readonly ciJobsRun: number
+    readonly recommendation: 'select_primary' | 'keep_complementary' | 'close_redundant'
+  }[]
+  readonly heldDraft?: {
+    readonly actionId: string
+    readonly kind: string
+    readonly scenarioId?: ScenarioId
+    readonly targetNumber?: number
+    readonly isPull?: boolean
+    readonly proposedBody: string
+    readonly createdAt: string
+    readonly structuredReview?: StructuredDraftReview
+  }
+  readonly cannTrustAdvisory?: CannTrustAdvisorySummary
+  readonly cannTriageAdvisory?: CannTriageAdvisorySummary
+  readonly availableActions: readonly ('approve_draft' | 'discard_draft' | 'confirm_dedup_decision' | 'keep_independent_decision' | 'confirm_pr_selection' | 'assign_with_co_reviewer' | 'batch_quarantine_confirm' | 'grant_guard_override' | 'preempt_takeover')[]
+}
+
+export type RoleNotificationCategory =
+  | 'assigned_to_me'
+  | 'co_review_paired'
+  | 'contributor_appeal'
+  | 'appeal_resolved'
+  | 'author_updated_ready_for_rereview'
+  | 'pr_review_feedback'
+  | 'pr_ready_to_merge'
+  | 'pr_merge_conflict'
+  | 'direct_mention_reply'
+  | 'linked_item_progress'
+  | 'check_remediation_required'
+  | 'triage_assigned_author'
+  | 'ci_failure_alert'
+  | 'gate_unblocked_progress'
+  | 'sla_timeout_escalation'
+  | 'quota_overflow_reroute'
+  | 'lifecycle_terminal'
+  | 'governance_decision_sync'
+  | 'ops_health_alert'
+
+export interface ContributorAppealRecord {
+  readonly appealId: string
+  readonly repository: string
+  readonly kind: 'issue' | 'pr'
+  readonly number: number
+  readonly appealType: 'guard_override' | 'dedup_override' | 'check_recheck'
+  readonly authorLogin: string
+  readonly reason: string
+  readonly counterExample?: string
+  readonly status: 'pending' | 'resolved'
+  readonly createdAt: string
+  readonly resolvedBy?: string
+  readonly resolvedAt?: string
+  readonly resolutionOutcome?: 'approved' | 'upheld'
+  readonly resolutionNote?: string
+}
+
+export interface RoleNotificationItem {
+  readonly deliveryLevel: 'urgent_popup' | 'unread_dot' | 'silent'
+  readonly notificationId: string
+  readonly category: RoleNotificationCategory
+  readonly severity: 'action_needed' | 'info' | 'success'
+  readonly audienceReason: string
+  readonly targetKind: 'issue' | 'pr' | 'repo'
+  readonly targetNumber?: number
+  readonly targetTitle?: string
+  readonly title: string
+  readonly summary: string
+  readonly recommendedAction?: string
+  readonly localCodingAgentCommand?: string
+  readonly timestamp: string
+  readonly repository: string
+}
+
+export interface RoleNotificationFeed {
+  readonly repository: string
+  readonly viewer: ResolvedCommunityIdentity
+  readonly totalCount: number
+  readonly actionNeededCount: number
+  /** Unread items of each delivery level; silent items never contribute. */
+  readonly urgentPopupCount: number
+  readonly unreadDotCount: number
+  readonly acknowledgedIds?: readonly string[]
+  readonly items: readonly RoleNotificationItem[]
+}
+
+export interface MaintainerInboxView {
+  readonly repository: string
+  readonly viewer: ResolvedCommunityIdentity
+  readonly attentionQuota: {
+    readonly maxPendingPerMaintainer: number
+    readonly currentPendingForViewer: number
+    readonly quotaSaturated: boolean
+    readonly fallbackMaintainers: readonly string[]
+    readonly rawIncomingLastHour: number
+    readonly condensedActionableCards: number
+    readonly assignedToMeCount?: number
+    readonly repoPoolCount?: number
+    readonly outOfScopeCount?: number
+    readonly attentionReductionRatio: string
+  }
+  readonly cards: readonly MaintainerInboxCard[]
+  readonly notifications?: readonly RoleNotificationItem[]
+  readonly acknowledgedNotificationIds?: readonly string[]
+  readonly activeTakeovers: readonly TakeoverSession[]
+  readonly recentAuditReceipts: readonly OutboundGovernanceReceipt[]
+}
+
+export interface OutboundGovernanceReceipt {
+  readonly actionId?: string
+  readonly receiptId: string
+  readonly timestamp: string
+  readonly repository?: string
+  readonly operatorLogin: string
+  readonly operatorRole: CommunityUserRole
+  readonly action: string
+  readonly targetRef: string
+  readonly gateVerdict: string
+  readonly trace: PolicyTraceMeta
+  readonly platformNote: string
+}
+
+export interface PolicyHierarchyInspectionView {
+  readonly repository: string
+  readonly snapshot: PolicySnapshot
+  readonly lSysRedlines: readonly { readonly id: string; readonly rule: string; readonly immutable: true }[]
+  readonly lOrgBaseline: {
+    readonly floorPlugins: readonly string[]
+    readonly allowedRosterRepos: readonly string[]
+    readonly defaultScenarioMode: EgressMode
+    readonly defaultMaxPendingPerMaintainer: number
+    readonly symmetricCircuitGuardrails: readonly string[]
+  }
+  readonly lRepoEffective: {
+    readonly ownersFiles: readonly string[]
+    readonly trustedBots: readonly string[]
+    readonly sigRosterSummary?: {
+      readonly sourceRepo: string
+      readonly rosterCommitSha: string
+      readonly matchedSigs: readonly string[]
+      readonly maintainersCount: number
+      readonly committersCount: number
+      readonly activeCandidatesCount: number
+    }
+    readonly scenarios: Readonly<Record<ScenarioId, {
+      readonly repoConfigured: EgressMode
+      readonly effectiveMode: EgressMode
+      readonly circuitTripped: boolean
+    }>>
+    readonly verificationRules: CompiledPolicy['verification']['rules']
+    readonly attention: CompiledPolicy['egress']['attention']
+  }
+  readonly currentRepoPolicyYaml: string
+  readonly writeRestrictionNotice: string
+}
+
+export interface ValidateRepoPolicyDraftResult {
+  readonly valid: boolean
+  readonly usedLkgFallback: boolean
+  readonly errors: readonly string[]
+  readonly warnings: readonly { readonly code: string; readonly message: string }[]
+  readonly previewSnapshot?: PolicySnapshot
+  readonly scopeDiffsFromCurrent: readonly PolicyScopeDiff[]
+  readonly retroactiveImpactWarning?: string
+  readonly normalizedYamlDraft: string
+  readonly manualPrInstruction: string
+}
+
+export interface CrossRepoPendingItemSummary {
+  readonly repository: string
+  readonly platform?: 'gitcode' | 'github'
+  readonly kind: 'decision_card' | 'contributor_work'
+  readonly id: string
+  readonly priority: 'P0' | 'P1' | 'P2'
+  readonly title: string
+  readonly summary: string
+  readonly targetKind?: 'issue' | 'pr'
+  readonly targetNumbers: readonly number[]
+  readonly routingBucket?: 'assigned_to_me' | 'repo_pool' | 'out_of_scope'
+  readonly scopeAccess?: 'authorized' | 'out_of_scope_readonly'
+  readonly stage?: WorkflowStage
+  readonly needsContributorAction?: boolean
+}
+
+export interface CrossRepoRepoBucketSummary {
+  readonly id: string
+  readonly repository: string
+  readonly platform?: 'gitcode' | 'github'
+  readonly role: CommunityUserRole
+  readonly isAdmin?: boolean
+  readonly pendingDecisions: number
+  readonly assignedToMeDecisions: number
+  readonly openContributorItems: number
+  readonly actionNeededContributorItems: number
+  readonly unreadNotifications: number
+  readonly urgentNotifications: number
+  readonly activeTakeovers: number
+  readonly error?: string
+}
+
+export interface CrossRepoAggregatedWorkspaceView {
+  readonly mode: 'multi-repo' | 'single-repo'
+  readonly viewerLogin: string
+  readonly viewerDisplayName: string
+  readonly authMode: 'gitcode_pat_verified' | 'demo_persona'
+  readonly generatedAt: string
+  readonly totals: {
+    readonly repositoriesCount: number
+    readonly pendingDecisions: number
+    readonly assignedToMeDecisions: number
+    readonly openContributorItems: number
+    readonly actionNeededContributorItems: number
+    readonly unreadNotifications: number
+    readonly urgentNotifications: number
+  }
+  readonly repositories: readonly CrossRepoRepoBucketSummary[]
+  readonly pendingItems: readonly CrossRepoPendingItemSummary[]
+  readonly notifications: readonly RoleNotificationItem[]
+  readonly acknowledgedByRepo: Readonly<Record<string, readonly string[]>>
+}

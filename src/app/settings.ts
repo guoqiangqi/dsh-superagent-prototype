@@ -30,8 +30,18 @@ export const REDACTED_SECRET = '••••••••'
 function redactSourceConfig(id: string, value: { enabled: boolean; config: Record<string, unknown> }) {
   if (id !== 'gitcode') return value
   const token = value.config.token
-  if (typeof token !== 'string' || !token) return value
-  return { ...value, config: { ...value.config, token: REDACTED_SECRET } }
+  const webhookSecret = value.config.webhookSecret
+  const redactToken = typeof token === 'string' && token.length > 0
+  const redactWebhook = typeof webhookSecret === 'string' && webhookSecret.length > 0
+  if (!redactToken && !redactWebhook) return value
+  return {
+    ...value,
+    config: {
+      ...value.config,
+      ...(redactToken ? { token: REDACTED_SECRET } : {}),
+      ...(redactWebhook ? { webhookSecret: REDACTED_SECRET } : {}),
+    },
+  }
 }
 
 /** Restores a stored secret token when a save submits the unchanged redaction sentinel. */
@@ -40,9 +50,19 @@ function restoreSecretConfig(id: string, submitted: unknown, stored: Record<stri
   const entry = submitted as { enabled?: unknown; config?: unknown }
   if (!entry.config || typeof entry.config !== 'object') return submitted
   const config = entry.config as Record<string, unknown>
-  if (config.token !== REDACTED_SECRET) return submitted
-  const existing = typeof stored?.token === 'string' ? stored.token : ''
-  return { ...entry, config: { ...config, token: existing } }
+  const restoreToken = config.token === REDACTED_SECRET
+  const restoreWebhook = config.webhookSecret === REDACTED_SECRET
+  if (!restoreToken && !restoreWebhook) return submitted
+  const existingToken = typeof stored?.token === 'string' ? stored.token : ''
+  const existingWebhook = typeof stored?.webhookSecret === 'string' ? stored.webhookSecret : ''
+  return {
+    ...entry,
+    config: {
+      ...config,
+      ...(restoreToken ? { token: existingToken } : {}),
+      ...(restoreWebhook ? { webhookSecret: existingWebhook } : {}),
+    },
+  }
 }
 
 /**

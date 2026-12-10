@@ -1,0 +1,69 @@
+{
+  "name": "community-collab-sidebar",
+  "displayName": "Community Agentic Workflows · 原位无感协同侧边栏",
+  "description": "面向开源社区贡献者与维护者的原位协同侧边栏面板（兼容 VS Code / Antigravity / OpenCode），通过后端用户 MCP 协同网关提供提交前仓规预检避撞、透明进度诊断、Draft 原位审发与三层 Policy 检视。",
+  "version": "0.2.4",
+  "publisher": "oss-compass",
+  "type": "module",
+  "scripts": {
+    "package:vsix": "mkdir -p dist && npx --yes @vscode/vsce package --no-dependencies -o dist/community-collab-sidebar-0.2.4.vsix"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:communityCollab.sidebarView",
+    "onCommand:communityCollab.setGitcodePat",
+    "onCommand:communityCollab.copyMcpConfig"
+  ],
+  "main": "./extension.mjs",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "community-collab",
+          "title": "社区原位协同 (MCP)",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "community-collab": [
+        {
+          "type": "webview",
+          "id": "communityCollab.sidebarView",
+          "name": "原位协同工作流 (Contributor & Maintainer)"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "communityCollab.setGitcodePat",
+        "title": "社区协同：设置 GitCode 个人访问令牌 (PAT)"
+      },
+      {
+        "command": "communityCollab.copyMcpConfig",
+        "title": "社区协同：复制 Coding Agent MCP 接入配置"
+      },
+      {
+        "command": "communityCollab.openStandalonePreview",
+        "title": "社区协同：在浏览器打开原位协同预览"
+      }
+    ],
+    "configuration": {
+      "title": "Community Agentic Workflows",
+      "properties": {
+        "communityCollab.gatewayUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3088",
+          "description": "本地或团队部署的 @community-workflows/mcp-gateway 服务地址（与运维 Admin Panel 物理隔离）。"
+        }
+      }
+    }
+  }
+}

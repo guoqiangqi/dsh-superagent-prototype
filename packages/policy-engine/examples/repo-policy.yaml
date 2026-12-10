@@ -1,0 +1,147 @@
+# ============================================================================
+# .community-workflow/policy.yaml — Repository-Level Policy (L-Repo · v2)
+# Placed on the repository's protected target branch (e.g. main / master).
+# Inheritance: L-Sys (Red-line) > L-Org (Community) > L-Repo (This file)
+# ============================================================================
+version: 2
+kind: RepoPolicy
+metadata:
+  name: cann/ops-nn
+  description: Repository governance rules for ops-nn
+  owner_sig: sig-ops
+
+# ----------------------------------------------------------------------------
+# 1. Service Rules (Control Plane: RBAC, Ingress Guard, 4-State Egress)
+# ----------------------------------------------------------------------------
+service:
+  rbac:
+    admins:
+      - repo-admin
+    maintainers:
+      - module-lead
+    trusted_bots:
+      - cann-robot
+    maintainers_file: MAINTAINERS
+    owners_file: OWNERS
+    owners_files:
+      - OWNERS
+      - MAINTAINERS
+    strict_case_id: true
+    permissions:
+      issue.explain: [developer, maintainer, admin]
+      issue.design: [developer, maintainer, admin]
+      issue.code: [maintainer, admin]
+      pull.merge: [maintainer, admin]
+      governance.takeover: [maintainer, admin]
+
+  ingress:
+    eval_mode: observe
+    eval_timeout_ms: 120000
+    paused: false
+    guard:
+      enabled: true
+      trust_roster: maintainers
+      burst_limit_per_10m: 8
+      quarantine_label: needs-human-review
+    source_admission:
+      listed_unaddressed: observe
+      unlisted_addressed: observe
+      unlisted_unaddressed: off
+
+  egress:
+    scenarios:
+      issue_missing_info: draft
+      issue_root_cause_dedup: draft
+      issue_auto_response: shadow
+      pr_competing_selection: shadow
+      pr_ci_diagnosis: draft
+      pr_incremental_review: auto
+      reviewer_recommendation: auto
+      intake_coarse_screening: auto
+      stale_lifecycle: shadow
+    attention:
+      max_pending_per_maintainer: 5
+      batch_digest_minutes: 30
+      module_fallbacks:
+        '*': [module-lead]
+    require_human_approval_for_high_risk: true
+
+# ----------------------------------------------------------------------------
+# 2. Business Rules (Domain Plane: Workflow, Review, Dedup, Checks, CI, Stale)
+# ----------------------------------------------------------------------------
+business:
+  workflow:
+    roster: maintainers
+    pr_by_path: true
+    fallback_to_root: true
+    require_ci_for_merge: true
+    max_auto_reviewers: 2
+    assessment_rules:
+      enabled: true
+      min_description_length: 20
+      require_repro_steps: false
+      label_prefix: triage/
+
+  review:
+    enabled: true
+    roster: owners
+    auto_review_on_open: true
+    incremental_review: true
+    strict_mode: false
+    max_files: 40
+    ignore_globs:
+      - '**/*.lock'
+      - '**/pnpm-lock.yaml'
+
+  dedup:
+    enabled: true
+    similarity_threshold: 0.8
+    lookback_days: 90
+    max_candidates: 5
+
+  issue:
+    check:
+      enabled: true
+      missing_info_label: issue-check-failed
+      auto_comment: true
+    auto_responder:
+      enabled: true
+      verify_validity: false
+      source_attribution: true
+    triage_label:
+      enabled: true
+      roster: maintainers
+      auto_assign: true
+
+  pr_check:
+    enabled: true
+    conflict_warning: true
+    require_linked_issue: false
+    max_diff_lines: 2000
+    roster: owners
+
+  verification:
+    doc_only_exempt_globs:
+      - docs/**
+      - '**/*.md'
+    rules:
+      - id: core-unit-tests
+        target_branches: [main, master]
+        paths: ['src/**']
+        required_ci_jobs: [unit-tests, typecheck]
+        required_hardware_labels: []
+        optional_ci_jobs: []
+        retroactive: false
+
+  ci_doctor:
+    enabled: true
+    auto_diagnose_failures: true
+    max_log_lines: 500
+
+  stale:
+    enabled: true
+    days_before_stale: 45
+    days_before_close: 14
+    stale_label: stale
+    exempt_labels: [pinned, security, keep-open]
+    close_pr: false

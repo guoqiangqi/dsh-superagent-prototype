@@ -1,0 +1,36 @@
+/**
+ * @community-workflows/policy-engine
+ * Public entrypoint exporting frozen contracts, 3-tier compiler, 3 policy gates,
+ * structured scope diffing, orthogonal runtime circuit breaker, 3-lane ingress dispatcher,
+ * and zero-intrusion DSH-SA bridge adapters.
+ */
+export * from './types/index.ts'
+export * from './schema/l-sys.ts'
+export * from './schema/l-org.ts'
+export * from './schema/repo-policy.ts'
+export * from './schema/policy-v2.ts'
+export * from './schema/plugin-manifest.ts'
+export * from './compiler/glob.ts'
+export * from './compiler/owners.ts'
+export * from './compiler/sig-roster.ts'
+export * from './compiler/roster.ts'
+export * from './compiler/snapshot.ts'
+export * from './compiler/merge.ts'
+export * from './compiler/diff.ts'
+export * from './gates/gate1-ingress.ts'
+export * from './gates/gate2-orchestrate.ts'
+export * from './gates/gate3-egress.ts'
+export * from './gates/rbac-auth.ts'
+export * from './gates/panel-access.ts'
+export * from './runtime/circuit-breaker.ts'
+export * from './runtime/attention-quota.ts'
+export * from './runtime/loader.ts'
+export * from './runtime/ingress-lanes.ts'
+export * from './runtime/governance-hub.ts'
+export * from './runtime/state-store.ts'
+export * from './runtime/tool-guard.ts'
+export * from './runtime/field-diff.ts'
+export * from './runtime/procedures.ts'
+export * from './runtime/decision-engine.ts'
+export * from './runtime/engine-service.ts'
+export * from './adapters/dsh-sa/index.ts'
