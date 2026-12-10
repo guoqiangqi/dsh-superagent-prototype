@@ -1795,3 +1795,39 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
+
+it('P1-1: publishing a passed PR check resumes triage and review once without repeating pr-check', async () => {
+  const { sourceDeps } = runtime as unknown as { sourceDeps: import('../src/app/source-context.ts').SourceContextDeps }
+  const triage = vi.fn(async () => {})
+  const review = vi.fn()
+  const check = vi.fn()
+  sourceDeps.triagePull = triage
+  sourceDeps.reviewPull = review
+  sourceDeps.checkIssue = check
+  const bridge = runtime.policyEngine
+  bridge.setSourceMode('hybrid'); bridge.setGate3Enforced(true)
+  bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['alice'] }, egress: { scenarios: { intake_coarse_screening: 'draft' } } } }, 'alice')
+  const labels = vi.fn(async () => {})
+  const comment = vi.fn(async () => {})
+  const { GithubForge } = await import('../src/hosting/github-forge.ts')
+  vi.spyOn(GithubForge.prototype, 'setLabels').mockImplementation(labels)
+  vi.spyOn(GithubForge.prototype, 'comment').mockImplementation(comment)
+  const forge = bridge.wrapForge({ source: 'github', hostLabel: 'GitHub', repository: 'acme/widgets', login: 'agent-bot',
+    load: async () => ({ number: 501, title: 'PR', body: '', state: 'open', user: { login: 'dev' }, labels: [], assignees: [] }),
+    changedPaths: async () => [], comments: async () => [], readFile: async () => undefined, setLabels: labels, comment,
+  } as unknown as import('../src/hosting/forge.ts').Forge)
+  await forge.setLabels(501, 'pr-check-passed', 'pr-check-failed', undefined, true)
+  await forge.comment(501, '### PR 前置检查通过\n<!-- dsh-superagent-pr-check -->', true)
+  const draft = bridge.listDrafts('pending').find(d => d.kind === 'post_comment')!
+  expect(draft).toBeDefined()
+  const result = await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'alice', override: { outcome: 'publish' } })
+  expect(result.ok).toBe(true)
+  await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1))
+  expect(triage).toHaveBeenCalledExactlyOnceWith(501, 'github')
+  expect(review).toHaveBeenCalledExactlyOnceWith(501, 'pr_bound', 'github')
+  expect(check).not.toHaveBeenCalled()
+  expect(labels).toHaveBeenCalledExactlyOnceWith(501, 'pr-check-passed', 'pr-check-failed', undefined, true)
+  expect(bridge.listDrafts('pending')).toHaveLength(0)
+  expect((await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'alice', override: { outcome: 'publish' } })).code).toBe('DRAFT_ALREADY_HANDLED')
+  expect(review).toHaveBeenCalledTimes(1)
+})

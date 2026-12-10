@@ -467,6 +467,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/policy-engine-integration.spec.ts` | End-to-end integration of `@community-workflows/policy-engine` with `SqlitePolicyStateStore`, `PolicyEngineBridge`, `PolicyGatedForge` Gate ③, 3-role RBAC, `WorkflowDispatch`/`CommunityDispatch`, Eval-L1 circuits, and Policy Center HTTP APIs |
 | `tests/workflow.spec.ts` | Module owners, mention routing, who may ask, the context packed into a ticket, and the dispatcher that assigns, opens one ticket, and closes or merges |
+| `tests/forge-merged.spec.ts` | GitCode and GitHub merged metadata, timestamp-only merges, closed PRs, and two-state workflow compatibility |
 | `tests/gitcode.spec.ts` | The GitCode HTTP client, the forge operations, a mention that stays off the GitHub CLI, and a poll that delegates one mention |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |

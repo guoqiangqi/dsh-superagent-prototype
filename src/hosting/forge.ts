@@ -35,6 +35,8 @@ export interface ForgeItem {
   headRepo?: string
   /** Whether maintainers may push to an external fork pull request branch. */
   maintainerCanModify?: boolean
+  merged?: boolean
+  mergedAt?: string
   pullRequest?: boolean
   /** True when a pull request is still in draft state. */
   draft?: boolean

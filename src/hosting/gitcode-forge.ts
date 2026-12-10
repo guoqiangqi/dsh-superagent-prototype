@@ -15,6 +15,8 @@ interface RawItem {
   title?: string
   body?: string | null
   state?: string
+  merged?: boolean
+  merged_at?: string | null
   user?: Person | null
   labels?: { name?: string }[] | null
   assignee?: Person | null
@@ -73,6 +75,8 @@ function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
     ...(raw.head?.repo?.full_name || raw.head?.repo?.path_with_namespace ? { headRepo: raw.head.repo.full_name || raw.head.repo.path_with_namespace } : {}),
     ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
+    ...(pull && ((raw.state ?? '').toLowerCase() === 'merged' || raw.merged === true || Boolean(raw.merged_at))
+      ? { merged: true, ...(raw.merged_at ? { mergedAt: raw.merged_at } : {}) } : {}),
     ...(raw.draft ? { draft: true } : {}),
     ...(typeof raw.mergeable === 'boolean' ? { mergeable: raw.mergeable } : {}),
     ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),

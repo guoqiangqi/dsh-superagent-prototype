@@ -2138,7 +2138,11 @@ export class PolicyEngineBridge {
         || existing.scenarioId === 'issue_root_cause_dedup'
         || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
       )
-      const unblocksGate = isFlipUnblock || isRejectedBlockingDraft
+      const publishedPrPass = input.decision === 'approved' && !skipPublicWrite
+        && outcome === 'publish' && isPull && existing.scenarioId === 'intake_coarse_screening'
+        && Boolean(deliveredAddLabels?.includes('pr-check-passed'))
+        && !deliveredAddLabels?.includes('pr-check-failed')
+      const unblocksGate = isFlipUnblock || isRejectedBlockingDraft || publishedPrPass
       const formatExecutedAction = (): string => {
         if (input.decision === 'rejected') return '已否决草稿（未向仓库写入动作）'
         if (skipPublicWrite) return '仅记录评审结论（跳过平台外发，未向仓库写入动作）'

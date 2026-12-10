@@ -3325,4 +3325,41 @@ locked_floors:
     },
   )
 
+  it('P1-1: publish PR precheck pass writes clean labels and emits exactly one downstream unblock', async () => {
+    const dir = createTempDir(); dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+    const forge = makeFakeForge({ load: async () => ({ number: 501, title: 'fix: null input', body: 'Fixes #1. Handle empty input safely and add regression coverage for the boundary case.', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], head: { sha: 'head501' } }) })
+    const resolved: any[] = []
+    let bridgeRef: PolicyEngineBridge | undefined
+    const forges = new ForgeRegistry({ github: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+    store.saveSettings(SettingsSchema.parse({ prCheck: { enabled: true, conflictWarning: false, requireDco: false, minDescriptionLength: 20 }, policy: { sources: { github: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+    const bridge = bridgeRef = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', getForges: () => forges, initialSourceMode: 'hybrid', initialGate3Enforced: true, onDraftResolved: ev => resolved.push(ev) })
+    bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['maint-alice'] }, egress: { scenarios: { intake_coarse_screening: 'draft' } } } }, 'maint-alice')
+    try {
+      const community = new CommunityDispatch(new Context(), () => ({} as Commands), corpus, () => store.settings(), new AbortController().signal, () => {}, undefined, forges)
+      corpus.setPluginCache('github', 'cann/ops-nn', 'pr-check', 'pull', 501, 'old-content', { passed: false, blocked: true, failures: ['old failure'], warnings: [], conflicts: [] })
+      expect((await community.checkPull(501)).passed).toBe(true)
+      expect(bridge.listDrafts('pending').some(d => d.kind === 'set_labels')).toBe(true)
+      await forges.require('github').comment(501, '### PR 前置检查通过\n未发现失败\n<!-- dsh-superagent-pr-check -->', true)
+      const draft = bridge.listDrafts('pending').find(d => d.kind === 'post_comment')!
+      expect(draft).toBeDefined()
+      const result = await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'maint-alice', override: { outcome: 'publish' } })
+      expect(result.ok).toBe(true)
+      expect(result.unblockedGate).toBe(true)
+      expect(forge.addedLabels).toEqual([{ number: 501, add: 'pr-check-passed', remove: 'pr-check-failed' }])
+      expect(forge.postedComments).toHaveLength(1)
+      expect(bridge.listDrafts('pending')).toHaveLength(0)
+      expect(resolved).toHaveLength(1)
+      expect(resolved[0]).toMatchObject({ isPull: true, scenarioId: 'intake_coarse_screening', unblocksGate: true, outcome: 'publish', addLabels: ['pr-check-passed'], removeLabels: ['pr-check-failed'] })
+      expect((await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'maint-alice', override: { outcome: 'publish' } })).code).toBe('DRAFT_ALREADY_HANDLED')
+      expect(resolved).toHaveLength(1)
+      // Poll/review entrypoints revisit checkPull; unchanged content must reuse the passed result.
+      for (let i = 0; i < 3; i++) expect((await community.checkPull(501)).passed).toBe(true)
+      expect(bridge.listDrafts('pending')).toHaveLength(0)
+      expect(forge.addedLabels).toHaveLength(1)
+      expect(forge.postedComments).toHaveLength(1)
+    } finally { bridge.dispose(); corpus.close(); store.close() }
+  })
+
 })

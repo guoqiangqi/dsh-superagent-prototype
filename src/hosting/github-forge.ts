@@ -16,6 +16,8 @@ const ItemSchema = z.object({
   title: z.string(),
   body: z.string().nullish(),
   state: z.string().optional(),
+  merged: z.boolean().optional(),
+  merged_at: z.string().nullable().optional(),
   user: Person,
   labels: z.array(z.object({ name: z.string() })).nullish(),
   assignees: z.array(Person).nullish(),
@@ -79,6 +81,8 @@ export class GithubForge implements Forge {
       ...raw.head?.repo?.full_name ? { headRepo: raw.head.repo.full_name } : {},
       ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
+      ...(pull && (raw.merged === true || Boolean(raw.merged_at))
+        ? { merged: true, ...(raw.merged_at ? { mergedAt: raw.merged_at } : {}) } : {}),
       ...(raw.draft ? { draft: true } : {}),
       ...(typeof raw.mergeable === 'boolean' ? { mergeable: raw.mergeable } : {}),
       ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
