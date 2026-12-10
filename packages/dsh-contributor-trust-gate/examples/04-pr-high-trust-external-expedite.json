@@ -1,0 +1,24 @@
+{
+  "description": "Real cann/ops-nn external high-trust contributor wangpengbo26 (28/29 closed PRs merged = 96.6%, T=100, zero abuse signals, read from sampled SQLite store where details_sampled_only=true -> ADMIT in normal standard_queue without blind auto-expedite)",
+  "expected": {
+    "verdict": "admit",
+    "queue_priority": "normal",
+    "compile_gate_recommendation": "standard_queue",
+    "contributor_archetype": "regular_contributor"
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 19100,
+      "author": "wangpengbo26",
+      "title": "fix(conv): 修复Conv3D反向tiling在非对齐channel下的workspace大小计算",
+      "body": "修复 Conv3DBackpropInput tiling workspace 估算偏小的问题，附 UT 用例。",
+      "changed_files": ["conv/conv3d_backprop_input/op_host/conv3d_backprop_input_tiling.cpp"]
+    },
+    "store_path": "data/cann_ops_nn-contributor-profiles.sqlite",
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

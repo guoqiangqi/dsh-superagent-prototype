@@ -32,6 +32,9 @@ import {
 } from '../../../policy-engine/src/index.ts'
 import { redactDiagnosticText } from '../gateway/desensitize.ts'
 import type {
+  AuthorProfileSummary,
+  CannTriageAdvisorySummary,
+  CannTrustAdvisorySummary,
   CollisionCandidate,
   ContributorAppealRecord,
   ContributorWorkItemStatus,
@@ -235,6 +238,23 @@ export interface McpGatewayHost {
   }[]
   /** Optional host-provided active community takeovers (already translated to public Issue/PR refs). */
   listActiveTakeovers?(): readonly TakeoverSession[]
+  /** Optional L1 + L2 read-only developer profile & triage enhancer for Maintainer decision cards (NEVER exposed to contributors or public comments). */
+  enrichDecisionCardProfiles?(input: {
+    readonly card: MaintainerInboxCard
+    readonly kind: 'issue' | 'pr'
+    readonly number: number
+    readonly author?: string
+    readonly title?: string
+    readonly body?: string
+    readonly labels?: readonly string[]
+    readonly changedPaths?: readonly string[]
+    readonly updatedAt?: string
+    readonly includeTriage?: boolean
+  }): Promise<{
+    readonly authorProfile?: AuthorProfileSummary
+    readonly cannTrustAdvisory?: CannTrustAdvisorySummary
+    readonly cannTriageAdvisory?: CannTriageAdvisorySummary
+  }>
   getContributorStatuses(login: string): Promise<readonly ContributorWorkItemStatus[]>
   getStaticMaintainerCards(): Promise<readonly MaintainerInboxCard[]>
   markCardResolved(cardId: string, resolution: {

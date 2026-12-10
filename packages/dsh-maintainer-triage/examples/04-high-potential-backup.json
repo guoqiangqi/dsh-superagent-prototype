@@ -1,0 +1,88 @@
+{
+  "description": "正式 Committer 全员高负荷或休假 + 候补观察期陪审配对场景：A/B 档可用正式主责人仅保留兜底升级的 SIG Maintainer chen_ming（过载的 zhang_san 降为 C 档并列入 avoided_overloaded），同时观察期内的 candidate_committer zhao_liu 仅进入非放行计票 co_reviewers（绝不单独作为正式主责人补位）。",
+  "input": {
+    "work_item": {
+      "platform": "atomgit",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 1105,
+      "title": "fix(conv2d): 修复分组卷积边界 padding 越界读取",
+      "body": "修复 groups > 1 时右侧 padding 边界计算错误。",
+      "author": "external_contributor_09",
+      "changed_files": [
+        "src/ops/conv/conv2d_kernel.cc",
+        "tests/ut/ops/conv/test_conv2d.cc"
+      ]
+    },
+    "scope": {
+      "committers": ["zhang_san", "li_si"],
+      "maintainers": ["chen_ming"]
+    },
+    "candidate_committers": [
+      {
+        "gitcode_id": "zhao_liu",
+        "mentor": "chen_ming",
+        "paths": ["src/ops/conv/**", "tests/ut/ops/conv/**"],
+        "started_at": "2026-11-01",
+        "expires_at": "2027-03-31",
+        "source": "sig_roster"
+      }
+    ],
+    "profiles": [
+      {
+        "handle": "zhang_san",
+        "display_name": "张三",
+        "role": "committer",
+        "modules": ["conv2d"],
+        "owned_paths": ["src/ops/conv/**"],
+        "open_issues_assigned": 5,
+        "open_prs_reviewing": 8,
+        "recent_2d_handled": 28,
+        "recent_7d_handled": 50,
+        "module_experience": { "conv2d": { "handled_count": 40, "last_active_days_ago": 1 } }
+      },
+      {
+        "handle": "li_si",
+        "display_name": "李四",
+        "role": "committer",
+        "modules": ["conv2d"],
+        "owned_paths": ["src/ops/conv/**"],
+        "availability": "ooo"
+      },
+      {
+        "handle": "chen_ming",
+        "display_name": "陈明",
+        "role": "maintainer",
+        "modules": ["conv2d"],
+        "owned_paths": ["src/ops/**"],
+        "open_issues_assigned": 2,
+        "open_prs_reviewing": 2,
+        "recent_2d_handled": 2,
+        "recent_7d_handled": 7,
+        "module_experience": { "conv2d": { "handled_count": 18, "last_active_days_ago": 6 } }
+      },
+      {
+        "handle": "zhao_liu",
+        "display_name": "赵六",
+        "role": "candidate_committer",
+        "modules": ["conv2d"],
+        "recent_touched_paths": ["src/ops/conv/conv2d_kernel.cc", "tests/ut/ops/conv/test_conv2d.cc"],
+        "open_issues_assigned": 0,
+        "open_prs_reviewing": 1,
+        "recent_2d_handled": 1,
+        "recent_7d_handled": 3,
+        "module_experience": { "conv2d": { "handled_count": 8, "last_active_days_ago": 3 } }
+      }
+    ],
+    "evaluated_at": "2026-12-08T10:00:00+00:00",
+    "llm_mode": "deterministic"
+  },
+  "expected": {
+    "all_committers_saturated": true,
+    "recommended_ab_handles": ["chen_ming"],
+    "top_handles": ["chen_ming", "zhang_san"],
+    "burnout_downgraded_handles": ["zhang_san"],
+    "co_reviewer_handles": ["zhao_liu"],
+    "mentor_paired_handle": "chen_ming"
+  }
+}

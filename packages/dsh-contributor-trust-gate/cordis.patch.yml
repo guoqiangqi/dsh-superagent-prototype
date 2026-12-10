@@ -1,0 +1,3 @@
+- insert:
+    - id: community-contributor-trust-gate
+      name: dsh-community-contributor-trust-gate

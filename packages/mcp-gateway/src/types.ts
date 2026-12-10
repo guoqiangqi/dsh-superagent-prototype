@@ -195,6 +195,22 @@ export interface ContributorWorkItemStatus {
   readonly mergeConflict?: boolean
 }
 
+export interface AuthorProfileSummary {
+  readonly login: string
+  readonly trustTier: 'maintainer' | 'trusted' | 'regular' | 'newcomer' | 'restricted'
+  readonly prsMerged: number
+  readonly prsOpened: number
+  readonly issuesOpened: number
+  readonly recentRiskHits: {
+    readonly duplicates: number
+    readonly checkFailures: number
+    readonly guardHits: number
+  }
+  readonly guidanceBadge: 'cold_start_newcomer' | 'trusted_contributor' | 'needs_extra_care' | 'standard'
+  readonly guidanceText: string
+  readonly source: 'sa_live_corpus' | 'sa_corpus_plus_cann_l2'
+}
+
 export interface CannTrustAdvisorySummary {
   readonly pluginId: 'dsh-community-contributor-trust-gate'
   readonly pluginVersion: string
@@ -204,6 +220,8 @@ export interface CannTrustAdvisorySummary {
   readonly queuePriority: string
   readonly compileGateRecommendation: string
   readonly contributorArchetype: string
+  readonly trustScore?: number | null
+  readonly dimensionHighlights?: readonly string[]
   readonly triggeredSignals: readonly { readonly code: string; readonly severity: string; readonly evidence: string }[]
   readonly coldStartProtected: boolean
 }
@@ -350,6 +368,7 @@ export interface MaintainerInboxCard {
     readonly createdAt: string
     readonly structuredReview?: StructuredDraftReview
   }
+  readonly authorProfile?: AuthorProfileSummary
   readonly cannTrustAdvisory?: CannTrustAdvisorySummary
   readonly cannTriageAdvisory?: CannTriageAdvisorySummary
   readonly availableActions: readonly ('approve_draft' | 'discard_draft' | 'confirm_dedup_decision' | 'keep_independent_decision' | 'confirm_pr_selection' | 'assign_with_co_reviewer' | 'batch_quarantine_confirm' | 'grant_guard_override' | 'preempt_takeover')[]

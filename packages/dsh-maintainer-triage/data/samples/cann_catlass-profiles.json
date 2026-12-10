@@ -1,0 +1,2354 @@
+{
+  "schema_version": "0.6",
+  "synced_at": "2026-12-08T03:09:23.498196+00:00",
+  "source": "gitcode_api_v5",
+  "coverage": {
+    "repository": "cann/catlass",
+    "synced_at": "2026-12-08T03:09:23.498196+00:00",
+    "lookback_days": 30,
+    "open_issues_scanned": 73,
+    "recent_issues_scanned": 200,
+    "issue_comments_scanned": 400,
+    "unknown_author_issue_comments_skipped": 87,
+    "unknown_author_prs_skipped": 0,
+    "unknown_author_pr_events_skipped": 0,
+    "open_prs_scanned": 144,
+    "open_prs_in_detail_set": 144,
+    "open_prs_with_details": 135,
+    "open_prs_missing_details": 9,
+    "recent_prs_scanned": 150,
+    "pr_details_requested": 160,
+    "pr_details_fetched": 160,
+    "pr_details_failed": 0,
+    "endpoint_errors": 0,
+    "open_issues_total": 73,
+    "recent_issues_total": 486,
+    "issue_comments_total": 863,
+    "open_prs_total": 144,
+    "recent_prs_total": 590,
+    "failed_endpoints_sample": [],
+    "api_requests": 609,
+    "community_repo": "cann/community",
+    "community_branch": "master",
+    "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+    "sigs_scanned": 36,
+    "matched_sigs": [
+      "catlass",
+      "security"
+    ],
+    "sig_name": "catlass,security",
+    "truncated": true,
+    "truncated_collections": [
+      "recent_issues",
+      "issue_comments",
+      "recent_prs",
+      "pr_details",
+      "pr_detail_pages",
+      "open_pr_details",
+      "unknown_author_issue_comments"
+    ]
+  },
+  "repositories": {
+    "cann/catlass": {
+      "known_modules": [
+        "arch",
+        "catlass",
+        "conv",
+        "docs",
+        "docs_mt",
+        "epilogue",
+        "examples",
+        "experimental",
+        "gemm",
+        "layout",
+        "python",
+        "scripts",
+        "tests",
+        "tla",
+        "tools"
+      ],
+      "module_aliases": {},
+      "module_paths": {
+        "tools": [
+          "tools/**"
+        ],
+        "arch": [
+          "arch/**",
+          "include/*/arch/**",
+          "src/*/arch/**"
+        ],
+        "catlass": [
+          "catlass/**",
+          "include/*/catlass/**",
+          "src/*/catlass/**"
+        ],
+        "conv": [
+          "conv/**",
+          "include/*/conv/**",
+          "src/*/conv/**"
+        ],
+        "docs": [
+          "docs/**",
+          "include/*/docs/**",
+          "src/*/docs/**"
+        ],
+        "docs_mt": [
+          "docs_mt/**",
+          "include/*/docs_mt/**",
+          "src/*/docs_mt/**"
+        ],
+        "epilogue": [
+          "epilogue/**",
+          "include/*/epilogue/**",
+          "src/*/epilogue/**"
+        ],
+        "examples": [
+          "examples/**",
+          "include/*/examples/**",
+          "src/*/examples/**"
+        ],
+        "experimental": [
+          "experimental/**",
+          "include/*/experimental/**",
+          "src/*/experimental/**"
+        ],
+        "gemm": [
+          "gemm/**",
+          "include/*/gemm/**",
+          "src/*/gemm/**"
+        ],
+        "layout": [
+          "layout/**",
+          "include/*/layout/**",
+          "src/*/layout/**"
+        ],
+        "python": [
+          "python/**",
+          "include/*/python/**",
+          "src/*/python/**"
+        ],
+        "scripts": [
+          "scripts/**",
+          "include/*/scripts/**",
+          "src/*/scripts/**"
+        ],
+        "tests": [
+          "tests/**",
+          "include/*/tests/**",
+          "src/*/tests/**"
+        ],
+        "tla": [
+          "tla/**",
+          "include/*/tla/**",
+          "src/*/tla/**"
+        ]
+      },
+      "strict_case_gitcode_id": true,
+      "scope": {
+        "committers": [
+          "zhouhao176",
+          "huangxin361",
+          "tianxinghui",
+          "zjw666888",
+          "triwooder",
+          "weixin_42818618",
+          "yuantao_",
+          "longjihui",
+          "sunhao_hw",
+          "jxlang",
+          "Lulu_scut",
+          "xiaoting624",
+          "chenma",
+          "mdrumond",
+          "weixin_63557130",
+          "init__zhb__",
+          "CheaterAbec",
+          "Chen_HaoWen",
+          "gong-siwei",
+          "yan_yw",
+          "MTQ999",
+          "zhaolinlin",
+          "charly_litao",
+          "wang-minbo",
+          "wanglong9",
+          "tanghaoran7",
+          "chenxingyu18",
+          "JL1234",
+          "gcw_3VpueOQw",
+          "gcw_UQE6G7Ro",
+          "weixin_39767879",
+          "paoding",
+          "IceT_5",
+          "chenyx_2012"
+        ],
+        "maintainers": [
+          "zhouhao176",
+          "huangxin361",
+          "tianxinghui",
+          "Lulu_scut",
+          "zjw666888",
+          "xiaoting624",
+          "Xing_Cai",
+          "AlleyWang",
+          "HZFeng",
+          "zhanghongge"
+        ],
+        "related_contributors": [
+          "TaoAnqi",
+          "lh7963",
+          "LiHaiwen_",
+          "CZMTheHandsome",
+          "yjp-hw",
+          "zyy1357900",
+          "Qianqiuer"
+        ]
+      },
+      "candidate_committers": [],
+      "profiles": [
+        {
+          "handle": "triwooder",
+          "display_name": "张云淞",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "weixin_42818618",
+          "display_name": "祝松祥",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "python"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimtOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimtPass.cpp",
+            "python/tla_dsl/docs/en/api/language/simd/arithmetic.md",
+            "python/tla_dsl/docs/zh/api/language/simd/arithmetic.md",
+            "python/tla_dsl/tests/end_to_end/_simt_unsigned_common.py",
+            "python/tla_dsl/tests/end_to_end/simt_unsigned_max.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simt/test_simt_scalar_minmax_rejects.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simt/test_simt_scalar_ops.py",
+            "python/tla_dsl/tests/end_to_end/simt_unsigned_min.py"
+          ],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 2,
+          "recent_2d_handled": 2,
+          "recent_7d_handled": 2,
+          "recent_30d_handled": 2,
+          "median_response_hours": 9.55,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "python": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "yuantao_",
+          "display_name": "陶源",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "docs",
+            "epilogue",
+            "examples",
+            "experimental",
+            "gemm",
+            "layout",
+            "python",
+            "scripts",
+            "tests",
+            "tla"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/README.md",
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/load_store_unalign.py",
+            "python/tla_dsl/catlass/params.py",
+            "python/tla_dsl/catlass/tla/tensor.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp",
+            "python/tla_dsl/docs/en/api/language/data_movement.md",
+            "python/tla_dsl/docs/zh/api/language/data_movement.md",
+            "python/tla_dsl/tests/frontend/ops/load-store/test_store_unalign_op.py",
+            "examples/54_ascend950_fp4_mx_matmul/README.md",
+            "examples/54_ascend950_fp4_mx_matmul/fp4_mx_matmul.cpp",
+            "examples/71_ascend950_fp8_mx_grouped_matmul_finalize_routing/fp8_mx_grouped_matmul_finalize_routing.cpp",
+            "examples/58_ascend950_mx_batch_matmul/README.md",
+            "examples/58_ascend950_mx_batch_matmul/fp4_mx_batch_matmul.cpp",
+            "examples/58_ascend950_mx_batch_matmul/fp8_mx_batch_matmul.cpp",
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimtOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimtPass.cpp",
+            "python/tla_dsl/docs/en/api/language/simd/arithmetic.md",
+            "python/tla_dsl/docs/zh/api/language/simd/arithmetic.md",
+            "python/tla_dsl/tests/end_to_end/_simt_unsigned_common.py",
+            "python/tla_dsl/tests/end_to_end/simt_unsigned_max.py",
+            "python/tla_dsl/tests/end_to_end/simt_unsigned_min.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simt/test_simt_scalar_minmax_rejects.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simt/test_simt_scalar_ops.py",
+            "include/catlass/gemm/block/block_mmad_mx_tla.hpp",
+            "include/catlass/gemm/block/block_mmad_pingpong_tla.hpp",
+            "include/catlass/gemm/helper.hpp",
+            "include/catlass/gemm/kernel/mx_matmul_tla.hpp"
+          ],
+          "open_issues_assigned": 6,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 72,
+          "recent_2d_handled": 36,
+          "recent_7d_handled": 88,
+          "recent_30d_handled": 155,
+          "median_response_hours": 2.6,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "catlass": {
+              "handled_count": 8,
+              "last_active_days_ago": 0
+            },
+            "conv": {
+              "handled_count": 6,
+              "last_active_days_ago": 0
+            },
+            "docs": {
+              "handled_count": 4,
+              "last_active_days_ago": 1
+            },
+            "epilogue": {
+              "handled_count": 14,
+              "last_active_days_ago": 0
+            },
+            "examples": {
+              "handled_count": 36,
+              "last_active_days_ago": 0
+            },
+            "experimental": {
+              "handled_count": 2,
+              "last_active_days_ago": 7
+            },
+            "gemm": {
+              "handled_count": 14,
+              "last_active_days_ago": 0
+            },
+            "layout": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            },
+            "python": {
+              "handled_count": 23,
+              "last_active_days_ago": 0
+            },
+            "scripts": {
+              "handled_count": 7,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 32,
+              "last_active_days_ago": 0
+            },
+            "tla": {
+              "handled_count": 7,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "longjihui",
+          "display_name": "龙吉晖",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "epilogue",
+            "examples",
+            "gemm",
+            "python",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/58_ascend950_mx_batch_matmul/README.md",
+            "examples/58_ascend950_mx_batch_matmul/fp4_mx_batch_matmul.cpp",
+            "examples/58_ascend950_mx_batch_matmul/fp8_mx_batch_matmul.cpp",
+            "examples/54_ascend950_fp4_mx_matmul/README.md",
+            "examples/54_ascend950_fp4_mx_matmul/fp4_mx_matmul.cpp",
+            "examples/106_ascend950_conv3d/CMakeLists.txt",
+            "examples/106_ascend950_conv3d/README.md",
+            "examples/106_ascend950_conv3d/conv3d.cpp",
+            "examples/106_ascend950_conv3d/gen_data.py",
+            "examples/CMakeLists.txt",
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_fd_rescale_o.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_rescale_o.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_softmax.hpp",
+            "include/catlass/epilogue/dispatch_policy.hpp",
+            "include/catlass/gemm/block/block_mmad.hpp",
+            "include/catlass/gemm/block/block_mmad_ascend950_mla_pv.hpp",
+            "include/catlass/gemm/block/block_mmad_ascend950_mla_qk.hpp",
+            "include/catlass/gemm/dispatch_policy.hpp",
+            "include/catlass/gemm/kernel/ascend950_mla.hpp",
+            "include/catlass/conv/block/block_conv_wgrad.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_2d_tla.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_3d_tla.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_window_tla.hpp",
+            "include/catlass/conv/block/block_swizzle.hpp",
+            "include/catlass/conv/device/device_conv.hpp",
+            "include/catlass/conv/dispatch_policy.hpp",
+            "include/catlass/conv/kernel/basic_conv_wgrad_tla.hpp",
+            "include/catlass/conv/tile/ascend950/copy_gm_to_l1.hpp",
+            "include/catlass/conv/tile/ascend950/copy_l0c_to_gm.hpp"
+          ],
+          "open_issues_assigned": 2,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 8,
+          "recent_2d_handled": 11,
+          "recent_7d_handled": 18,
+          "recent_30d_handled": 24,
+          "median_response_hours": 233.53,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "catlass": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "conv": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "epilogue": {
+              "handled_count": 6,
+              "last_active_days_ago": 0
+            },
+            "examples": {
+              "handled_count": 5,
+              "last_active_days_ago": 0
+            },
+            "gemm": {
+              "handled_count": 4,
+              "last_active_days_ago": 0
+            },
+            "python": {
+              "handled_count": 2,
+              "last_active_days_ago": 14
+            },
+            "scripts": {
+              "handled_count": 1,
+              "last_active_days_ago": 33
+            },
+            "tests": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "tla": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "sunhao_hw",
+          "display_name": "孙昊",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "epilogue",
+            "examples",
+            "layout",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/106_ascend950_conv3d/CMakeLists.txt",
+            "examples/106_ascend950_conv3d/README.md",
+            "examples/106_ascend950_conv3d/conv3d.cpp",
+            "examples/106_ascend950_conv3d/gen_data.py",
+            "examples/111_ascend950_conv3d_dgrad/CMakeLists.txt",
+            "examples/111_ascend950_conv3d_dgrad/README.md",
+            "examples/111_ascend950_conv3d_dgrad/README_en.md",
+            "examples/111_ascend950_conv3d_dgrad/ascend950_conv3d_dgrad.md",
+            "examples/111_ascend950_conv3d_dgrad/conv3d_dgrad.cpp",
+            "examples/111_ascend950_conv3d_dgrad/gen_data.py",
+            "examples/109_ascend950_conv3d_wgrad/CMakeLists.txt",
+            "examples/109_ascend950_conv3d_wgrad/README.md",
+            "examples/109_ascend950_conv3d_wgrad/conv3d_wgrad.cpp",
+            "examples/109_ascend950_conv3d_wgrad/gen_data.py",
+            "examples/110_ascend950_conv2d_wgrad/CMakeLists.txt",
+            "examples/110_ascend950_conv2d_wgrad/README.md",
+            "examples/CMakeLists.txt",
+            "include/catlass/conv/block/block_conv3d_pingpong_bias_ascend950.hpp",
+            "include/catlass/conv/block/block_swizzle.hpp",
+            "include/catlass/conv/dispatch_policy.hpp",
+            "include/catlass/conv/kernel/conv3d_bias_ascend950.hpp",
+            "include/catlass/conv/tile/ascend950/copy_gm_to_l1.hpp",
+            "examples/29_a2_fp8_e4m3_matmul/fp8_matmul.cpp",
+            "tests/test_example.py",
+            "examples/02_grouped_matmul_slice_m/grouped_matmul_slice_m.cpp",
+            "examples/05_grouped_matmul_slice_k/grouped_matmul_slice_k.cpp",
+            "examples/07_grouped_matmul_slice_m_per_token_dequant_moe/grouped_matmul_slice_m_per_token_dequant_moe.cpp",
+            "examples/08_grouped_matmul/grouped_matmul.cpp",
+            "examples/10_grouped_matmul_slice_m_per_token_dequant/grouped_matmul_slice_m_per_token_dequant.cpp",
+            "examples/11_grouped_matmul_slice_k_per_token_dequant/grouped_matmul_slice_k_per_token_dequant.cpp"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 5,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 4,
+          "recent_30d_handled": 9,
+          "median_response_hours": 151.11,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "arch": {
+              "handled_count": 1,
+              "last_active_days_ago": 20
+            },
+            "catlass": {
+              "handled_count": 3,
+              "last_active_days_ago": 20
+            },
+            "conv": {
+              "handled_count": 3,
+              "last_active_days_ago": 20
+            },
+            "epilogue": {
+              "handled_count": 2,
+              "last_active_days_ago": 20
+            },
+            "examples": {
+              "handled_count": 5,
+              "last_active_days_ago": 20
+            },
+            "layout": {
+              "handled_count": 3,
+              "last_active_days_ago": 20
+            },
+            "tests": {
+              "handled_count": 4,
+              "last_active_days_ago": 20
+            },
+            "tla": {
+              "handled_count": 1,
+              "last_active_days_ago": 20
+            }
+          }
+        },
+        {
+          "handle": "jxlang",
+          "display_name": "金修浪",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "chenma",
+          "display_name": "陈民安",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "mdrumond",
+          "display_name": "MarioDrumond",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "python"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaLowerFlagBarrierToHivmPass.cpp",
+            "python/tla_dsl/docs/en/kernel_development/core_concepts/sync.md",
+            "python/tla_dsl/docs/zh/kernel_development/core_concepts/sync.md",
+            "python/tla_dsl/tests/lit/sync/cross-core/cross-core-diagnostics.test",
+            "python/tla_dsl/tests/lit/sync/cross-core/cross-core-forwarded-id-pools.mlir",
+            "python/tla_dsl/tests/lit/sync/cross-core/cross-core-id-pools.mlir",
+            "python/tla_dsl/tests/lit/sync/cross-core/cross-core-id-range.mlir"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 2,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 1,
+          "median_response_hours": 73.24,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "python": {
+              "handled_count": 2,
+              "last_active_days_ago": 14
+            },
+            "tests": {
+              "handled_count": 1,
+              "last_active_days_ago": 113
+            }
+          }
+        },
+        {
+          "handle": "weixin_63557130",
+          "display_name": "高道兴",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "init__zhb__",
+          "display_name": "张浩波",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "epilogue",
+            "examples",
+            "gemm",
+            "layout",
+            "tests",
+            "tla"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/106_ascend950_conv3d/CMakeLists.txt",
+            "examples/106_ascend950_conv3d/README.md",
+            "examples/106_ascend950_conv3d/conv3d.cpp",
+            "examples/106_ascend950_conv3d/gen_data.py",
+            "examples/CMakeLists.txt",
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_dq_finalize.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_mask.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_score.hpp",
+            "include/catlass/epilogue/dispatch_policy.hpp",
+            "include/catlass/gemm/block/block_mmad.hpp",
+            "include/catlass/gemm/block/block_mmad_hstu_backward.hpp",
+            "include/catlass/gemm/kernel/hstu_backward.hpp",
+            "include/catlass/gemm/tile/ascend950/copy_l0c_to_ub.hpp",
+            "tests/optest/include/catlass_kernel_prebuilt.h",
+            "tests/optest/kernels/111_ascend950_conv3d_dgrad/CMakeLists.txt",
+            "tests/optest/kernels/111_ascend950_conv3d_dgrad/conv3d_dgrad.cpp",
+            "tests/optest/kernels/112_ascend950_conv2d_dgrad/CMakeLists.txt",
+            "tests/optest/kernels/112_ascend950_conv2d_dgrad/conv2d_dgrad.cpp",
+            "tests/optest/kernels/CMakeLists.txt",
+            "tests/optest/kernels/common/conv_dgrad_workspace.h",
+            "tests/optest/src/catlass_torch.cpp",
+            "tests/optest/src/include/common/conv_dgrad.h",
+            "tests/optest/src/include/template/ascend950_conv2d_dgrad.h",
+            "include/catlass/gemm/block/block_mmad_fag_dq_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_kv_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_pv_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_qk_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_qk_sched_ascend950.hpp",
+            "include/catlass/gemm/block/fag_ascend950_events.hpp"
+          ],
+          "open_issues_assigned": 5,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 19,
+          "recent_2d_handled": 11,
+          "recent_7d_handled": 26,
+          "recent_30d_handled": 46,
+          "median_response_hours": 71.48,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "arch": {
+              "handled_count": 1,
+              "last_active_days_ago": 12
+            },
+            "catlass": {
+              "handled_count": 9,
+              "last_active_days_ago": 0
+            },
+            "conv": {
+              "handled_count": 9,
+              "last_active_days_ago": 0
+            },
+            "docs": {
+              "handled_count": 1,
+              "last_active_days_ago": 12
+            },
+            "epilogue": {
+              "handled_count": 14,
+              "last_active_days_ago": 0
+            },
+            "examples": {
+              "handled_count": 15,
+              "last_active_days_ago": 0
+            },
+            "experimental": {
+              "handled_count": 1,
+              "last_active_days_ago": 3
+            },
+            "gemm": {
+              "handled_count": 9,
+              "last_active_days_ago": 0
+            },
+            "layout": {
+              "handled_count": 3,
+              "last_active_days_ago": 12
+            },
+            "python": {
+              "handled_count": 1,
+              "last_active_days_ago": 18
+            },
+            "scripts": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 16,
+              "last_active_days_ago": 0
+            },
+            "tla": {
+              "handled_count": 5,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "CheaterAbec",
+          "display_name": "倪宇昊",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "python"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/README.md",
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/load_store_unalign.py",
+            "python/tla_dsl/catlass/params.py",
+            "python/tla_dsl/catlass/tla/tensor.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp",
+            "python/tla_dsl/docs/en/api/language/data_movement.md",
+            "python/tla_dsl/docs/zh/api/language/data_movement.md",
+            "python/tla_dsl/tests/frontend/ops/load-store/test_store_unalign_op.py",
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/catlass/execution.py",
+            "python/tla_dsl/csrc/mlir/lib/Tools/CompilePipeline.cpp",
+            "python/tla_dsl/docs/en/api/runtime/compile_launch.md",
+            "python/tla_dsl/docs/zh/api/runtime/compile_launch.md",
+            "python/tla_dsl/tests/frontend/ops/copy/test_gm_ub_bool_routes.py",
+            "python/tla_dsl/tests/frontend/ops/sync/test_mutex_location.py",
+            "python/tla_dsl/tools/generate_host_api_reference.py"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 14,
+          "recent_30d_handled": 14,
+          "median_response_hours": 180.83,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "examples": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            },
+            "python": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "Chen_HaoWen",
+          "display_name": "陈昊文",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "examples",
+            "python"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "include/catlass/gemm/tile/ascend950/copy_l0c_to_gm.hpp",
+            "python/tla_dsl/catlass/bc_compile.py",
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/csrc/mlir/bc/Cube/dma.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaCubeRegionPass.cpp",
+            "python/tla_dsl/docs/en/api/language/data_movement.md",
+            "python/tla_dsl/docs/en/api/language/layout_tensor.md",
+            "python/tla_dsl/docs/zh/api/language/data_movement.md",
+            "python/tla_dsl/docs/zh/api/language/layout_tensor.md",
+            "examples/58_ascend950_mx_batch_matmul/README.md",
+            "examples/58_ascend950_mx_batch_matmul/fp4_mx_batch_matmul.cpp",
+            "examples/58_ascend950_mx_batch_matmul/fp8_mx_batch_matmul.cpp",
+            "examples/54_ascend950_fp4_mx_matmul/README.md",
+            "examples/54_ascend950_fp4_mx_matmul/fp4_mx_matmul.cpp",
+            ".agents/skills/catlass-docs-consistency/scripts/docscheck/discover.py",
+            "examples/19_mla/mla.cpp",
+            "examples/23_flash_attention_infer/fai.cpp",
+            "examples/23_flash_attention_infer/fai_tiling.cpp",
+            "examples/common/helper.hpp",
+            "examples/common/options.hpp",
+            "examples/python_extension/src/wrapper/common.cpp",
+            "python/tla_dsl/build_docker_image.sh"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 1,
+          "open_prs_engaged": 2,
+          "recent_2d_handled": 4,
+          "recent_7d_handled": 6,
+          "recent_30d_handled": 6,
+          "median_response_hours": 24.71,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "examples": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            },
+            "python": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "gong-siwei",
+          "display_name": "龚思维",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "tools"
+          ],
+          "owned_paths": [
+            "tools/**"
+          ],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "yan_yw",
+          "display_name": "yan_yw",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "tools"
+          ],
+          "owned_paths": [
+            "tools/**"
+          ],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "MTQ999",
+          "display_name": "MTQ999",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [
+            "tools"
+          ],
+          "owned_paths": [
+            "tools/**"
+          ],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "zhaolinlin",
+          "display_name": "赵林林",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "charly_litao",
+          "display_name": "李涛",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "wang-minbo",
+          "display_name": "王民波",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "wanglong9",
+          "display_name": "王龙",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "tanghaoran7",
+          "display_name": "汤浩然",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            ".gitcode/workflows/PR-pipeline_catlass.yml"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 2,
+          "open_prs_engaged": 1,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 1,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "chenxingyu18",
+          "display_name": "陈兴宇",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "JL1234",
+          "display_name": "刘志强",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "gcw_3VpueOQw",
+          "display_name": "余杰",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "gcw_UQE6G7Ro",
+          "display_name": "周代金",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "weixin_39767879",
+          "display_name": "朱征",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "paoding",
+          "display_name": "杨泽明",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "IceT_5",
+          "display_name": "刘拓",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "chenyx_2012",
+          "display_name": "陈一雄",
+          "role": "committer",
+          "roles": [
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "zhouhao176",
+          "display_name": "周浩",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "huangxin361",
+          "display_name": "黄鑫",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "experimental/matmul/matmul_layer_norm_matmul/CMakeLists.txt",
+            "experimental/matmul/matmul_layer_norm_matmul/README.md",
+            "experimental/matmul/matmul_layer_norm_matmul/matmul_layer_norm_matmul.cpp",
+            "experimental/matmul/matmul_layer_norm_matmul/matmul_layer_norm_matmul.md",
+            "experimental/matmul/matmul_layer_norm_matmul/test_matmul_layer_norm_matmul.py",
+            "include/catlass/gemm/kernel/matmul_layer_norm_matmul.hpp",
+            "tests/optest/include/catlass_kernel_jit.h",
+            "tests/optest/kernels/CMakeLists.txt",
+            "tests/optest/kernels/matmul_layer_norm_matmul/CMakeLists.txt",
+            "tests/optest/kernels/matmul_layer_norm_matmul/matmul_layer_norm_matmul.cpp"
+          ],
+          "open_issues_assigned": 3,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 1,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "experimental": {
+              "handled_count": 1,
+              "last_active_days_ago": 72
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 72
+            },
+            "tests": {
+              "handled_count": 1,
+              "last_active_days_ago": 72
+            }
+          }
+        },
+        {
+          "handle": "tianxinghui",
+          "display_name": "田行辉",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [
+            "examples",
+            "python",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/README.md",
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/load_store_unalign.py",
+            "python/tla_dsl/catlass/params.py",
+            "python/tla_dsl/catlass/tla/tensor.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp",
+            "python/tla_dsl/docs/en/api/language/data_movement.md",
+            "python/tla_dsl/docs/zh/api/language/data_movement.md",
+            "python/tla_dsl/tests/frontend/ops/load-store/test_store_unalign_op.py",
+            "python/tla_dsl/catlass/base_dsl/compiler.py",
+            "python/tla_dsl/catlass/compiler_bridge.py",
+            "python/tla_dsl/catlass/execution.py",
+            "python/tla_dsl/csrc/mlir/include/Passes/PipelineExtension.h",
+            "python/tla_dsl/csrc/mlir/include/Tools/CompilePipeline.h",
+            "python/tla_dsl/csrc/mlir/lib/Passes/PassRegistry.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaLowerFlagBarrierToHivmPass.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Tools/CompilePipeline.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Tools/TypeBridge.cpp",
+            "python/tla_dsl/tests/lit/sync/flag-unused-explicit-ids.mlir",
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/docs/en/api/runtime/compile_launch.md",
+            "python/tla_dsl/docs/zh/api/runtime/compile_launch.md",
+            "python/tla_dsl/tests/frontend/ops/copy/test_gm_ub_bool_routes.py",
+            "python/tla_dsl/tests/frontend/ops/sync/test_mutex_location.py",
+            "python/tla_dsl/tools/generate_host_api_reference.py",
+            "python/tla_dsl/catlass/dsl.py",
+            "python/tla_dsl/tests/test_execution_hivm_runtime.py",
+            ".agents/skills/catlass-atk-support/SKILL.md",
+            "examples/python/tla_dsl/dsl_tutorials/advanced_impl/README.md"
+          ],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 6,
+          "recent_2d_handled": 3,
+          "recent_7d_handled": 8,
+          "recent_30d_handled": 9,
+          "median_response_hours": 147.14,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "examples": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "python": {
+              "handled_count": 7,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 4,
+              "last_active_days_ago": 4
+            }
+          }
+        },
+        {
+          "handle": "Lulu_scut",
+          "display_name": "陆璐",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "zjw666888",
+          "display_name": "周建伟",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [
+            "python",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/README.md",
+            "examples/python/tla_dsl/dsl_tutorials/vector_simd_ops/load_store_unalign.py",
+            "python/tla_dsl/catlass/params.py",
+            "python/tla_dsl/catlass/tla/tensor.py",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp",
+            "python/tla_dsl/docs/en/api/language/data_movement.md",
+            "python/tla_dsl/docs/zh/api/language/data_movement.md",
+            "python/tla_dsl/tests/frontend/ops/load-store/test_store_unalign_op.py",
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/catlass/execution.py",
+            "python/tla_dsl/csrc/mlir/lib/Tools/CompilePipeline.cpp",
+            "python/tla_dsl/docs/en/api/runtime/compile_launch.md",
+            "python/tla_dsl/docs/zh/api/runtime/compile_launch.md",
+            "python/tla_dsl/tests/frontend/ops/copy/test_gm_ub_bool_routes.py",
+            "python/tla_dsl/tests/frontend/ops/sync/test_mutex_location.py",
+            "python/tla_dsl/tools/generate_host_api_reference.py",
+            "python/tla_dsl/catlass/tla/_ctrl.py",
+            "python/tla_dsl/docs/en/api/language/system.md",
+            "python/tla_dsl/docs/zh/api/language/system.md",
+            "python/tla_dsl/tests/end_to_end/scalar_saturation.py",
+            "python/tla_dsl/tests/frontend/ops/scalar/test_arch_ctrl.py",
+            "python/tla_dsl/tests/frontend/ops/scalar/test_arch_saturation.py",
+            "tests/dsl_battery/test_battery.py",
+            "python/tla_dsl/docs/en/api/language/simd/discrete_aggregate.md",
+            "python/tla_dsl/tests/end_to_end/fp8_public_pack_op.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simd/test_fp4_scaled_pack.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simd/test_gather_op.py",
+            "python/tla_dsl/tests/lit/vector/simd/gather-index-diagnostics.test"
+          ],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 2,
+          "recent_2d_handled": 2,
+          "recent_7d_handled": 6,
+          "recent_30d_handled": 6,
+          "median_response_hours": 151.21,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "examples": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 4
+            },
+            "python": {
+              "handled_count": 6,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 2,
+              "last_active_days_ago": 3
+            },
+            "tla": {
+              "handled_count": 1,
+              "last_active_days_ago": 4
+            }
+          }
+        },
+        {
+          "handle": "xiaoting624",
+          "display_name": "肖婷",
+          "role": "maintainer",
+          "roles": [
+            "maintainer",
+            "committer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "Xing_Cai",
+          "display_name": "蔡兴",
+          "role": "maintainer",
+          "roles": [
+            "maintainer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "AlleyWang",
+          "display_name": "王蕾",
+          "role": "maintainer",
+          "roles": [
+            "maintainer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "HZFeng",
+          "display_name": "胡占锋",
+          "role": "maintainer",
+          "roles": [
+            "maintainer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "zhanghongge",
+          "display_name": "张红鸽",
+          "role": "maintainer",
+          "roles": [
+            "maintainer"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {}
+        },
+        {
+          "handle": "TaoAnqi",
+          "display_name": "TaoAnqi",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "examples",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/104_ascend950_hstu_backward/CMakeLists.txt",
+            "examples/104_ascend950_hstu_backward/README.md",
+            "examples/104_ascend950_hstu_backward/README_en.md",
+            "examples/104_ascend950_hstu_backward/ascend950_hstu_backward.md",
+            "examples/104_ascend950_hstu_backward/hstu_backward.cpp",
+            "examples/104_ascend950_hstu_backward/hstu_backward_tiling.h",
+            "examples/CMakeLists.txt",
+            "tests/test_example.py",
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_intra.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_update.hpp",
+            "include/catlass/epilogue/dispatch_policy.hpp",
+            "include/catlass/gemm/block/block_mmad.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_bc.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_common.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_state_c.hpp",
+            "examples/108_ascend950_mamba_ssd/CMakeLists.txt",
+            "examples/108_ascend950_mamba_ssd/README.md",
+            "examples/108_ascend950_mamba_ssd/README_en.md",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd.cpp",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd_launch.hpp",
+            "examples/108_ascend950_mamba_ssd/ssd_design.md",
+            "tests/mamba_ssd_reference.py",
+            "tests/optest/README.md",
+            "tests/optest/include/catlass_kernel_prebuilt.h",
+            "tests/optest/kernels/108_ascend950_mamba_ssd/CMakeLists.txt",
+            "tests/optest/kernels/108_ascend950_mamba_ssd/ascend950_mamba_ssd.cpp",
+            "tests/optest/kernels/CMakeLists.txt"
+          ],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 3,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 6,
+          "recent_30d_handled": 10,
+          "median_response_hours": 76.95,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced",
+            "code-author-related"
+          ],
+          "module_experience": {
+            "epilogue": {
+              "handled_count": 1,
+              "last_active_days_ago": 7
+            },
+            "examples": {
+              "handled_count": 2,
+              "last_active_days_ago": 7
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 7
+            },
+            "tests": {
+              "handled_count": 3,
+              "last_active_days_ago": 7
+            }
+          }
+        },
+        {
+          "handle": "lh7963",
+          "display_name": "lh7963",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "epilogue",
+            "examples",
+            "tests",
+            "tla"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/108_ascend950_mamba_ssd/CMakeLists.txt",
+            "examples/108_ascend950_mamba_ssd/README.md",
+            "examples/108_ascend950_mamba_ssd/README_en.md",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd.cpp",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd_launch.hpp",
+            "examples/108_ascend950_mamba_ssd/ssd_design.md",
+            "examples/CMakeLists.txt",
+            "tests/mamba_ssd_reference.py",
+            "tests/test_example.py",
+            "examples/104_ascend950_hstu_backward/CMakeLists.txt",
+            "examples/104_ascend950_hstu_backward/README.md",
+            "examples/104_ascend950_hstu_backward/README_en.md",
+            "examples/104_ascend950_hstu_backward/ascend950_hstu_backward.md",
+            "examples/104_ascend950_hstu_backward/hstu_backward.cpp",
+            "examples/104_ascend950_hstu_backward/hstu_backward_tiling.h",
+            "CHANGELOG.md",
+            "CHANGELOG_en.md",
+            "examples/105_ascend950_fmha_backward/CMakeLists.txt",
+            "examples/105_ascend950_fmha_backward/README.md",
+            "examples/105_ascend950_fmha_backward/README_en.md",
+            "examples/105_ascend950_fmha_backward/ascend950_fmha_bwd.md",
+            "examples/105_ascend950_fmha_backward/fab.cpp",
+            "examples/105_ascend950_fmha_backward/fab_data_io.h",
+            "examples/105_ascend950_fmha_backward/fab_kernel.h",
+            "examples/105_ascend950_fmha_backward/fab_kernel_common.h",
+            "examples/107_ascend950_mla/CMakeLists.txt",
+            "examples/107_ascend950_mla/README.md",
+            "examples/107_ascend950_mla/README_en.md",
+            "examples/107_ascend950_mla/gen_data.py",
+            "examples/107_ascend950_mla/mla.cpp"
+          ],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 8,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 1,
+          "recent_30d_handled": 10,
+          "median_response_hours": 90.15,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "catlass": {
+              "handled_count": 3,
+              "last_active_days_ago": 7
+            },
+            "conv": {
+              "handled_count": 3,
+              "last_active_days_ago": 7
+            },
+            "docs": {
+              "handled_count": 1,
+              "last_active_days_ago": 7
+            },
+            "epilogue": {
+              "handled_count": 4,
+              "last_active_days_ago": 7
+            },
+            "examples": {
+              "handled_count": 8,
+              "last_active_days_ago": 7
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 7
+            },
+            "python": {
+              "handled_count": 1,
+              "last_active_days_ago": 10
+            },
+            "tests": {
+              "handled_count": 4,
+              "last_active_days_ago": 7
+            },
+            "tla": {
+              "handled_count": 2,
+              "last_active_days_ago": 7
+            }
+          }
+        },
+        {
+          "handle": "LiHaiwen_",
+          "display_name": "LiHaiwen_",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "catlass",
+            "conv",
+            "epilogue",
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "include/catlass/conv/block/block_conv_wgrad.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_2d_tla.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_3d_tla.hpp",
+            "include/catlass/conv/block/block_conv_wgrad_window_tla.hpp",
+            "include/catlass/conv/block/block_swizzle.hpp",
+            "include/catlass/conv/device/device_conv.hpp",
+            "include/catlass/conv/dispatch_policy.hpp",
+            "include/catlass/conv/kernel/basic_conv_wgrad_tla.hpp",
+            "include/catlass/conv/tile/ascend950/copy_gm_to_l1.hpp",
+            "include/catlass/conv/tile/ascend950/copy_l0c_to_gm.hpp",
+            "tests/optest/include/catlass_kernel_prebuilt.h",
+            "tests/optest/kernels/111_ascend950_conv3d_dgrad/CMakeLists.txt",
+            "tests/optest/kernels/111_ascend950_conv3d_dgrad/conv3d_dgrad.cpp",
+            "tests/optest/kernels/112_ascend950_conv2d_dgrad/CMakeLists.txt",
+            "tests/optest/kernels/112_ascend950_conv2d_dgrad/conv2d_dgrad.cpp",
+            "tests/optest/kernels/CMakeLists.txt",
+            "tests/optest/kernels/common/conv_dgrad_workspace.h",
+            "tests/optest/src/catlass_torch.cpp",
+            "tests/optest/src/include/common/conv_dgrad.h",
+            "tests/optest/src/include/template/ascend950_conv2d_dgrad.h",
+            "examples/111_ascend950_conv3d_dgrad/CMakeLists.txt",
+            "examples/111_ascend950_conv3d_dgrad/README.md",
+            "examples/111_ascend950_conv3d_dgrad/README_en.md",
+            "examples/111_ascend950_conv3d_dgrad/ascend950_conv3d_dgrad.md",
+            "examples/111_ascend950_conv3d_dgrad/conv3d_dgrad.cpp",
+            "examples/111_ascend950_conv3d_dgrad/gen_data.py",
+            "examples/112_ascend950_conv2d_dgrad/CMakeLists.txt",
+            "examples/112_ascend950_conv2d_dgrad/README.md",
+            "examples/112_ascend950_conv2d_dgrad/README_en.md",
+            "examples/112_ascend950_conv2d_dgrad/ascend950_conv2d_dgrad.md"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced",
+            "code-author-related"
+          ],
+          "module_experience": {
+            "catlass": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "conv": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "epilogue": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "examples": {
+              "handled_count": 1,
+              "last_active_days_ago": 1
+            },
+            "tests": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "tla": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "CZMTheHandsome",
+          "display_name": "CZMTheHandsome",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "tests"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "examples/108_ascend950_mamba_ssd/CMakeLists.txt",
+            "examples/108_ascend950_mamba_ssd/README.md",
+            "examples/108_ascend950_mamba_ssd/README_en.md",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd.cpp",
+            "examples/108_ascend950_mamba_ssd/mamba_ssd_launch.hpp",
+            "examples/108_ascend950_mamba_ssd/ssd_design.md",
+            "examples/CMakeLists.txt",
+            "tests/mamba_ssd_reference.py",
+            "tests/test_example.py",
+            "tests/optest/README.md",
+            "tests/optest/include/catlass_kernel_prebuilt.h",
+            "tests/optest/kernels/108_ascend950_mamba_ssd/CMakeLists.txt",
+            "tests/optest/kernels/108_ascend950_mamba_ssd/ascend950_mamba_ssd.cpp",
+            "tests/optest/kernels/CMakeLists.txt",
+            "tests/optest/src/catlass_torch.cpp",
+            "tests/optest/src/include/template/mamba_ssd.h",
+            "tests/optest/tests/test_108_ascend950_mamba_ssd.py",
+            "tests/optest/torch_catlass/__init__.py",
+            "tests/optest/torch_catlass/ops/__init__.py",
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_intra.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_update.hpp",
+            "include/catlass/epilogue/dispatch_policy.hpp",
+            "include/catlass/gemm/block/block_mmad.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_bc.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_common.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_state_c.hpp"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 2,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 1,
+          "recent_30d_handled": 3,
+          "median_response_hours": 23.2,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "epilogue": {
+              "handled_count": 1,
+              "last_active_days_ago": 8
+            },
+            "examples": {
+              "handled_count": 1,
+              "last_active_days_ago": 1
+            },
+            "gemm": {
+              "handled_count": 1,
+              "last_active_days_ago": 8
+            },
+            "tests": {
+              "handled_count": 2,
+              "last_active_days_ago": 1
+            }
+          }
+        },
+        {
+          "handle": "yjp-hw",
+          "display_name": "yjp-hw",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "catlass",
+            "gemm",
+            "layout",
+            "tests",
+            "tla"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "include/catlass/gemm/block/block_mmad_mx_tla.hpp",
+            "include/catlass/gemm/block/block_mmad_pingpong_tla.hpp",
+            "include/catlass/gemm/helper.hpp",
+            "include/catlass/gemm/kernel/mx_matmul_tla.hpp",
+            "include/catlass/gemm/tile/ascend960/copy_gm_to_l1.hpp",
+            "include/catlass/gemm/tile/ascend960/copy_l1_to_l0a.hpp",
+            "include/catlass/gemm/tile/ascend960/copy_l1_to_l0b.hpp",
+            "include/catlass/layout/matrix.hpp",
+            "include/catlass/numeric_size.hpp",
+            "include/tla/layout.hpp",
+            "examples/107_ascend950_mla/CMakeLists.txt",
+            "examples/107_ascend950_mla/README.md",
+            "examples/107_ascend950_mla/README_en.md",
+            "examples/107_ascend950_mla/gen_data.py",
+            "examples/107_ascend950_mla/mla.cpp",
+            "examples/CMakeLists.txt",
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_fd_rescale_o.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_rescale_o.hpp",
+            "include/catlass/epilogue/block/block_epilogue_ascend950_mla_softmax.hpp"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 3,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 2,
+          "recent_30d_handled": 3,
+          "median_response_hours": 24.42,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced"
+          ],
+          "module_experience": {
+            "catlass": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            },
+            "epilogue": {
+              "handled_count": 1,
+              "last_active_days_ago": 21
+            },
+            "examples": {
+              "handled_count": 1,
+              "last_active_days_ago": 21
+            },
+            "gemm": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "layout": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            },
+            "tests": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            },
+            "tla": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "zyy1357900",
+          "display_name": "zyy1357900",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [
+            "epilogue",
+            "gemm"
+          ],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "include/catlass/epilogue/block/block_epilogue.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_dq_finalize.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_mask.hpp",
+            "include/catlass/epilogue/block/block_epilogue_hstu_backward_score.hpp",
+            "include/catlass/epilogue/dispatch_policy.hpp",
+            "include/catlass/gemm/block/block_mmad.hpp",
+            "include/catlass/gemm/block/block_mmad_hstu_backward.hpp",
+            "include/catlass/gemm/kernel/hstu_backward.hpp",
+            "include/catlass/gemm/tile/ascend950/copy_l0c_to_ub.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_intra.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_output.hpp",
+            "include/catlass/epilogue/block/block_epilogue_mamba2_ssd_state_update.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_bc.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_common.hpp",
+            "include/catlass/gemm/block/block_mmad_mamba2_ssd_state_c.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_dq_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_kv_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_pv_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_qk_ascend950.hpp",
+            "include/catlass/gemm/block/block_mmad_fag_qk_sched_ascend950.hpp",
+            "include/catlass/gemm/block/fag_ascend950_events.hpp",
+            "include/catlass/gemm/dispatch_policy.hpp",
+            "include/catlass/gemm/tile/ascend950/copy_l0c_to_dst.hpp",
+            "include/catlass/gemm/tile/ascend950/copy_l0c_to_gm.hpp"
+          ],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced",
+            "code-author-related"
+          ],
+          "module_experience": {
+            "epilogue": {
+              "handled_count": 2,
+              "last_active_days_ago": 0
+            },
+            "gemm": {
+              "handled_count": 3,
+              "last_active_days_ago": 0
+            }
+          }
+        },
+        {
+          "handle": "Qianqiuer",
+          "display_name": "Qianqiuer",
+          "role": "historical_related",
+          "roles": [
+            "historical_related"
+          ],
+          "modules": [],
+          "owned_paths": [],
+          "recent_touched_paths": [
+            "scripts/check_md_links.py",
+            ".agents/skills/catlass-docs-consistency/scripts/docscheck/discover.py"
+          ],
+          "open_issues_assigned": 5,
+          "open_prs_reviewing": 0,
+          "open_prs_engaged": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 0,
+          "recent_30d_handled": 0,
+          "median_response_hours": null,
+          "availability": "available",
+          "tags": [
+            "gitcode-synced",
+            "code-author-related"
+          ],
+          "module_experience": {
+            "scripts": {
+              "handled_count": 1,
+              "last_active_days_ago": 0
+            }
+          }
+        }
+      ],
+      "sig_roster": {
+        "source_repo": "cann/community",
+        "source_branch": "master",
+        "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+        "strict_case_gitcode_id": true,
+        "matched_sigs": [
+          "catlass",
+          "security"
+        ],
+        "maintainers": [
+          "zhouhao176",
+          "huangxin361",
+          "tianxinghui",
+          "Lulu_scut",
+          "zjw666888",
+          "xiaoting624",
+          "Xing_Cai",
+          "AlleyWang",
+          "HZFeng",
+          "zhanghongge"
+        ],
+        "committers": [
+          "zhouhao176",
+          "huangxin361",
+          "tianxinghui",
+          "zjw666888",
+          "triwooder",
+          "weixin_42818618",
+          "yuantao_",
+          "longjihui",
+          "sunhao_hw",
+          "jxlang",
+          "Lulu_scut",
+          "xiaoting624",
+          "chenma",
+          "mdrumond",
+          "weixin_63557130",
+          "init__zhb__",
+          "CheaterAbec",
+          "Chen_HaoWen",
+          "gong-siwei",
+          "yan_yw",
+          "MTQ999",
+          "zhaolinlin",
+          "charly_litao",
+          "wang-minbo",
+          "wanglong9",
+          "tanghaoran7",
+          "chenxingyu18",
+          "JL1234",
+          "gcw_3VpueOQw",
+          "gcw_UQE6G7Ro",
+          "weixin_39767879",
+          "paoding",
+          "IceT_5",
+          "chenyx_2012"
+        ],
+        "contributors": [],
+        "candidate_committers": [],
+        "path_owners": {
+          "": [
+            "zhouhao176",
+            "huangxin361",
+            "tianxinghui",
+            "zjw666888",
+            "triwooder",
+            "weixin_42818618",
+            "yuantao_",
+            "longjihui",
+            "sunhao_hw",
+            "jxlang",
+            "Lulu_scut",
+            "xiaoting624",
+            "chenma",
+            "mdrumond",
+            "weixin_63557130",
+            "init__zhb__",
+            "CheaterAbec",
+            "Chen_HaoWen",
+            "zhaolinlin",
+            "charly_litao",
+            "wang-minbo",
+            "wanglong9",
+            "tanghaoran7",
+            "chenxingyu18",
+            "JL1234",
+            "gcw_3VpueOQw",
+            "gcw_UQE6G7Ro",
+            "weixin_39767879",
+            "paoding",
+            "IceT_5",
+            "chenyx_2012"
+          ],
+          "tools/**": [
+            "gong-siwei",
+            "yan_yw",
+            "MTQ999"
+          ]
+        }
+      },
+      "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+      "matched_sigs": [
+        "catlass",
+        "security"
+      ]
+    }
+  },
+  "stats": {
+    "repository": "cann/catlass",
+    "synced_at": "2026-12-08T03:09:23.498196+00:00",
+    "lookback_days": 30,
+    "open_issues_scanned": 73,
+    "recent_issues_scanned": 200,
+    "issue_comments_scanned": 400,
+    "unknown_author_issue_comments_skipped": 87,
+    "unknown_author_prs_skipped": 0,
+    "unknown_author_pr_events_skipped": 0,
+    "open_prs_scanned": 144,
+    "open_prs_in_detail_set": 144,
+    "open_prs_with_details": 135,
+    "open_prs_missing_details": 9,
+    "recent_prs_scanned": 150,
+    "pr_details_requested": 160,
+    "pr_details_fetched": 160,
+    "pr_details_failed": 0,
+    "endpoint_errors": 0,
+    "open_issues_total": 73,
+    "recent_issues_total": 486,
+    "issue_comments_total": 863,
+    "open_prs_total": 144,
+    "recent_prs_total": 590,
+    "failed_endpoints_sample": [],
+    "api_requests": 609,
+    "community_repo": "cann/community",
+    "community_branch": "master",
+    "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+    "sigs_scanned": 36,
+    "matched_sigs": [
+      "catlass",
+      "security"
+    ],
+    "sig_name": "catlass,security",
+    "truncated": true,
+    "truncated_collections": [
+      "recent_issues",
+      "issue_comments",
+      "recent_prs",
+      "pr_details",
+      "pr_detail_pages",
+      "open_pr_details",
+      "unknown_author_issue_comments"
+    ],
+    "committers_count": 34,
+    "maintainers_count": 10,
+    "contributors_count": 0,
+    "candidate_committers_count": 0,
+    "related_contributors_count": 7,
+    "profiles_built": 45,
+    "known_modules": [
+      "arch",
+      "catlass",
+      "conv",
+      "docs",
+      "docs_mt",
+      "epilogue",
+      "examples",
+      "experimental",
+      "gemm",
+      "layout",
+      "python",
+      "scripts",
+      "tests",
+      "tla",
+      "tools"
+    ]
+  }
+}

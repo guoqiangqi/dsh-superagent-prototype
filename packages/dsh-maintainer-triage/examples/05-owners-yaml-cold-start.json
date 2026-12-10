@@ -1,0 +1,21 @@
+{
+  "description": "冷启动场景：直接传入 CANN Community 风格的 sig-info.yaml 文本，暂无画像数据时保留正式维护者并透明标注 profile_missing。",
+  "input": {
+    "work_item": {
+      "platform": "atomgit",
+      "repository": "cann/ops-nn",
+      "kind": "issue",
+      "number": 2001,
+      "title": "新算子接入规范咨询",
+      "body": "请问新增自定义激活算子需要走哪个评审模板？",
+      "author": "new_contributor"
+    },
+    "owners_text": "name: sig-ops-nn\nmaintainers:\n- atomgit_id: sig_lead_01\nrepositories:\n- repo: cann/ops-nn\n  committers:\n  - atomgit_id: repo_committer_01\n  - atomgit_id: repo_committer_02\n- repo: cann/other-repo\n  committers:\n  - atomgit_id: other_repo_only\n",
+    "llm_mode": "deterministic"
+  },
+  "expected": {
+    "included_handles": ["repo_committer_01", "repo_committer_02", "sig_lead_01"],
+    "not_included_handles": ["other_repo_only"],
+    "has_profile_missing_gap": true
+  }
+}

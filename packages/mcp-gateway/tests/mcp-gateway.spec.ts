@@ -5432,4 +5432,138 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.deepEqual(detectSubmissionCollisions({ ...base, items: [], decisions: [{ ...decision, goalTicketId: matching.ticketId }], openTickets: [unrelated, matching] })[0]?.redirectGoalTicket, { ticketId: matching.ticketId, title: matching.title, neededContribution: matching.neededContribution })
   })
 
+  it('T46: mounts L1 corpus developer profile + L2 trust-gate & maintainer-triage by default on live SA bridge with SA-COMP-05 redaction', async () => {
+    const repo = 'sunmao666/live-profile-demo'
+    const store = new InMemoryPolicyStateStore()
+    const cordis = createCordisPolicyEngineService({
+      defaultRepoKey: repo,
+      defaultBranch: 'main',
+      sourceMode: 'hybrid',
+      initialPanelOverlay: {
+        version: 2,
+        service: {
+          rbac: {
+            admins: ['east_yang'],
+            maintainers: ['east_yang', 'Nice_try'],
+          },
+          egress: { scenarios: { pr_incremental_review: 'draft' } },
+        },
+      },
+      stateStore: store,
+    })
+    store.enqueueDraft({
+      draftId: 'draft-prof-pr-77',
+      actionId: 'draft-prof-pr-77',
+      repoKey: repo,
+      kind: 'post_comment',
+      scenarioId: 'pr_incremental_review',
+      routedMaintainers: ['east_yang'],
+      payload: { op: 'comment', number: 77, targetNumber: 77, isPull: true, source: 'gitcode', body: 'AI review draft body' },
+      status: 'pending',
+      createdAt: '2026-12-10T10:00:00Z',
+    })
+    const forge: SaForgeLike = {
+      source: 'gitcode',
+      hostLabel: 'GitCode',
+      repository: repo,
+      login: 'bot',
+      load: async (num, isPull) => ({
+        number: num, title: 'feat(ops): add helper', body: 'Fixes #12', state: 'open',
+        user: { login: 'zhangyujia77' }, labels: [], assignees: [], ...(isPull ? { head: { sha: 'abc1234' } } : {}),
+      }),
+      comments: async () => [],
+      changedPaths: async () => ['ops/helper.ts'],
+      maintainers: async () => '',
+      comment: async () => 1,
+      updateComment: async () => {},
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      listRecent: async () => [],
+      listPage: async () => [],
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 1,
+      prepareReviewWorktree: async () => '/tmp/wt',
+    }
+    const items = [{
+      kind: 'pr' as const, number: 77, title: 'feat(ops): add helper', body: 'Fixes #12',
+      state: 'open' as const, author: 'zhangyujia77', labels: [], assignees: [],
+      changedPaths: ['ops/helper.ts'], stage: 'P3' as const, updatedAt: '2026-12-10T10:00:00Z',
+    }]
+    const makeHost = (profileEnhancer?: false) => createSaPolicyEngineBridgeGatewayHost({
+      getRepository: () => repo,
+      getPrimarySource: () => 'gitcode',
+      policyEngine: {
+        stateStore: store,
+        service: { core: cordis.core },
+        getCompiled: () => cordis.getCompiled(repo),
+        effectiveView: () => ({
+          repoKey: repo, effectiveYaml: 'version: 2\nkind: RepoPolicy\n',
+          repoPolicy: { found: false, branch: 'main', commitSha: 'c'.repeat(40) },
+        }),
+        listDrafts: (status, limit = 100) => store.listDrafts({ repoKey: repo, ...(status ? { status } : {}), limit }),
+        startTakeover: (ticketId, operatorLogin) => ({ ticketId, repoKey: repo, operatorLogin, phase: 'handed_over', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }),
+        resumeTakeover: (ticketId, operatorLogin) => ({ ticketId, repoKey: repo, operatorLogin, phase: 'resumed', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }),
+        isTicketTakenOver: () => false,
+        listActiveTakeoverTicketIds: () => [],
+      },
+      getForge: () => forge,
+      listCorpusItems: () => items,
+      getDeveloperProfile: (login) => login.toLowerCase() === 'zhangyujia77' ? {
+        login: 'zhangyujia77', trustTier: 'newcomer', score: 50,
+        issuesOpened: 1, prsOpened: 1, prsMerged: 0,
+        duplicates: 0, spamHits: 0, injectionHits: 0, checkFailures: 0,
+        windowCount: 1, burstCount: 1, updatedAt: '2026-12-10T10:00:00Z',
+      } : undefined,
+      ...(profileEnhancer === false ? { profileEnhancer: false } : {}),
+    })
+
+    try {
+      // 1. Default live mount attaches BOTH L1 (`authorProfile`) and L2 (`cannTrustAdvisory` + `cannTriageAdvisory`) for Maintainer
+      const liveHost = makeHost()
+      const svc = new CommunityMcpGatewayService({
+        host: liveHost,
+        auth: new GitcodeIdentityResolver({ repository: repo, allowDemoPersonas: true }),
+      })
+      const inbox = await svc.getMaintainerInbox('demo-pat-east_yang')
+      const card = inbox.cards.find(c => c.heldDraft?.actionId === 'draft-prof-pr-77')!
+      assert.ok(card, 'expected PR #77 held draft card')
+      assert.ok(card.authorProfile, 'L1 authorProfile must be populated')
+      assert.equal(card.authorProfile.trustTier, 'newcomer')
+      assert.equal(card.authorProfile.guidanceBadge, 'cold_start_newcomer')
+      assert.equal(card.authorProfile.source, 'sa_corpus_plus_cann_l2')
+      assert.ok(card.cannTrustAdvisory, 'L2 cannTrustAdvisory must be populated by default')
+      assert.equal(card.cannTrustAdvisory.verdict, 'admit')
+      assert.equal(card.cannTrustAdvisory.coldStartProtected, true)
+      assert.ok(card.cannTriageAdvisory, 'L2 cannTriageAdvisory must be populated for PR card by default')
+      assert.ok(card.cannTriageAdvisory.recommendedPrimary.length >= 1)
+
+      // 2. SA-COMP-05: Contributor APIs never expose authorProfile / cannTrustAdvisory / trust_profile
+      const myWork = await svc.getMyWorkStatus('demo-pat-zhangyujia77')
+      const myNotifs = await svc.getRoleNotifications('demo-pat-zhangyujia77')
+      const contribJson = JSON.stringify({ myWork, myNotifs })
+      assert.doesNotMatch(contribJson, /authorProfile|cannTrustAdvisory|trustTier|trust_profile|S1_machine_burst/)
+
+      // 3. Graceful L1-only degradation when L2 is explicitly disabled (`profileEnhancer: false`)
+      const l1OnlySvc = new CommunityMcpGatewayService({
+        host: makeHost(false),
+        auth: new GitcodeIdentityResolver({ repository: repo, allowDemoPersonas: true }),
+      })
+      const l1Inbox = await l1OnlySvc.getMaintainerInbox('demo-pat-east_yang')
+      const l1Card = l1Inbox.cards.find(c => c.heldDraft?.actionId === 'draft-prof-pr-77')!
+      assert.ok(l1Card.authorProfile)
+      assert.equal(l1Card.authorProfile.source, 'sa_live_corpus')
+      assert.equal(l1Card.cannTrustAdvisory, undefined)
+      assert.equal(l1Card.cannTriageAdvisory, undefined)
+    } finally {
+      cordis.dispose()
+    }
+  })
+
 })

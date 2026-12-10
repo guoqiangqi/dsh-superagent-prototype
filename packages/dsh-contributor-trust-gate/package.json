@@ -1,0 +1,56 @@
+{
+  "name": "dsh-community-contributor-trust-gate",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Contributor-trust-profile (VIT-T) and anti-abuse Issue/PR admission interception and review/Compile queue priority plugin for DeepSeek Harness",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./bridge": "./bridge.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bridge.mjs",
+    "cordis.patch.yml",
+    "plugin-manifest.json",
+    "BUNDLE_GUIDE.md",
+    "README.md",
+    "docs",
+    "python",
+    "data",
+    "examples",
+    "scripts/install.py",
+    "scripts/uninstall.py",
+    "scripts/sync-gitcode-contributors.py"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "scripts": {
+    "install:harness": "python3 scripts/install.py",
+    "test:python": "python3 -B -m unittest discover -s tests/python"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  }
+}

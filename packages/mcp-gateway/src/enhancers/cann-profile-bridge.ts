@@ -382,6 +382,16 @@ export interface CannProfileEnhancerOptions {
   readonly contributorStorePath?: string
   readonly maintainerStorePath?: string
   readonly evaluatedAt?: string
+  /** Dynamic clock for live production evaluations (defaults to ISO now when `liveMode: true`). */
+  readonly now?: () => string
+  /** Enable production live-mode defaults (dynamic clock, 5m LRU/TTL cache, 3s subprocess timeout, no hardcoded ops-nn fallback). */
+  readonly liveMode?: boolean
+  /** Whether to fall back to hardcoded `cann/ops-nn` demo snapshots when live store/plugin is unavailable (default: `!liveMode`). */
+  readonly allowPortableSnapshots?: boolean
+  /** Subprocess wall-clock timeout in ms (default: 3000 in liveMode, 15000 otherwise). */
+  readonly timeoutMs?: number
+  /** In-memory LRU/TTL cache duration in ms (default: 300_000 in liveMode, 0 otherwise). */
+  readonly cacheTtlMs?: number
 }
 
 type TrustGateFn = (input: Record<string, unknown>, model?: undefined, opts?: Record<string, unknown>) => Promise<Record<string, any>>
@@ -391,30 +401,77 @@ export class CannProfileEnhancer {
   private readonly trustGateDir: string
   private readonly maintainerTriageDir: string
   private readonly contributorStorePath: string
+  private readonly explicitContributorStore: boolean
   private readonly maintainerStorePath: string
-  private readonly evaluatedAt: string
+  private readonly evaluatedAtOption?: string
+  private readonly nowFn: () => string
+  private readonly allowPortableSnapshots: boolean
+  private readonly liveMode: boolean
+  private readonly timeoutMs: number
+  private readonly cacheTtlMs: number
+  private readonly cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>()
+  private readonly inFlight = new Map<string, Promise<unknown>>()
 
   private trustFnPromise?: Promise<TrustGateFn | null>
   private triageFnPromise?: Promise<TriageFn | null>
 
   constructor(options: CannProfileEnhancerOptions = {}) {
+    const liveMode = Boolean(options.liveMode)
     this.trustGateDir = options.trustGateDir ?? DEFAULT_TRUST_GATE_DIR
     this.maintainerTriageDir = options.maintainerTriageDir ?? DEFAULT_MAINTAINER_TRIAGE_DIR
-    this.contributorStorePath = options.contributorStorePath
+    const explicitStore = options.contributorStorePath ?? process.env.CANN_CONTRIBUTOR_STORE_PATH
+    this.explicitContributorStore = Boolean(explicitStore && explicitStore.trim())
+    this.contributorStorePath = explicitStore
       ?? resolve(this.trustGateDir, 'data/cann_ops_nn-contributor-profiles.json')
     const bundledSamplesCatlass = resolve(this.maintainerTriageDir, 'data/samples/cann_catlass-profiles.json')
     const runtimeCatlass = resolve(this.maintainerTriageDir, '.runtime/cann_catlass-profiles.json')
     const fallbackMock = resolve(this.maintainerTriageDir, 'data/mock-profile-store.json')
     this.maintainerStorePath = options.maintainerStorePath
+      ?? process.env.CANN_MAINTAINER_STORE_PATH
       ?? (existsSync(bundledSamplesCatlass)
         ? bundledSamplesCatlass
         : (existsSync(runtimeCatlass) ? runtimeCatlass : fallbackMock))
-    this.evaluatedAt = options.evaluatedAt ?? '2026-12-08T06:00:00Z'
+    this.evaluatedAtOption = options.evaluatedAt
+    this.nowFn = options.now ?? (liveMode ? () => new Date().toISOString() : () => '2026-12-08T06:00:00Z')
+    this.liveMode = liveMode
+    this.allowPortableSnapshots = options.allowPortableSnapshots ?? !liveMode
+    this.timeoutMs = Math.max(500, Math.round(options.timeoutMs ?? (liveMode ? 3_000 : 15_000)))
+    this.cacheTtlMs = Math.max(0, Math.round(options.cacheTtlMs ?? (liveMode ? 300_000 : 0)))
+  }
+
+  private currentEvaluatedAt(): string {
+    return this.evaluatedAtOption ?? this.nowFn()
+  }
+
+  private runCached<T>(key: string, compute: () => Promise<T>): Promise<T> {
+    if (this.cacheTtlMs <= 0) return compute()
+    const now = Date.now()
+    const hit = this.cache.get(key)
+    if (hit && hit.expiresAt > now) {
+      return Promise.resolve(hit.value as T)
+    }
+    const existingFlight = this.inFlight.get(key)
+    if (existingFlight) return existingFlight as Promise<T>
+    const promise = compute().then((value) => {
+      this.inFlight.delete(key)
+      if (this.cache.size >= 500) {
+        const oldestKey = this.cache.keys().next().value
+        if (oldestKey !== undefined) this.cache.delete(oldestKey)
+      }
+      this.cache.set(key, { expiresAt: Date.now() + this.cacheTtlMs, value })
+      return value
+    }, (err) => {
+      this.inFlight.delete(key)
+      throw err
+    })
+    this.inFlight.set(key, promise)
+    return promise
   }
 
   isAvailable(): { readonly trustGate: boolean; readonly maintainerTriage: boolean } {
+    const hasTrustBridge = existsSync(resolve(this.trustGateDir, 'bridge.mjs'))
     return {
-      trustGate: existsSync(resolve(this.trustGateDir, 'bridge.mjs')) && existsSync(this.contributorStorePath),
+      trustGate: hasTrustBridge && (existsSync(this.contributorStorePath) || !this.allowPortableSnapshots),
       maintainerTriage: existsSync(resolve(this.maintainerTriageDir, 'bridge.mjs')),
     }
   }
@@ -445,6 +502,7 @@ export class CannProfileEnhancer {
 
   /**
    * Evaluates contributor trust & anti-spam signals using `dsh-contributor-trust-gate` v0.2.1.
+   * Supports both persisted store (`store_path`) and live inline `profile` projection from SA `corpus.sqlite`.
    */
   async evaluateContributor(workItem: {
     readonly platform?: string
@@ -456,74 +514,103 @@ export class CannProfileEnhancer {
     readonly body: string
     readonly labels?: readonly string[]
     readonly changedFiles?: readonly string[]
+    readonly inlineProfile?: Record<string, unknown>
+    readonly cacheEpoch?: string
   }): Promise<CannTrustAdvisorySummary | undefined> {
-    const fn = await this.loadTrustFn()
-    if (!fn || !existsSync(this.contributorStorePath)) {
-      return portableFallbackTrustAdvisory(workItem.repository, workItem.author, this.evaluatedAt)
-    }
+    const cacheKey = `trust:${workItem.repository.toLowerCase()}:${workItem.kind}:${workItem.number}:${workItem.author.toLowerCase()}:${workItem.cacheEpoch ?? ''}:${workItem.inlineProfile ? canonicalizeValue(workItem.inlineProfile) : ''}`
+    return this.runCached(cacheKey, async () => {
+      const evaluatedAt = this.currentEvaluatedAt()
+      const fn = await this.loadTrustFn()
+      const canUseStore = existsSync(this.contributorStorePath)
+        && (this.explicitContributorStore || workItem.repository.toLowerCase() === 'cann/ops-nn' || !workItem.inlineProfile)
+      const hasInline = Boolean(workItem.inlineProfile)
+      if (!fn || (!canUseStore && !hasInline)) {
+        return this.allowPortableSnapshots
+          ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
+          : undefined
+      }
 
-    let raw: Record<string, any>
-    try {
-      raw = await fn({
-        work_item: {
-          platform: workItem.platform ?? 'gitcode',
-          repository: workItem.repository,
-          kind: workItem.kind,
-          number: workItem.number,
-          author: workItem.author,
-          title: workItem.title,
-          body: workItem.body,
-          ...(workItem.labels ? { labels: [...workItem.labels] } : {}),
-          ...(workItem.changedFiles ? { changed_files: [...workItem.changedFiles] } : {}),
-        },
-        store_path: this.contributorStorePath,
-        evaluated_at: this.evaluatedAt,
-        llm_mode: 'deterministic',
+      let raw: Record<string, any>
+      try {
+        raw = await fn({
+          work_item: {
+            platform: workItem.platform ?? 'gitcode',
+            repository: workItem.repository,
+            kind: workItem.kind,
+            number: workItem.number,
+            author: workItem.author,
+            title: workItem.title,
+            body: workItem.body,
+            ...(workItem.labels ? { labels: [...workItem.labels] } : {}),
+            ...(workItem.changedFiles ? { changed_files: [...workItem.changedFiles] } : {}),
+          },
+          ...(canUseStore ? { store_path: this.contributorStorePath } : {}),
+          ...(hasInline ? { profile: workItem.inlineProfile } : {}),
+          evaluated_at: evaluatedAt,
+          llm_mode: 'deterministic',
+        }, undefined, { timeoutMs: this.timeoutMs })
+      } catch {
+        return this.allowPortableSnapshots
+          ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
+          : undefined
+      }
+
+      const rawSignals = Array.isArray(raw.anti_abuse?.signals)
+        ? raw.anti_abuse.signals
+        : Array.isArray(raw.anti_gaming?.triggered_signals)
+          ? raw.anti_gaming.triggered_signals
+          : []
+      const signals = rawSignals
+        .filter((s: Record<string, any>) => s && String(s.severity ?? 'none') !== 'none' && s.triggered !== false)
+        .map((s: Record<string, any>) => ({
+          code: String(s.code ?? s.signal_id ?? 'signal'),
+          severity: String(s.severity ?? 'warning'),
+          evidence: String(s.reason ?? s.summary ?? s.evidence ?? ''),
+        }))
+
+      const archetype = String(raw.contributor_archetype ?? raw.trust_profile?.contributor_archetype ?? 'unknown')
+      const verdict = (raw.verdict === 'intercept' || raw.verdict === 'defer' || raw.verdict === 'admit')
+        ? raw.verdict
+        : 'admit'
+
+      const hasTrustProfile = raw.trust_profile !== null && typeof raw.trust_profile === 'object'
+      const trustScore = hasTrustProfile && 'trust_score' in raw.trust_profile
+        ? (typeof raw.trust_profile.trust_score === 'number' ? raw.trust_profile.trust_score : null)
+        : undefined
+      const evidenceSufficient = hasTrustProfile && typeof raw.trust_profile.behavioral_evidence_sufficient === 'boolean'
+        ? raw.trust_profile.behavioral_evidence_sufficient
+        : undefined
+
+      const dimensionHighlights: string[] = []
+      const rawDims = hasTrustProfile && raw.trust_profile.dimensions && typeof raw.trust_profile.dimensions === 'object'
+        ? raw.trust_profile.dimensions as Record<string, any>
+        : undefined
+      if (rawDims) {
+        for (const [dimKey, dimVal] of Object.entries(rawDims)) {
+          if (dimVal && typeof dimVal === 'object' && typeof dimVal.score === 'number') {
+            const label = typeof dimVal.name === 'string' && dimVal.name.trim() ? dimVal.name.trim() : dimKey
+            dimensionHighlights.push(`${label} ${Math.round(dimVal.score)}`)
+          }
+        }
+      }
+
+      const coldStartProtected = archetype === 'cold_start_newcomer'
+        || (trustScore === null && evidenceSufficient === false)
+
+      return Object.freeze({
+        pluginId: 'dsh-community-contributor-trust-gate',
+        pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.2.1'),
+        authority: 'Hypothesis',
+        egressMode: 'shadow',
+        verdict,
+        queuePriority: String(raw.queue_priority ?? 'normal'),
+        compileGateRecommendation: String(raw.compile_gate_recommendation ?? 'standard_queue'),
+        contributorArchetype: archetype,
+        ...(this.liveMode && trustScore !== undefined ? { trustScore } : {}),
+        ...(this.liveMode && dimensionHighlights.length > 0 ? { dimensionHighlights: Object.freeze(dimensionHighlights.slice(0, 6)) } : {}),
+        triggeredSignals: Object.freeze(signals),
+        coldStartProtected,
       })
-    } catch {
-      return portableFallbackTrustAdvisory(workItem.repository, workItem.author, this.evaluatedAt)
-    }
-
-    const rawSignals = Array.isArray(raw.anti_abuse?.signals)
-      ? raw.anti_abuse.signals
-      : Array.isArray(raw.anti_gaming?.triggered_signals)
-        ? raw.anti_gaming.triggered_signals
-        : []
-    const signals = rawSignals
-      .filter((s: Record<string, any>) => s && String(s.severity ?? 'none') !== 'none' && s.triggered !== false)
-      .map((s: Record<string, any>) => ({
-        code: String(s.code ?? s.signal_id ?? 'signal'),
-        severity: String(s.severity ?? 'warning'),
-        evidence: String(s.reason ?? s.summary ?? s.evidence ?? ''),
-      }))
-
-    const archetype = String(raw.contributor_archetype ?? raw.trust_profile?.contributor_archetype ?? 'unknown')
-    const verdict = (raw.verdict === 'intercept' || raw.verdict === 'defer' || raw.verdict === 'admit')
-      ? raw.verdict
-      : 'admit'
-
-    const hasTrustProfile = raw.trust_profile !== null && typeof raw.trust_profile === 'object'
-    const trustScore = hasTrustProfile && 'trust_score' in raw.trust_profile
-      ? raw.trust_profile.trust_score
-      : undefined
-    const evidenceSufficient = hasTrustProfile && typeof raw.trust_profile.behavioral_evidence_sufficient === 'boolean'
-      ? raw.trust_profile.behavioral_evidence_sufficient
-      : undefined
-
-    const coldStartProtected = archetype === 'cold_start_newcomer'
-      || (trustScore === null && evidenceSufficient === false)
-
-    return Object.freeze({
-      pluginId: 'dsh-community-contributor-trust-gate',
-      pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.2.1'),
-      authority: 'Hypothesis',
-      egressMode: 'shadow',
-      verdict,
-      queuePriority: String(raw.queue_priority ?? 'normal'),
-      compileGateRecommendation: String(raw.compile_gate_recommendation ?? 'standard_queue'),
-      contributorArchetype: archetype,
-      triggeredSignals: Object.freeze(signals),
-      coldStartProtected,
     })
   }
 
@@ -548,87 +635,92 @@ export class CannProfileEnhancer {
       readonly profiles: readonly Record<string, unknown>[]
       readonly rosterCommitSha?: string
     }
+    readonly cacheEpoch?: string
   }): Promise<CannTriageAdvisorySummary | undefined> {
-    const fallbackCtx = {
-      evaluatedAt: this.evaluatedAt,
-      workItem: params.workItem,
-      ...(params.inlineRoster ? { inlineRoster: params.inlineRoster } : {}),
-    }
-
-    const fn = await this.loadTriageFn()
-    if (!fn) {
-      return portableFallbackTriageAdvisory(fallbackCtx)
-    }
-
-    const input: Record<string, unknown> = {
-      work_item: projectTriageWorkItem(params.workItem),
-      evaluated_at: this.evaluatedAt,
-      llm_mode: 'deterministic',
-    }
-
-    if (params.inlineRoster) {
-      input.scope = {
-        maintainers: [...params.inlineRoster.scope.maintainers],
-        committers: [...params.inlineRoster.scope.committers],
+    const cacheKey = `triage:${params.workItem.repository.toLowerCase()}:${params.workItem.kind}:${params.workItem.number}:${params.workItem.author.toLowerCase()}:${params.cacheEpoch ?? ''}:${params.inlineRoster ? canonicalizeValue(params.inlineRoster.scope) : ''}`
+    return this.runCached(cacheKey, async () => {
+      const evaluatedAt = this.currentEvaluatedAt()
+      const fallbackCtx = {
+        evaluatedAt,
+        workItem: params.workItem,
+        ...(params.inlineRoster ? { inlineRoster: params.inlineRoster } : {}),
       }
-      input.candidate_committers = [...params.inlineRoster.candidateCommitters]
-      input.profiles = [...params.inlineRoster.profiles]
-      input.strict_case_gitcode_id = true
-    } else if (existsSync(this.maintainerStorePath)) {
-      input.store_path = this.maintainerStorePath
-    } else {
-      return undefined
-    }
 
-    let raw: Record<string, any>
-    try {
-      raw = await fn(input)
-    } catch {
-      return portableFallbackTriageAdvisory(fallbackCtx)
-    }
+      const fn = await this.loadTriageFn()
+      if (!fn) {
+        return this.allowPortableSnapshots ? portableFallbackTriageAdvisory(fallbackCtx) : undefined
+      }
 
-    const recommendedPrimary = Array.isArray(raw.recommended_list)
-      ? raw.recommended_list.slice(0, 3).map((item: Record<string, any>) => {
-        const flags = Array.isArray(item.flags)
-          ? item.flags
-          : (Array.isArray(item.reason_tags) ? item.reason_tags : [])
-        const reasons = Array.isArray(item.reasons) ? item.reasons : []
-        const selectedReasons = reasons
-          .filter((v, idx, arr): v is string => typeof v === 'string' && v.trim().length > 0 && arr.indexOf(v) === idx)
-          .join('；')
-        return {
-          handle: String(item.handle ?? ''),
-          tier: String(item.priority_tier ?? item.tier ?? 'B'),
-          role: String(item.role ?? 'committer'),
-          mentorPaired: flags.includes('mentor_co_review_paired'),
-          rationale: String(item.rationale || selectedReasons || flags.join(', ')),
+      const input: Record<string, unknown> = {
+        work_item: projectTriageWorkItem(params.workItem),
+        evaluated_at: evaluatedAt,
+        llm_mode: 'deterministic',
+      }
+
+      if (params.inlineRoster) {
+        input.scope = {
+          maintainers: [...params.inlineRoster.scope.maintainers],
+          committers: [...params.inlineRoster.scope.committers],
         }
+        input.candidate_committers = [...params.inlineRoster.candidateCommitters]
+        input.profiles = [...params.inlineRoster.profiles]
+        input.strict_case_gitcode_id = true
+      } else if (existsSync(this.maintainerStorePath)) {
+        input.store_path = this.maintainerStorePath
+      } else {
+        return undefined
+      }
+
+      let raw: Record<string, any>
+      try {
+        raw = await fn(input, undefined, { timeoutMs: this.timeoutMs })
+      } catch {
+        return this.allowPortableSnapshots ? portableFallbackTriageAdvisory(fallbackCtx) : undefined
+      }
+
+      const recommendedPrimary = Array.isArray(raw.recommended_list)
+        ? raw.recommended_list.slice(0, 3).map((item: Record<string, any>) => {
+          const flags = Array.isArray(item.flags)
+            ? item.flags
+            : (Array.isArray(item.reason_tags) ? item.reason_tags : [])
+          const reasons = Array.isArray(item.reasons) ? item.reasons : []
+          const selectedReasons = reasons
+            .filter((v, idx, arr): v is string => typeof v === 'string' && v.trim().length > 0 && arr.indexOf(v) === idx)
+            .join('；')
+          return {
+            handle: String(item.handle ?? ''),
+            tier: String(item.priority_tier ?? item.tier ?? 'B'),
+            role: String(item.role ?? 'committer'),
+            mentorPaired: flags.includes('mentor_co_review_paired'),
+            rationale: String(item.rationale || selectedReasons || flags.join(', ')),
+          }
+        })
+        : []
+
+      const coReviewers = Array.isArray(raw.co_reviewers)
+        ? raw.co_reviewers.map((c: Record<string, any>) => ({
+          handle: String(c.handle ?? c.gitcode_id ?? ''),
+          mentor: String(c.mentor ?? ''),
+          nonBinding: true as const,
+          expiresAt: String(c.expires_at ?? ''),
+        }))
+        : []
+
+      const avoidedOverloaded = Array.isArray(raw.avoided_overloaded)
+        ? raw.avoided_overloaded.map((a: any) => typeof a === 'string' ? a : String(a.handle ?? ''))
+        : []
+
+      return Object.freeze({
+        pluginId: 'dsh-community-maintainer-triage',
+        pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.6.1'),
+        authority: 'Hypothesis',
+        egressMode: 'shadow',
+        rosterCommitSha: raw.trace?.roster_commit_sha ?? params.inlineRoster?.rosterCommitSha ?? null,
+        recommendedPrimary: Object.freeze(recommendedPrimary),
+        coReviewers: Object.freeze(coReviewers),
+        avoidedOverloaded: Object.freeze(avoidedOverloaded),
+        executiveSummary: String(raw.executive_summary ?? ''),
       })
-      : []
-
-    const coReviewers = Array.isArray(raw.co_reviewers)
-      ? raw.co_reviewers.map((c: Record<string, any>) => ({
-        handle: String(c.handle ?? c.gitcode_id ?? ''),
-        mentor: String(c.mentor ?? ''),
-        nonBinding: true as const,
-        expiresAt: String(c.expires_at ?? ''),
-      }))
-      : []
-
-    const avoidedOverloaded = Array.isArray(raw.avoided_overloaded)
-      ? raw.avoided_overloaded.map((a: any) => typeof a === 'string' ? a : String(a.handle ?? ''))
-      : []
-
-    return Object.freeze({
-      pluginId: 'dsh-community-maintainer-triage',
-      pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.6.1'),
-      authority: 'Hypothesis',
-      egressMode: 'shadow',
-      rosterCommitSha: raw.trace?.roster_commit_sha ?? params.inlineRoster?.rosterCommitSha ?? null,
-      recommendedPrimary: Object.freeze(recommendedPrimary),
-      coReviewers: Object.freeze(coReviewers),
-      avoidedOverloaded: Object.freeze(avoidedOverloaded),
-      executiveSummary: String(raw.executive_summary ?? ''),
     })
   }
 }

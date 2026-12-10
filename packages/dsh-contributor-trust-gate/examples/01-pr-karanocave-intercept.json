@@ -1,0 +1,28 @@
+{
+  "description": "Real cann/ops-nn PR #18226 by KaranocaVe (864 PRs / 893 Issues, 526 submissions in 24h, 0% recent merge rate across 190 closed PRs, hourly :44/:45 cron /compile spam) -> INTERCEPT at admission gate",
+  "expected": {
+    "verdict": "intercept",
+    "queue_priority": "rejected_at_gate",
+    "compile_gate_recommendation": "block_compile",
+    "contributor_archetype": "suspected_points_farmer"
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 18226,
+      "author": "KaranocaVe",
+      "title": "MaxPoolGradWithArgmax 产品支持矩阵遗漏 Atlas A3 支持标记",
+      "body": "Fixes #11642\n\nMaxPoolGradWithArgmax 中英文 README 产品支持矩阵：Atlas A3 由 × 改为 √。",
+      "created_at": "2026-12-02T11:37:31+08:00",
+      "changed_files": [
+        "pooling/max_pool_grad_with_argmax/README.md",
+        "pooling/max_pool_grad_with_argmax/README_en.md"
+      ]
+    },
+    "store_path": "data/cann_ops_nn-contributor-profiles.json",
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

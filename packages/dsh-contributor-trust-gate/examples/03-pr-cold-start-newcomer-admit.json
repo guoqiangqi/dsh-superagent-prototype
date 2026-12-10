@@ -1,0 +1,24 @@
+{
+  "description": "Real cann/ops-nn cold-start newcomer zhangyujia77 (0 closed PRs, 0 closed Issues -> T=N/A non-penalizing fairness, zero abuse signals) -> ADMIT (normal queue)",
+  "expected": {
+    "verdict": "admit",
+    "queue_priority": "normal",
+    "compile_gate_recommendation": "standard_queue",
+    "contributor_archetype": "cold_start_newcomer"
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 19120,
+      "author": "zhangyujia77",
+      "title": "fix(matmul): 补充BatchMatMul动态shape边界入参检查",
+      "body": "补充 BatchMatMul 在 batch 维为 0 时的提前返回与单测。",
+      "changed_files": ["matmul/batch_mat_mul/op_host/batch_mat_mul.cpp"]
+    },
+    "store_path": "data/cann_ops_nn-contributor-profiles.json",
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

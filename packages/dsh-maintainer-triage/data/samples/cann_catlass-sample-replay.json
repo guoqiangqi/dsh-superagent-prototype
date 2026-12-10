@@ -1,0 +1,2626 @@
+{
+  "schema_version": "0.6",
+  "synced_at": "2026-12-08T03:09:23.498196+00:00",
+  "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+  "matched_sigs": [
+    "catlass",
+    "security"
+  ],
+  "evaluated_at": "2026-12-08T03:10:23.498Z",
+  "cases": [
+    {
+      "id": "real_issue_1310",
+      "label": "real_issue_1310",
+      "is_synthetic": false,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "issue",
+          "number": 1310,
+          "title": "[Requirement|需求建议]: 新增 Ascend 950 MambaSSD 算子",
+          "body": "### Backgroud / 背景信息\n\n在 CATLASS 中新增面向 Ascend 950 的 MambaSSD 算子，支持 FP16、BF16 数据类型、分组 B/C 系数、D 残差、Z 门控、非零初始状态，以及中间状态和最终状态输出，为 Mamba2 模型提供可复用的实现。\n\n### Origin / 信息来源\n\n其他，来自 Ascend 950 上的 MambaSSD 算子开发与验证需求。\n\n### Benefit and necessity / 价值及作用\n\n为采用 Mamba2 架构的模型提供算子实现、运行样例和测试用例，便于集成和精度验证。\n\n### Design / 设计方案\n\n按 batch/head 分配任务，同一 head 的全部 chunk 由同一个 AI Core 顺序处理。AIC 完成 chunk 内读出和状态贡献的矩阵乘计算，AIV 完成衰减系数计算、状态递推及输出处理，内部递推状态保持 FP32。基于 CATLASS 的 Kernel、Block、Tile 分层组织组件，提供 example 108 和 optest 接口。\n",
+          "author": "CZMTheHandsome",
+          "labels": [
+            "requirement"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:issue:1310",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "issue",
+          "number": 1310
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "catlass",
+            "confidence": 0.75,
+            "source": "keyword",
+            "evidence_quote": "CATLASS",
+            "evidence_field": "body",
+            "evidence_span": [
+              24,
+              31
+            ],
+            "evidence_span_utf16": [
+              24,
+              31
+            ]
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "sunhao_hw",
+            "display_name": "孙昊",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 61.5,
+            "raw_score_before_guardrail": 61.5,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 5,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 4,
+              "recent_30d_handled": 9,
+              "median_response_hours": 151.11,
+              "availability": "available",
+              "load_pressure_ratio": 0.09
+            },
+            "matched_modules": [
+              "catlass"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（20 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "init__zhb__",
+            "display_name": "张浩波",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 57.8,
+            "raw_score_before_guardrail": 57.8,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 56.1,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 5,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 19,
+              "active_wip_weighted": 5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 26,
+              "recent_30d_handled": 46,
+              "median_response_hours": 71.48,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "catlass"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 9 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 5.0/10.0，Issue 5 / 待审 PR 0，近 2 日 11 单 / 近 7 日 26 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "longjihui",
+            "display_name": "龙吉晖",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 54.8,
+            "raw_score_before_guardrail": 54.8,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 2,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 8,
+              "active_wip_weighted": 2,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 18,
+              "recent_30d_handled": 24,
+              "median_response_hours": 233.53,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "catlass"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 2.0/10.0，Issue 2 / 待审 PR 0，近 2 日 11 单 / 近 7 日 18 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "LiHaiwen_",
+            "display_name": "LiHaiwen_",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 53.2,
+            "raw_score_before_guardrail": 53.2,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "catlass"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "lh7963",
+            "display_name": "lh7963",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 53.2,
+            "raw_score_before_guardrail": 53.2,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 8,
+              "active_wip_weighted": 1,
+              "max_active_wip": 10,
+              "recent_2d_handled": 1,
+              "recent_7d_handled": 1,
+              "recent_30d_handled": 10,
+              "median_response_hours": 90.15,
+              "availability": "available",
+              "load_pressure_ratio": 0.1
+            },
+            "matched_modules": [
+              "catlass"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（7 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [
+          {
+            "handle": "yuantao_",
+            "display_name": "陶源",
+            "role": "committer",
+            "role_label": "单仓 Committer",
+            "module_fit": 55.2,
+            "raw_score_before_guardrail": 37.1,
+            "downgraded_score": 24.1,
+            "burnout_risk": "high",
+            "workload_snapshot": {
+              "open_issues_assigned": 6,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 72,
+              "active_wip_weighted": 6,
+              "max_active_wip": 10,
+              "recent_2d_handled": 36,
+              "recent_7d_handled": 88,
+              "recent_30d_handled": 155,
+              "median_response_hours": 2.6,
+              "availability": "available",
+              "load_pressure_ratio": 2.4
+            },
+            "reason": "触发防过载避让（强制降为 C 档）：当前在途加权负荷 6.0/10.0（Issue 6 / 待审 PR 0），近 2 日处理 36 单（阈值 15）、近 7 日 88 单"
+          }
+        ],
+        "excluded": [],
+        "executive_summary": "cann/catlass #1310（Issue 分诊，识别模块：catlass）首选 B 档 @sunhao_hw（单仓 Committer，综合分 61.5，容量待核）。已对高负荷相关维护者 @yuantao_ 触发防过载避让（见 avoided_overloaded）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    },
+    {
+      "id": "real_issue_1309",
+      "label": "real_issue_1309",
+      "is_synthetic": false,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "issue",
+          "number": 1309,
+          "title": "[Requirement|需求建议]: 新增 Ascend 950 Conv2D/Conv3D dgrad 公共计算组件",
+          "body": "### Backgroud / 背景信息 (Mandatory / 必填)\n\n补充 Ascend 950 上 Conv2D/Conv3D 输入梯度（dgrad）的公共计算组件，为卷积反向输入梯度样例和测试接口提供可复用实现。支持 FP16、BF16，使用 FP32 累加；dY 和 dX 使用 NCHW/NCDHW 布局，权重使用 OIHW/OIDHW 布局。2D 可以按深度为 1 的 3D 视图复用相同物理契约下的搬运与计算逻辑。\n\n本 Issue 按检视意见补录需求与设计记录。对应的 Device 组件实现已通过 PR #1954 合入主仓，不表示该功能仍待实现。PR 的正式需求关联由维护者处理。\n\n### Origin / 信息来源 (Mandatory / 必填)\n\n来源为 CATLASS 卷积输入梯度算子贡献需求及上库检视。PR #1954 检视人在 2026-12-04 提出“请关联下需求issue”，本记录用于补齐该需求的背景、作用与组件设计。\n\n### Benefit and necessity / 价值及作用 (Optional / 选填)\n\n- 为 Conv2D/Conv3D dgrad 提供共用的 Kernel、Block 和搬运组件，减少相同布局契约下的重复实现。\n- 支持 stride、padding、dilation、通道尾部及通用计算路径；快速路径不满足支持条件时，由样例按公开检查结果选择通用路径。\n- 公开组件在启动前检查几何、除数、整数乘积边界与资源约束，避免调用方直接使用组件时绕过必要校验。\n- 保持静态分块可配置，便于修改编译期配置后重新编译验证。性能结果须绑定对应源码与配置，不承诺单一配置对所有形状最优。\n\n### Design / 设计方案 (Optional / 选填)\n\n1. Kernel 负责多核任务划分、卷积几何与地址组织，并通过公开 CanImplement 入口检查支持条件。Block 负责核内资源、搬运与计算流水及同步；Tile 负责搬运指令与布局转换。\n2. 复用现有 DeviceConv / DeviceGemm 适配器。公共组件归入现有 conv、坐标、dispatch、swizzle 及 Tile 头文件体系，保留已有接口语义。\n3. 通过明确的存储契约复用 2D/3D 的 channel pack、权重反序、stride 扩展补零及输出处理；不同物理布局不通过形状猜测语义。GM→UB→GM 的准备与转换属于算子完整调用，性能对照须计入这些任务。\n4. 提供 Packed、Pointwise 与通用 Gather 计算路径。L0 对齐和容量在编译期检查；与实际几何相关的 L1 占用和搬运指令约束在启动前检查。\n5. 对公开 Transform 入口分别检查 fmap、权重、stride 扩展的几何契约，拒绝会造成除零、取整溢出或无效地址偏移的参数。\n\n验收关注组件可编译、FP16/BF16 输出精度、非法参数拒绝，以及与既有 CATLASS 组件的兼容性。实现与检视记录见 https://gitcode.com/cann/catlass/pull/1954 。",
+          "author": "tj20204974",
+          "labels": [
+            "requirement"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:issue:1309",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "issue",
+          "number": 1309
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "catlass",
+            "confidence": 0.75,
+            "source": "keyword",
+            "evidence_quote": "CATLASS",
+            "evidence_field": "body",
+            "evidence_span": [
+              345,
+              352
+            ],
+            "evidence_span_utf16": [
+              345,
+              352
+            ]
+          },
+          {
+            "module": "conv",
+            "confidence": 0.75,
+            "source": "keyword",
+            "evidence_quote": "conv",
+            "evidence_field": "body",
+            "evidence_span": [
+              914,
+              918
+            ],
+            "evidence_span_utf16": [
+              914,
+              918
+            ]
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "sunhao_hw",
+            "display_name": "孙昊",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 61.5,
+            "raw_score_before_guardrail": 61.5,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 5,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 4,
+              "recent_30d_handled": 9,
+              "median_response_hours": 151.11,
+              "availability": "available",
+              "load_pressure_ratio": 0.09
+            },
+            "matched_modules": [
+              "catlass",
+              "conv"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（20 天前活跃）",
+              "模块 conv 历史处理 3 次（20 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "init__zhb__",
+            "display_name": "张浩波",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 57.8,
+            "raw_score_before_guardrail": 57.8,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 56.1,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 5,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 19,
+              "active_wip_weighted": 5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 26,
+              "recent_30d_handled": 46,
+              "median_response_hours": 71.48,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "catlass",
+              "conv"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 9 次（0 天前活跃）",
+              "模块 conv 历史处理 9 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 5.0/10.0，Issue 5 / 待审 PR 0，近 2 日 11 单 / 近 7 日 26 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "longjihui",
+            "display_name": "龙吉晖",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 54.8,
+            "raw_score_before_guardrail": 54.8,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 2,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 8,
+              "active_wip_weighted": 2,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 18,
+              "recent_30d_handled": 24,
+              "median_response_hours": 233.53,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "catlass",
+              "conv"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（0 天前活跃）",
+              "模块 conv 历史处理 3 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 2.0/10.0，Issue 2 / 待审 PR 0，近 2 日 11 单 / 近 7 日 18 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "LiHaiwen_",
+            "display_name": "LiHaiwen_",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 53.2,
+            "raw_score_before_guardrail": 53.2,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "catlass",
+              "conv"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（0 天前活跃）",
+              "模块 conv 历史处理 3 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "lh7963",
+            "display_name": "lh7963",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 53.2,
+            "raw_score_before_guardrail": 53.2,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 48.7,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 8,
+              "active_wip_weighted": 1,
+              "max_active_wip": 10,
+              "recent_2d_handled": 1,
+              "recent_7d_handled": 1,
+              "recent_30d_handled": 10,
+              "median_response_hours": 90.15,
+              "availability": "available",
+              "load_pressure_ratio": 0.1
+            },
+            "matched_modules": [
+              "catlass",
+              "conv"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 catlass 历史处理 3 次（7 天前活跃）",
+              "模块 conv 历史处理 3 次（7 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [
+          {
+            "handle": "yuantao_",
+            "display_name": "陶源",
+            "role": "committer",
+            "role_label": "单仓 Committer",
+            "module_fit": 55.2,
+            "raw_score_before_guardrail": 37.1,
+            "downgraded_score": 24.1,
+            "burnout_risk": "high",
+            "workload_snapshot": {
+              "open_issues_assigned": 6,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 72,
+              "active_wip_weighted": 6,
+              "max_active_wip": 10,
+              "recent_2d_handled": 36,
+              "recent_7d_handled": 88,
+              "recent_30d_handled": 155,
+              "median_response_hours": 2.6,
+              "availability": "available",
+              "load_pressure_ratio": 2.4
+            },
+            "reason": "触发防过载避让（强制降为 C 档）：当前在途加权负荷 6.0/10.0（Issue 6 / 待审 PR 0），近 2 日处理 36 单（阈值 15）、近 7 日 88 单"
+          }
+        ],
+        "excluded": [],
+        "executive_summary": "cann/catlass #1309（Issue 分诊，识别模块：catlass、conv）首选 B 档 @sunhao_hw（单仓 Committer，综合分 61.5，容量待核）。已对高负荷相关维护者 @yuantao_ 触发防过载避让（见 avoided_overloaded）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    },
+    {
+      "id": "real_pr_2166",
+      "label": "real_pr_2166",
+      "is_synthetic": false,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 2166,
+          "title": "[WIP]feat(python): 支持 LoadAlign 的 B64 2VL 后更新和 Int4x2 显式偏移",
+          "body": "## 描述\n\n支持 B64 双 VL 对齐载入的后更新模式，以及 Int4x2 DIST_UNPACK4_B8 显式偏移。本 PR 仅包含 LoadAlign 对应的实现和测试。\n\n## 关联的Issue\n\n基于 [#1179](https://gitcode.com/cann/catlass/issues/1179) 的 B64 双寄存器基础能力，本 PR 按 TLA 与 Ascend C SIMD 接口对齐清单补齐该接口。\n\n## 原因\n\n补齐 Ascend 950 上 TLA 与 Ascend C SIMD 的 LoadAlign 接口差异。\n\n## 测试\n\n- 新增 6 个 Ascend 950 参数化用例，位于 `tests/dsl_battery/test_simd_x2_load_align.py`。\n- 通过 DSL 前端验证及 Ascend 950（3510）目标编译。\n- 实卡精度和内存结果待验证。运行环境没有可用的 NPU 设备。\n\n## 文档更新\n\n无。\n\n## 类型标签\n\n- [ ] Bug修复\n- [x] 新特性\n- [ ] 性能优化\n- [ ] 文档更新\n- [ ] 其他\n\n<!-- catlass-simd-b64: load-align -->\n",
+          "author": "CheaterAbec",
+          "labels": [
+            "stat/needs-squash",
+            "cann-cla/yes"
+          ],
+          "changed_files": [
+            "python/tla_dsl/catlass/params.py",
+            "python/tla_dsl/catlass/tla/tensor.py",
+            "python/tla_dsl/tests/frontend/ops/vector/simd/test_reg_trait_num_two.py",
+            "tests/dsl_battery/test_simd_x2_load_align.py"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:pr:2166",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 2166
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "python",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          },
+          {
+            "module": "tests",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "tianxinghui",
+            "display_name": "田行辉",
+            "role": "maintainer",
+            "roles": [
+              "maintainer",
+              "committer"
+            ],
+            "role_label": "SIG Maintainer",
+            "scope_sources": [
+              "owners_committer",
+              "sig_maintainer"
+            ],
+            "priority_tier": "B",
+            "total_score": 71.9,
+            "raw_score_before_guardrail": 71.9,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 82.3,
+              "load_headroom": 65,
+              "role_fit": 80,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 6,
+              "active_wip_weighted": 0.7,
+              "max_active_wip": 10,
+              "recent_2d_handled": 3,
+              "recent_7d_handled": 8,
+              "recent_30d_handled": 9,
+              "median_response_hours": 147.14,
+              "availability": "available",
+              "load_pressure_ratio": 0.2
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/params.py",
+              "python/tla_dsl/catlass/tla/tensor.py"
+            ],
+            "matched_paths_count": 2,
+            "flags": [
+              "dual_governance_role",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 2/4 个改动文件",
+              "模块 python 历史处理 7 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "zjw666888",
+            "display_name": "周建伟",
+            "role": "maintainer",
+            "roles": [
+              "maintainer",
+              "committer"
+            ],
+            "role_label": "SIG Maintainer",
+            "scope_sources": [
+              "owners_committer",
+              "sig_maintainer"
+            ],
+            "priority_tier": "B",
+            "total_score": 71.4,
+            "raw_score_before_guardrail": 71.4,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 80.9,
+              "load_headroom": 65,
+              "role_fit": 80,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 0.7,
+              "max_active_wip": 10,
+              "recent_2d_handled": 2,
+              "recent_7d_handled": 6,
+              "recent_30d_handled": 6,
+              "median_response_hours": 151.21,
+              "availability": "available",
+              "load_pressure_ratio": 0.13
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/params.py",
+              "python/tla_dsl/catlass/tla/tensor.py"
+            ],
+            "matched_paths_count": 2,
+            "flags": [
+              "dual_governance_role",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 2/4 个改动文件",
+              "模块 python 历史处理 6 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "sunhao_hw",
+            "display_name": "孙昊",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 68.9,
+            "raw_score_before_guardrail": 68.9,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 67.3,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 5,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 4,
+              "recent_30d_handled": 9,
+              "median_response_hours": 151.11,
+              "availability": "available",
+              "load_pressure_ratio": 0.09
+            },
+            "matched_modules": [
+              "tests"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 tests 历史处理 4 次（20 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "init__zhb__",
+            "display_name": "张浩波",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 67.5,
+            "raw_score_before_guardrail": 67.5,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 80.4,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 5,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 19,
+              "active_wip_weighted": 3.5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 26,
+              "recent_30d_handled": 46,
+              "median_response_hours": 71.48,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 python 历史处理 1 次（18 天前活跃）",
+              "模块 tests 历史处理 16 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 3.5/10.0，Issue 5 / 待审 PR 0，近 2 日 11 单 / 近 7 日 26 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "mdrumond",
+            "display_name": "MarioDrumond",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 66.7,
+            "raw_score_before_guardrail": 66.7,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 61.8,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 1,
+              "median_response_hours": 73.24,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 python 历史处理 2 次（14 天前活跃）",
+              "模块 tests 历史处理 1 次（113 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [
+          {
+            "handle": "yuantao_",
+            "display_name": "陶源",
+            "role": "committer",
+            "role_label": "单仓 Committer",
+            "module_fit": 95,
+            "raw_score_before_guardrail": 53,
+            "downgraded_score": 34.5,
+            "burnout_risk": "high",
+            "workload_snapshot": {
+              "open_issues_assigned": 6,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 72,
+              "active_wip_weighted": 4.2,
+              "max_active_wip": 10,
+              "recent_2d_handled": 36,
+              "recent_7d_handled": 88,
+              "recent_30d_handled": 155,
+              "median_response_hours": 2.6,
+              "availability": "available",
+              "load_pressure_ratio": 2.4
+            },
+            "reason": "触发防过载避让（强制降为 C 档）：当前在途加权负荷 4.2/10.0（Issue 6 / 待审 PR 0），近 2 日处理 36 单（阈值 15）、近 7 日 88 单"
+          }
+        ],
+        "excluded": [
+          {
+            "handle": "CheaterAbec",
+            "role": "committer",
+            "code": "self_review_forbidden",
+            "reason": "PR 派审硬规则：不能将 PR 分配给作者本人审阅。"
+          }
+        ],
+        "executive_summary": "cann/catlass #2166（PR 派审，识别模块：python、tests）首选 B 档 @tianxinghui（SIG Maintainer，综合分 71.9，容量待核）。已对高负荷相关维护者 @yuantao_ 触发防过载避让（见 avoided_overloaded）。另有 1 人按硬规则排除（如 PR 作者自审、观察期届满或暂停接单）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    },
+    {
+      "id": "real_pr_2165",
+      "label": "real_pr_2165",
+      "is_synthetic": false,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 2165,
+          "title": "[WIP]feat(python): 支持 Reduce 的 Int64 2VL 求和与最大值",
+          "body": "## 描述\n\n支持 Int64 双 VL 向量的求和和最大值规约。本 PR 仅包含 Reduce 对应的实现和测试。\n\n## 关联的Issue\n\n基于 [#1179](https://gitcode.com/cann/catlass/issues/1179) 的 B64 双寄存器基础能力，本 PR 按 TLA 与 Ascend C SIMD 接口对齐清单补齐该接口。\n\n## 原因\n\n补齐 Ascend 950 上 TLA 与 Ascend C SIMD 的 Reduce 接口差异。\n\n## 测试\n\n- 新增 4 个 Ascend 950 参数化用例，位于 `tests/dsl_battery/test_simd_x2_reduce.py`。\n- 通过 DSL 前端验证及 Ascend 950（3510）目标编译。\n- 实卡精度和内存结果待验证。运行环境没有可用的 NPU 设备。\n\n## 文档更新\n\n无。\n\n## 类型标签\n\n- [ ] Bug修复\n- [x] 新特性\n- [ ] 性能优化\n- [ ] 文档更新\n- [ ] 其他\n\n<!-- catlass-simd-b64: reduce -->\n",
+          "author": "CheaterAbec",
+          "labels": [
+            "stat/needs-squash",
+            "cann-cla/yes"
+          ],
+          "changed_files": [
+            "python/tla_dsl/catlass/core_api.py",
+            "python/tla_dsl/csrc/mlir/bc/Vector/vec_i64_2xvl.cpp",
+            "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+            "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+            "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp",
+            "python/tla_dsl/tests/lit/vector/simd/reduce-x2.mlir",
+            "tests/dsl_battery/test_simd_x2_reduce.py"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:pr:2165",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 2165
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "python",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          },
+          {
+            "module": "tests",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "tianxinghui",
+            "display_name": "田行辉",
+            "role": "maintainer",
+            "roles": [
+              "maintainer",
+              "committer"
+            ],
+            "role_label": "SIG Maintainer",
+            "scope_sources": [
+              "owners_committer",
+              "sig_maintainer"
+            ],
+            "priority_tier": "B",
+            "total_score": 72.5,
+            "raw_score_before_guardrail": 72.5,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 83.8,
+              "load_headroom": 65,
+              "role_fit": 80,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 6,
+              "active_wip_weighted": 0.7,
+              "max_active_wip": 10,
+              "recent_2d_handled": 3,
+              "recent_7d_handled": 8,
+              "recent_30d_handled": 9,
+              "median_response_hours": 147.14,
+              "availability": "available",
+              "load_pressure_ratio": 0.2
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/core_api.py",
+              "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+              "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+              "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp"
+            ],
+            "matched_paths_count": 4,
+            "flags": [
+              "dual_governance_role",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 4/7 个改动文件",
+              "模块 python 历史处理 7 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "zjw666888",
+            "display_name": "周建伟",
+            "role": "maintainer",
+            "roles": [
+              "maintainer",
+              "committer"
+            ],
+            "role_label": "SIG Maintainer",
+            "scope_sources": [
+              "owners_committer",
+              "sig_maintainer"
+            ],
+            "priority_tier": "B",
+            "total_score": 71.9,
+            "raw_score_before_guardrail": 71.9,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 82.3,
+              "load_headroom": 65,
+              "role_fit": 80,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 0.7,
+              "max_active_wip": 10,
+              "recent_2d_handled": 2,
+              "recent_7d_handled": 6,
+              "recent_30d_handled": 6,
+              "median_response_hours": 151.21,
+              "availability": "available",
+              "load_pressure_ratio": 0.13
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/core_api.py",
+              "python/tla_dsl/csrc/mlir/include/Dialect/Tla/IR/TlaSimdOps.td",
+              "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp",
+              "python/tla_dsl/csrc/mlir/lib/Passes/TlaVectorRegionSimdPass.cpp"
+            ],
+            "matched_paths_count": 4,
+            "flags": [
+              "dual_governance_role",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 4/7 个改动文件",
+              "模块 python 历史处理 6 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "weixin_42818618",
+            "display_name": "祝松祥",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 69,
+            "raw_score_before_guardrail": 69,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 67.5,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 1,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 0.7,
+              "max_active_wip": 10,
+              "recent_2d_handled": 2,
+              "recent_7d_handled": 2,
+              "recent_30d_handled": 2,
+              "median_response_hours": 9.55,
+              "availability": "available",
+              "load_pressure_ratio": 0.13
+            },
+            "matched_modules": [
+              "python"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/core_api.py",
+              "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp"
+            ],
+            "matched_paths_count": 2,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 2/7 个改动文件",
+              "模块 python 历史处理 2 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "Chen_HaoWen",
+            "display_name": "陈昊文",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 69,
+            "raw_score_before_guardrail": 69,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 67.5,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 1,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 1.5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 4,
+              "recent_7d_handled": 6,
+              "recent_30d_handled": 6,
+              "median_response_hours": 24.71,
+              "availability": "available",
+              "load_pressure_ratio": 0.27
+            },
+            "matched_modules": [
+              "python",
+              "tests"
+            ],
+            "matched_paths": [
+              "python/tla_dsl/catlass/core_api.py",
+              "python/tla_dsl/csrc/mlir/lib/Dialect/Tla/IR/TlaOps.cpp"
+            ],
+            "matched_paths_count": 2,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 2/7 个改动文件",
+              "模块 python 历史处理 2 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "sunhao_hw",
+            "display_name": "孙昊",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 68.9,
+            "raw_score_before_guardrail": 68.9,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 67.3,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 5,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 4,
+              "recent_30d_handled": 9,
+              "median_response_hours": 151.11,
+              "availability": "available",
+              "load_pressure_ratio": 0.09
+            },
+            "matched_modules": [
+              "tests"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 tests 历史处理 4 次（20 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [
+          {
+            "handle": "yuantao_",
+            "display_name": "陶源",
+            "role": "committer",
+            "role_label": "单仓 Committer",
+            "module_fit": 96.4,
+            "raw_score_before_guardrail": 53.6,
+            "downgraded_score": 34.8,
+            "burnout_risk": "high",
+            "workload_snapshot": {
+              "open_issues_assigned": 6,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 72,
+              "active_wip_weighted": 4.2,
+              "max_active_wip": 10,
+              "recent_2d_handled": 36,
+              "recent_7d_handled": 88,
+              "recent_30d_handled": 155,
+              "median_response_hours": 2.6,
+              "availability": "available",
+              "load_pressure_ratio": 2.4
+            },
+            "reason": "触发防过载避让（强制降为 C 档）：当前在途加权负荷 4.2/10.0（Issue 6 / 待审 PR 0），近 2 日处理 36 单（阈值 15）、近 7 日 88 单"
+          }
+        ],
+        "excluded": [
+          {
+            "handle": "CheaterAbec",
+            "role": "committer",
+            "code": "self_review_forbidden",
+            "reason": "PR 派审硬规则：不能将 PR 分配给作者本人审阅。"
+          }
+        ],
+        "executive_summary": "cann/catlass #2165（PR 派审，识别模块：python、tests）首选 B 档 @tianxinghui（SIG Maintainer，综合分 72.5，容量待核）。已对高负荷相关维护者 @yuantao_ 触发防过载避让（见 avoided_overloaded）。另有 1 人按硬规则排除（如 PR 作者自审、观察期届满或暂停接单）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    },
+    {
+      "id": "synthetic_gemm_probe",
+      "label": "synthetic_gemm_probe",
+      "is_synthetic": true,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 90001,
+          "title": "fix(gemm): block mmad alignment",
+          "body": "synthetic probe using real path include/catlass/gemm/block/block_mmad.hpp",
+          "author": "external_probe_user",
+          "changed_files": [
+            "include/catlass/gemm/block/block_mmad.hpp"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:pr:90001",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 90001
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "gemm",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "init__zhb__",
+            "display_name": "张浩波",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 73.2,
+            "raw_score_before_guardrail": 73.2,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 94.7,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 5,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 19,
+              "active_wip_weighted": 3.5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 26,
+              "recent_30d_handled": 46,
+              "median_response_hours": 71.48,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "gemm"
+            ],
+            "matched_paths": [
+              "include/catlass/gemm/block/block_mmad.hpp"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 1/1 个改动文件",
+              "模块 gemm 历史处理 9 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 3.5/10.0，Issue 5 / 待审 PR 0，近 2 日 11 单 / 近 7 日 26 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "longjihui",
+            "display_name": "龙吉晖",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 70.3,
+            "raw_score_before_guardrail": 70.3,
+            "burnout_risk": "medium",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 87.3,
+              "load_headroom": 42.8,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 2,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 8,
+              "active_wip_weighted": 1.4,
+              "max_active_wip": 10,
+              "recent_2d_handled": 11,
+              "recent_7d_handled": 18,
+              "recent_30d_handled": 24,
+              "median_response_hours": 233.53,
+              "availability": "available",
+              "load_pressure_ratio": 0.73
+            },
+            "matched_modules": [
+              "gemm"
+            ],
+            "matched_paths": [
+              "include/catlass/gemm/block/block_mmad.hpp"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 1/1 个改动文件",
+              "模块 gemm 历史处理 4 次（0 天前活跃）",
+              "当前负荷偏忙（在途加权 1.4/10.0，Issue 2 / 待审 PR 0，近 2 日 11 单 / 近 7 日 18 单，且覆盖未完全核实），建议作为次优备选",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "zyy1357900",
+            "display_name": "zyy1357900",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 67.7,
+            "raw_score_before_guardrail": 67.7,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 84.9,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "gemm"
+            ],
+            "matched_paths": [
+              "include/catlass/gemm/block/block_mmad.hpp"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "近 90 天触达 1/1 个改动文件",
+              "模块 gemm 历史处理 3 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "yjp-hw",
+            "display_name": "yjp-hw",
+            "role": "historical_related",
+            "roles": [
+              "historical_related"
+            ],
+            "role_label": "历史相关贡献者",
+            "scope_sources": [
+              "historical_related"
+            ],
+            "priority_tier": "B",
+            "total_score": 59.7,
+            "raw_score_before_guardrail": 59.7,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 64.9,
+              "load_headroom": 65,
+              "role_fit": 45,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 3,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 1,
+              "recent_7d_handled": 2,
+              "recent_30d_handled": 3,
+              "median_response_hours": 24.42,
+              "availability": "available",
+              "load_pressure_ratio": 0.07
+            },
+            "matched_modules": [
+              "gemm"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "non_formal_owner",
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 gemm 历史处理 3 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "非正式 OWNERS 成员，适合作为辅助分诊/联合评审参考对象",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "Chen_HaoWen",
+            "display_name": "陈昊文",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "C",
+            "total_score": 39.7,
+            "raw_score_before_guardrail": 39.7,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 7.4,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 15
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 1,
+              "open_prs_engaged": 2,
+              "active_wip_weighted": 1.5,
+              "max_active_wip": 10,
+              "recent_2d_handled": 4,
+              "recent_7d_handled": 6,
+              "recent_30d_handled": 6,
+              "median_response_hours": 24.71,
+              "availability": "available",
+              "load_pressure_ratio": 0.27
+            },
+            "matched_modules": [
+              "gemm"
+            ],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "模块 gemm 历史处理 1 次（0 天前活跃）",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [
+          {
+            "handle": "yuantao_",
+            "display_name": "陶源",
+            "role": "committer",
+            "role_label": "单仓 Committer",
+            "module_fit": 79.1,
+            "raw_score_before_guardrail": 46.6,
+            "downgraded_score": 30.3,
+            "burnout_risk": "high",
+            "workload_snapshot": {
+              "open_issues_assigned": 6,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 72,
+              "active_wip_weighted": 4.2,
+              "max_active_wip": 10,
+              "recent_2d_handled": 36,
+              "recent_7d_handled": 88,
+              "recent_30d_handled": 155,
+              "median_response_hours": 2.6,
+              "availability": "available",
+              "load_pressure_ratio": 2.4
+            },
+            "reason": "触发防过载避让（强制降为 C 档）：当前在途加权负荷 4.2/10.0（Issue 6 / 待审 PR 0），近 2 日处理 36 单（阈值 15）、近 7 日 88 单"
+          }
+        ],
+        "excluded": [],
+        "executive_summary": "cann/catlass #90001（PR 派审，识别模块：gemm）首选 B 档 @init__zhb__（单仓 Committer，综合分 73.2，容量待核）。已对高负荷相关维护者 @yuantao_ 触发防过载避让（见 avoided_overloaded）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    },
+    {
+      "id": "synthetic_tools_probe",
+      "label": "synthetic_tools_probe",
+      "is_synthetic": true,
+      "input": {
+        "work_item": {
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 90002,
+          "title": "fix(tools): mstuner_catlass parameter check",
+          "body": "synthetic probe for tools entry_configs",
+          "author": "external_probe_user",
+          "changed_files": [
+            "tools/tuner/run.py"
+          ]
+        },
+        "store_path": "data/samples/cann_catlass-profiles.sqlite",
+        "llm_mode": "deterministic",
+        "evaluated_at": "2026-12-08T03:10:23.498Z"
+      },
+      "result": {
+        "platform_object": {
+          "id": "atomgit:cann/catlass:pr:90002",
+          "platform": "atomgit",
+          "repository": "cann/catlass",
+          "kind": "pr",
+          "number": 90002
+        },
+        "authority": "Hypothesis",
+        "egress_mode_recommended": "shadow",
+        "recommendation_status": "recommended",
+        "resolved_modules": [
+          {
+            "module": "tools",
+            "confidence": 1,
+            "source": "changed_files",
+            "evidence_quote": null,
+            "evidence_field": null,
+            "evidence_span": null,
+            "evidence_span_utf16": null
+          }
+        ],
+        "recommended_list": [
+          {
+            "handle": "gong-siwei",
+            "display_name": "龚思维",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 82,
+            "raw_score_before_guardrail": 82,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 100,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "tools"
+            ],
+            "matched_paths": [
+              "tools/tuner/run.py"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "负责路径命中 1/1 个改动文件",
+              "分工覆盖模块：tools",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 1
+          },
+          {
+            "handle": "MTQ999",
+            "display_name": "MTQ999",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 82,
+            "raw_score_before_guardrail": 82,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 100,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "tools"
+            ],
+            "matched_paths": [
+              "tools/tuner/run.py"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "负责路径命中 1/1 个改动文件",
+              "分工覆盖模块：tools",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 2
+          },
+          {
+            "handle": "yan_yw",
+            "display_name": "yan_yw",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "B",
+            "total_score": 82,
+            "raw_score_before_guardrail": 82,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 100,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 50
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [
+              "tools"
+            ],
+            "matched_paths": [
+              "tools/tuner/run.py"
+            ],
+            "matched_paths_count": 1,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "负责路径命中 1/1 个改动文件",
+              "分工覆盖模块：tools",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 3
+          },
+          {
+            "handle": "charly_litao",
+            "display_name": "李涛",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "C",
+            "total_score": 36.8,
+            "raw_score_before_guardrail": 36.8,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 0,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 15
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 0,
+              "recent_7d_handled": 0,
+              "recent_30d_handled": 0,
+              "median_response_hours": null,
+              "availability": "available",
+              "load_pressure_ratio": 0
+            },
+            "matched_modules": [],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "与当前事项模块/路径无直接命中，仅作备选参考",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 4
+          },
+          {
+            "handle": "CheaterAbec",
+            "display_name": "倪宇昊",
+            "role": "committer",
+            "roles": [
+              "committer"
+            ],
+            "role_label": "单仓 Committer",
+            "scope_sources": [
+              "owners_committer"
+            ],
+            "priority_tier": "C",
+            "total_score": 36.8,
+            "raw_score_before_guardrail": 36.8,
+            "burnout_risk": "unknown",
+            "capacity_verified": false,
+            "score_breakdown": {
+              "module_fit": 0,
+              "load_headroom": 65,
+              "role_fit": 100,
+              "duty_balance": 15
+            },
+            "workload_snapshot": {
+              "open_issues_assigned": 0,
+              "open_prs_reviewing": 0,
+              "open_prs_engaged": 0,
+              "active_wip_weighted": 0,
+              "max_active_wip": 10,
+              "recent_2d_handled": 1,
+              "recent_7d_handled": 14,
+              "recent_30d_handled": 14,
+              "median_response_hours": 180.83,
+              "availability": "available",
+              "load_pressure_ratio": 0.31
+            },
+            "matched_modules": [],
+            "matched_paths": [],
+            "matched_paths_count": 0,
+            "flags": [
+              "capacity_unverified"
+            ],
+            "data_gaps": [
+              "snapshot_incomplete"
+            ],
+            "reasons": [
+              "与当前事项模块/路径无直接命中，仅作备选参考",
+              "职责或履历已纳入，但容量待核（采集存在截断、未归属跳过或窗口不足，观察值不足以证明空闲），未给空闲或履职加分，上限 B 档",
+              "数据质量提示：snapshot_incomplete"
+            ],
+            "rank": 5
+          }
+        ],
+        "co_reviewers": [],
+        "avoided_overloaded": [],
+        "excluded": [],
+        "executive_summary": "cann/catlass #90002（PR 派审，识别模块：tools）首选 B 档 @gong-siwei（单仓 Committer，综合分 82.0，容量待核）。注意：画像快照存在采集截断、窗口不足或端点失败，所有低观察负荷均按容量待核处理。",
+        "llm_advisory_note": null,
+        "summary_source": "deterministic_template",
+        "data_freshness": {
+          "synced_at": "2026-12-08T03:09:23.498196+00:00",
+          "evaluated_at": "2026-12-08T03:10:23.498000+00:00",
+          "synced_at_status": "fresh",
+          "coverage_status": "incomplete",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "snapshot_age_hours": 0.02,
+          "max_age_hours": 24,
+          "is_stale": false,
+          "is_future": false,
+          "time_unverified": false,
+          "lookback_days": 30,
+          "short_lookback": false,
+          "is_truncated": true,
+          "truncated_collections": [
+            "recent_issues",
+            "issue_comments",
+            "recent_prs",
+            "pr_details",
+            "pr_detail_pages",
+            "open_pr_details",
+            "unknown_author_issue_comments"
+          ],
+          "endpoint_errors": 0,
+          "pr_details_failed": 0,
+          "open_prs_missing_details": 9,
+          "unknown_author_prs_skipped": 0,
+          "unknown_author_issue_comments_skipped": 87,
+          "is_incomplete": true
+        },
+        "trace": {
+          "plugin_id": "dsh-community-maintainer-triage",
+          "plugin_version": "0.6.1",
+          "llm_mode": "deterministic",
+          "data_sources": [
+            "sqlite_store:cann_catlass-profiles.sqlite"
+          ],
+          "policy_sha256": "b85a9a40a439794527e71536908e79bef120535ad3d9c33fbf0f083750e0f5a5",
+          "snapshot_sha256": "795856689d5c30f218a81c7ebcf3d3f0f576de14257384be94ff09d97c6f4fb2",
+          "roster_commit_sha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+          "matched_sigs": [
+            "catlass",
+            "security"
+          ],
+          "strict_case_gitcode_id": true,
+          "candidate_committers_configured": 0,
+          "scope_pool_size": 45,
+          "peer_median_7d_handled": 22,
+          "all_committers_saturated": false,
+          "relevant_committers_saturated": false,
+          "no_relevant_committers": false,
+          "llm_stages_called": [],
+          "llm_stage_outcomes": {
+            "infer_modules": "skipped",
+            "summarize_recommendation": "skipped"
+          },
+          "llm_fallbacks": [],
+          "llm_advisory_template": null,
+          "module_inference_used_llm": false,
+          "ranking_affected_by_llm_module_hint": false,
+          "deterministic_scoring_enforced": true
+        },
+        "analysis": {
+          "method": "deterministic_only",
+          "evaluation_sha256": "b99141f38e45d22d9bd22768db01f26a2374e2467390c602300d509178509702"
+        }
+      }
+    }
+  ]
+}

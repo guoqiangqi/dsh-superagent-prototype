@@ -1,0 +1,41 @@
+{
+  "description": "Low-completion non-malicious contributor (T=20 < 40, 1/5 PRs merged, slow review follow-up, zero machine farming, static check still failing) -> DEFER to back of Maintainer queue & hold Compile",
+  "expected": {
+    "verdict": "defer",
+    "queue_priority": "lowest_defer",
+    "compile_gate_recommendation": "hold_manual_review",
+    "contributor_archetype": "low_trust_deferred_contributor"
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 19201,
+      "author": "casual_low_followup_dev",
+      "title": "fix(pooling): adjust AvgPool2D padding helper",
+      "body": "Adjust padding helper logic for AvgPool2D.",
+      "changed_files": ["pooling/avg_pool_2d/op_host/avg_pool_2d.cpp"],
+      "static_check": {
+        "status": "failed_pending",
+        "findings_total": 3,
+        "findings_resolved": 0,
+        "findings_ignored": 0,
+        "skill_id": "ascendc-code-review"
+      }
+    },
+    "profile": {
+      "handle": "casual_low_followup_dev",
+      "closed_prs_total": 5,
+      "merged_prs_count": 1,
+      "closed_unmerged_prs_count": 4,
+      "actionable_review_items_count": 4,
+      "median_response_workdays": 16.0,
+      "effective_responses_count": 1,
+      "followup_required_items_count": 4,
+      "followup_completed_items_count": 1
+    },
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

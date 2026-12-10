@@ -1,0 +1,33 @@
+{
+  "description": "Verified external domain expert ('业界大拿试水') submitting an unconventional stress-test Issue in cann/ops-nn without any automated points-farming behavior -> ADMIT (expedite attention, never misclassified as spam)",
+  "expected": {
+    "verdict": "admit",
+    "queue_priority": "expedite",
+    "compile_gate_recommendation": "prioritize_compile",
+    "contributor_archetype": "verified_external_expert"
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "issue",
+      "number": 19300,
+      "author": "prof_hpc_kernel_guru",
+      "title": "FlashAttentionScore 在极长序列非对称 causal mask 下的 L0C 累加精度与流水排布探讨",
+      "body": "我们在做超长上下文稀疏注意力实验时试了一下 ops-nn 的 FlashAttentionScore，构造了一组非常规非对齐 block mask，发现尾块缩放存在 1ulp 偏差，附最小算子直调复现。",
+      "labels": ["Discussion"]
+    },
+    "profile": {
+      "handle": "prof_hpc_kernel_guru",
+      "display_name": "Prof. HPC Guru",
+      "affiliation_tier": "partner_org",
+      "affiliation_type": "university",
+      "verified_external_expert": true,
+      "closed_prs_total": 0,
+      "decided_issues_count": 1,
+      "valid_issues_count": 1
+    },
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

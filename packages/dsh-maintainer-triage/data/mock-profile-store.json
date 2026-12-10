@@ -1,0 +1,211 @@
+{
+  "schema_version": "0.6",
+  "synced_at": "2026-12-07T08:00:00+00:00",
+  "coverage": {
+    "repository": "cann/ops-nn",
+    "synced_at": "2026-12-07T08:00:00+00:00",
+    "lookback_days": 30,
+    "open_issues_scanned": 8,
+    "recent_issues_scanned": 30,
+    "issue_comments_scanned": 60,
+    "open_prs_scanned": 12,
+    "open_prs_in_detail_set": 12,
+    "open_prs_with_details": 12,
+    "open_prs_missing_details": 0,
+    "recent_prs_scanned": 40,
+    "pr_details_requested": 40,
+    "pr_details_fetched": 40,
+    "endpoint_errors": 0,
+    "pr_details_failed": 0,
+    "unknown_author_prs_skipped": 0,
+    "unknown_author_issue_comments_skipped": 0,
+    "truncated": false,
+    "truncated_collections": []
+  },
+  "description": "CANN 单仓维护者画像仿真库（用于首版插件离线开发、方案 A 只读适配器验证与对照演示）",
+  "repositories": {
+    "cann/ops-nn": {
+      "known_modules": [
+        "conv2d",
+        "matmul",
+        "attention",
+        "pooling",
+        "runtime",
+        "build"
+      ],
+      "module_aliases": {
+        "conv2d": ["卷积", "conv", "convolution", "depthwise"],
+        "matmul": ["矩阵乘", "gemm", "batchmatmul", "bmm"],
+        "attention": ["flashattention", "注意力", "fa", "sdpa"],
+        "pooling": ["池化", "maxpool", "avgpool"],
+        "runtime": ["算子下发", "aclrt", "stream", "显存", "tiling"],
+        "build": ["编译", "cmake", "打包", "ci"]
+      },
+      "module_paths": {
+        "conv2d": ["src/ops/conv/**", "tests/ut/ops/conv/**"],
+        "matmul": ["src/ops/matmul/**", "tests/ut/ops/matmul/**"],
+        "attention": ["src/ops/attention/**", "tests/ut/ops/attention/**"],
+        "pooling": ["src/ops/pooling/**"],
+        "runtime": ["src/runtime/**", "src/tiling/**"],
+        "build": ["CMakeLists.txt", "cmake/**", "scripts/build/**"]
+      },
+      "scope": {
+        "committers": ["zhang_san", "li_si", "wang_wu", "zhou_qi"],
+        "maintainers": ["chen_ming"],
+        "related_contributors": ["sun_ba"]
+      },
+      "candidate_committers": [
+        {
+          "gitcode_id": "zhao_liu",
+          "mentor": "li_si",
+          "paths": ["src/ops/conv/**", "tests/ut/ops/conv/**"],
+          "started_at": "2026-11-01",
+          "expires_at": "2027-03-31",
+          "source": "sig_roster"
+        }
+      ],
+      "profiles": [
+        {
+          "handle": "zhang_san",
+          "display_name": "张三",
+          "role": "committer",
+          "modules": ["conv2d", "runtime"],
+          "owned_paths": ["src/ops/conv/**", "src/tiling/**"],
+          "recent_touched_paths": ["src/ops/conv/conv2d_kernel.cc"],
+          "open_issues_assigned": 4,
+          "open_prs_reviewing": 8,
+          "recent_2d_handled": 30,
+          "recent_7d_handled": 52,
+          "recent_30d_handled": 118,
+          "median_response_hours": 1.8,
+          "availability": "available",
+          "module_experience": {
+            "conv2d": { "handled_count": 42, "last_active_days_ago": 1 },
+            "runtime": { "handled_count": 16, "last_active_days_ago": 3 }
+          },
+          "tags": ["core"]
+        },
+        {
+          "handle": "li_si",
+          "display_name": "李四",
+          "role": "committer",
+          "modules": ["conv2d", "pooling"],
+          "owned_paths": ["src/ops/conv/**", "src/ops/pooling/**"],
+          "recent_touched_paths": ["src/ops/conv/conv2d_tiling.cc"],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 1,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 1,
+          "recent_30d_handled": 12,
+          "median_response_hours": 5.5,
+          "availability": "available",
+          "module_experience": {
+            "conv2d": { "handled_count": 14, "last_active_days_ago": 5 },
+            "pooling": { "handled_count": 9, "last_active_days_ago": 12 }
+          },
+          "tags": ["ops"]
+        },
+        {
+          "handle": "wang_wu",
+          "display_name": "王五",
+          "role": "committer",
+          "modules": ["matmul", "attention"],
+          "owned_paths": ["src/ops/matmul/**", "src/ops/attention/**"],
+          "recent_touched_paths": ["src/ops/matmul/bmm_kernel.cc"],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 1,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 4,
+          "recent_30d_handled": 21,
+          "median_response_hours": 3.2,
+          "availability": "available",
+          "module_experience": {
+            "matmul": { "handled_count": 28, "last_active_days_ago": 2 },
+            "attention": { "handled_count": 19, "last_active_days_ago": 6 }
+          },
+          "tags": ["ops"]
+        },
+        {
+          "handle": "zhou_qi",
+          "display_name": "周七",
+          "role": "committer",
+          "modules": ["runtime", "build"],
+          "owned_paths": ["src/runtime/**", "cmake/**"],
+          "recent_touched_paths": ["CMakeLists.txt"],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 0,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 2,
+          "recent_30d_handled": 15,
+          "median_response_hours": 4.0,
+          "availability": "ooo",
+          "module_experience": {
+            "runtime": { "handled_count": 20, "last_active_days_ago": 10 },
+            "build": { "handled_count": 15, "last_active_days_ago": 8 }
+          },
+          "tags": ["infra"]
+        },
+        {
+          "handle": "chen_ming",
+          "display_name": "陈明",
+          "role": "maintainer",
+          "modules": ["conv2d", "matmul", "runtime"],
+          "owned_paths": ["src/ops/**"],
+          "recent_touched_paths": ["src/ops/conv/conv2d_infer_shape.cc"],
+          "open_issues_assigned": 2,
+          "open_prs_reviewing": 2,
+          "recent_2d_handled": 3,
+          "recent_7d_handled": 9,
+          "recent_30d_handled": 34,
+          "median_response_hours": 6.0,
+          "availability": "available",
+          "module_experience": {
+            "conv2d": { "handled_count": 22, "last_active_days_ago": 7 },
+            "matmul": { "handled_count": 18, "last_active_days_ago": 14 },
+            "runtime": { "handled_count": 11, "last_active_days_ago": 20 }
+          },
+          "tags": ["sig-maintainer"]
+        },
+        {
+          "handle": "zhao_liu",
+          "display_name": "赵六",
+          "role": "candidate_committer",
+          "modules": ["conv2d", "matmul"],
+          "owned_paths": [],
+          "recent_touched_paths": ["src/ops/conv/conv2d_kernel.cc", "tests/ut/ops/conv/test_conv2d.cc"],
+          "open_issues_assigned": 1,
+          "open_prs_reviewing": 0,
+          "recent_2d_handled": 1,
+          "recent_7d_handled": 2,
+          "recent_30d_handled": 8,
+          "median_response_hours": 4.5,
+          "availability": "available",
+          "module_experience": {
+            "conv2d": { "handled_count": 7, "last_active_days_ago": 4 },
+            "matmul": { "handled_count": 5, "last_active_days_ago": 15 }
+          },
+          "tags": ["high-potential", "mentee"]
+        },
+        {
+          "handle": "sun_ba",
+          "display_name": "孙八",
+          "role": "historical_related",
+          "modules": ["attention"],
+          "owned_paths": [],
+          "recent_touched_paths": ["src/ops/attention/flash_attn.cc"],
+          "open_issues_assigned": 0,
+          "open_prs_reviewing": 1,
+          "recent_2d_handled": 0,
+          "recent_7d_handled": 1,
+          "recent_30d_handled": 4,
+          "median_response_hours": 8.0,
+          "availability": "available",
+          "module_experience": {
+            "attention": { "handled_count": 6, "last_active_days_ago": 9 }
+          },
+          "tags": ["community"]
+        }
+      ]
+    }
+  }
+}

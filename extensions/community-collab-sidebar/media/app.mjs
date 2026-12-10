@@ -1295,19 +1295,54 @@ function renderMaintainerInbox(container) {
       cardHtml += `<div class="notice-box amber" style="font-size:11.5px;padding:6px 9px;">${esc(card.counterExampleWarning)}</div>`
     }
 
-    // Real CANN Contributor Trust Gate v0.2.0 Shadow Evidence
-    if (card.cannTrustAdvisory) {
+    // Unified Developer Profile (L1 SA realtime corpus + L2 CANN Contributor Trust Gate v0.2.1 shadow advisory)
+    if (card.authorProfile || card.cannTrustAdvisory) {
+      const prof = card.authorProfile
       const adv = card.cannTrustAdvisory
+      const badgeMap = {
+        cold_start_newcomer: { text: '🌱 新人冷启动保护', cls: 'decision' },
+        trusted_contributor: { text: '⭐ 可信贡献者', cls: 'decision' },
+        needs_extra_care: { text: '⚠️ 建议人工核验', cls: 'p0' },
+        standard: { text: '👤 常规贡献者', cls: '' },
+      }
+      const badgeInfo = prof ? (badgeMap[prof.guidanceBadge] ?? badgeMap.standard) : null
+      const verdictMap = {
+        admit: { text: 'L2 放行 (ADMIT)', cls: 'decision' },
+        defer: { text: 'L2 降序暂缓 (DEFER)', cls: 'p1' },
+        intercept: { text: 'L2 高危拦截 (INTERCEPT)', cls: 'p0' },
+      }
+      const vInfo = adv ? (verdictMap[adv.verdict] ?? { text: `L2 ${adv.verdict.toUpperCase()}`, cls: 'shadow' }) : null
+      const riskParts = []
+      if (prof?.recentRiskHits?.guardHits) riskParts.push(`风控 ${prof.recentRiskHits.guardHits}`)
+      if (prof?.recentRiskHits?.duplicates) riskParts.push(`重复 ${prof.recentRiskHits.duplicates}`)
+      if (prof?.recentRiskHits?.checkFailures) riskParts.push(`检错 ${prof.recentRiskHits.checkFailures}`)
+      const l1Meta = prof
+        ? `@${prof.login} · 合入 ${prof.prsMerged} PR · 提交 ${prof.issuesOpened + prof.prsOpened}${riskParts.length ? ` · ${riskParts.join(' / ')}` : ''}`
+        : ''
+      const dimLine = adv?.dimensionHighlights?.length
+        ? adv.dimensionHighlights.join(' · ')
+        : (adv?.coldStartProtected ? '样本不足（<3）记 N/A，冷启动保护不误杀新人' : '')
       cardHtml += `
-        <div class="sub-evidence">
+        <div class="sub-evidence" data-profile-card="${esc(card.cardId)}">
           <div class="sub-evidence-title">
-            <span>CANN 贡献者可信画像插件 (${esc(adv.pluginId)} v${esc(adv.pluginVersion)})</span>
-            <span class="tag shadow">egress: ${esc(adv.egressMode)} · ${esc(adv.verdict.toUpperCase())}</span>
+            <span>开发者画像参考${adv ? ` (L1 + L2 v${esc(adv.pluginVersion)})` : ' (L1 实时)'}</span>
+            <span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
+              ${badgeInfo ? `<span class="tag ${esc(badgeInfo.cls)}">${esc(badgeInfo.text)}</span>` : ''}
+              ${vInfo ? `<span class="tag ${esc(vInfo.cls)}">${esc(vInfo.text)}</span>` : ''}
+              ${adv?.coldStartProtected ? '<span class="tag shadow">冷启动 N/A</span>' : ''}
+            </span>
           </div>
-          <div style="color:var(--text-muted);">队列建议：<code>${esc(adv.queuePriority)}</code> · Compile 门禁：<code>${esc(adv.compileGateRecommendation)}</code></div>
-          <ul class="signal-list">
-            ${adv.triggeredSignals.slice(0, 4).map(s => `<li><strong>[${esc(s.severity)}] ${esc(s.code)}</strong>：${esc(s.evidence)}</li>`).join('')}
-          </ul>
+          ${prof ? `<div style="font-size:11.5px;color:var(--text-muted);">${esc(l1Meta)}${prof.guidanceText ? ` — ${esc(prof.guidanceText)}` : ''}</div>` : ''}
+          ${adv ? `
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+              L2 建议：队列 <code>${esc(adv.queuePriority)}</code> · Compile 门禁 <code>${esc(adv.compileGateRecommendation)}</code>${adv.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(adv.trustScore))}</strong>` : ''}${dimLine ? ` · ${esc(dimLine)}` : ''}
+            </div>
+            ${adv.triggeredSignals?.length ? `
+              <ul class="signal-list">
+                ${adv.triggeredSignals.slice(0, 4).map(s => `<li><strong>[${esc(s.severity)}] ${esc(s.code)}</strong>：${esc(s.evidence)}</li>`).join('')}
+              </ul>
+            ` : ''}
+          ` : ''}
         </div>
       `
     }
@@ -1332,13 +1367,14 @@ function renderMaintainerInbox(container) {
 
     if (card.cannTriageAdvisory) {
       const tr = card.cannTriageAdvisory
+      const rosterTag = tr.rosterCommitSha ? ` · @${tr.rosterCommitSha.slice(0, 8)}` : ''
       cardHtml += `
-        <div class="sub-evidence">
+        <div class="sub-evidence" data-triage-card="${esc(card.cardId)}">
           <div class="sub-evidence-title">
-            <span>CANN 维护者分诊插件 (v${esc(tr.pluginVersion)} · cann/community@${esc((tr.rosterCommitSha ?? '').slice(0, 8))})</span>
+            <span>L2 维护者分诊建议 (v${esc(tr.pluginVersion)}${esc(rosterTag)})</span>
             <span class="tag shadow">egress: shadow</span>
           </div>
-          <div>主审推荐：${tr.recommendedPrimary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}</div>
+          ${tr.recommendedPrimary.length ? `<div>主审推荐：${tr.recommendedPrimary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}</div>` : ''}
           ${tr.coReviewers.length ? `<div style="color:var(--ca-amber);">候补观察期陪审：${tr.coReviewers.map(c => `<strong>@${esc(c.handle)}</strong> (导师 @${esc(c.mentor)} · non_binding=true)`).join(', ')}</div>` : ''}
           ${tr.avoidedOverloaded.length ? `<div style="color:var(--text-muted);">过载自动避让：@${esc(tr.avoidedOverloaded.join(', @'))}</div>` : ''}
         </div>

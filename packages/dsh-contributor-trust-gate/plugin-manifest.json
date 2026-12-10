@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.1",
+  "plugin_id": "dsh-community-contributor-trust-gate",
+  "cordis_id": "community-contributor-trust-gate",
+  "version": "0.2.1",
+  "layer": "L4_stateless_domain_plugin",
+  "tool_name": "community_evaluate_contributor_trust_gate",
+  "workflow_stages": [
+    "I0_issue_admission_gate",
+    "P0_pr_admission_gate",
+    "P2_pr_compile_queue_gate"
+  ],
+  "input_event_types": [
+    "issue.submitted_for_admission",
+    "pr.submitted_for_admission",
+    "pr.static_check_updated_for_compile_queue"
+  ],
+  "readonly_data_sources": [
+    "inline_payload",
+    "json_contributor_store",
+    "sqlite_contributor_store",
+    "owners_sig_yaml"
+  ],
+  "write_permissions": [],
+  "output_authority": "Hypothesis",
+  "default_egress_mode": "shadow",
+  "output_schema_ref": "./index.mjs#output",
+  "resource_limits": {
+    "max_input_bytes": 524288,
+    "max_frame_bytes": 2097152,
+    "default_timeout_ms": 60000,
+    "default_llm_stage_timeout_ms": 15000,
+    "max_llm_stages": 2,
+    "max_provider_requests": 4,
+    "max_output_utf8_bytes": 1400000,
+    "evidence_items_sample_limit": 12
+  },
+  "safety_invariants": [
+    "Zero remote repository write credentials or network writes.",
+    "Deterministic Python code exclusively computes T1-T6 trust scores, S1-S6 anti-abuse risk signals, three-tier admission verdicts (intercept / defer / admit), Compile queue priority, and primary executive summaries.",
+    "Cold-start newcomers without sufficient closed history receive N/A (not penalized as low trust) and are never falsely intercepted unless exhibiting extreme machine-burst flooding or verified rule violations.",
+    "Optional Stage 1 LLM submission signal classification requires case-sensitive single-field verbatim quote span verification and cannot downgrade a deterministic intercept redline.",
+    "Optional Stage 3 LLM outputs ONLY closed action/signal enum codes (zero free-form prose accepted); deterministic templates render all handles, metrics, and reasons with independent stage timeout fallback.",
+    "Trusted host configs can lock disableLlm, profileStorePath, governance/clock inputs, and policy via allowCallerStoreOverride and allowCallerPolicyOverride."
+  ]
+}

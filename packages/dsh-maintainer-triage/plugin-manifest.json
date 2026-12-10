@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.2",
+  "plugin_id": "dsh-community-maintainer-triage",
+  "cordis_id": "community-maintainer-triage",
+  "version": "0.6.1",
+  "layer": "L4_stateless_domain_plugin",
+  "tool_name": "community_recommend_triage_assignees",
+  "workflow_stages": [
+    "I1_issue_triage",
+    "P5_pr_review_assignment"
+  ],
+  "input_event_types": [
+    "issue.waiting_assignment",
+    "pr.waiting_review_assignment"
+  ],
+  "readonly_data_sources": [
+    "inline_payload",
+    "json_profile_store",
+    "sqlite_profile_store",
+    "owners_sig_yaml",
+    "community_sig_roster"
+  ],
+  "write_permissions": [],
+  "output_authority": "Hypothesis",
+  "default_egress_mode": "shadow",
+  "output_schema_ref": "./index.mjs#output",
+  "resource_limits": {
+    "max_input_bytes": 524288,
+    "max_frame_bytes": 2097152,
+    "default_timeout_ms": 60000,
+    "default_llm_stage_timeout_ms": 15000,
+    "max_llm_stages": 2,
+    "max_provider_requests": 4,
+    "max_output_utf8_bytes": 1400000,
+    "matched_paths_sample_limit": 20
+  },
+  "safety_invariants": [
+    "Zero remote repository write credentials or network writes.",
+    "Deterministic code exclusively executes hard filters, scoring, unknown-capacity guardrails, burnout downgrade, strict Top-K selection, mentor co-review pairing, and primary executive_summary facts.",
+    "Cross-repo community sig_roster binds to protected branch roster_commit_sha (rejecting external URLs), enforces strict_case_gitcode_id on governance membership while keeping PR self-review exclusion case-insensitive, and gives local in-repo OWNERS override priority.",
+    "Probationary candidate_committers require gitcode_id + mentor + paths + expires_at, never enter recommended_list as standalone binding assignees (even under full formal overload), and emit non-binding co_reviewers only when an A/B formal owner is recommended.",
+    "Optional Stage 1 LLM module inference is bounded to known_modules with case-sensitive single-field verbatim quote span checks; Optional Stage 3 LLM outputs ONLY closed action/angle enum codes and verified handles.",
+    "Trusted host configs can lock disableLlm, profileStorePath, sig_roster, candidate_committers, strict_case_gitcode_id, module dictionaries/aliases/paths, replay clock, and policy via allowCallerStoreOverride/allowCallerPolicyOverride."
+  ]
+}

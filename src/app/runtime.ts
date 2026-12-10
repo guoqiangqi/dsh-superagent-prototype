@@ -578,6 +578,11 @@ export class Runtime extends Service implements SourceHost {
         getPrimarySource: () => getActiveSource(sourceOverride),
         getGitcodeApiBase,
         getPrecheckRules,
+        getDeveloperProfile: (login: string) => {
+          const repo = getActiveRepo(sourceOverride)
+          const primarySource = getActiveSource(sourceOverride)
+          return corpus.getDeveloperProfile(primarySource, repo, login)
+        },
         syncObservedItemState: (item: {
           readonly kind: 'issue' | 'pr'
           readonly number: number

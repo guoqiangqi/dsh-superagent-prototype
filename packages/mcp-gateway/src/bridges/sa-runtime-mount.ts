@@ -26,6 +26,7 @@ import {
   type WriteLeaseRecord,
 } from '../../../policy-engine/src/index.ts'
 import { GitcodeIdentityResolver } from '../auth/gitcode-identity.ts'
+import { CannProfileEnhancer } from '../enhancers/cann-profile-bridge.ts'
 import { CommunityMcpGatewayService } from '../gateway/core-service.ts'
 import { createGatewayHttpServer, resolveGatewayBindHost } from '../http/gateway-http.ts'
 import { McpProtocolDispatcher } from '../mcp/protocol.ts'
@@ -49,7 +50,17 @@ import {
   type SaRuntimeLike,
 } from './sa-runtime-host.ts'
 import { redactDiagnosticText } from '../gateway/desensitize.ts'
-import type { ContributorAppealRecord, ContributorWorkItemStatus, DraftDecisionOverrideInput, MaintainerInboxCard, OutboundGovernanceReceipt, RepoIssueTemplateSummary } from '../types.ts'
+import type {
+  AuthorProfileSummary,
+  CannTriageAdvisorySummary,
+  CannTrustAdvisorySummary,
+  ContributorAppealRecord,
+  ContributorWorkItemStatus,
+  DraftDecisionOverrideInput,
+  MaintainerInboxCard,
+  OutboundGovernanceReceipt,
+  RepoIssueTemplateSummary,
+} from '../types.ts'
 
 /** Structural subset of `superagent/src/app/policy-engine-bridge.ts` (`PolicyEngineBridge`) used for zero-coupling mounting. */
 export interface SaPolicyEngineBridgeLike {
@@ -139,6 +150,22 @@ export interface PersistedCiDiagnosisLike {
   readonly updatedAt?: string
 }
 
+export interface SaDeveloperProfileLike {
+  readonly login: string
+  readonly trustTier: 'maintainer' | 'trusted' | 'regular' | 'newcomer' | 'restricted'
+  readonly score: number
+  readonly issuesOpened: number
+  readonly prsOpened: number
+  readonly prsMerged: number
+  readonly duplicates: number
+  readonly spamHits: number
+  readonly injectionHits: number
+  readonly checkFailures: number
+  readonly windowCount?: number
+  readonly burstCount?: number
+  readonly updatedAt?: string
+}
+
 export interface CreateSaPolicyEngineBridgeHostOptions {
   readonly platform?: 'gitcode' | 'atomgit'
   readonly targetBranch?: string
@@ -156,6 +183,10 @@ export interface CreateSaPolicyEngineBridgeHostOptions {
   readonly getIssueVerification?: (issueNumber: number) => { readonly verdict?: string; readonly summary?: string } | undefined
   /** Optional live SA `prCheck` / `issueCheck` rule settings. */
   readonly getPrecheckRules?: () => HostPrecheckRules
+  /** Optional L1 developer profile reader backed by SA `corpus.sqlite` (`developer_profile` table). */
+  readonly getDeveloperProfile?: (login: string) => SaDeveloperProfileLike | undefined
+  /** Optional L2 CANN profile enhancer (`dsh-contributor-trust-gate` + `dsh-maintainer-triage`), enabled by default unless `false` or `COMMUNITY_MCP_PROFILE_ENHANCER=0`. */
+  readonly profileEnhancer?: CannProfileEnhancer | false
   /** Optional write-through sync back into SA `corpus` & `policyEngine` when MCP live checks detect closed/merged/reopened/updated items. */
   readonly syncObservedItemState?: (item: {
     readonly kind: 'issue' | 'pr'
@@ -2168,8 +2199,226 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const forge = options.getForge()
       return forge ? forge.comments(number, isPull).catch(() => []) : []
     },
+    async enrichDecisionCardProfiles(input) {
+      const author = input.author?.trim()
+      const repo = options.getRepository() || 'default/repo'
+      const compiled = options.policyEngine.getCompiled()
+      const indexedAll = listIndexedItemsSync()
+
+      // 1. L1 real-time developer profile from SA `corpus.sqlite` (`developer_profile` + live corpus items)
+      let authorProfile: AuthorProfileSummary | undefined
+      let inlineTrustProfile: Record<string, unknown> | undefined
+      const l1Raw = author ? options.getDeveloperProfile?.(author) : undefined
+
+      if (author) {
+        const lowerAuthor = author.toLowerCase()
+        const authorItems = indexedAll.filter(i => i.author.toLowerCase() === lowerAuthor)
+        const openPrs = authorItems.filter(i => i.kind === 'pr' && i.state === 'open').length
+        const mergedPrsFromCorpus = authorItems.filter(i => i.kind === 'pr' && i.state === 'merged').length
+        const closedPrsFromCorpus = authorItems.filter(i => i.kind === 'pr' && i.state !== 'open').length
+        const openIssues = authorItems.filter(i => i.kind === 'issue' && i.state === 'open').length
+        const closedIssuesFromCorpus = authorItems.filter(i => i.kind === 'issue' && i.state !== 'open').length
+
+        const prsMerged = Math.max(l1Raw?.prsMerged ?? 0, mergedPrsFromCorpus)
+        const prsOpened = Math.max(l1Raw?.prsOpened ?? 0, authorItems.filter(i => i.kind === 'pr').length)
+        const issuesOpened = Math.max(l1Raw?.issuesOpened ?? 0, authorItems.filter(i => i.kind === 'issue').length)
+        const duplicates = l1Raw?.duplicates ?? 0
+        const checkFailures = l1Raw?.checkFailures ?? 0
+        const spamHits = l1Raw?.spamHits ?? 0
+        const injectionHits = l1Raw?.injectionHits ?? 0
+        const guardHits = spamHits + injectionHits
+
+        const policyMaintainers = [...new Set([
+          ...(compiled.service?.rbac?.maintainers ?? []),
+          ...(compiled.service?.rbac?.admins ?? []),
+          ...(compiled.admission.sigRoster?.maintainers ?? []),
+        ])].filter(Boolean)
+        const policyCommitters = [...new Set([
+          ...(compiled.admission.sigRoster?.committers ?? []),
+          ...[...compiled.admission.ownersMap.values()].flatMap(e => [...(e.approvers ?? []), ...(e.reviewers ?? []), ...(e.owners ?? [])]),
+        ])].filter(c => c && !policyMaintainers.some(m => m.toLowerCase() === c.toLowerCase()))
+
+        const isMaintainerInPolicy = policyMaintainers.some(m => m.toLowerCase() === lowerAuthor)
+        const isCommitterInPolicy = policyCommitters.some(c => c.toLowerCase() === lowerAuthor)
+        const trustTier: AuthorProfileSummary['trustTier'] = l1Raw?.trustTier ?? (
+          isMaintainerInPolicy
+            ? 'maintainer'
+            : (guardHits > 0 ? 'restricted' : (prsMerged >= 2 ? 'trusted' : (prsOpened + issuesOpened >= 3 ? 'regular' : 'newcomer')))
+        )
+
+        const baseGuidanceBadge: AuthorProfileSummary['guidanceBadge'] = trustTier === 'restricted' || guardHits > 0
+          ? 'needs_extra_care'
+          : (trustTier === 'trusted' || trustTier === 'maintainer')
+            ? 'trusted_contributor'
+            : (trustTier === 'newcomer' && prsMerged === 0)
+              ? 'cold_start_newcomer'
+              : 'standard'
+        const baseGuidanceText = baseGuidanceBadge === 'needs_extra_care'
+          ? `近期命中风控/高噪信号（风控 ${guardHits} · 重复 ${duplicates} · 检错 ${checkFailures}），建议人工核验`
+          : baseGuidanceBadge === 'trusted_contributor'
+            ? (trustTier === 'maintainer'
+              ? `仓库核心维护者（已合入 ${prsMerged} PR）`
+              : `活跃可信贡献者（已合入 ${prsMerged} PR · 累计提交 ${issuesOpened + prsOpened} 单）`)
+            : baseGuidanceBadge === 'cold_start_newcomer'
+              ? '首次/冷启动贡献者，建议温和引导补充上下文（样本不足保护）'
+              : `常规社区贡献者（Issue ${issuesOpened} / PR ${prsOpened} · 已合入 ${prsMerged}）`
+
+        authorProfile = {
+          login: author,
+          trustTier,
+          prsMerged,
+          prsOpened,
+          issuesOpened,
+          recentRiskHits: { duplicates, checkFailures, guardHits },
+          guidanceBadge: baseGuidanceBadge,
+          guidanceText: baseGuidanceText,
+          source: 'sa_live_corpus',
+        }
+
+        const closedPrsTotal = Math.max(closedPrsFromCorpus, prsMerged)
+        const closedUnmerged = Math.max(0, closedPrsTotal - prsMerged)
+        const decidedIssues = Math.max(closedIssuesFromCorpus, duplicates)
+        const validIssues = Math.max(0, decidedIssues - duplicates)
+        inlineTrustProfile = {
+          handle: author,
+          community_role: isMaintainerInPolicy ? 'maintainer' : (isCommitterInPolicy ? 'committer' : 'external'),
+          total_prs_submitted: prsOpened,
+          open_prs_count: openPrs,
+          closed_prs_total: closedPrsTotal,
+          merged_prs_count: prsMerged,
+          closed_unmerged_prs_count: closedUnmerged,
+          total_issues_submitted: issuesOpened,
+          open_issues_count: openIssues,
+          closed_issues_total: closedIssuesFromCorpus,
+          decided_issues_count: decidedIssues,
+          valid_issues_count: validIssues,
+          rejected_or_throttled_issues_count: duplicates,
+          compliance_status: (injectionHits >= 1 || spamHits >= 2) ? 'active_violation' : 'clean_or_unknown',
+          max_24h_submissions: Math.max(l1Raw?.windowCount ?? 0, l1Raw?.burstCount ?? 0),
+        }
+      }
+
+      // 2. L2 CANN Profile Enhancer (`dsh-contributor-trust-gate` v0.2.1 + `dsh-maintainer-triage` v0.6.1), mounted by default
+      const enhancerDisabled = options.profileEnhancer === false || process.env.COMMUNITY_MCP_PROFILE_ENHANCER === '0'
+      const activeEnhancer = enhancerDisabled
+        ? undefined
+        : (options.profileEnhancer ?? defaultLiveProfileEnhancer)
+
+      let cannTrustAdvisory: CannTrustAdvisorySummary | undefined = input.card.cannTrustAdvisory
+      let cannTriageAdvisory: CannTriageAdvisorySummary | undefined = input.card.cannTriageAdvisory
+
+      if (activeEnhancer) {
+        const workItem = {
+          platform: options.getPrimarySource?.() === 'github' ? 'github' : platform,
+          repository: repo,
+          kind: input.kind,
+          number: input.number,
+          author: author || 'unknown',
+          title: input.title ?? input.card.title,
+          body: input.body ?? input.card.summary,
+          ...(input.labels ? { labels: input.labels } : {}),
+          ...(input.changedPaths ? { changedFiles: input.changedPaths } : {}),
+        }
+        const cacheEpoch = `${l1Raw?.updatedAt ?? ''}:${input.updatedAt ?? ''}:${compiled.snapshot.snapshotId}`
+
+        const trustPromise = (!cannTrustAdvisory && author)
+          ? activeEnhancer.evaluateContributor({
+            ...workItem,
+            author,
+            ...(inlineTrustProfile ? { inlineProfile: inlineTrustProfile } : {}),
+            cacheEpoch,
+          }).catch(() => undefined)
+          : Promise.resolve(cannTrustAdvisory)
+
+        // Build live inline roster from compiled PolicyV2 + open workload for `dsh-maintainer-triage`
+        const maintainers = [...new Set([
+          ...(compiled.service?.rbac?.maintainers ?? []),
+          ...(compiled.service?.rbac?.admins ?? []),
+          ...(compiled.admission.sigRoster?.maintainers ?? []),
+        ])].filter(Boolean)
+        const committers = [...new Set([
+          ...(compiled.admission.sigRoster?.committers ?? []),
+          ...[...compiled.admission.ownersMap.values()].flatMap(e => [...(e.approvers ?? []), ...(e.reviewers ?? []), ...(e.owners ?? [])]),
+        ])].filter(c => c && !maintainers.some(m => m.toLowerCase() === c.toLowerCase()))
+        const hasRoster = maintainers.length > 0 || committers.length > 0
+        const shouldRunTriage = Boolean(input.includeTriage) && !cannTriageAdvisory && hasRoster && (input.kind === 'issue' || Boolean(author))
+
+        const triagePromise = shouldRunTriage
+          ? (() => {
+            const allRoster = [...maintainers, ...committers]
+            const profiles = allRoster.map(handle => {
+              const lower = handle.toLowerCase()
+              const openIssuesAssigned = indexedAll.filter(i => i.kind === 'issue' && i.state === 'open' && i.assignees.some(a => a.toLowerCase() === lower)).length
+              const openPrsReviewing = indexedAll.filter(i => i.kind === 'pr' && i.state === 'open' && i.assignees.some(a => a.toLowerCase() === lower)).length
+              const ownedPaths: string[] = []
+              for (const [dir, entry] of compiled.admission.ownersMap.entries()) {
+                const list = [...(entry.approvers ?? []), ...(entry.reviewers ?? []), ...(entry.owners ?? [])]
+                if (list.some(o => o.toLowerCase() === lower)) {
+                  ownedPaths.push(dir ? `${dir.replace(/\/+$/, '')}/**` : '**')
+                }
+              }
+              return {
+                handle,
+                role: maintainers.includes(handle) ? 'maintainer' : 'committer',
+                owned_paths: ownedPaths.length > 0 ? ownedPaths : ['**'],
+                open_issues_assigned: openIssuesAssigned,
+                open_prs_reviewing: openPrsReviewing,
+              }
+            })
+            const candidateCommitters = (compiled.admission.candidateCommitters ?? []).map(c => ({
+              gitcode_id: c.gitcodeId,
+              mentor: c.mentor,
+              paths: [...c.paths],
+              started_at: c.startedAt,
+              expires_at: c.expiresAt,
+              source: c.source,
+            }))
+            return activeEnhancer.evaluateTriage({
+              workItem,
+              inlineRoster: {
+                scope: { maintainers, committers },
+                candidateCommitters,
+                profiles,
+                ...(compiled.admission.sigRoster?.rosterCommitSha ? { rosterCommitSha: compiled.admission.sigRoster.rosterCommitSha } : {}),
+              },
+              cacheEpoch,
+            }).catch(() => undefined)
+          })()
+          : Promise.resolve(cannTriageAdvisory)
+
+        const [resolvedTrust, resolvedTriage] = await Promise.all([trustPromise, triagePromise])
+        cannTrustAdvisory = resolvedTrust
+        cannTriageAdvisory = resolvedTriage
+
+        if (authorProfile && cannTrustAdvisory) {
+          const upgradedBadge: AuthorProfileSummary['guidanceBadge'] = (cannTrustAdvisory.verdict === 'intercept' || cannTrustAdvisory.verdict === 'defer')
+            ? 'needs_extra_care'
+            : (cannTrustAdvisory.coldStartProtected && authorProfile.guidanceBadge === 'standard')
+              ? 'cold_start_newcomer'
+              : authorProfile.guidanceBadge
+          authorProfile = {
+            ...authorProfile,
+            guidanceBadge: upgradedBadge,
+            source: 'sa_corpus_plus_cann_l2',
+          }
+        }
+      }
+
+      return {
+        ...(authorProfile ? { authorProfile } : {}),
+        ...(cannTrustAdvisory ? { cannTrustAdvisory } : {}),
+        ...(cannTriageAdvisory ? { cannTriageAdvisory } : {}),
+      }
+    },
   }
 }
+
+const defaultLiveProfileEnhancer = new CannProfileEnhancer({
+  liveMode: true,
+  allowPortableSnapshots: false,
+  timeoutMs: 3_000,
+  cacheTtlMs: 300_000,
+})
 
 export interface SaMcpProjectMountTarget {
   readonly runtime: SaRuntimeLike
@@ -2183,6 +2432,8 @@ export interface SaMcpProjectMountTarget {
   readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
   readonly getIssueVerification?: (issueNumber: number) => { readonly verdict?: string; readonly summary?: string } | undefined
   readonly getPrecheckRules?: () => HostPrecheckRules
+  readonly getDeveloperProfile?: (login: string) => SaDeveloperProfileLike | undefined
+  readonly profileEnhancer?: CannProfileEnhancer | false
   readonly syncObservedItemState?: CreateSaPolicyEngineBridgeHostOptions['syncObservedItemState']
 }
 
@@ -2235,6 +2486,8 @@ export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOption
       ...(target.getCiDiagnosis ? { getCiDiagnosis: target.getCiDiagnosis } : {}),
       ...(target.getIssueVerification ? { getIssueVerification: target.getIssueVerification } : {}),
       ...(target.getPrecheckRules ? { getPrecheckRules: target.getPrecheckRules } : {}),
+      ...(target.getDeveloperProfile ? { getDeveloperProfile: target.getDeveloperProfile } : {}),
+      ...(target.profileEnhancer !== undefined ? { profileEnhancer: target.profileEnhancer } : {}),
       ...(target.syncObservedItemState ? { syncObservedItemState: target.syncObservedItemState } : {}),
     })
     const targetAuth = new GitcodeIdentityResolver({

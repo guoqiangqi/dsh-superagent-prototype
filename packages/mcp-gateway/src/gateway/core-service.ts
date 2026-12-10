@@ -1323,9 +1323,10 @@ export class CommunityMcpGatewayService {
           if (targetCtx.changedPaths.length === 0) continue
           if (!targetCtx.changedPaths.every(p => matchesAnyGlob(obs.paths, p))) continue
 
-          // Strip all write actions and omit internal anti-spam contributor trust dossiers (`cannTrustAdvisory`)
-          const { cannTrustAdvisory: _omittedTrust, ...restCard } = card
+          // Strip all write actions and omit internal anti-spam contributor trust dossiers (`authorProfile`, `cannTrustAdvisory`)
+          const { cannTrustAdvisory: _omittedTrust, authorProfile: _omittedProfile, ...restCard } = card
           void _omittedTrust
+          void _omittedProfile
           filtered.push({
             ...restCard,
             scopeAccess: 'out_of_scope_readonly',
@@ -1487,6 +1488,50 @@ export class CommunityMcpGatewayService {
 
     const acknowledgedNotificationIds = this.host.listAckedNotificationIds?.(viewer.login) ?? []
 
+    const enrichedCards: MaintainerInboxCard[] = await Promise.all(quotaBoundedCards.map(async (card) => {
+      // Strictly strip internal developer profile & anti-spam dossiers from candidate_committer & out_of_scope_readonly cards (`SA-COMP-05`)
+      if (viewer.role === 'candidate_committer' || card.scopeAccess === 'out_of_scope_readonly') {
+        if (!card.authorProfile && !card.cannTrustAdvisory) return card
+        const { authorProfile: _ap, cannTrustAdvisory: _ct, ...clean } = card
+        void _ap
+        void _ct
+        return clean
+      }
+      if (card.authorityStatus !== 'Hypothesis_Pending_Human_Decision' || !this.host.enrichDecisionCardProfiles) {
+        return card
+      }
+      const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+      const num = card.heldDraft?.targetNumber ?? card.targetNumbers[0]
+      if (num === undefined) return card
+      const matchedItem = indexedAll.find(i => i.kind === (isPull ? 'pr' : 'issue') && i.number === num)
+      const author = card.heldDraft?.structuredReview?.target.author || matchedItem?.author
+      const includeTriage = isPull
+        || card.category === 'competing_pr_selection'
+        || card.heldDraft?.scenarioId === 'reviewer_recommendation'
+      try {
+        const enriched = await this.host.enrichDecisionCardProfiles({
+          card,
+          kind: isPull ? 'pr' : 'issue',
+          number: num,
+          ...(author ? { author } : {}),
+          ...(matchedItem?.title ? { title: matchedItem.title } : {}),
+          ...(matchedItem?.body ? { body: matchedItem.body } : {}),
+          ...(matchedItem?.labels ? { labels: matchedItem.labels } : {}),
+          ...(matchedItem?.changedPaths ? { changedPaths: matchedItem.changedPaths } : {}),
+          ...(matchedItem?.updatedAt ? { updatedAt: matchedItem.updatedAt } : {}),
+          includeTriage,
+        })
+        return {
+          ...card,
+          ...(enriched.authorProfile ? { authorProfile: enriched.authorProfile } : {}),
+          ...(enriched.cannTrustAdvisory ? { cannTrustAdvisory: enriched.cannTrustAdvisory } : {}),
+          ...(enriched.cannTriageAdvisory ? { cannTriageAdvisory: enriched.cannTriageAdvisory } : {}),
+        }
+      } catch {
+        return card
+      }
+    }))
+
     return {
       repository: this.host.repository,
       viewer,
@@ -1502,7 +1547,7 @@ export class CommunityMcpGatewayService {
         outOfScopeCount,
         attentionReductionRatio: `${rawTotal} 条原始事件 → ${unresolvedCards.length} 张待决卡（降噪 ${reductionPct}%）`,
       },
-      cards: quotaBoundedCards,
+      cards: enrichedCards,
       notifications,
       acknowledgedNotificationIds,
       activeTakeovers,

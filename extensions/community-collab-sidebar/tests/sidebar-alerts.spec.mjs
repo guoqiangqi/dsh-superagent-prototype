@@ -753,3 +753,51 @@ test('P2-10 real DOM: all-repo topbar and tab use complete totals, independent o
     assert.match(h.document.querySelector('[data-tab="all-todos"]').textContent, /待办\s*11/)
   } finally { h.dom.window.close() }
 })
+
+test('L1 + L2 real DOM: maintainer decision card displays author profile badge, L2 trust verdict/signals and L2 triage advice', () => {
+  const h = domHarness()
+  try {
+    h.app.state.activeTab = 'inbox'
+    h.app.state.maintainerInbox = {
+      viewer: { login: 'east_yang', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } },
+      attentionQuota: { condensedActionableCards: 1, assignedToMeCount: 1, repoPoolCount: 0, outOfScopeCount: 0, maxPendingPerMaintainer: 5, currentPendingForViewer: 1, quotaSaturated: false, fallbackMaintainers: [], rawIncomingLastHour: 1, attentionReductionRatio: '1 → 1' },
+      cards: [{
+        cardId: 'card-l2', category: 'held_draft', priority: 'P1', stage: 'P3',
+        title: 'PR 评审 → PR #77', summary: '待审', targetNumbers: [77],
+        routedMaintainers: ['east_yang'], pairedCoReviewers: [],
+        authorityStatus: 'Hypothesis_Pending_Human_Decision', scopeAccess: 'authorized', routingBucket: 'assigned_to_me',
+        rawEventsCondensed: 1, savedDownstreamRuns: 1, savedNpuJobs: 1, availableActions: ['approve_draft'],
+        authorProfile: {
+          login: 'zhangyujia77', trustTier: 'newcomer', prsMerged: 0, prsOpened: 1, issuesOpened: 1,
+          recentRiskHits: { duplicates: 0, checkFailures: 0, guardHits: 0 },
+          guidanceBadge: 'cold_start_newcomer', guidanceText: '首次/冷启动贡献者，建议温和引导', source: 'sa_corpus_plus_cann_l2',
+        },
+        cannTrustAdvisory: {
+          pluginId: 'dsh-community-contributor-trust-gate', pluginVersion: '0.2.1',
+          authority: 'Hypothesis', egressMode: 'shadow', verdict: 'admit',
+          queuePriority: 'normal', compileGateRecommendation: 'standard_queue',
+          contributorArchetype: 'cold_start_newcomer', coldStartProtected: true, triggeredSignals: [],
+        },
+        cannTriageAdvisory: {
+          pluginId: 'dsh-community-maintainer-triage', pluginVersion: '0.6.1',
+          authority: 'Hypothesis', egressMode: 'shadow', rosterCommitSha: null,
+          recommendedPrimary: [{ handle: 'east_yang', tier: 'A', role: 'maintainer', mentorPaired: false, rationale: '核心维护者' }],
+          coReviewers: [{ handle: 'TaoAnqi', mentor: 'east_yang', nonBinding: true, expiresAt: '2027-02-15' }],
+          avoidedOverloaded: ['qianzehong'], executiveSummary: '推荐 @east_yang 主审',
+        },
+      }],
+      notifications: [], acknowledgedNotificationIds: [], activeTakeovers: [], recentAuditReceipts: [],
+    }
+    h.app.renderActiveTab()
+    const profBox = h.document.querySelector('[data-profile-card="card-l2"]')
+    const triageBox = h.document.querySelector('[data-triage-card="card-l2"]')
+    assert.ok(profBox, 'L1 + L2 author profile block should render')
+    assert.match(profBox.textContent, /新人冷启动保护/)
+    assert.match(profBox.textContent, /L2 放行 \(ADMIT\)/)
+    assert.match(profBox.textContent, /冷启动 N\/A/)
+    assert.ok(triageBox, 'L2 maintainer triage block should render')
+    assert.match(triageBox.textContent, /@east_yang/)
+    assert.match(triageBox.textContent, /@TaoAnqi/)
+    assert.match(triageBox.textContent, /过载自动避让：@qianzehong/)
+  } finally { h.dom.window.close() }
+})

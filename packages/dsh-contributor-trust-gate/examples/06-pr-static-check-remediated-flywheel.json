@@ -1,0 +1,42 @@
+{
+  "description": "Same low-completion contributor after actively fixing all 3 static check findings (static_check.status = remediated_pass) -> Static-check credit flywheel promotes DEFER back to ADMIT (normal queue)",
+  "expected": {
+    "verdict": "admit",
+    "queue_priority": "normal",
+    "compile_gate_recommendation": "standard_queue",
+    "contributor_archetype": "remediated_low_trust_contributor",
+    "static_check_credit_applied": true
+  },
+  "input": {
+    "work_item": {
+      "platform": "gitcode",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 19201,
+      "author": "casual_low_followup_dev",
+      "title": "fix(pooling): adjust AvgPool2D padding helper",
+      "body": "Adjust padding helper logic for AvgPool2D and resolve all static check findings.",
+      "changed_files": ["pooling/avg_pool_2d/op_host/avg_pool_2d.cpp"],
+      "static_check": {
+        "status": "remediated_pass",
+        "findings_total": 3,
+        "findings_resolved": 3,
+        "findings_ignored": 0,
+        "skill_id": "ascendc-code-review"
+      }
+    },
+    "profile": {
+      "handle": "casual_low_followup_dev",
+      "closed_prs_total": 5,
+      "merged_prs_count": 1,
+      "closed_unmerged_prs_count": 4,
+      "actionable_review_items_count": 4,
+      "median_response_workdays": 16.0,
+      "effective_responses_count": 1,
+      "followup_required_items_count": 4,
+      "followup_completed_items_count": 1
+    },
+    "evaluated_at": "2026-12-08T03:00:00Z",
+    "llm_mode": "deterministic"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "description": "无标签口语化 Issue：没有 labels 或 module_hints，混合模式下触发 Stage 1 模型提取模块并校验原文引用，无模型时自动退回关键词匹配。",
+  "input": {
+    "work_item": {
+      "platform": "atomgit",
+      "repository": "cann/ops-nn",
+      "kind": "issue",
+      "number": 1088,
+      "title": "长序列推理时 FlashAttention 显存暴涨并触发 OOM",
+      "body": "输入 seq_len=32768 时调用注意力前向计算，卡上内存瞬间打满，怀疑和 tiling 分块策略有关。",
+      "author": "external_dev_02",
+      "labels": ["bug"]
+    },
+    "store_path": "data/mock-profile-store.json",
+    "evaluated_at": "2026-12-07T12:00:00+00:00",
+    "llm_mode": "hybrid"
+  },
+  "expected": {
+    "inferred_module": "attention",
+    "top_handle": "wang_wu",
+    "top_tier": "A"
+  }
+}

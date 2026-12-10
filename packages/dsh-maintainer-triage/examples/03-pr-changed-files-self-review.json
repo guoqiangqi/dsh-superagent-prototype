@@ -1,0 +1,26 @@
+{
+  "description": "PR 派审（P5）：根据 changed_files 精确命中 matmul 路径；PR 作者 wang_wu 被硬规则自审排除，避免自己审自己。",
+  "input": {
+    "work_item": {
+      "platform": "atomgit",
+      "repository": "cann/ops-nn",
+      "kind": "pr",
+      "number": 1042,
+      "title": "feat(matmul): 优化 BatchMatMul 非对齐尾块切分性能",
+      "body": "修复非 16 对齐尾块下 UB 搬运冗余问题，并补充 UT。",
+      "author": "wang_wu",
+      "changed_files": [
+        "src/ops/matmul/bmm_kernel.cc",
+        "tests/ut/ops/matmul/test_bmm.cc"
+      ]
+    },
+    "store_path": "data/mock-profile-store.json",
+    "evaluated_at": "2026-12-07T12:00:00+00:00",
+    "llm_mode": "deterministic"
+  },
+  "expected": {
+    "platform_object_id": "atomgit:cann/ops-nn:pr:1042",
+    "excluded_self_review": "wang_wu",
+    "top_handle": "chen_ming"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "dsh-community-maintainer-triage",
+  "version": "0.6.1",
+  "private": true,
+  "description": "Maintainer-profile-based Issue triage and PR reviewer recommendation as a stateless DeepSeek Harness plugin",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./bridge": "./bridge.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bridge.mjs",
+    "cordis.patch.yml",
+    "plugin-manifest.json",
+    "BUNDLE_GUIDE.md",
+    "README.md",
+    "docs",
+    "python",
+    "data",
+    "examples",
+    "scripts/install.py",
+    "scripts/uninstall.py",
+    "scripts/init-mock-sqlite.py",
+    "scripts/sync-gitcode-profiles.py"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "scripts": {
+    "install:harness": "python3 scripts/install.py",
+    "test:python": "python3 -B -m unittest discover -s tests/python"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  }
+}

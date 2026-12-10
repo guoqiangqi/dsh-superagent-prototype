@@ -1,0 +1,24 @@
+{
+  "description": "Issue 分诊（I1）：conv2d 模块专家近 2 日处理 30 单触发过载避让（降 C 档），同模块低负荷 Committer（近 2 日 0 单）获 A 档首推并触发履职均衡。",
+  "input": {
+    "work_item": {
+      "platform": "atomgit",
+      "repository": "cann/ops-nn",
+      "kind": "issue",
+      "number": 1042,
+      "title": "[Bug] Conv2D stride=2 在 FP16 动态 shape 场景下输出精度异常",
+      "body": "在 A2 环境运行 Conv2D 算子，batch=8、stride=2 时结果与标杆误差超过 1e-2。",
+      "author": "external_dev_01",
+      "labels": ["bug", "module:conv2d"]
+    },
+    "store_path": "data/mock-profile-store.json",
+    "evaluated_at": "2026-12-07T12:00:00+00:00",
+    "llm_mode": "deterministic"
+  },
+  "expected": {
+    "top_handle": "li_si",
+    "top_tier": "A",
+    "burnout_downgraded_handles": ["zhang_san"],
+    "excluded_handles": ["zhou_qi"]
+  }
+}
