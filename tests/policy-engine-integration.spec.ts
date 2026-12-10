@@ -3229,4 +3229,100 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+  it('serializes truly overlapping draft resolutions and releases claims on failure', async () => {
+    const dir = createTempDir(); dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    let release!: () => void; let entered!: () => void
+    const started = new Promise<void>(r => { entered = r })
+    const barrier = new Promise<void>(r => { release = r })
+    let writes = 0; let fail = false
+    const forge = makeFakeForge({ async comment() { ++writes; entered(); await barrier; if (fail) throw new Error('remote unavailable') } })
+    let bridgeRef: PolicyEngineBridge | undefined
+    const forges = new ForgeRegistry({ github: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+    store.saveSettings(SettingsSchema.parse({ policy: { sources: { github: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+    const bridge = bridgeRef = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', getForges: () => forges, initialSourceMode: 'hybrid', initialGate3Enforced: true })
+    bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['maint-alice'], maintainers: ['core-bob'] }, egress: { scenarios: { issue_auto_response: 'draft' } } } }, 'maint-alice')
+    try {
+      await forges.require('github').comment(401, '<!-- dsh-superagent-auto-responder -->\n需要确认的答复', false)
+      const draftId = bridge.listDrafts('pending')[0]!.draftId
+      const one = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'maint-alice' })
+      await started
+      const two = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'core-bob' })
+      const conflict = await two
+      expect(conflict.ok).toBe(false)
+      expect(conflict.code).toBe('DRAFT_ALREADY_HANDLED')
+      expect(conflict.details?.handledBy).toBe('maint-alice')
+      expect(conflict.error).toContain('@maint-alice')
+      expect(conflict.error).not.toContain('draft_ev_')
+      release()
+      expect((await Promise.all([one, two])).filter(r => r.ok)).toHaveLength(1)
+      expect(writes).toBe(1)
+      const late = await bridge.resolveDraft({ draftId, decision: 'rejected', operatorLogin: 'core-bob' })
+      expect(late.code).toBe('DRAFT_ALREADY_HANDLED')
+      expect(late.details?.handledDecision).toBe('approved')
+      const unauthorized = await bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'outsider' })
+      expect(unauthorized.code).toBeUndefined()
+      expect(unauthorized.error).toContain('Unauthorized')
+      await forges.require('github').comment(402, '<!-- dsh-superagent-auto-responder -->\n另一个需要确认的答复', false)
+      const retryId = bridge.listDrafts('pending')[0]!.draftId
+      fail = true
+      expect((await bridge.resolveDraft({ draftId: retryId, decision: 'approved', operatorLogin: 'maint-alice' })).ok).toBe(false)
+      fail = false
+      expect((await bridge.resolveDraft({ draftId: retryId, decision: 'approved', operatorLogin: 'core-bob' })).ok).toBe(true)
+    } finally { release(); bridge.dispose(); store.close() }
+  })
+
+  it.each(['comment-first', 'labels-first', 'no-cascade'] as const)(
+    'ordinary comment approval executes companion labels exactly once (%s)', async (order) => {
+      const dir = createTempDir(); dirs.push(dir)
+      const store = new Store(join(dir, 'orchestrator.sqlite'))
+      let release!: () => void; let entered!: () => void
+      const started = new Promise<void>(resolve => { entered = resolve })
+      const barrier = new Promise<void>(resolve => { release = resolve })
+      const writes: string[] = []
+      const forge = makeFakeForge({
+        async comment() { writes.push('comment'); if (order !== 'labels-first') { entered(); await barrier } },
+        async setLabels(_number, add, remove) {
+          writes.push('labels')
+          expect(add).toBe('issue-check-failed'); expect(remove).toBe('issue-check-passed')
+          if (order === 'labels-first') { entered(); await barrier }
+        },
+      })
+      let bridgeRef: PolicyEngineBridge | undefined
+      const forges = new ForgeRegistry({ github: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+      store.saveSettings(SettingsSchema.parse({ policy: { sources: { github: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+      const bridge = bridgeRef = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', getForges: () => forges, initialSourceMode: 'hybrid', initialGate3Enforced: true })
+      bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['maint-alice'], maintainers: ['core-bob'] }, egress: { scenarios: { issue_missing_info: 'draft' } } } }, 'maint-alice')
+      try {
+        const gated = forges.require('github')
+        await gated.setLabels(403, 'issue-check-failed', 'issue-check-passed', undefined, false)
+        await gated.comment(403, '### 提交内容检查：未通过\n<!-- dsh-superagent-issue-check -->', false)
+        const drafts = bridge.listDrafts('pending')
+        expect(drafts).toHaveLength(2)
+        const commentId = drafts.find(d => d.kind === 'post_comment')!.draftId
+        const labelsId = drafts.find(d => d.kind === 'set_labels')!.draftId
+        const approve = (draftId: string, cascadeSiblings?: boolean) => bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'maint-alice', cascadeSiblings })
+        const first = approve(order === 'labels-first' ? labelsId : commentId, order === 'no-cascade' ? false : undefined)
+        await started
+        if (order !== 'no-cascade') {
+          const conflict = await approve(order === 'labels-first' ? commentId : labelsId)
+          expect(conflict.code).toBe('DRAFT_ALREADY_HANDLED')
+          expect(writes).toEqual([order === 'labels-first' ? 'labels' : 'comment'])
+        }
+        release()
+        expect((await first).ok).toBe(true)
+        if (order === 'labels-first') expect((await approve(commentId)).ok).toBe(true)
+        if (order === 'no-cascade') {
+          expect(writes).toEqual(['comment'])
+          expect(bridge.listDrafts('pending').map(d => d.draftId)).toEqual([labelsId])
+          expect((await approve(labelsId)).ok).toBe(true)
+        }
+        expect(writes.filter(w => w === 'comment')).toHaveLength(1)
+        expect(writes.filter(w => w === 'labels')).toHaveLength(1)
+        expect(bridge.listDrafts('pending')).toHaveLength(0)
+        expect((await approve(labelsId)).code).toBe('DRAFT_ALREADY_HANDLED')
+      } finally { release(); bridge.dispose(); store.close() }
+    },
+  )
+
 })

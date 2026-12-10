@@ -276,6 +276,9 @@ function deepMergeOverlay(
   return out
 }
 
+// Process-wide claim shared by MCP and Policy Center bridge instances.
+const inFlightDraftResolutions = new Map<string, { operator: string; startedAt: string }>()
+
 /** Bridges `@community-workflows/policy-engine` (P1–P5, Gate ③, RBAC, circuits, takeovers) into `dsh-superagent` Runtime. */
 export class PolicyEngineBridge {
   readonly stateStore: SqlitePolicyStateStore
@@ -1828,7 +1831,7 @@ export class PolicyEngineBridge {
     readonly editedBody?: string
     readonly override?: DraftDecisionOverride
     readonly cascadeSiblings?: boolean
-  }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string }> {
+  }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }> {
     const auth = this.authorizeAction({
       actor: { login: input.operatorLogin, isHuman: true },
       action: 'governance.draft_approve',
@@ -1840,342 +1843,374 @@ export class PolicyEngineBridge {
     const existing = allPending.find(d => d.draftId === input.draftId)
       ?? this.stateStore.listDrafts({ repoKey: this.activeRepoKeys() }).find(d => d.draftId === input.draftId)
     if (!existing) return { ok: false, error: 'Draft not found' }
-    if (existing.status !== 'pending') return { ok: false, error: `Draft already ${existing.status}` }
+    const lockKey = `${existing.repoKey}:${existing.payload.source ?? ''}:${existing.draftId}`
+    const handled = (operator: string | undefined, at: string | undefined, decision: string) => ({
+      ok: false, code: 'DRAFT_ALREADY_HANDLED',
+      error: decision === 'processing'
+        ? `该待审事项正由 @${operator ?? '其他维护者'} 处理中，请稍候刷新查看最新状态。`
+        : `该待审事项已由 @${operator ?? '其他维护者'} 处理完成，无需重复操作。`,
+      details: { handledBy: operator, handledAt: at, handledDecision: decision },
+    })
+    const busy = inFlightDraftResolutions.get(lockKey)
+    if (busy) return handled(busy.operator, busy.startedAt, 'processing')
+    if (existing.status !== 'pending') return handled(existing.resolvedBy, existing.resolvedAt, existing.status)
+    const claims = [lockKey]
+    inFlightDraftResolutions.set(lockKey, { operator: input.operatorLogin, startedAt: new Date().toISOString() })
+    try {
 
-    const explicitSource = existing.payload.source === 'gitcode' || existing.payload.source === 'github'
-      ? (existing.payload.source as ForgeSource)
-      : undefined
-    const op = typeof existing.payload.op === 'string' ? existing.payload.op : undefined
-    const rawTarget = existing.payload.targetNumber ?? existing.payload.number
-    const targetNumber = typeof rawTarget === 'number'
-      ? rawTarget
-      : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
-    const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
-    const outcome = input.override?.outcome?.trim() || undefined
-    const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
-    const isFlipUnblock = Boolean(outcome && UNBLOCK_OUTCOMES.has(outcome))
-    const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish')
-    const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
-      ? raw.split(',').map(s => s.trim()).filter(Boolean)
-      : []
+      const explicitSource = existing.payload.source === 'gitcode' || existing.payload.source === 'github'
+        ? (existing.payload.source as ForgeSource)
+        : undefined
+      const op = typeof existing.payload.op === 'string' ? existing.payload.op : undefined
+      const rawTarget = existing.payload.targetNumber ?? existing.payload.number
+      const targetNumber = typeof rawTarget === 'number'
+        ? rawTarget
+        : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
+      const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
+      const outcome = input.override?.outcome?.trim() || undefined
+      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
+      const isFlipUnblock = Boolean(outcome && UNBLOCK_OUTCOMES.has(outcome))
+      const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish')
+      const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
+        ? raw.split(',').map(s => s.trim()).filter(Boolean)
+        : []
 
-    // Identify sibling pending drafts belonging to the exact same (repoKey, source, targetNumber, isPull, scenarioId) step
-    const findSiblingPending = (): readonly DraftQueueRecord[] => {
-      if (targetNumber === undefined || !existing.scenarioId) return []
-      return allPending.filter(other => {
-        if (other.draftId === existing.draftId || other.status !== 'pending') return false
-        if (other.repoKey !== existing.repoKey || other.scenarioId !== existing.scenarioId) return false
-        const otherSource = other.payload.source === 'gitcode' || other.payload.source === 'github' ? other.payload.source : undefined
-        if (explicitSource && otherSource && otherSource !== explicitSource) return false
-        const otherRawTarget = other.payload.targetNumber ?? other.payload.number
-        const otherTarget = typeof otherRawTarget === 'number'
-          ? otherRawTarget
-          : (typeof otherRawTarget === 'string' && /^\d+$/.test(otherRawTarget.trim()) ? Number(otherRawTarget.trim()) : undefined)
-        const otherPull = Boolean(other.payload.isPull ?? other.payload.pull)
-        return otherTarget === targetNumber && otherPull === isPull
-      })
-    }
-    const siblings = input.cascadeSiblings === false ? [] : findSiblingPending()
-
-    const warmed = explicitSource
-      ? (this.getForges?.()?.get(explicitSource) ?? this.primaryForge())
-      : this.primaryForge()
-    const forge = (explicitSource ? this.rawForgeBySource.get(explicitSource) : undefined)
-      ?? (warmed ? this.rawForgeBySource.get(warmed.source) : undefined)
-      ?? warmed
-
-    let deliveredAddLabels: readonly string[] | undefined
-    let deliveredRemoveLabels: readonly string[] | undefined
-    let deliveredOp = op ?? existing.kind
-    let deliveryNote: string | undefined
-
-    if (input.decision === 'approved' && !skipPublicWrite) {
-      const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body
-      if (!forge) {
-        return { ok: false, error: 'Cannot deliver approved draft: missing forge' }
+      // Identify sibling pending drafts belonging to the exact same (repoKey, source, targetNumber, isPull, scenarioId) step
+      const findSiblingPending = (): readonly DraftQueueRecord[] => {
+        if (targetNumber === undefined || !existing.scenarioId) return []
+        return allPending.filter(other => {
+          if (other.draftId === existing.draftId || other.status !== 'pending') return false
+          if (other.repoKey !== existing.repoKey || other.scenarioId !== existing.scenarioId) return false
+          const otherSource = other.payload.source === 'gitcode' || other.payload.source === 'github' ? other.payload.source : undefined
+          if (explicitSource && otherSource && otherSource !== explicitSource) return false
+          const otherRawTarget = other.payload.targetNumber ?? other.payload.number
+          const otherTarget = typeof otherRawTarget === 'number'
+            ? otherRawTarget
+            : (typeof otherRawTarget === 'string' && /^\d+$/.test(otherRawTarget.trim()) ? Number(otherRawTarget.trim()) : undefined)
+          const otherPull = Boolean(other.payload.isPull ?? other.payload.pull)
+          return otherTarget === targetNumber && otherPull === isPull
+        })
       }
-      if (op !== 'updateComment' && targetNumber === undefined) {
-        return { ok: false, error: 'Cannot deliver approved draft: missing targetNumber' }
+      const willCascade = input.decision === 'rejected' || isFlipUnblock || skipPublicWrite || input.override !== undefined
+      const siblings = input.cascadeSiblings === false ? [] : findSiblingPending()
+      const isComment = op === 'comment' || (!op && existing.kind === 'post_comment')
+      const companionActions = input.decision === 'approved' && isComment && !isFlipUnblock && !skipPublicWrite
+        && !input.override?.addLabels?.trim() && !input.override?.removeLabels?.trim()
+        ? siblings.filter(sib => sib.payload.op === 'setLabels' || (!sib.payload.op && sib.kind === 'set_labels')
+          || (outcome === 'confirm_duplicate' && (sib.payload.op === 'closeIssue' || sib.payload.op === 'closePull')))
+        : []
+      const cascadingDrafts = willCascade ? siblings : companionActions
+      // Claim executed companions as well as status-only cascades before any await.
+      for (const sibling of cascadingDrafts) {
+        const key = `${sibling.repoKey}:${sibling.payload.source ?? ''}:${sibling.draftId}`
+        const busySibling = inFlightDraftResolutions.get(key)
+        if (busySibling) return handled(busySibling.operator, busySibling.startedAt, 'processing')
+        inFlightDraftResolutions.set(key, { operator: input.operatorLogin, startedAt: new Date().toISOString() })
+        claims.push(key)
       }
-      try {
-        if (isFlipUnblock && targetNumber !== undefined) {
-          // Maintainer explicitly overruled AI's blocking conclusion and chose to pass/allow this item.
-          let flipAdd = input.override?.addLabels?.trim() ?? ''
-          let flipRemove = input.override?.removeLabels?.trim() ?? ''
-          if (!flipAdd && !flipRemove) {
-            if (existing.scenarioId === 'issue_missing_info' && outcome === 'pass_and_continue') {
-              flipAdd = 'issue-check-passed'
-              flipRemove = 'issue-check-failed'
-            } else if (existing.scenarioId === 'intake_coarse_screening' && isPull && outcome === 'pass_and_continue') {
-              flipAdd = 'pr-check-passed'
-              flipRemove = 'pr-check-failed'
-            } else if (existing.scenarioId === 'intake_coarse_screening' && outcome === 'allow_bypass') {
-              flipAdd = 'guard-override'
-              flipRemove = 'needs-human-review'
-            } else if (existing.scenarioId === 'issue_root_cause_dedup' && outcome === 'keep_independent') {
-              flipAdd = 'dedup-override'
-              flipRemove = 'duplicate'
-            } else if (existing.scenarioId === 'stale_lifecycle' && outcome === 'keep_open') {
-              flipRemove = 'stale'
-            }
-          }
-          if (flipAdd || flipRemove) {
-            await forge.setLabels(targetNumber, flipAdd, flipRemove, undefined, isPull)
-            deliveredOp = 'setLabels'
-            deliveredAddLabels = splitLabels(flipAdd)
-            deliveredRemoveLabels = splitLabels(flipRemove)
-          }
-          // If maintainer explicitly supplied custom public feedback text while flipping, post it too.
-          if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
-            await forge.comment(targetNumber, input.editedBody.trim(), isPull)
-          }
-        } else if (op === 'updateComment') {
-          const commentId = existing.payload.commentId
-          if ((typeof commentId !== 'number' && typeof commentId !== 'string') || typeof effectiveBody !== 'string') {
-            return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
-          }
-          await forge.updateComment(commentId, effectiveBody, isPull)
-        } else if (op === 'publishReview') {
-          const headSha = existing.payload.headSha
-          const rawPost = existing.payload.post as Record<string, unknown> | undefined
-          if (typeof headSha !== 'string' || !rawPost || typeof rawPost !== 'object') {
-            return { ok: false, error: 'Cannot deliver approved publishReview draft: missing headSha or post' }
-          }
-          let mergedReviewBody: string | undefined
-          if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
-            const origBody = typeof rawPost.body === 'string' ? rawPost.body : ''
-            const preservedMarkers = [...origBody.matchAll(/<!--\s*dsh-superagent-[a-z0-9:_-]+\s*-->/gi)]
-              .map(m => m[0])
-              .filter(m => !input.editedBody!.includes(m))
-            const cleanedEdited = input.editedBody.trim().replace(/(?:This is by an automated agent,\s*not a human\.\s*){2,}/gi, 'This is by an automated agent, not a human.\n\n')
-            mergedReviewBody = preservedMarkers.length > 0
-              ? `${cleanedEdited}\n\n${preservedMarkers.join('\n')}`
-              : cleanedEdited
-          }
-          const effectivePost = {
-            ...rawPost,
-            ...(input.override?.reviewEvent ? { event: input.override.reviewEvent } : {}),
-            ...(mergedReviewBody ? { body: mergedReviewBody } : {}),
-          } as Parameters<Forge['publishReview']>[2]
-          const files = await forge.pullFiles(targetNumber!)
-          await forge.publishReview(targetNumber!, headSha, effectivePost, files)
-        } else if (op === 'comment' || (!op && existing.kind === 'post_comment')) {
-          if (typeof effectiveBody !== 'string') {
-            return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
-          }
-          await forge.comment(targetNumber!, effectiveBody, isPull)
-          // Apply companion label override or execute sibling `setLabels` draft atomically when consolidated!
-          const overrideAdd = input.override?.addLabels?.trim()
-          const overrideRemove = input.override?.removeLabels?.trim()
-          if (targetNumber !== undefined && (overrideAdd || overrideRemove)) {
-            await forge.setLabels(targetNumber, overrideAdd ?? '', overrideRemove ?? '', undefined, isPull)
-            deliveredAddLabels = splitLabels(overrideAdd)
-            deliveredRemoveLabels = splitLabels(overrideRemove)
-          } else if (targetNumber !== undefined) {
-            for (const sib of siblings) {
-              const sibOp = typeof sib.payload.op === 'string' ? sib.payload.op : undefined
-              if (sibOp === 'setLabels' || (!sibOp && sib.kind === 'set_labels')) {
-                const add = typeof sib.payload.add === 'string' ? sib.payload.add : ''
-                const remove = typeof sib.payload.remove === 'string' ? sib.payload.remove : ''
-                if (add || remove) {
-                  await forge.setLabels(targetNumber, add, remove, undefined, isPull)
-                  deliveredAddLabels = splitLabels(add)
-                  deliveredRemoveLabels = splitLabels(remove)
-                }
-              } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
-                const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
-                await forge.closeIssue(targetNumber, reason)
-              } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
-                await forge.closePull(targetNumber)
-              }
-            }
-          }
-        } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
-          const add = input.override?.addLabels !== undefined
-            ? input.override.addLabels
-            : (typeof existing.payload.add === 'string' ? existing.payload.add : '')
-          const remove = input.override?.removeLabels !== undefined
-            ? input.override.removeLabels
-            : (typeof existing.payload.remove === 'string' ? existing.payload.remove : '')
-          await forge.setLabels(targetNumber!, add, remove, undefined, isPull)
-          deliveredAddLabels = splitLabels(add)
-          deliveredRemoveLabels = splitLabels(remove)
-          if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
-            await forge.comment(targetNumber!, input.editedBody.trim(), isPull)
-          }
-        } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
-          const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim()
-          if (!targetLogin) {
-            return { ok: false, error: 'Cannot deliver approved addAssignee draft: missing login' }
-          }
-          const isPrivilegeErr = (err: unknown): boolean => {
-            const msg = err instanceof Error ? err.message : String(err)
-            return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
-          }
-          try {
-            await forge.addAssignee(targetNumber!, targetLogin, isPull)
-          } catch (err) {
-            if (!isPrivilegeErr(err)) throw err
-            const fallbackLogin = input.operatorLogin.trim()
-            let assignedFallback = false
-            if (fallbackLogin && fallbackLogin.toLowerCase() !== targetLogin.toLowerCase() && fallbackLogin !== 'admin') {
-              try {
-                await forge.addAssignee(targetNumber!, fallbackLogin, isPull)
-                assignedFallback = true
-              } catch (fallbackErr) {
-                if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
-              }
-            }
-            // Keep platform privilege fallback diagnostics strictly internal (server log + private maintainer receipt),
-            // never posting operational error explanations as public repository comments.
-            deliveryNote = assignedFallback
-              ? `原推荐 @${targetLogin} 缺少仓库 Assignee 权限，已自动改派当前维护者 @${fallbackLogin}（未发多余评论）。`
-              : `已记录指派对象 @${targetLogin}（因平台仓库成员权限限制未能写入 Assignee 字段，已记入内部审计日志，未在仓库公开发帖）。`
-            this.log(`draft ${existing.draftId} addAssignee #${targetNumber} (${targetLogin}) fallback: ${deliveryNote}`)
-          }
-        } else if (op === 'closeIssue') {
-          const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
-            ? existing.payload.reason
-            : undefined
-          await forge.closeIssue(targetNumber!, reason)
-        } else if (op === 'closePull') {
-          await forge.closePull(targetNumber!)
-        } else if (op === 'merge') {
-          const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
-          const mergeRes = await forge.merge(targetNumber!, expectedHeadSha)
-          if (mergeRes.unreadable || mergeRes.merged === false) {
-            return { ok: false, error: `Draft merge delivery failed: ${mergeRes.message || 'host did not merge pull request'}` }
-          }
-        } else {
-          return { ok: false, error: `Unsupported draft operation: ${op ?? existing.kind}` }
+
+      const warmed = explicitSource
+        ? (this.getForges?.()?.get(explicitSource) ?? this.primaryForge())
+        : this.primaryForge()
+      const forge = (explicitSource ? this.rawForgeBySource.get(explicitSource) : undefined)
+        ?? (warmed ? this.rawForgeBySource.get(warmed.source) : undefined)
+        ?? warmed
+
+      let deliveredAddLabels: readonly string[] | undefined
+      let deliveredRemoveLabels: readonly string[] | undefined
+      let deliveredOp = op ?? existing.kind
+      let deliveryNote: string | undefined
+
+      if (input.decision === 'approved' && !skipPublicWrite) {
+        const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body
+        if (!forge) {
+          return { ok: false, error: 'Cannot deliver approved draft: missing forge' }
         }
-      } catch (err) {
-        return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }
-      }
-      if (this.onDraftDelivered && forge) {
+        if (op !== 'updateComment' && targetNumber === undefined) {
+          return { ok: false, error: 'Cannot deliver approved draft: missing targetNumber' }
+        }
         try {
-          this.onDraftDelivered({
-            source: forge.source,
-            repo: forge.repository,
-            ...(targetNumber !== undefined ? { targetNumber } : {}),
-            isPull,
-            op: deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp,
-            ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
-            ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
-          })
-        } catch { /* never fail draft approval because of write-through cache refresh */ }
+          if (isFlipUnblock && targetNumber !== undefined) {
+            // Maintainer explicitly overruled AI's blocking conclusion and chose to pass/allow this item.
+            let flipAdd = input.override?.addLabels?.trim() ?? ''
+            let flipRemove = input.override?.removeLabels?.trim() ?? ''
+            if (!flipAdd && !flipRemove) {
+              if (existing.scenarioId === 'issue_missing_info' && outcome === 'pass_and_continue') {
+                flipAdd = 'issue-check-passed'
+                flipRemove = 'issue-check-failed'
+              } else if (existing.scenarioId === 'intake_coarse_screening' && isPull && outcome === 'pass_and_continue') {
+                flipAdd = 'pr-check-passed'
+                flipRemove = 'pr-check-failed'
+              } else if (existing.scenarioId === 'intake_coarse_screening' && outcome === 'allow_bypass') {
+                flipAdd = 'guard-override'
+                flipRemove = 'needs-human-review'
+              } else if (existing.scenarioId === 'issue_root_cause_dedup' && outcome === 'keep_independent') {
+                flipAdd = 'dedup-override'
+                flipRemove = 'duplicate'
+              } else if (existing.scenarioId === 'stale_lifecycle' && outcome === 'keep_open') {
+                flipRemove = 'stale'
+              }
+            }
+            if (flipAdd || flipRemove) {
+              await forge.setLabels(targetNumber, flipAdd, flipRemove, undefined, isPull)
+              deliveredOp = 'setLabels'
+              deliveredAddLabels = splitLabels(flipAdd)
+              deliveredRemoveLabels = splitLabels(flipRemove)
+            }
+            // If maintainer explicitly supplied custom public feedback text while flipping, post it too.
+            if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+              await forge.comment(targetNumber, input.editedBody.trim(), isPull)
+            }
+          } else if (op === 'updateComment') {
+            const commentId = existing.payload.commentId
+            if ((typeof commentId !== 'number' && typeof commentId !== 'string') || typeof effectiveBody !== 'string') {
+              return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
+            }
+            await forge.updateComment(commentId, effectiveBody, isPull)
+          } else if (op === 'publishReview') {
+            const headSha = existing.payload.headSha
+            const rawPost = existing.payload.post as Record<string, unknown> | undefined
+            if (typeof headSha !== 'string' || !rawPost || typeof rawPost !== 'object') {
+              return { ok: false, error: 'Cannot deliver approved publishReview draft: missing headSha or post' }
+            }
+            let mergedReviewBody: string | undefined
+            if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+              const origBody = typeof rawPost.body === 'string' ? rawPost.body : ''
+              const preservedMarkers = [...origBody.matchAll(/<!--\s*dsh-superagent-[a-z0-9:_-]+\s*-->/gi)]
+                .map(m => m[0])
+                .filter(m => !input.editedBody!.includes(m))
+              const cleanedEdited = input.editedBody.trim().replace(/(?:This is by an automated agent,\s*not a human\.\s*){2,}/gi, 'This is by an automated agent, not a human.\n\n')
+              mergedReviewBody = preservedMarkers.length > 0
+                ? `${cleanedEdited}\n\n${preservedMarkers.join('\n')}`
+                : cleanedEdited
+            }
+            const effectivePost = {
+              ...rawPost,
+              ...(input.override?.reviewEvent ? { event: input.override.reviewEvent } : {}),
+              ...(mergedReviewBody ? { body: mergedReviewBody } : {}),
+            } as Parameters<Forge['publishReview']>[2]
+            const files = await forge.pullFiles(targetNumber!)
+            await forge.publishReview(targetNumber!, headSha, effectivePost, files)
+          } else if (op === 'comment' || (!op && existing.kind === 'post_comment')) {
+            if (typeof effectiveBody !== 'string') {
+              return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
+            }
+            await forge.comment(targetNumber!, effectiveBody, isPull)
+            // Apply companion label override or execute sibling `setLabels` draft atomically when consolidated!
+            const overrideAdd = input.override?.addLabels?.trim()
+            const overrideRemove = input.override?.removeLabels?.trim()
+            if (targetNumber !== undefined && (overrideAdd || overrideRemove)) {
+              await forge.setLabels(targetNumber, overrideAdd ?? '', overrideRemove ?? '', undefined, isPull)
+              deliveredAddLabels = splitLabels(overrideAdd)
+              deliveredRemoveLabels = splitLabels(overrideRemove)
+            } else if (targetNumber !== undefined) {
+              for (const sib of companionActions) {
+                const sibOp = typeof sib.payload.op === 'string' ? sib.payload.op : undefined
+                if (sibOp === 'setLabels' || (!sibOp && sib.kind === 'set_labels')) {
+                  const add = typeof sib.payload.add === 'string' ? sib.payload.add : ''
+                  const remove = typeof sib.payload.remove === 'string' ? sib.payload.remove : ''
+                  if (add || remove) {
+                    await forge.setLabels(targetNumber, add, remove, undefined, isPull)
+                    deliveredAddLabels = splitLabels(add)
+                    deliveredRemoveLabels = splitLabels(remove)
+                  }
+                } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
+                  const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
+                  await forge.closeIssue(targetNumber, reason)
+                } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
+                  await forge.closePull(targetNumber)
+                }
+              }
+            }
+          } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
+            const add = input.override?.addLabels !== undefined
+              ? input.override.addLabels
+              : (typeof existing.payload.add === 'string' ? existing.payload.add : '')
+            const remove = input.override?.removeLabels !== undefined
+              ? input.override.removeLabels
+              : (typeof existing.payload.remove === 'string' ? existing.payload.remove : '')
+            await forge.setLabels(targetNumber!, add, remove, undefined, isPull)
+            deliveredAddLabels = splitLabels(add)
+            deliveredRemoveLabels = splitLabels(remove)
+            if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+              await forge.comment(targetNumber!, input.editedBody.trim(), isPull)
+            }
+          } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
+            const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim()
+            if (!targetLogin) {
+              return { ok: false, error: 'Cannot deliver approved addAssignee draft: missing login' }
+            }
+            const isPrivilegeErr = (err: unknown): boolean => {
+              const msg = err instanceof Error ? err.message : String(err)
+              return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
+            }
+            try {
+              await forge.addAssignee(targetNumber!, targetLogin, isPull)
+            } catch (err) {
+              if (!isPrivilegeErr(err)) throw err
+              const fallbackLogin = input.operatorLogin.trim()
+              let assignedFallback = false
+              if (fallbackLogin && fallbackLogin.toLowerCase() !== targetLogin.toLowerCase() && fallbackLogin !== 'admin') {
+                try {
+                  await forge.addAssignee(targetNumber!, fallbackLogin, isPull)
+                  assignedFallback = true
+                } catch (fallbackErr) {
+                  if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
+                }
+              }
+              // Keep platform privilege fallback diagnostics strictly internal (server log + private maintainer receipt),
+              // never posting operational error explanations as public repository comments.
+              deliveryNote = assignedFallback
+                ? `原推荐 @${targetLogin} 缺少仓库 Assignee 权限，已自动改派当前维护者 @${fallbackLogin}（未发多余评论）。`
+                : `已记录指派对象 @${targetLogin}（因平台仓库成员权限限制未能写入 Assignee 字段，已记入内部审计日志，未在仓库公开发帖）。`
+              this.log(`draft ${existing.draftId} addAssignee #${targetNumber} (${targetLogin}) fallback: ${deliveryNote}`)
+            }
+          } else if (op === 'closeIssue') {
+            const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
+              ? existing.payload.reason
+              : undefined
+            await forge.closeIssue(targetNumber!, reason)
+          } else if (op === 'closePull') {
+            await forge.closePull(targetNumber!)
+          } else if (op === 'merge') {
+            const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
+            const mergeRes = await forge.merge(targetNumber!, expectedHeadSha)
+            if (mergeRes.unreadable || mergeRes.merged === false) {
+              return { ok: false, error: `Draft merge delivery failed: ${mergeRes.message || 'host did not merge pull request'}` }
+            }
+          } else {
+            return { ok: false, error: `Unsupported draft operation: ${op ?? existing.kind}` }
+          }
+        } catch (err) {
+          return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }
+        }
+        if (this.onDraftDelivered && forge) {
+          try {
+            this.onDraftDelivered({
+              source: forge.source,
+              repo: forge.repository,
+              ...(targetNumber !== undefined ? { targetNumber } : {}),
+              isPull,
+              op: deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp,
+              ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
+              ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
+            })
+          } catch { /* never fail draft approval because of write-through cache refresh */ }
+        }
       }
-    }
 
-    const updated = this.stateStore.updateDraftStatus(input.draftId, input.decision, input.operatorLogin)
-    this.pruneResolvedDraftFromCaches(existing.actionId, input.draftId)
+      const updated = this.stateStore.updateDraftStatus(input.draftId, input.decision, input.operatorLogin)
+      this.pruneResolvedDraftFromCaches(existing.actionId, input.draftId)
 
-    // Cascade-resolve sibling pending drafts for the same governance step so the maintainer never has to click twice
-    // and stale companion drafts never linger in the queue.
-    const cascadedDraftIds: string[] = []
-    if (siblings.length > 0 && (input.decision === 'rejected' || isFlipUnblock || skipPublicWrite || input.override !== undefined)) {
-      const siblingStatus = input.decision === 'rejected' ? 'rejected' : 'approved'
-      for (const sib of siblings) {
-        this.stateStore.updateDraftStatus(sib.draftId, siblingStatus, input.operatorLogin)
-        this.pruneResolvedDraftFromCaches(sib.actionId, sib.draftId)
-        cascadedDraftIds.push(sib.draftId)
+      // Cascade-resolve sibling pending drafts for the same governance step so the maintainer never has to click twice
+      // and stale companion drafts never linger in the queue.
+      const cascadedDraftIds: string[] = []
+      if (cascadingDrafts.length > 0) {
+        const siblingStatus = input.decision === 'rejected' ? 'rejected' : 'approved'
+        for (const sib of cascadingDrafts) {
+          this.stateStore.updateDraftStatus(sib.draftId, siblingStatus, input.operatorLogin)
+          this.pruneResolvedDraftFromCaches(sib.actionId, sib.draftId)
+          cascadedDraftIds.push(sib.draftId)
+        }
       }
-    }
-    if (
-      input.decision === 'approved'
-      && !skipPublicWrite
-      && targetNumber !== undefined
-      && (deliveredOp === 'closeIssue' || deliveredOp === 'closePull' || deliveredOp === 'merge')
-    ) {
-      const reconciled = this.reconcileClosedTarget({
-        ...(forge?.source ? { source: forge.source } : explicitSource ? { source: explicitSource } : {}),
-        repo: forge?.repository || existing.repoKey,
-        targetNumber,
-        isPull,
-        state: deliveredOp === 'merge' ? 'merged' : 'closed',
-        operatorLogin: input.operatorLogin,
-      })
-      for (const closedId of reconciled.closedDraftIds) {
-        if (!cascadedDraftIds.includes(closedId)) cascadedDraftIds.push(closedId)
-      }
-    }
-
-    // Determine whether this resolution unblocks a blocking gate so Runtime can immediately advance downstream stages.
-    const isRejectedBlockingDraft = input.decision === 'rejected' && (
-      existing.scenarioId === 'intake_coarse_screening'
-      || existing.scenarioId === 'issue_root_cause_dedup'
-      || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
-    )
-    const unblocksGate = isFlipUnblock || isRejectedBlockingDraft
-    const formatExecutedAction = (): string => {
-      if (input.decision === 'rejected') return '已否决草稿（未向仓库写入动作）'
-      if (skipPublicWrite) return '仅记录评审结论（跳过平台外发，未向仓库写入动作）'
-      if (deliveryNote) return deliveryNote
-      const targetLabel = `${isPull ? 'PR' : 'Issue'} #${targetNumber ?? '?'}`
-      if (isFlipUnblock) {
-        const lblDesc = [
-          deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
-          deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
-        ].filter(Boolean).join(' ')
-        return `已改判放行 ${targetLabel}${lblDesc ? `（标签 ${lblDesc}）` : ''}${input.editedBody?.trim() ? '并发布说明评论' : ''}`
-      }
-      if (deliveredOp === 'publishReview') return `已向 ${targetLabel} 发布代码评审意见`
-      if (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') {
-        const who = (input.override?.assigneeLogin ?? String(existing.payload.login ?? '')).trim()
-        return `已将 ${targetLabel} 指派给 @${who || 'maintainer'}`
-      }
-      if (deliveredOp === 'setLabels' || existing.kind === 'set_labels') {
-        const lblDesc = [
-          deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
-          deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
-        ].filter(Boolean).join(' ')
-        return `已更新 ${targetLabel} 标签${lblDesc ? ` (${lblDesc})` : ''}`
-      }
-      if (deliveredOp === 'closeIssue' || deliveredOp === 'closePull') return `已关闭 ${targetLabel}`
-      if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
-      const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
-        ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
-        : ''
-      return `已向 ${targetLabel} 发布确认后的评论${lblSuffix}`
-    }
-    if (this.onDraftResolved && (forge || explicitSource)) {
-      const resolvedSource = forge?.source ?? explicitSource!
-      const resolvedRepo = forge?.repository || existing.repoKey
-      // Clear stale recentEgress entry so subsequent relays reflect fresh state.
-      if (targetNumber !== undefined) {
-        const place = isPull ? 'pull' : 'issue'
-        if (existing.scenarioId) this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}:${existing.scenarioId}`)
-        this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}`)
-      }
-      try {
-        this.onDraftResolved({
-          draftId: existing.draftId,
-          source: resolvedSource,
-          repo: resolvedRepo,
-          ...(targetNumber !== undefined ? { targetNumber } : {}),
+      if (
+        input.decision === 'approved'
+        && !skipPublicWrite
+        && targetNumber !== undefined
+        && (deliveredOp === 'closeIssue' || deliveredOp === 'closePull' || deliveredOp === 'merge')
+      ) {
+        const reconciled = this.reconcileClosedTarget({
+          ...(forge?.source ? { source: forge.source } : explicitSource ? { source: explicitSource } : {}),
+          repo: forge?.repository || existing.repoKey,
+          targetNumber,
           isPull,
-          ...(existing.scenarioId ? { scenarioId: existing.scenarioId } : {}),
-          decision: input.decision,
-          ...(outcome ? { outcome } : {}),
-          unblocksGate,
-          skipPublicWrite,
-          cascadedCount: cascadedDraftIds.length,
-          op: deliveredOp,
-          executedAction: formatExecutedAction(),
-          ...(deliveryNote ? { deliveryNote } : {}),
-          ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
-          ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
+          state: deliveredOp === 'merge' ? 'merged' : 'closed',
           operatorLogin: input.operatorLogin,
         })
-      } catch { /* never fail draft resolution due to post-resolution hook */ }
-    }
+        for (const closedId of reconciled.closedDraftIds) {
+          if (!cascadedDraftIds.includes(closedId)) cascadedDraftIds.push(closedId)
+        }
+      }
 
-    return {
-      ok: true,
-      draft: updated,
-      ...(cascadedDraftIds.length > 0 ? { cascadedDraftIds } : {}),
-      ...(unblocksGate ? { unblockedGate: true } : {}),
-      ...(deliveryNote ? { deliveryNote } : {}),
+      // Determine whether this resolution unblocks a blocking gate so Runtime can immediately advance downstream stages.
+      const isRejectedBlockingDraft = input.decision === 'rejected' && (
+        existing.scenarioId === 'intake_coarse_screening'
+        || existing.scenarioId === 'issue_root_cause_dedup'
+        || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
+      )
+      const unblocksGate = isFlipUnblock || isRejectedBlockingDraft
+      const formatExecutedAction = (): string => {
+        if (input.decision === 'rejected') return '已否决草稿（未向仓库写入动作）'
+        if (skipPublicWrite) return '仅记录评审结论（跳过平台外发，未向仓库写入动作）'
+        if (deliveryNote) return deliveryNote
+        const targetLabel = `${isPull ? 'PR' : 'Issue'} #${targetNumber ?? '?'}`
+        if (isFlipUnblock) {
+          const lblDesc = [
+            deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
+            deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
+          ].filter(Boolean).join(' ')
+          return `已改判放行 ${targetLabel}${lblDesc ? `（标签 ${lblDesc}）` : ''}${input.editedBody?.trim() ? '并发布说明评论' : ''}`
+        }
+        if (deliveredOp === 'publishReview') return `已向 ${targetLabel} 发布代码评审意见`
+        if (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') {
+          const who = (input.override?.assigneeLogin ?? String(existing.payload.login ?? '')).trim()
+          return `已将 ${targetLabel} 指派给 @${who || 'maintainer'}`
+        }
+        if (deliveredOp === 'setLabels' || existing.kind === 'set_labels') {
+          const lblDesc = [
+            deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
+            deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
+          ].filter(Boolean).join(' ')
+          return `已更新 ${targetLabel} 标签${lblDesc ? ` (${lblDesc})` : ''}`
+        }
+        if (deliveredOp === 'closeIssue' || deliveredOp === 'closePull') return `已关闭 ${targetLabel}`
+        if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
+        const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
+          ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
+          : ''
+        return `已向 ${targetLabel} 发布确认后的评论${lblSuffix}`
+      }
+      if (this.onDraftResolved && (forge || explicitSource)) {
+        const resolvedSource = forge?.source ?? explicitSource!
+        const resolvedRepo = forge?.repository || existing.repoKey
+        // Clear stale recentEgress entry so subsequent relays reflect fresh state.
+        if (targetNumber !== undefined) {
+          const place = isPull ? 'pull' : 'issue'
+          if (existing.scenarioId) this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}:${existing.scenarioId}`)
+          this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}`)
+        }
+        try {
+          this.onDraftResolved({
+            draftId: existing.draftId,
+            source: resolvedSource,
+            repo: resolvedRepo,
+            ...(targetNumber !== undefined ? { targetNumber } : {}),
+            isPull,
+            ...(existing.scenarioId ? { scenarioId: existing.scenarioId } : {}),
+            decision: input.decision,
+            ...(outcome ? { outcome } : {}),
+            unblocksGate,
+            skipPublicWrite,
+            cascadedCount: cascadedDraftIds.length,
+            op: deliveredOp,
+            executedAction: formatExecutedAction(),
+            ...(deliveryNote ? { deliveryNote } : {}),
+            ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
+            ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
+            operatorLogin: input.operatorLogin,
+          })
+        } catch { /* never fail draft resolution due to post-resolution hook */ }
+      }
+
+      return {
+        ok: true,
+        draft: updated,
+        ...(cascadedDraftIds.length > 0 ? { cascadedDraftIds } : {}),
+        ...(unblocksGate ? { unblockedGate: true } : {}),
+        ...(deliveryNote ? { deliveryNote } : {}),
+      }
+    } finally {
+      for (const key of claims) inFlightDraftResolutions.delete(key)
     }
   }
 
