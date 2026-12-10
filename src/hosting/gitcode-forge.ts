@@ -23,6 +23,7 @@ interface RawItem {
   maintainer_can_modify?: boolean
   pipeline_status?: string | null
   draft?: boolean
+  mergeable?: boolean | null
   updated_at?: string | null
 }
 interface RawComment {
@@ -73,6 +74,7 @@ function itemOf(raw: RawItem, number: number, pull: boolean): ForgeItem {
     ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
     ...(raw.draft ? { draft: true } : {}),
+    ...(typeof raw.mergeable === 'boolean' ? { mergeable: raw.mergeable } : {}),
     ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
   }
 }

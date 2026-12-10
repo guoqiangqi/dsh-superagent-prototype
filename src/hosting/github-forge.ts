@@ -23,6 +23,7 @@ const ItemSchema = z.object({
   maintainer_can_modify: z.boolean().optional(),
   pull_request: z.unknown().optional(),
   draft: z.boolean().optional(),
+  mergeable: z.boolean().nullish(),
   updated_at: z.string().nullish(),
 })
 const PullDetailSchema = z.object({
@@ -79,6 +80,7 @@ export class GithubForge implements Forge {
       ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
       ...(raw.draft ? { draft: true } : {}),
+      ...(typeof raw.mergeable === 'boolean' ? { mergeable: raw.mergeable } : {}),
       ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
     }
   }

@@ -38,6 +38,8 @@ export interface ForgeItem {
   pullRequest?: boolean
   /** True when a pull request is still in draft state. */
   draft?: boolean
+  /** Whether the pull request can currently be merged cleanly without conflicts, when returned by the host. */
+  mergeable?: boolean
   /** Last update timestamp (ISO-8601), when returned by the host. */
   updatedAt?: string
 }
