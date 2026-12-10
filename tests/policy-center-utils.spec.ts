@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import {
@@ -133,5 +135,10 @@ describe('policy-center-utils', () => {
     expect(preview.targetLabel).toBe('PR #9')
     expect(preview.opLabel).toContain('1 条行级意见')
     expect(preview.bodyPreview).toBe('请修正空指针边界检查。')
+  })
+
+  it('keeps browser client bundle free of non-platform external requires (no require("yaml"))', () => {
+    const src = readFileSync(join(process.cwd(), 'src/client/policy-center-utils.ts'), 'utf8')
+    expect(src).not.toMatch(/from\s+['"]yaml['"]/)
   })
 })

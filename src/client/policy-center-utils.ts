@@ -1,10 +1,10 @@
 /**
- * Pure Policy Center helpers:
- * - Lossless AST-preserving `community-policy.yaml` form merge (never wipes unmodeled YAML keys or comments);
+ * Pure Policy Center helpers (ZERO external runtime dependencies so `lib/client.js`
+ * never emits browser-incompatible `require(...)` calls):
+ * - Lossless indentation-aware `community-policy.yaml` form merge (preserves comments & unmodeled YAML keys);
  * - Multi-field row provenance & clamping resolution (accurately distinguishes repo YAML overrides that were clamped);
  * - Lightweight line diff & pending draft preview formatting.
  */
-import { parseDocument } from 'yaml'
 
 export type EgressMode = 'off' | 'shadow' | 'draft' | 'auto'
 
@@ -70,21 +70,199 @@ const DEFAULT_COMMUNITY_YAML_HEADER = [
   'locked_floors:',
   '  floor_plugins:',
   '    - intake-guard',
-  'defaults: {}',
+  'defaults:',
   '',
 ].join('\n')
 
+function lineIndent(line: string): number {
+  let i = 0
+  while (i < line.length && line[i] === ' ') i++
+  return i
+}
+
+function isBlankOrComment(line: string): boolean {
+  const t = line.trim()
+  return t === '' || t.startsWith('#')
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function formatYamlScalar(val: string | number | boolean): string {
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val)
+  if (val === '' || /[:#\[\]{},&*!?|>'"%@`]|^\s|\s$/.test(val) || /^(true|false|null|~|\d+(\.\d+)?)$/i.test(val)) {
+    return JSON.stringify(val)
+  }
+  return val
+}
+
+function matchKeyAtIndent(line: string, key: string, indent: number): boolean {
+  if (lineIndent(line) !== indent) return false
+  const rest = line.slice(indent)
+  const rx = new RegExp(`^(?:${escapeRegExp(key)}|"${escapeRegExp(key)}"|'${escapeRegExp(key)}')\\s*:(?:\\s|$)`)
+  return rx.test(rest)
+}
+
+function blockEndIndex(lines: readonly string[], startIdx: number, parentIndent: number): number {
+  let end = startIdx + 1
+  while (end < lines.length) {
+    const l = lines[end]!
+    if (!isBlankOrComment(l) && lineIndent(l) <= parentIndent) break
+    end++
+  }
+  // Trim trailing blank lines from the block boundary so insertions stay snug inside the parent block
+  while (end > startIdx + 1 && lines[end - 1]!.trim() === '') end--
+  return end
+}
+
+function findPathRange(
+  lines: readonly string[],
+  path: readonly string[],
+): { readonly keyIdx: number; readonly endIdx: number; readonly indent: number } | undefined {
+  let rangeStart = 0
+  let rangeEnd = lines.length
+  let expectedIndent = 0
+  let foundIdx = -1
+
+  for (let segIdx = 0; segIdx < path.length; segIdx++) {
+    const key = path[segIdx]!
+    foundIdx = -1
+    for (let i = rangeStart; i < rangeEnd; i++) {
+      if (matchKeyAtIndent(lines[i]!, key, expectedIndent)) {
+        foundIdx = i
+        break
+      }
+    }
+    if (foundIdx === -1) return undefined
+    const nextEnd = blockEndIndex(lines, foundIdx, expectedIndent)
+    if (segIdx === path.length - 1) {
+      return { keyIdx: foundIdx, endIdx: nextEnd, indent: expectedIndent }
+    }
+    rangeStart = foundIdx + 1
+    rangeEnd = nextEnd
+    // Detect actual child indentation if children exist, else default +2
+    let childIndent = expectedIndent + 2
+    for (let i = rangeStart; i < rangeEnd; i++) {
+      if (!isBlankOrComment(lines[i]!)) {
+        childIndent = lineIndent(lines[i]!)
+        break
+      }
+    }
+    expectedIndent = childIndent
+  }
+  return undefined
+}
+
+function ensureParentBlock(
+  lines: string[],
+  parentPath: readonly string[],
+): { readonly insertIdx: number; readonly childIndent: number } {
+  if (parentPath.length === 0) {
+    let idx = lines.length
+    while (idx > 0 && lines[idx - 1]!.trim() === '') idx--
+    return { insertIdx: idx, childIndent: 0 }
+  }
+  const existing = findPathRange(lines, parentPath)
+  if (existing) {
+    // Strip inline empty `{}` if present (e.g. `defaults: {}` -> `defaults:`)
+    const keyLine = lines[existing.keyIdx]!
+    if (/:\s*\{\s*\}\s*(?:#.*)?$/.test(keyLine)) {
+      lines[existing.keyIdx] = keyLine.replace(/:\s*\{\s*\}\s*(#.*)?$/, (_, c) => (c ? `: ${c}` : ':'))
+    }
+    let childIndent = existing.indent + 2
+    for (let i = existing.keyIdx + 1; i < existing.endIdx; i++) {
+      if (!isBlankOrComment(lines[i]!)) {
+        childIndent = lineIndent(lines[i]!)
+        break
+      }
+    }
+    return { insertIdx: existing.endIdx, childIndent }
+  }
+  const grand = ensureParentBlock(lines, parentPath.slice(0, -1))
+  const key = parentPath[parentPath.length - 1]!
+  const pad = ' '.repeat(grand.childIndent)
+  lines.splice(grand.insertIdx, 0, `${pad}${key}:`)
+  return { insertIdx: grand.insertIdx + 1, childIndent: grand.childIndent + 2 }
+}
+
+function setYamlScalar(lines: string[], path: readonly string[], value: string | number | boolean): void {
+  const formatted = formatYamlScalar(value)
+  const key = path[path.length - 1]!
+  const existing = findPathRange(lines, path)
+  if (existing) {
+    const pad = ' '.repeat(existing.indent)
+    lines.splice(existing.keyIdx, existing.endIdx - existing.keyIdx, `${pad}${key}: ${formatted}`)
+    return
+  }
+  const parent = ensureParentBlock(lines, path.slice(0, -1))
+  const pad = ' '.repeat(parent.childIndent)
+  lines.splice(parent.insertIdx, 0, `${pad}${key}: ${formatted}`)
+}
+
+function setYamlStringList(lines: string[], path: readonly string[], items: readonly string[]): void {
+  const key = path[path.length - 1]!
+  const existing = findPathRange(lines, path)
+  if (existing) {
+    const pad = ' '.repeat(existing.indent)
+    const childPad = ' '.repeat(existing.indent + 2)
+    const replacement = [`${pad}${key}:`, ...items.map(it => `${childPad}- ${formatYamlScalar(it)}`)]
+    lines.splice(existing.keyIdx, existing.endIdx - existing.keyIdx, ...replacement)
+    return
+  }
+  const parent = ensureParentBlock(lines, path.slice(0, -1))
+  const pad = ' '.repeat(parent.childIndent)
+  const childPad = ' '.repeat(parent.childIndent + 2)
+  const insertion = [`${pad}${key}:`, ...items.map(it => `${childPad}- ${formatYamlScalar(it)}`)]
+  lines.splice(parent.insertIdx, 0, ...insertion)
+}
+
+function deleteYamlPath(lines: string[], path: readonly string[]): void {
+  const existing = findPathRange(lines, path)
+  if (!existing) return
+  lines.splice(existing.keyIdx, existing.endIdx - existing.keyIdx)
+}
+
+function getYamlStringList(lines: readonly string[], path: readonly string[]): string[] {
+  const existing = findPathRange(lines, path)
+  if (!existing) return []
+  const keyLine = lines[existing.keyIdx]!
+  const inlineMatch = /:\s*\[([^\]]*)\]/.exec(keyLine)
+  if (inlineMatch?.[1]) {
+    return inlineMatch[1]
+      .split(',')
+      .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean)
+  }
+  const out: string[] = []
+  for (let i = existing.keyIdx + 1; i < existing.endIdx; i++) {
+    const m = /^\s*-\s+(.+?)\s*$/.exec(lines[i]!)
+    if (m?.[1]) {
+      const cleaned = m[1].replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '')
+      if (cleaned) out.push(cleaned)
+    }
+  }
+  return out
+}
+
+function isMappingBlockEmpty(lines: readonly string[], path: readonly string[]): boolean {
+  const existing = findPathRange(lines, path)
+  if (!existing) return false
+  for (let i = existing.keyIdx + 1; i < existing.endIdx; i++) {
+    if (!isBlankOrComment(lines[i]!)) return false
+  }
+  return true
+}
+
 /**
- * Merges UI form values into an existing `community-policy.yaml` document using YAML AST nodes
+ * Merges UI form values into an existing `community-policy.yaml` document in place
  * so comments, key order, and unmodeled fields (e.g. extra `floor_plugins`, `attention.module_fallbacks`,
- * `trusted_bots`, `pr_check` sub-options) are preserved without loss.
+ * `trusted_bots`, `pr_check` sub-options) are preserved without loss and with ZERO external dependencies.
  */
 export function mergeCommunityYamlFromForm(existingYaml: string, form: CommunityFormState): string {
-  const source = existingYaml.trim() ? existingYaml : DEFAULT_COMMUNITY_YAML_HEADER
-  let doc = parseDocument(source, { keepSourceTokens: false })
-  if (doc.errors.length > 0 || !doc.contents || typeof doc.toJS() !== 'object' || Array.isArray(doc.toJS())) {
-    doc = parseDocument(DEFAULT_COMMUNITY_YAML_HEADER, { keepSourceTokens: false })
-  }
+  const raw = existingYaml.trim() ? existingYaml : DEFAULT_COMMUNITY_YAML_HEADER
+  const hasTopMapping = /^\s*[a-zA-Z0-9_-]+\s*:/m.test(raw)
+  const lines = (hasTopMapping ? raw : DEFAULT_COMMUNITY_YAML_HEADER).replace(/\r\n/g, '\n').split('\n')
 
   const repos = splitCsv(form.allowedRepos)
   const admins = splitCsv(form.lockedAdmins)
@@ -96,73 +274,71 @@ export function mergeCommunityYamlFromForm(existingYaml: string, form: Community
   const defStaleWarn = Math.max(7, Math.round(Number(form.defStaleDays) || 60))
   const defStaleClose = Math.max(1, Math.round(Number(form.defStaleCloseDays) || 14))
 
-  doc.setIn(['version'], 2)
-  doc.setIn(['kind'], 'CommunityPolicy')
-  doc.setIn(['community_name'], form.communityName.trim() || 'default-community')
-  if (repos.length > 0) doc.setIn(['allowed_roster_repos'], repos)
-  else doc.deleteIn(['allowed_roster_repos'])
+  setYamlScalar(lines, ['version'], 2)
+  setYamlScalar(lines, ['kind'], 'CommunityPolicy')
+  setYamlScalar(lines, ['community_name'], form.communityName.trim() || 'default-community')
+  if (repos.length > 0) setYamlStringList(lines, ['allowed_roster_repos'], repos)
+  else deleteYamlPath(lines, ['allowed_roster_repos'])
 
   // Preserve any custom floor_plugins already configured in YAML while ensuring `intake-guard` stays locked
-  const existingFloorsRaw = doc.getIn(['locked_floors', 'floor_plugins'])
-  const existingFloorList: string[] = Array.isArray(existingFloorsRaw)
-    ? existingFloorsRaw.map(v => String(v).trim()).filter(Boolean)
-    : existingFloorsRaw && typeof (existingFloorsRaw as { toJSON?: () => unknown }).toJSON === 'function'
-      ? ((existingFloorsRaw as { toJSON: () => unknown[] }).toJSON() ?? []).map(v => String(v).trim()).filter(Boolean)
-      : []
-  const mergedFloorPlugins = existingFloorList.includes('intake-guard')
-    ? existingFloorList
-    : ['intake-guard', ...existingFloorList]
-  doc.setIn(['locked_floors', 'floor_plugins'], mergedFloorPlugins)
+  const existingFloors = getYamlStringList(lines, ['locked_floors', 'floor_plugins'])
+  const mergedFloorPlugins = existingFloors.includes('intake-guard')
+    ? existingFloors
+    : ['intake-guard', ...existingFloors]
+  setYamlStringList(lines, ['locked_floors', 'floor_plugins'], mergedFloorPlugins)
 
-  if (form.maxEgressMode) doc.setIn(['locked_floors', 'max_egress_mode'], form.maxEgressMode)
-  else doc.deleteIn(['locked_floors', 'max_egress_mode'])
+  if (form.maxEgressMode) setYamlScalar(lines, ['locked_floors', 'max_egress_mode'], form.maxEgressMode)
+  else deleteYamlPath(lines, ['locked_floors', 'max_egress_mode'])
 
-  if (Number.isFinite(burstFloor) && burstFloor >= 1) doc.setIn(['locked_floors', 'max_burst_limit_per_10m'], Math.round(burstFloor))
-  else doc.deleteIn(['locked_floors', 'max_burst_limit_per_10m'])
+  if (Number.isFinite(burstFloor) && burstFloor >= 1) {
+    setYamlScalar(lines, ['locked_floors', 'max_burst_limit_per_10m'], Math.round(burstFloor))
+  } else {
+    deleteYamlPath(lines, ['locked_floors', 'max_burst_limit_per_10m'])
+  }
 
-  doc.setIn(['locked_floors', 'require_ci_for_merge'], form.enforceRequireCiForMerge)
-  doc.setIn(['locked_floors', 'enforce_guard_enabled'], form.enforceGuardEnabled)
+  setYamlScalar(lines, ['locked_floors', 'require_ci_for_merge'], form.enforceRequireCiForMerge)
+  setYamlScalar(lines, ['locked_floors', 'enforce_guard_enabled'], form.enforceGuardEnabled)
 
-  if (admins.length > 0) doc.setIn(['locked_floors', 'locked_admins'], admins)
-  else doc.deleteIn(['locked_floors', 'locked_admins'])
+  if (admins.length > 0) setYamlStringList(lines, ['locked_floors', 'locked_admins'], admins)
+  else deleteYamlPath(lines, ['locked_floors', 'locked_admins'])
 
   // Community fallback defaults (`defaults:`)
-  doc.setIn(['defaults', 'service', 'ingress', 'guard', 'enabled'], form.defGuardEnabled)
-  doc.setIn(['defaults', 'service', 'ingress', 'guard', 'trust_roster'], form.defGuardRoster)
-  doc.setIn(['defaults', 'service', 'ingress', 'guard', 'burst_limit_per_10m'], defBurst)
+  setYamlScalar(lines, ['defaults', 'service', 'ingress', 'guard', 'enabled'], form.defGuardEnabled)
+  setYamlScalar(lines, ['defaults', 'service', 'ingress', 'guard', 'trust_roster'], form.defGuardRoster)
+  setYamlScalar(lines, ['defaults', 'service', 'ingress', 'guard', 'burst_limit_per_10m'], defBurst)
 
   for (const [scenarioId, mode] of Object.entries(form.defScenarios)) {
-    if (mode) doc.setIn(['defaults', 'service', 'egress', 'scenarios', scenarioId], mode)
-    else doc.deleteIn(['defaults', 'service', 'egress', 'scenarios', scenarioId])
+    if (mode) setYamlScalar(lines, ['defaults', 'service', 'egress', 'scenarios', scenarioId], mode)
+    else deleteYamlPath(lines, ['defaults', 'service', 'egress', 'scenarios', scenarioId])
   }
-  const scenariosNode = doc.getIn(['defaults', 'service', 'egress', 'scenarios']) as { items?: unknown[] } | undefined
-  if (scenariosNode && Array.isArray(scenariosNode.items) && scenariosNode.items.length === 0) {
-    doc.deleteIn(['defaults', 'service', 'egress', 'scenarios'])
+  if (isMappingBlockEmpty(lines, ['defaults', 'service', 'egress', 'scenarios'])) {
+    deleteYamlPath(lines, ['defaults', 'service', 'egress', 'scenarios'])
   }
 
-  doc.setIn(['defaults', 'service', 'egress', 'attention', 'max_pending_per_maintainer'], defPending)
+  setYamlScalar(lines, ['defaults', 'service', 'egress', 'attention', 'max_pending_per_maintainer'], defPending)
 
-  doc.setIn(['defaults', 'business', 'dedup', 'enabled'], form.defDedupEnabled)
-  doc.setIn(['defaults', 'business', 'dedup', 'similarity_threshold'], defThreshold)
-  doc.setIn(['defaults', 'business', 'issue', 'check', 'enabled'], form.defIssueCheckEnabled)
-  doc.setIn(['defaults', 'business', 'issue', 'auto_responder', 'enabled'], form.defVerifyEnabled)
-  doc.setIn(['defaults', 'business', 'issue', 'auto_responder', 'verify_validity'], form.defVerifyValidity)
-  doc.setIn(['defaults', 'business', 'issue', 'auto_responder', 'source_attribution'], form.defVerifyAttribution)
-  doc.setIn(['defaults', 'business', 'issue', 'triage_label', 'enabled'], form.defTriageEnabled)
-  doc.setIn(['defaults', 'business', 'pr_check', 'enabled'], form.defPrCheckEnabled)
-  doc.setIn(['defaults', 'business', 'workflow', 'roster'], form.defWfRoster)
-  doc.setIn(['defaults', 'business', 'workflow', 'pr_by_path'], form.defWfPrByPath)
-  doc.setIn(['defaults', 'business', 'workflow', 'fallback_to_root'], form.defWfFallbackRoot)
-  doc.setIn(['defaults', 'business', 'workflow', 'require_ci_for_merge'], form.defWfRequireCi)
-  doc.setIn(['defaults', 'business', 'review', 'enabled'], form.defRevEnabled)
-  doc.setIn(['defaults', 'business', 'review', 'roster'], form.defRevRoster)
-  doc.setIn(['defaults', 'business', 'review', 'max_files'], defRevMax)
-  doc.setIn(['defaults', 'business', 'ci_doctor', 'enabled'], form.defCiEnabled)
-  doc.setIn(['defaults', 'business', 'stale', 'enabled'], form.defStaleEnabled)
-  doc.setIn(['defaults', 'business', 'stale', 'days_before_stale'], defStaleWarn)
-  doc.setIn(['defaults', 'business', 'stale', 'days_before_close'], defStaleClose)
+  setYamlScalar(lines, ['defaults', 'business', 'dedup', 'enabled'], form.defDedupEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'dedup', 'similarity_threshold'], defThreshold)
+  setYamlScalar(lines, ['defaults', 'business', 'issue', 'check', 'enabled'], form.defIssueCheckEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'issue', 'auto_responder', 'enabled'], form.defVerifyEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'issue', 'auto_responder', 'verify_validity'], form.defVerifyValidity)
+  setYamlScalar(lines, ['defaults', 'business', 'issue', 'auto_responder', 'source_attribution'], form.defVerifyAttribution)
+  setYamlScalar(lines, ['defaults', 'business', 'issue', 'triage_label', 'enabled'], form.defTriageEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'pr_check', 'enabled'], form.defPrCheckEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'workflow', 'roster'], form.defWfRoster)
+  setYamlScalar(lines, ['defaults', 'business', 'workflow', 'pr_by_path'], form.defWfPrByPath)
+  setYamlScalar(lines, ['defaults', 'business', 'workflow', 'fallback_to_root'], form.defWfFallbackRoot)
+  setYamlScalar(lines, ['defaults', 'business', 'workflow', 'require_ci_for_merge'], form.defWfRequireCi)
+  setYamlScalar(lines, ['defaults', 'business', 'review', 'enabled'], form.defRevEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'review', 'roster'], form.defRevRoster)
+  setYamlScalar(lines, ['defaults', 'business', 'review', 'max_files'], defRevMax)
+  setYamlScalar(lines, ['defaults', 'business', 'ci_doctor', 'enabled'], form.defCiEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'stale', 'enabled'], form.defStaleEnabled)
+  setYamlScalar(lines, ['defaults', 'business', 'stale', 'days_before_stale'], defStaleWarn)
+  setYamlScalar(lines, ['defaults', 'business', 'stale', 'days_before_close'], defStaleClose)
 
-  return doc.toString({ lineWidth: 120 })
+  const out = lines.join('\n').replace(/\n+$/, '\n')
+  return out
 }
 
 export interface GroupProvenanceSummary {
@@ -229,7 +405,7 @@ export interface DiffLine {
   readonly text: string
 }
 
-/** Lightweight LCS-free line diff suitable for policy YAML inspection (<500 lines). */
+/** Lightweight LCS line diff suitable for policy YAML inspection (<500 lines). */
 export function computeLineDiff(beforeText: string, afterText: string): readonly DiffLine[] {
   const a = beforeText.replace(/\r\n/g, '\n').split('\n')
   const b = afterText.replace(/\r\n/g, '\n').split('\n')
@@ -237,7 +413,6 @@ export function computeLineDiff(beforeText: string, afterText: string): readonly
 
   const n = a.length
   const m = b.length
-  // Standard DP LCS table (YAML files are tiny, typically < 150 lines)
   if (n * m > 250_000) {
     return [
       ...a.slice(0, 40).map(text => ({ kind: 'del' as const, text })),
@@ -268,7 +443,6 @@ export function computeLineDiff(beforeText: string, afterText: string): readonly
   while (i < n) full.push({ kind: 'del', text: a[i++]! })
   while (j < m) full.push({ kind: 'add', text: b[j++]! })
 
-  // Keep only changed lines plus 1 line of context around them for crisp readability
   const keep = new Uint8Array(full.length)
   for (let k = 0; k < full.length; k++) {
     if (full[k]!.kind !== 'ctx') {
