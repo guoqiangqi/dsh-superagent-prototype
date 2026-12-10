@@ -439,7 +439,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/issue-check.tsx` | The issue-check settings: the switch, the model, the labels, and whether a failed check blocks acceptance |
 | `src/client/dedup.tsx` | The intake-dedup settings: enable switch, auto-close/consolidate toggles, model, lookback limit, and duplicate label |
 | `src/client/governance.tsx` | Panel page for the 6 modular governance plugins, weekly community report, ROI metrics, and developer profiles |
-| `src/client/policy-center.tsx` | Policy Center panel page for 3-tier inheritance snapshots, field provenance, dual-mode YAML validation/export, community L-Org editing, 3-role RBAC simulation, circuits, and Gate ③ draft approvals |
+| `src/client/policy-center.tsx`, `policy-center-utils.ts` | Policy Center panel page and pure helpers for lossless L-Org YAML merge, multi-field provenance/clamping resolution, YAML line diff, draft previews, 3-role RBAC simulation, circuits, and Gate ③ draft approvals |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
@@ -507,7 +507,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
-| `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
+| `tests/panel-settings.spec.tsx`, `tests/policy-center-utils.spec.ts`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, Policy Center pure helpers, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |

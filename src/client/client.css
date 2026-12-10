@@ -489,4 +489,17 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-policy-rule-name { font-weight: 600; color: var(--dsw-alias-label-primary); display: block; }
 .dt-policy-rule-desc { font-size: 11px; color: var(--dsw-alias-label-caption); display: block; margin-top: 2px; }
 .dt-policy-cell-eff { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.dt-policy-cell-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.dt-policy-hierarchy { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; background: var(--dsw-alias-bg-module-platform); border: 0.5px solid var(--dsw-alias-border-l3); font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
+.dt-policy-tier-stack { display: flex; flex-direction: column; gap: 5px; }
+.dt-policy-tier-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 6px; font-size: 11.5px; }
+.dt-policy-tier-floor { background: color-mix(in srgb, #d97706 10%, transparent); border-left: 2px solid #d97706; }
+.dt-policy-tier-fallback { background: var(--dsw-alias-bg-module-platform); border-left: 2px solid var(--dsw-alias-border-l3); }
+.dt-policy-tier-tag { font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.dt-policy-draft-card { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 8px; border: 0.5px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); }
+.dt-policy-draft-preview { margin: 0; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-module-platform); font-size: 11px; max-height: 140px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.dt-policy-diff { margin: 0; padding: 8px 10px; border-radius: 8px; border: 0.5px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-module-platform); font-size: 11px; max-height: 220px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.dt-policy-diff-add { color: #16a34a; display: block; }
+.dt-policy-diff-del { color: #dc2626; display: block; }
+.dt-policy-diff-ctx { color: var(--dsw-alias-label-caption); display: block; }
 .dt-policy-sop-step { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--dsw-alias-bg-module-platform); font-size: 12px; }
