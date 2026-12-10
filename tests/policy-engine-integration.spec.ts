@@ -3151,4 +3151,82 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+
+  it('merges rbac.maintainers into routedMaintainers, preserves review markers on publishReview edit, detects pending review drafts, and reconciles drafts on card decisions', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    let publishedBody = ''
+    const rawForge = makeFakeForge({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      async publishReview(_n, _head, post) {
+        publishedBody = post.body
+        return 1
+      },
+    })
+    const forges = new ForgeRegistry({ gitcode: () => rawForge })
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: {
+          admins: ['guoqiangqi'],
+          maintainers: ['stephen3zero-maintainer'],
+        },
+        egress: {
+          scenarios: {
+            pr_incremental_review: 'draft',
+            reviewer_recommendation: 'draft',
+          },
+        },
+      },
+    }, 'admin')
+
+    const gated = bridge.wrapForge(rawForge)
+    await gated.publishReview(9, 'sha9999999', {
+      summary: 'review summary',
+      body: '### AI 评审总结\n原始正文\n\n<!-- dsh-superagent-review:correctness:sha9999999 -->',
+      comments: [{ path: 'docs/a.md', line: 10, side: 'RIGHT', body: '行级意见' }],
+    }, [])
+    await gated.addAssignee(9, 'guoqiangqi', true)
+
+    const pending = bridge.listDrafts('pending')
+    const revDraft = pending.find(d => d.payload.op === 'publishReview')!
+    expect(revDraft.routedMaintainers).toContain('stephen3zero-maintainer')
+    expect(bridge.hasPendingReviewDraft('gitcode', 9, 'sha9999999')).toBe(true)
+    expect(bridge.hasPendingReviewDraft('gitcode', 9, 'sha_other')).toBe(false)
+
+    // Approving publishReview with editedBody preserves the hidden `<!-- dsh-superagent-review:... -->` marker
+    const res = await bridge.resolveDraft({
+      draftId: revDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      editedBody: '维护者修改后的总评正文',
+    })
+    expect(res.ok).toBe(true)
+    expect(publishedBody).toContain('维护者修改后的总评正文')
+    expect(publishedBody).toContain('<!-- dsh-superagent-review:correctness:sha9999999 -->')
+    expect(bridge.hasPendingReviewDraft('gitcode', 9, 'sha9999999')).toBe(false)
+
+    // Card decision reconciles redundant pending `reviewer_recommendation` draft on PR #9
+    const closed = bridge.reconcileDraftsForCardDecision({
+      source: 'gitcode',
+      repo: 'sunmao666/dsh-deepseek-prototype',
+      targetNumbers: [9],
+      isPull: true,
+      scenarios: ['reviewer_recommendation'],
+      operatorLogin: 'stephen3zero-maintainer',
+    })
+    expect(closed.length).toBe(1)
+    expect(bridge.listDrafts('pending').length).toBe(0)
+
+    bridge.dispose()
+    store.close()
+  })
 })

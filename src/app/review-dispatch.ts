@@ -43,7 +43,8 @@ export class ReviewDispatch {
     private readonly log: (message: string) => void, private readonly settings: () => Settings,
     private readonly store: Pick<Store, 'get' | 'set'>, private readonly tell?: (id: string, text: string) => void,
     private readonly stateDir?: () => string, forges?: ForgeRegistry,
-    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string }) {
+    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
+    private readonly hasPendingReviewDraft?: (source: 'github' | 'gitcode', number: number, headSha: string) => boolean) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       gitcode: () => {
@@ -110,6 +111,25 @@ export class ReviewDispatch {
           replyContext,
         )
       }
+      return
+    }
+    const persistedKey = forge.source === 'gitcode' ? KV.gitcode.reviewStatus(String(number)) : KV.review.status(String(number))
+    const persistedStatus = this.store.get(persistedKey)
+    const pendingDraftExists = Boolean(this.hasPendingReviewDraft?.(forge.source, number, pull.head))
+    if (pendingDraftExists) {
+      if (when === 'requested') {
+        await this.replyRequestNotice(
+          forge,
+          number,
+          `当前 PR 最新提交（\`${shortSha}\`）的代码评审结果已生成并暂存在维护者「待决审批」队列中，等待维护者审订发布，未重复执行评审。`,
+          replyContext,
+        )
+      }
+      this.remember(token)
+      return
+    }
+    if (when !== 'requested' && persistedStatus?.head === pull.head && (persistedStatus.state === 'posted' || persistedStatus.state === 'skipped')) {
+      this.remember(token)
       return
     }
     if (when !== 'requested' && this.policyDecide) {

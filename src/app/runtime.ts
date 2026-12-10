@@ -322,7 +322,14 @@ export class Runtime extends Service implements SourceHost {
           const repository = typeof saved?.repository === 'string' ? saved.repository : (setup.configured() ? setup.deployment.gitcode?.repository ?? '' : '')
           const login = typeof saved?.login === 'string' && saved.login.trim() ? saved.login.trim() : (setup.configured() ? setup.deployment.gitcode?.login ?? '' : '')
           const token = typeof saved?.token === 'string' && saved.token.trim() ? saved.token.trim() : (setup.configured() ? setup.deployment.gitcode?.token : undefined)
-          return client ? policyEngine.wrapForge(new GitcodeForge(client, login, { repository, ...(token ? { token } : {}) }, rosterCache)) : undefined
+          const trustedMirrorBots = Array.isArray(saved?.trustedMirrorBots)
+            ? saved.trustedMirrorBots.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            : undefined
+          return client ? policyEngine.wrapForge(new GitcodeForge(client, login, {
+            repository,
+            ...(token ? { token } : {}),
+            ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
+          }, rosterCache)) : undefined
         },
       })
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges,
@@ -639,6 +646,23 @@ export class Runtime extends Service implements SourceHost {
           const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
           return corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'ci-doctor', 'pull', prNumber)?.result
         },
+        getIssueVerification: (issueNumber: number) => {
+          const repo = getActiveRepo(sourceOverride)
+          const primarySource = getActiveSource(sourceOverride)
+          const extract = (raw: Record<string, unknown> | undefined) => {
+            const draft = raw?.draft && typeof raw.draft === 'object' ? raw.draft as Record<string, unknown> : raw
+            const verdict = typeof draft?.verdict === 'string' ? draft.verdict : undefined
+            const summary = typeof draft?.summary === 'string' ? draft.summary : undefined
+            if (!verdict && !summary) return undefined
+            return { ...(verdict ? { verdict } : {}), ...(summary ? { summary } : {}) }
+          }
+          const primary = extract(corpus.getPluginCache<Record<string, unknown>>(primarySource, repo, 'issue-verify', 'issue', issueNumber)?.result)
+          if (primary || sourceOverride) return primary
+          const otherSource = primarySource === 'gitcode' ? 'github' : 'gitcode'
+          const otherRepoRaw = store.settings().sources[otherSource]?.config?.repository
+          const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
+          return extract(corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'issue-verify', 'issue', issueNumber)?.result)
+        },
       })
       if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
         const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })
@@ -713,7 +737,8 @@ export class Runtime extends Service implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges,
-        (req, opts) => policyEngine.decide(req, opts))
+        (req, opts) => policyEngine.decide(req, opts),
+        (source, number, headSha) => policyEngine.hasPendingReviewDraft(source, number, headSha))
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
         (forge, login) => community.isTrustedMaintainer(forge, login),

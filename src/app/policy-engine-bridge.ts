@@ -1163,13 +1163,17 @@ export class PolicyEngineBridge {
             }
           }
           const draftId = `draft_${id}_${last?.actionId ?? '0'}`
+          // Merge PolicyV2 `service.rbac.maintainers` into `routedMaintainers` so repo maintainers always receive
+          // drafts in their personal `assigned_to_me` bucket even when repo MAINTAINERS only lists an admin.
+          const rbacMaintainers = this.getCompiled().service?.rbac?.maintainers ?? []
+          const mergedRouted = [...new Set([...(decision.routedMaintainers ?? []), ...rbacMaintainers].filter(Boolean))]
           this.stateStore.enqueueDraft({
             draftId,
             repoKey,
             actionId: last?.actionId ?? id,
             kind,
             scenarioId: last?.scenarioId,
-            routedMaintainers: decision.routedMaintainers,
+            routedMaintainers: mergedRouted,
             coReviewers: decision.coReviewers,
             payload: {
               ...(last?.payload ?? {}),
@@ -1185,7 +1189,7 @@ export class PolicyEngineBridge {
             draftId,
             ...(last?.scenarioId ? { scenarioId: last.scenarioId } : {}),
             actionKind: kind,
-            routedMaintainers: decision.routedMaintainers,
+            routedMaintainers: mergedRouted,
           }, coercedTarget, last?.isPull)
         } else if (decision.verdict === 'intercept_recheck') {
           const last = gated.interceptLedger.at(-1)
@@ -1937,10 +1941,21 @@ export class PolicyEngineBridge {
           if (typeof headSha !== 'string' || !rawPost || typeof rawPost !== 'object') {
             return { ok: false, error: 'Cannot deliver approved publishReview draft: missing headSha or post' }
           }
+          let mergedReviewBody: string | undefined
+          if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+            const origBody = typeof rawPost.body === 'string' ? rawPost.body : ''
+            const preservedMarkers = [...origBody.matchAll(/<!--\s*dsh-superagent-[a-z0-9:_-]+\s*-->/gi)]
+              .map(m => m[0])
+              .filter(m => !input.editedBody!.includes(m))
+            const cleanedEdited = input.editedBody.trim().replace(/(?:This is by an automated agent,\s*not a human\.\s*){2,}/gi, 'This is by an automated agent, not a human.\n\n')
+            mergedReviewBody = preservedMarkers.length > 0
+              ? `${cleanedEdited}\n\n${preservedMarkers.join('\n')}`
+              : cleanedEdited
+          }
           const effectivePost = {
             ...rawPost,
             ...(input.override?.reviewEvent ? { event: input.override.reviewEvent } : {}),
-            ...(typeof input.editedBody === 'string' && input.editedBody.trim() ? { body: input.editedBody } : {}),
+            ...(mergedReviewBody ? { body: mergedReviewBody } : {}),
           } as Parameters<Forge['publishReview']>[2]
           const files = await forge.pullFiles(targetNumber!)
           await forge.publishReview(targetNumber!, headSha, effectivePost, files)
@@ -2226,6 +2241,52 @@ export class PolicyEngineBridge {
       this.log(`reconcileClosedTarget ${kind}#${input.targetNumber} (${input.state}): auto-closed ${closedDraftIds.length} pending draft(s), released ${releasedTakeoverKeys.length} takeover(s)`)
     }
     return { closedDraftIds, releasedTakeoverKeys }
+  }
+
+  /** Returns true when a pending `publishReview` draft already exists for `(source, targetNumber, headSha)`. */
+  hasPendingReviewDraft(source: ForgeSource, targetNumber: number, headSha: string): boolean {
+    if (!targetNumber || !headSha) return false
+    const pending = this.listDrafts('pending', 200)
+    return pending.some(d =>
+      d.payload?.op === 'publishReview'
+      && Boolean(d.payload?.isPull)
+      && d.payload?.targetNumber === targetNumber
+      && d.payload?.headSha === headSha
+      && (!d.payload?.source || d.payload.source === source),
+    )
+  }
+
+  /**
+   * Auto-closes redundant pending Gate ③ drafts for a target Issue/PR & governance scenarios
+   * once a maintainer explicitly settles the same step via a static decision card (`confirmCardDecision`).
+   */
+  reconcileDraftsForCardDecision(input: {
+    readonly source?: ForgeSource
+    readonly repo?: string
+    readonly targetNumbers: readonly number[]
+    readonly isPull: boolean
+    readonly scenarios: readonly ScenarioId[]
+    readonly operatorLogin: string
+  }): readonly string[] {
+    if (input.targetNumbers.length === 0 || input.scenarios.length === 0) return []
+    const targetSet = new Set(input.targetNumbers)
+    const scenarioSet = new Set<string>(input.scenarios)
+    const expectedRepo = input.repo?.trim().toLowerCase()
+    const closedDraftIds: string[] = []
+    for (const d of this.listDrafts('pending', 200)) {
+      const dNum = typeof d.payload?.targetNumber === 'number' ? d.payload.targetNumber : undefined
+      if (dNum === undefined || !targetSet.has(dNum)) continue
+      if (Boolean(d.payload?.isPull) !== input.isPull) continue
+      if (!d.scenarioId || !scenarioSet.has(d.scenarioId)) continue
+      const dSrc = d.payload?.source === 'gitcode' || d.payload?.source === 'github' ? d.payload.source : undefined
+      if (input.source && dSrc && dSrc !== input.source) continue
+      const dRepo = d.repoKey?.trim().toLowerCase()
+      if (expectedRepo && expectedRepo !== 'default/repo' && dRepo && dRepo !== 'default/repo' && dRepo !== expectedRepo) continue
+      this.stateStore.updateDraftStatus(d.draftId, 'rejected', `card-decision:${input.operatorLogin}`)
+      this.pruneResolvedDraftFromCaches(d.actionId, d.draftId)
+      closedDraftIds.push(d.draftId)
+    }
+    return closedDraftIds
   }
 
   /**
