@@ -31,7 +31,7 @@ export type CommunityUserRole =
 export interface ResolvedCommunityIdentity {
   readonly login: string
   readonly displayName: string
-  readonly platform: 'gitcode' | 'atomgit'
+  readonly platform: CommunityRepoPlatform
   readonly repository: string
   readonly role: CommunityUserRole
   /** True when matched in PolicyV2 `service.rbac.admins` (read-only indicator; Admin Panel remains physically isolated). */
@@ -139,9 +139,12 @@ export interface PrecheckSubmissionResult {
   readonly codingAgentPromptHint: string
 }
 
+export type CommunityRepoPlatform = 'gitcode' | 'github' | 'atomgit'
+
 export interface ContributorWorkItemStatus {
   readonly number: number
   readonly kind: 'issue' | 'pr'
+  readonly platform?: CommunityRepoPlatform
   readonly state?: 'open' | 'closed' | 'merged'
   readonly title: string
   readonly author: string
@@ -436,10 +439,12 @@ export interface RoleNotificationItem {
   readonly localCodingAgentCommand?: string
   readonly timestamp: string
   readonly repository: string
+  readonly platform?: CommunityRepoPlatform
 }
 
 export interface RoleNotificationFeed {
   readonly repository: string
+  readonly platform?: CommunityRepoPlatform
   readonly viewer: ResolvedCommunityIdentity
   readonly totalCount: number
   readonly actionNeededCount: number
@@ -452,6 +457,7 @@ export interface RoleNotificationFeed {
 
 export interface MaintainerInboxView {
   readonly repository: string
+  readonly platform?: CommunityRepoPlatform
   readonly viewer: ResolvedCommunityIdentity
   readonly attentionQuota: {
     readonly maxPendingPerMaintainer: number
@@ -477,6 +483,7 @@ export interface OutboundGovernanceReceipt {
   readonly receiptId: string
   readonly timestamp: string
   readonly repository?: string
+  readonly platform?: CommunityRepoPlatform
   readonly operatorLogin: string
   readonly operatorRole: CommunityUserRole
   readonly action: string
@@ -488,6 +495,7 @@ export interface OutboundGovernanceReceipt {
 
 export interface PolicyHierarchyInspectionView {
   readonly repository: string
+  readonly platform?: CommunityRepoPlatform
   readonly snapshot: PolicySnapshot
   readonly lSysRedlines: readonly { readonly id: string; readonly rule: string; readonly immutable: true }[]
   readonly lOrgBaseline: {
@@ -534,7 +542,7 @@ export interface ValidateRepoPolicyDraftResult {
 
 export interface CrossRepoPendingItemSummary {
   readonly repository: string
-  readonly platform?: 'gitcode' | 'github'
+  readonly platform?: CommunityRepoPlatform
   readonly kind: 'decision_card' | 'contributor_work'
   readonly id: string
   readonly priority: 'P0' | 'P1' | 'P2'
@@ -551,7 +559,7 @@ export interface CrossRepoPendingItemSummary {
 export interface CrossRepoRepoBucketSummary {
   readonly id: string
   readonly repository: string
-  readonly platform?: 'gitcode' | 'github'
+  readonly platform?: CommunityRepoPlatform
   readonly role: CommunityUserRole
   readonly isAdmin?: boolean
   readonly pendingDecisions: number
@@ -633,6 +641,7 @@ export interface DecisionEvaluationCard {
 export interface ItemDecisionView {
   readonly demo?: boolean
   readonly repository: string
+  readonly platform?: CommunityRepoPlatform
   readonly kind: 'issue' | 'pr'
   readonly number: number
   readonly title: string

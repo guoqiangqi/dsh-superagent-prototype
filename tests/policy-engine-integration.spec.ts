@@ -2324,11 +2324,11 @@ locked_floors:
       githubRepo: 'SunMao666/dsh-superagent-prototype',
       gitcodeRepo: 'sunmao666/dsh-deepseek-prototype',
     }
-    expect(formatProjectDisplayName(dualDefault)).toBe('SunMao666/dsh-superagent-prototype · sunmao666/dsh-deepseek-prototype')
-    expect(formatProjectOptionLabel(dualDefault)).toBe('SunMao666/dsh-superagent-prototype · sunmao666/dsh-deepseek-prototype')
+    expect(formatProjectDisplayName(dualDefault)).toBe('[GitHub] SunMao666/dsh-superagent-prototype · [GitCode] sunmao666/dsh-deepseek-prototype')
+    expect(formatProjectOptionLabel(dualDefault)).toBe('[GitHub] SunMao666/dsh-superagent-prototype · [GitCode] sunmao666/dsh-deepseek-prototype')
     expect(formatProjectOptionLabel(dualDefault)).not.toContain('Default Project')
     expect(formatProjectOptionLabel(dualDefault)).not.toContain('(default)')
-    expect(formatProjectOptionLabel({ id: 'ops-math', name: 'CANN ops-math', gitcodeRepo: 'sunmao666/ops-math' })).toBe('CANN ops-math · sunmao666/ops-math')
+    expect(formatProjectOptionLabel({ id: 'ops-math', name: 'CANN ops-math', gitcodeRepo: 'sunmao666/ops-math' })).toBe('CANN ops-math · [GitCode] sunmao666/ops-math')
 
     // 2. Late SourceKind registration on `default` MUST attach to already-booted child runtimes & launch `watch()`
     const rootDir = createTempDir()

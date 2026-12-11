@@ -85,7 +85,7 @@ export interface GitcodeIdentityResolverOptions {
   readonly repository: string
   /** Optional dynamic repository getter so live SA settings updates stay aligned. */
   readonly getRepository?: () => string
-  readonly platform?: 'gitcode' | 'atomgit'
+  readonly platform?: 'gitcode' | 'github' | 'atomgit'
   readonly gitcodeApiBase?: string
   /** Optional dynamic API base getter so live SA GitCode/AtomGit host updates stay aligned. */
   readonly getGitcodeApiBase?: () => string | undefined
@@ -351,7 +351,8 @@ export class GitcodeIdentityResolver {
     }
 
     const nowIso = this.options.now?.() ?? new Date().toISOString()
-    const platform = this.options.platform ?? 'atomgit'
+    const primarySrc = this.options.getPrimarySource?.()
+    const platform = this.options.platform ?? (primarySrc === 'github' || primarySrc === 'gitcode' ? primarySrc : 'atomgit')
     const activeRepository = this.options.getRepository?.() || this.options.repository
 
     // 1. Demo persona fast-switch support (explicitly opt-in via `allowDemoPersonas: true`)

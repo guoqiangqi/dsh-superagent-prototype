@@ -62,7 +62,7 @@ export class DecisionInspectorPanel {
     const { repository, kind, number } = target ?? {}
     if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1
       || typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || repository.split('/').some(p => p === '.' || p === '..')) return
-    if (this.provider.alertContext && this.provider.alertContext.repository !== repository) return
+    if (this.provider.alertContext && this.provider.alertContext.repository !== '__all__' && this.provider.alertContext.repository !== repository) return
     if (!this.provider.savedToken) {
       const readSeq = ++this.requestSeq; const readEpoch = this.provider.epoch
       const savedToken = await this.provider.context.secrets.get(SECRET_KEY) ?? ''
@@ -76,8 +76,13 @@ export class DecisionInspectorPanel {
     this.allowedPrompts = new Set(); this.pending = null; panel.webview.postMessage({ type: 'clearDecisionView' })
     const current = () => seq === this.requestSeq && epoch === this.provider.epoch && token === this.provider.savedToken && this.panel === panel
     try {
-      const res = await this.provider.fetchImpl(`${this.provider.getGatewayUrl()}/gateway/api/items/${kind}/${number}/decision-view`, { headers: { Authorization: `Bearer ${token}`, 'X-Community-Repo': repository } })
-      if (!res.ok) throw new Error(`决策轨迹加载失败（HTTP ${res.status}）`)
+      const baseUrl = this.provider.getGatewayUrl().replace(/\/+$/, '')
+      const res = await this.provider.fetchImpl(`${baseUrl}/gateway/api/items/${kind}/${number}/decision-view`, { headers: { Authorization: `Bearer ${token}`, 'X-Community-Repo': repository } })
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}))
+        const detail = typeof errPayload?.error === 'string' && errPayload.error.trim() ? `：${errPayload.error.trim()}` : ''
+        throw new Error(`决策轨迹加载失败（HTTP ${res.status}${detail}）`)
+      }
       const view = await res.json()
       if (!current()) return
       this.allowedPrompts = new Set((view.nextActions ?? []).map(a => a.prompt))
@@ -231,7 +236,7 @@ export class CommunitySidebarProvider {
   }
 
   getGatewayUrl() {
-    return vscode.workspace.getConfiguration('communityCollab').get('gatewayUrl', 'http://127.0.0.1:3088')
+    return String(vscode.workspace.getConfiguration('communityCollab').get('gatewayUrl', 'http://127.0.0.1:3088') || '').replace(/\/+$/, '')
   }
 
   async resolveWebviewView(webviewView) {

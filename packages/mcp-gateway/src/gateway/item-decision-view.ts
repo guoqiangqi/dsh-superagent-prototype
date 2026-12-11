@@ -1,5 +1,5 @@
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
-import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
+import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, CommunityRepoPlatform, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 import { detectPublicDesensitizationViolation, redactDiagnosticText } from './desensitize.ts'
 
 const EMPTY_TRACE: TargetDecisionTrace = { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
@@ -20,7 +20,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     ? ['CLA 与规范准入', '开发与分诊', 'CI 构建与测试', 'SIG 评审', '批准与合入']
     : ['提交与初筛', '定级与认领', '复现与有效性核验', '修复与关联 PR', '验收与闭环']
   const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: ['社区准入', '仓库协作', '验证证据', '人工评审', '事项闭环'][i]!, cards: [] }))
-  for (const event of trace.pipelineEvents.events) {
+  for (const event of trace.pipelineEvents?.events ?? []) {
     if (!full && !PUBLIC_PLUGINS.has(event.plugin)) continue
     result[laneIndex(event.plugin)]!.cards.push({ id: `event-${event.id}`, title: event.plugin, level: 'plugin', authority: 'System',
       status: event.blocked ? 'blocked' : /skip/.test(event.outcome) ? 'skipped' : /running|pending/.test(event.outcome) ? 'running' : 'done',
@@ -28,14 +28,14 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       updatedAt: event.createdAt, evidence: full ? [{ key: 'outcome', label: '执行结果', evidence: event.outcome }] : [] })
   }
   if (full) {
-    for (const cache of trace.pluginCaches) {
+    for (const cache of trace.pluginCaches ?? []) {
       const raw = cache.result && typeof cache.result === 'object' ? cache.result as Record<string, unknown> : {}
       const evidence = ['verdict', 'summary', 'reason', 'outcome'].flatMap(key => typeof raw[key] === 'string'
         ? [{ key, label: key, evidence: redactDiagnosticText(raw[key] as string, 1200) }] : [])
       if (evidence.length) result[laneIndex(cache.plugin)]!.cards.push({ id: `cache-${cache.plugin}`, title: `${cache.plugin} · 缓存依据`, level: 'plugin', authority: 'System', status: 'unknown', summary: '已保存的结构化依据；执行状态以事件记录为准', updatedAt: cache.updatedAt, evidence })
     }
-    for (const d of trace.drafts) result[3]!.cards.push({ id: `draft-${d.draftId}`, title: d.kind, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: `审发状态：${d.status}`, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: d.routedMaintainers.join(', ') }] })
-    for (const d of trace.decisions) {
+    for (const d of trace.drafts ?? []) result[3]!.cards.push({ id: `draft-${d.draftId}`, title: d.kind, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: `审发状态：${d.status}`, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: (d.routedMaintainers ?? []).join(', ') }] })
+    for (const d of trace.decisions ?? []) {
       const pending = d.verdict === 'hold_draft'
       const shadow = d.verdict === 'record_shadow'
       const blocked = d.verdict === 'deny' || d.verdict === 'quarantine'
@@ -45,7 +45,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
         egressMode: shadow ? 'shadow' : pending ? 'draft' : d.effectiveEgressMode,
         status: pending ? 'pending_approval' : blocked ? 'blocked' : 'done',
         summary: `${disposition}：${d.summary}`, updatedAt: d.recordedAt,
-        evidence: d.gateChain.map(g => ({ key: g.gate, label: g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })) })
+        evidence: (d.gateChain ?? []).map(g => ({ key: g.gate, label: g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })) })
     }
   }
   if (item.state !== 'open') result[4]!.cards.push({ id: 'terminal', title: item.state === 'merged' ? '已合入' : '已关闭', level: 'repository', authority: 'System', status: 'done', summary: '来自事项当前状态', updatedAt: item.updatedAt, evidence: [] })
@@ -54,26 +54,28 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
 }
 
 /** Public assembly deliberately never accesses profile, caches, drafts or policy reasoning. */
-export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE): ItemDecisionView {
-  const publicTrace = { ...EMPTY_TRACE, pipelineEvents: trace.pipelineEvents }
+export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE, platform?: CommunityRepoPlatform): ItemDecisionView {
+  const publicTrace = { ...EMPTY_TRACE, pipelineEvents: trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents }
   const swimlanes = lanes(item, publicTrace, false)
   const labels = item.kind === 'pr' ? ['规范与关联合规', '安全与敏感文件', 'CI 构建与测试', '评审闭环'] : ['描述完整度', '复现证据', '有效性核验', '闭环进展']
   const plugins = item.kind === 'pr' ? ['pr-check', 'security-check', 'ci-doctor', 'review'] : ['issue-check', 'reproduction', 'issue-verify', 'stale-lifecycle']
-  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes,
+  const eventsList = publicTrace.pipelineEvents.events ?? []
+  const platformPrefix = platform ? `platform=${platform}，` : ''
+  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes,
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
-      const event = [...trace.pipelineEvents.events].reverse().find(e => e.plugin === plugins[i] && PUBLIC_PLUGINS.has(e.plugin))
+      const event = [...eventsList].reverse().find(e => e.plugin === plugins[i] && PUBLIC_PLUGINS.has(e.plugin))
       // No synthetic quality score from a timestamp or from absence of a blocked flag.
       const passed = event && /^(pass|passed|success|valid|approved)$/.test(event.outcome)
       return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence: passed ? '已记录明确通过的检查结果' : '缺少可量化的公开验证结果' }
     }) }],
-    nextActions: [{ label: '交给 Coding Agent 处理', prompt: publicText(`目标 repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`) }], truncated: trace.pipelineEvents.truncated }
+    nextActions: [{ label: '交给 Coding Agent 处理', prompt: publicText(`目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
   const safe = sanitizeStrings(view)
   if (process.env.NODE_ENV !== 'production' && detectPublicDesensitizationViolation(JSON.stringify(safe)).violated) throw new Error('Public decision view contains internal metrics')
   return safe
 }
 
-export function buildFullItemDecisionView(item: IndexedCommunityItem, repository: string, trace: TargetDecisionTrace, profiles: { authorProfile?: AuthorProfileSummary; cannTrustAdvisory?: CannTrustAdvisorySummary; cannTriageAdvisory?: CannTriageAdvisorySummary }, internalTitle?: string): ItemDecisionView {
-  const base = buildPublicItemDecisionView(item, repository, trace)
+export function buildFullItemDecisionView(item: IndexedCommunityItem, repository: string, trace: TargetDecisionTrace, profiles: { authorProfile?: AuthorProfileSummary; cannTrustAdvisory?: CannTrustAdvisorySummary; cannTriageAdvisory?: CannTriageAdvisorySummary }, internalTitle?: string, platform?: CommunityRepoPlatform): ItemDecisionView {
+  const base = buildPublicItemDecisionView(item, repository, trace, platform)
   const raw = trace.authorProfileRaw && typeof trace.authorProfileRaw === 'object' ? trace.authorProfileRaw as Record<string, unknown> : {}
   const count = (key: string) => typeof raw[key] === 'number' ? raw[key] as number : 0
   const authorProfile = profiles.authorProfile ?? (typeof raw.login === 'string' ? {
@@ -87,7 +89,7 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
   const swimlanes = lanes(item, trace, true)
   const advisory = (id: string, title: string, summary?: string): DecisionSwimlaneCard => ({ id, title, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] })
   swimlanes[0] = { ...swimlanes[0]!, cards: [...swimlanes[0]!.cards,
-    ...(trace.pipelineEvents.events.some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')]),
+    ...((trace.pipelineEvents?.events ?? []).some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')]),
     advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
   swimlanes[1] = { ...swimlanes[1]!, cards: [...swimlanes[1]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
   return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes, takeover: trace.takeover, evaluations: [

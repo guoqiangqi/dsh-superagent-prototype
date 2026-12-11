@@ -36,6 +36,19 @@ export function mergeAlertState(previous = {}, incoming = {}) {
   return { ...newest, cardEpochs, seenUrgentIds: [...new Set([...(previous.seenUrgentIds ?? []), ...(incoming.seenUrgentIds ?? [])])] }
 }
 
+function platformDisplayName(platform) {
+  const key = String(platform || '').trim().toLowerCase()
+  if (key === 'github') return 'GitHub'
+  if (key === 'gitcode') return 'GitCode'
+  if (key === 'atomgit') return 'AtomGit'
+  return ''
+}
+
+function formatRepoWithPlatform(repo, platform) {
+  const label = platformDisplayName(platform)
+  return label && repo && repo !== '__all__' ? `[${label}] ${repo}` : repo
+}
+
 /** Builds an `evaluateAlerts`-compatible snapshot from a `/gateway/api/workspace/summary` payload (`__all__` mode). */
 export function buildWorkspaceAlertSnapshot(summary = {}) {
   const cards = (summary.pendingItems ?? [])
@@ -43,6 +56,7 @@ export function buildWorkspaceAlertSnapshot(summary = {}) {
     .map(it => ({
       cardId: `${it.repository}:${it.id}`,
       repository: it.repository,
+      ...(it.platform ? { platform: it.platform } : {}),
       authorityStatus: 'Hypothesis_Pending_Human_Decision',
       scopeAccess: it.scopeAccess ?? 'authorized',
       availableActions: ['open'],
@@ -64,7 +78,7 @@ export function buildWorkspaceAlertSnapshot(summary = {}) {
   return { repository: '__all__', cards, items, acknowledgedIds }
 }
 
-export function evaluateAlerts(previous = {}, { repository = '', cards = [], items = [], acknowledgedIds = [] }) {
+export function evaluateAlerts(previous = {}, { repository = '', platform = '', cards = [], items = [], acknowledgedIds = [] }) {
   const read = new Set(acknowledgedIds)
   const events = []
   const activeCardIds = []
@@ -80,12 +94,14 @@ export function evaluateAlerts(previous = {}, { repository = '', cards = [], ite
       : card.heldDraft ? (card.heldDraft.isPull ? 'pr' : 'issue')
         : card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' ? 'pr' : 'issue')
     events.push({ id: `card:${card.cardId}:actionable:${cardEpochs[card.cardId]}`, repository: card.repository || repository,
+      platform: card.platform || platform || '',
       targetKind, targetNumber, reason: card.title, targetTab: card.targetTab || 'inbox', targetId: card.cardId,
       priority: ({ P0: 0, P1: 1, P2: 2 })[card.priority] ?? 0 })
   }
   for (const notice of items) {
     if (notice.deliveryLevel !== 'urgent_popup' || read.has(notice.notificationId)) continue
     events.push({ id: `notice:${notice.notificationId}`, repository: notice.repository || repository,
+      platform: notice.platform || platform || '',
       targetKind: notice.targetKind, targetNumber: notice.targetNumber, reason: notice.title,
       targetTab: notice.targetTab || 'notices', targetId: notice.notificationId, priority: 3 })
   }
@@ -104,9 +120,12 @@ export function evaluateAlerts(previous = {}, { repository = '', cards = [], ite
     if (!unique.has(key)) unique.set(key, event)
   }
   const first = [...unique.values()][0]
-  const displayRepo = first?.repository && first.repository !== '__all__'
+  const rawDisplayRepo = first?.repository && first.repository !== '__all__'
     ? first.repository
     : (repository === '__all__' ? '全部仓库' : repository)
+  const displayRepo = rawDisplayRepo === '全部仓库'
+    ? rawDisplayRepo
+    : formatRepoWithPlatform(rawDisplayRepo, first?.platform || platform)
   const summaryPrefix = repository === '__all__' ? '全部仓库' : displayRepo
   const label = first?.targetNumber == null ? displayRepo : `${displayRepo} · ${first.targetKind === 'pr' ? 'PR' : 'Issue'} #${first.targetNumber}`
   const pendingUrgentAlert = first ? {

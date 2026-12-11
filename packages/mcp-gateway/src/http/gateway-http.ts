@@ -330,12 +330,13 @@ export function createGatewayRequestHandler(
           || (i.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(i.statusSummary)),
         )
 
+        const resolvedPlatform = item.platform ?? (viewer.platform as 'gitcode' | 'github' | 'atomgit' | undefined)
         const pendingItems: CrossRepoPendingItemSummary[] = [
           ...unresolvedCards.map(c => {
             const isPull = c.category === 'competing_pr_selection' || Boolean(c.heldDraft?.isPull)
             return {
               repository: item.repository,
-              ...(item.platform ? { platform: item.platform } : {}),
+              ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
               kind: 'decision_card' as const,
               id: c.cardId,
               priority: c.priority,
@@ -352,7 +353,7 @@ export function createGatewayRequestHandler(
             const needsAction = actionMyItems.some(a => a.kind === st.kind && a.number === st.number)
             return {
               repository: item.repository,
-              ...(item.platform ? { platform: item.platform } : {}),
+              ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
               kind: 'contributor_work' as const,
               id: `${st.kind}#${st.number}`,
               priority: needsAction ? 'P1' as const : 'P2' as const,
@@ -369,7 +370,7 @@ export function createGatewayRequestHandler(
         const bucket: CrossRepoRepoBucketSummary = {
           id: item.id,
           repository: item.repository,
-          ...(item.platform ? { platform: item.platform } : {}),
+          ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
           role: viewer.role,
           ...(viewer.isAdmin ? { isAdmin: true } : {}),
           pendingDecisions: unresolvedCards.length,
@@ -381,7 +382,8 @@ export function createGatewayRequestHandler(
           activeTakeovers: (inbox?.activeTakeovers ?? []).length,
         }
 
-        return { ok: true as const, viewer, bucket, pendingItems, notifications: rawNotifs, ackIds }
+        const taggedNotifs = rawNotifs.map(n => (n.platform || !resolvedPlatform) ? n : { ...n, platform: resolvedPlatform })
+        return { ok: true as const, viewer, bucket, pendingItems, notifications: taggedNotifs, ackIds }
       } catch (err) {
         if (err instanceof GatewayAuthError) {
           throw err
@@ -816,9 +818,10 @@ export function createGatewayRequestHandler(
 
       // 2. Peer repository discovery & health endpoints (no default repo assumed in multi-repo mode!)
       if (pathname === '/gateway/api/repos' && method === 'GET') {
+        const snap = fallbackService.getHealthSnapshot()
         const repos = peerRepos.length > 0
           ? peerRepos
-          : [{ id: 'single', repository: fallbackService.getHealthSnapshot().repository }]
+          : [{ id: 'single', repository: snap.repository, platform: snap.platform }]
         sendJson(res, 200, {
           ok: true,
           mode: isMultiRepo ? 'multi-repo' : 'single-repo',

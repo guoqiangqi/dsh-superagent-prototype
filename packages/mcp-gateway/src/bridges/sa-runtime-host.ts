@@ -198,7 +198,7 @@ export interface McpGatewayHost {
   getIndexedItem?(kind: 'issue' | 'pr', number: number): IndexedCommunityItem | undefined | Promise<IndexedCommunityItem | undefined>
   getTargetDecisionTrace?(kind: 'issue' | 'pr', number: number): TargetDecisionTrace | Promise<TargetDecisionTrace>
   getDraftResolution?(actionId: string): { status: 'approved' | 'discarded'; operatorLogin?: string; resolvedAt?: string; targetNumber?: number; isPull?: boolean } | undefined
-  readonly platform: 'gitcode' | 'atomgit'
+  readonly platform: 'gitcode' | 'github' | 'atomgit'
   readonly repository: string
   readonly targetBranch: string
   readonly hub: PolicyGovernanceHub
@@ -320,7 +320,7 @@ export interface SaRuntimeLike {
 }
 
 export interface CreateSaMcpGatewayHostOptions {
-  readonly platform?: 'gitcode' | 'atomgit'
+  readonly platform?: 'gitcode' | 'github' | 'atomgit'
   readonly repository: string
   /** Optional dynamic repository getter so runtime settings updates remain aligned. */
   readonly getRepository?: () => string

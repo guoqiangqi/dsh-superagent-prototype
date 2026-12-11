@@ -131,3 +131,13 @@ test('H1 Coding Agent prompts identify same-number targets by repository, kind a
     assert.doesNotMatch(prompt, /信用分|[TS][1-6]|负荷|trust|burnout|loadHeadroom/)
   }
 })
+
+test('platform propagation on ItemDecisionView and Coding Agent prompt', async () => {
+  const { service, host } = serviceFor('maintainer')
+  const viewWithPlatform = await service.getItemDecisionView('token', 'pr', 1)
+  assert.equal(viewWithPlatform.platform, host.platform)
+  assert.ok(viewWithPlatform.nextActions[0]!.prompt.includes(`platform=${host.platform}`))
+  const ghView = buildPublicItemDecisionView(item, 'SunMao666/dsh-superagent-prototype', undefined, 'github')
+  assert.equal(ghView.platform, 'github')
+  assert.ok(ghView.nextActions[0]!.prompt.includes('platform=github'))
+})

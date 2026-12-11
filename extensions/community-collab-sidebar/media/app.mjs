@@ -96,11 +96,55 @@ const state = {
   threadRequestSeq: 0,
   pendingActions: new Set(),
   actionEdits: new Map(),
-  threadRequestSeq: 0,
-  pendingActions: new Set(),
-  actionEdits: new Map(),
   rpcSeq: 1,
   authSwitchSeq: 0,
+}
+
+function platformDisplayLabel(platform) {
+  const key = String(platform || '').trim().toLowerCase()
+  if (key === 'github') return 'GitHub'
+  if (key === 'gitcode') return 'GitCode'
+  if (key === 'atomgit') return 'AtomGit'
+  return ''
+}
+
+function resolveRepoPlatform(repoName, explicitPlatform = '') {
+  const direct = String(explicitPlatform || '').trim().toLowerCase()
+  if (direct && platformDisplayLabel(direct)) return direct
+  const needle = String(repoName || '').trim().toLowerCase()
+  if (needle && needle !== ALL_REPOS_VALUE) {
+    const fromRepos = (state.repositories ?? []).find(r => String(r.repository || '').toLowerCase() === needle)
+    if (fromRepos?.platform) return String(fromRepos.platform).toLowerCase()
+    const fromWs = (state.workspaceSummary?.repositories ?? []).find(r => String(r.repository || '').toLowerCase() === needle)
+    if (fromWs?.platform) return String(fromWs.platform).toLowerCase()
+    if (state.viewer?.repository && state.viewer.repository.toLowerCase() === needle && state.viewer.platform) {
+      return String(state.viewer.platform).toLowerCase()
+    }
+  }
+  return ''
+}
+
+function formatRepoWithPlatformText(repoName, explicitPlatform = '', { short = false } = {}) {
+  const raw = String(repoName || '').trim()
+  if (!raw || raw === ALL_REPOS_VALUE) return raw
+  const display = short ? shortRepoName(raw) : raw
+  const platLabel = platformDisplayLabel(resolveRepoPlatform(raw, explicitPlatform))
+  return platLabel ? `[${platLabel}] ${display}` : display
+}
+
+function renderPlatformBadge(platform) {
+  const key = String(platform || '').trim().toLowerCase()
+  const label = platformDisplayLabel(key)
+  if (!label) return ''
+  return `<span class="platform-badge platform-${esc(key)}">${esc(label)}</span>`
+}
+
+function renderRepoWithPlatformHtml(repoName, explicitPlatform = '', { short = false } = {}) {
+  const raw = String(repoName || '').trim()
+  if (!raw || raw === ALL_REPOS_VALUE) return ''
+  const plat = resolveRepoPlatform(raw, explicitPlatform)
+  const display = short ? shortRepoName(raw) : raw
+  return `<span class="repo-platform-inline" title="${esc(formatRepoWithPlatformText(raw, plat))}">${renderPlatformBadge(plat)}<span>${esc(display)}</span></span>`
 }
 
 function alertContext() {
@@ -148,7 +192,7 @@ function updateAlertState() {
   if (!previous && !vscodeApi) { try { previous = JSON.parse(localStorage.getItem(`communityAlerts:${key}`) || 'null') } catch {} }
   const snapshot = context.repository === ALL_REPOS_VALUE
     ? buildWorkspaceAlertSnapshot(state.workspaceSummary ?? {})
-    : { repository: context.repository, cards: state.maintainerInbox?.cards,
+    : { repository: context.repository, platform: resolveRepoPlatform(context.repository, context.platform), cards: state.maintainerInbox?.cards,
         items: state.notificationsFeed?.items, acknowledgedIds: getReadNoticeIds() }
   const next = evaluateAlerts(previous ?? {}, snapshot)
   if (!vscodeApi) persistAlerts(key, next)
@@ -537,7 +581,7 @@ function updateRepoSelectLabels() {
       if (bucket?.pendingDecisions) badges.push(`待决 ${bucket.pendingDecisions}`)
       if (bucket?.unreadNotifications) badges.push(`未读 ${bucket.unreadNotifications}`)
       const suffix = badges.length ? ` · ${badges.join(' · ')}` : ''
-      return `<option value="${esc(r.repository)}">${esc(r.repository)}${esc(suffix)}</option>`
+      return `<option value="${esc(r.repository)}">${esc(formatRepoWithPlatformText(r.repository, r.platform))}${esc(suffix)}</option>`
     }),
   ].join('')
   repoSelect.value = state.repo || ALL_REPOS_VALUE
@@ -563,7 +607,7 @@ async function refreshAll(options = {}) {
   const candidateRepo = state.repo
   const candidateToken = tokenOverride !== undefined ? tokenOverride : state.token
   const requestSeq = ++refreshSeq
-  const keepDecision = background && candidateToken === state.token && candidateRepo !== ALL_REPOS_VALUE
+  const keepDecision = background && candidateToken === state.token
     && (!selectedDecision || actionContextCurrent(selectedDecision.context))
   if (!keepDecision) { clearDecisionView(); ++state.authSwitchSeq }
   const switchSeq = state.authSwitchSeq
@@ -725,7 +769,10 @@ function syncViewerHeader(viewer, rolePillText) {
   const avatarEl = document.getElementById('viewerAvatar')
   if (avatarEl) avatarEl.textContent = String(viewer.displayName || viewer.login || '?').trim().charAt(0) || '?'
   const repoBadge = document.getElementById('repoNameBadge')
-  if (repoBadge) repoBadge.textContent = viewer.repository
+  if (repoBadge) {
+    const plat = resolveRepoPlatform(viewer.repository, viewer.platform)
+    repoBadge.textContent = formatRepoWithPlatformText(viewer.repository, plat)
+  }
   const pill = document.getElementById('viewerRolePill')
   if (pill) {
     pill.className = `role-pill ${viewer.role}`
@@ -980,9 +1027,10 @@ function renderAllReposWorkspaceTab(container) {
     ${renderSectionHead('仓库', totals.repositoriesCount, `<button class="btn ghost compact icon-btn" type="button" id="btnRefreshAllRepos" title="刷新">${ICONS.refresh}</button>`)}
     <div class="repo-list">
       ${(ws.repositories ?? []).map(r => `
-        <button class="repo-item" type="button" data-enter-repo="${esc(r.repository)}" data-enter-tab="${r.role !== 'contributor' ? 'inbox' : 'my-work'}" title="${esc(r.repository)}">
+        <button class="repo-item" type="button" data-enter-repo="${esc(r.repository)}" data-enter-tab="${r.role !== 'contributor' ? 'inbox' : 'my-work'}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">
           <span class="repo-item-left">
             ${ICONS.repo}
+            ${renderPlatformBadge(resolveRepoPlatform(r.repository, r.platform))}
             <span class="repo-item-name">${esc(shortRepoName(r.repository))}</span>
             <span class="repo-item-role">${esc(r.role)}${r.isAdmin ? ' · admin' : ''}</span>
           </span>
@@ -1011,17 +1059,21 @@ function renderAllReposWorkspaceTab(container) {
     html += `<div class="inbox-list">${items.map(it => {
       const targetTab = it.kind === 'decision_card' ? 'inbox' : 'my-work'
       const isUrgent = it.priority === 'P0' || it.kind === 'decision_card' || Boolean(it.needsContributorAction)
+      const firstTargetNum = Array.isArray(it.targetNumbers) ? it.targetNumbers[0] : undefined
       return renderInboxRow({
         tone: isUrgent ? 'urgent' : 'unread',
         title: it.title,
         meta: [
-          esc(shortRepoName(it.repository)),
+          renderRepoWithPlatformHtml(it.repository, it.platform, { short: true }),
           `<span class="${isUrgent ? 'flag-urgent' : ''}">${esc(it.kind === 'decision_card' ? '待决审批' : '我的投稿')}</span>`,
           esc(it.priority || ''),
           it.routingBucket === 'assigned_to_me' ? '<span class="flag-mine">指派给我</span>' : '',
         ],
         summary: it.summary,
-        actions: `<button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(it.repository)}" data-enter-tab="${esc(targetTab)}">打开处理</button>`,
+        actions: `
+          ${decisionButton(it.targetKind, firstTargetNum, it.repository)}
+          <button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(it.repository)}" data-enter-tab="${esc(targetTab)}">打开处理</button>
+        `,
       })
     }).join('')}</div>`
   }
@@ -1078,11 +1130,15 @@ function renderAllReposNotificationsTab(container) {
       title: n.title,
       time: formatShortTime(n.timestamp),
       meta: [
-        showRepo ? esc(shortRepoName(n.repository)) : '',
+        showRepo ? renderRepoWithPlatformHtml(n.repository, n.platform, { short: true }) : renderPlatformBadge(resolveRepoPlatform(n.repository, n.platform)),
         `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
       ],
       summary: n.summary,
-      actions: readFlag ? `<button class="btn ghost compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">打开</button>` : `
+      actions: readFlag ? `
+        ${decisionButton(n.targetKind, n.targetNumber, n.repository)}
+        <button class="btn ghost compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">打开</button>
+      ` : `
+        ${decisionButton(n.targetKind, n.targetNumber, n.repository)}
         <button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">${tone === 'urgent' ? '立即处理' : '打开'}</button>
         <button class="btn ghost compact" type="button" data-cross-ack-repo="${esc(n.repository)}" data-cross-ack-id="${esc(n.notificationId)}">${ICONS.check}已知晓</button>
       `,
@@ -1095,7 +1151,7 @@ function renderAllReposNotificationsTab(container) {
         <button type="button" class="seg-btn ${!state.allReposRepoFilter ? 'active' : ''}" data-cross-repo-filter="">全部<span class="seg-count">${esc(totalUnreadAll)}</span></button>
         ${filterRepos.map(r => {
           const cnt = unreadByRepo.get(r.repository) ?? 0
-          return `<button type="button" class="seg-btn ${state.allReposRepoFilter === r.repository ? 'active' : ''}" data-cross-repo-filter="${esc(r.repository)}" title="${esc(r.repository)}">${esc(shortRepoName(r.repository))}${cnt > 0 ? `<span class="seg-count">${esc(cnt)}</span>` : ''}</button>`
+          return `<button type="button" class="seg-btn ${state.allReposRepoFilter === r.repository ? 'active' : ''}" data-cross-repo-filter="${esc(r.repository)}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">${renderPlatformBadge(resolveRepoPlatform(r.repository, r.platform))} ${esc(shortRepoName(r.repository))}${cnt > 0 ? `<span class="seg-count">${esc(cnt)}</span>` : ''}</button>`
         }).join('')}
       </div>
       ${unread.length > 0 ? `<button type="button" class="btn ghost compact" id="btnMarkAllCrossRead">${ICONS.check}全部已读</button>` : ''}
@@ -1290,8 +1346,12 @@ function renderMaintainerInbox(container) {
 
     const hasStructuredReview = Boolean(card.heldDraft?.structuredReview)
     cardHtml += `<article data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
-    const decisionKind = card.heldDraft ? (card.heldDraft.isPull ? 'pr' : 'issue') : (String(card.stage).startsWith('P') ? 'pr' : 'issue')
-    cardHtml += (card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number)).join('')
+    const decisionKind = card.heldDraft
+      ? (card.heldDraft.isPull ? 'pr' : 'issue')
+      : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage).startsWith('P') ? 'pr' : 'issue')
+    const cardRepo = inbox.repository || state.repo
+    const cardPlatform = resolveRepoPlatform(cardRepo, inbox.platform || state.viewer?.platform)
+    cardHtml += `<div class="card-meta-row" style="margin-bottom:4px;"><div class="badge-group">${renderRepoWithPlatformHtml(cardRepo, cardPlatform, { short: true })}</div><div class="badge-group">${(card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number, cardRepo)).join('')}</div></div>`
     if (!hasStructuredReview) {
       cardHtml += `
         <div class="card-meta-row">
@@ -1619,7 +1679,7 @@ function renderMaintainerInbox(container) {
         <div class="card-title" style="font-size:12px;">最近处理记录</div>
         ${inbox.recentAuditReceipts.map(r => `
           <div class="receipt-item">
-            <div><strong>${esc(receiptDisplay(r).action)}</strong> · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(r.repository)}</span>` : ''}</div>
+            <div><strong>${esc(receiptDisplay(r).action)}</strong> · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
             <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
           </div>
         `).join('')}
@@ -1944,8 +2004,10 @@ function renderNotificationsTab(container) {
   const renderNoticeCard = (n, isRead) => {
     const tone = noticeTone(n, isRead)
     const targetRef = n.targetKind !== 'repo' && n.targetNumber ? `${n.targetKind === 'pr' ? 'PR' : 'Issue'} #${n.targetNumber}` : ''
+    const noticeRepo = n.repository || state.notificationsFeed?.repository || state.repo
+    const noticePlatform = resolveRepoPlatform(noticeRepo, n.platform || state.notificationsFeed?.platform || state.viewer?.platform)
     const actions = `
-      ${decisionButton(n.targetKind, n.targetNumber)}
+      ${decisionButton(n.targetKind, n.targetNumber, noticeRepo)}
       ${n.localCodingAgentCommand ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-notice-send-agent="${esc(n.localCodingAgentCommand)}" data-pr-num="${esc(n.targetNumber ?? '')}">交给 Agent 修复</button>` : ''}
       ${targetRef ? `<button class="btn ${!n.localCodingAgentCommand && tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(n.notificationId)}">${ICONS.check}已知晓</button>` : ''}
@@ -1956,6 +2018,7 @@ function renderNotificationsTab(container) {
       title: n.title,
       time: formatShortTime(n.timestamp),
       meta: [
+        renderRepoWithPlatformHtml(noticeRepo, noticePlatform, { short: true }),
         `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
         targetRef ? esc(targetRef) : '',
       ],
@@ -2232,6 +2295,7 @@ function renderContributorWorkTab(container) {
       <article class="collab-card" ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
         <div class="card-meta-row">
           <div class="badge-group">
+            ${renderRepoWithPlatformHtml(state.repo || state.viewer?.repository, item.platform || state.viewer?.platform, { short: true })}
             <span class="tag ${isClosed ? (isMerged ? 'decision' : '') : (needsAction ? 'p0' : 'decision')}">${esc(item.kind.toUpperCase())} #${esc(item.number)}</span>
             ${isClosed
               ? `<span class="tag ${isMerged ? 'decision' : ''}">${isMerged ? '已合入' : '已关闭'}</span>`
@@ -2914,7 +2978,7 @@ async function syncLiveGatewayBanner() {
       if (repoSelect) repoSelect.style.display = 'none'
       if (repoBadge) {
         repoBadge.style.display = ''
-        repoBadge.textContent = repos[0].repository
+        repoBadge.textContent = formatRepoWithPlatformText(repos[0].repository, repos[0].platform)
       }
     }
 
@@ -2927,7 +2991,7 @@ async function syncLiveGatewayBanner() {
     const repoEl = document.getElementById('repoBannerTab')
     if (repoEl) {
       repoEl.textContent = typeof health?.repository === 'string' && health.repository.trim()
-        ? health.repository.trim()
+        ? formatRepoWithPlatformText(health.repository.trim(), health?.platform)
         : (state.multiRepo ? `🌐 全部仓库聚合 (${repos.length} 个仓)` : 'community-repo')
     }
     const branchEl = document.getElementById('branchBannerTag')
@@ -3033,10 +3097,13 @@ let decisionSeq = 0
 let selectedDecision = null
 let decisionTrigger = null
 let decisionRenderer = null
-function decisionButton(kind, number) {
-  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1) return ''
-  const key = `${kind}:${number}`
-  return `<button class="btn compact ${selectedDecision?.key === key ? 'decision-selected' : ''}" type="button" data-open-decision="${key}">决策轨迹与依据</button>`
+function decisionButton(kind, number, repository = '') {
+  const num = Number(number)
+  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1) return ''
+  const targetRepo = String(repository || '').trim()
+  const key = `${kind}:${num}`
+  const repoAttr = targetRepo && targetRepo !== ALL_REPOS_VALUE ? ` data-open-decision-repo="${esc(targetRepo)}"` : ''
+  return `<button class="btn compact ${selectedDecision?.key === key && (!targetRepo || selectedDecision?.repository === targetRepo) ? 'decision-selected' : ''}" type="button" data-open-decision="${key}"${repoAttr}>决策轨迹与依据</button>`
 }
 function clearDecisionView() {
   ++decisionSeq
@@ -3046,37 +3113,45 @@ function clearDecisionView() {
   document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.remove('decision-selected'))
 }
 function closeDecisionView() { clearDecisionView(); decisionTrigger?.focus?.(); decisionTrigger = null }
-async function openDecisionView(kind, number, trigger) {
-  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1 || !state.repo || state.repo === '__all__') return
+async function openDecisionView(kind, number, trigger, repoOverride = '') {
+  const num = Number(number)
+  const targetRepo = String(repoOverride || (state.repo && state.repo !== ALL_REPOS_VALUE ? state.repo : '')).trim()
+  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1 || !targetRepo) return
   if (trigger) decisionTrigger = trigger
   const seq = ++decisionSeq
   const context = captureActionContext()
-  selectedDecision = { kind, number, key: `${kind}:${number}`, context }
-  document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.toggle('decision-selected', b.dataset.openDecision === selectedDecision.key))
-  if (vscodeApi) { vscodeApi.postMessage({ type: 'openDecisionInspector', repository: state.repo, kind, number }); return }
+  selectedDecision = { kind, number: num, repository: targetRepo, key: `${kind}:${num}`, context }
+  document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.toggle(
+    'decision-selected',
+    b.dataset.openDecision === selectedDecision.key && (!b.dataset.openDecisionRepo || b.dataset.openDecisionRepo === targetRepo),
+  ))
+  if (vscodeApi) { vscodeApi.postMessage({ type: 'openDecisionInspector', repository: targetRepo, kind, number: num }); return }
   const stage = document.getElementById('decisionStage')
   stage?.classList.add('decision-open')
   if (stage) stage.innerHTML = '<p class="decision-empty" role="status">正在加载决策轨迹…</p>'
   try {
-    const view = await apiFetch(`/gateway/api/items/${kind}/${number}/decision-view`)
+    const view = await apiFetch(`/gateway/api/items/${kind}/${num}/decision-view`, { repoOverride: targetRepo })
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
-    decisionRenderer?.update(view)
+    const enrichedView = view && !view.platform
+      ? { ...view, platform: resolveRepoPlatform(view.repository || targetRepo) || undefined }
+      : view
+    decisionRenderer?.update(enrichedView)
     stage?.querySelector('[data-decision-close]')?.focus()
   } catch (error) {
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
-    if (stage) stage.innerHTML = `<p class="decision-empty">${esc(error.message)}</p><button class="btn" data-decision-close>关闭</button>`
+    if (stage) stage.innerHTML = `<div class="decision-empty"><p>${esc(error?.message || '决策轨迹加载失败')}</p><div style="display:flex;gap:8px;justify-content:center;margin-top:12px;"><button class="btn" type="button" data-decision-refresh>重试</button><button class="btn" type="button" data-decision-close>关闭</button></div></div>`
   }
 }
 function initDecisionWorkbench() {
   const stage = document.getElementById('decisionStage')
   if (stage) decisionRenderer = mountDecisionVisualizer(stage, { onClose: closeDecisionView,
-    onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number),
+    onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number, undefined, selectedDecision.repository),
     onSendToAgent: async prompt => { if (typeof prompt !== 'string') return; await navigator.clipboard?.writeText(prompt); showToast('协同指令已复制，可粘贴到真实 Coding Agent。') } })
   document.addEventListener('click', event => {
     const trigger = event.target.closest?.('[data-open-decision]')
     if (!trigger) return
     const match = /^(issue|pr):([1-9]\d*)$/.exec(trigger.dataset.openDecision)
-    if (match) void openDecisionView(match[1], Number(match[2]), trigger)
+    if (match) void openDecisionView(match[1], Number(match[2]), trigger, trigger.dataset.openDecisionRepo || '')
   })
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && selectedDecision) closeDecisionView() })
   const debug = document.getElementById('mcpDebugDrawer')

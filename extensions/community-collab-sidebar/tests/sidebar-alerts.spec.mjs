@@ -933,3 +933,63 @@ test('F3 background refresh retains selected detail, evaluation, candidate, expa
     assert.doesNotMatch(stage.textContent, /候选二/)
   } finally { h.dom.window.close() }
 })
+
+test('platform badges render in repo selector, cross-repo alerts, and decision drawer; cross-repo decision button opens with repoOverride', async () => {
+  // 1. Cross-repo alert summary carries [GitHub]/[GitCode] platform prefix when platform is provided
+  const initWs = evaluateAlerts({}, buildWorkspaceAlertSnapshot({ pendingItems: [], notifications: [] }))
+  const withPlatform = evaluateAlerts(initWs, buildWorkspaceAlertSnapshot({
+    pendingItems: [{ repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'c1', priority: 'P0', targetKind: 'issue', targetNumbers: [3], title: '规范待决' }],
+    notifications: [],
+  }))
+  assert.match(withPlatform.pendingUrgentAlert.summary, /\[GitCode\] sunmao666\/ops-math · Issue #3/)
+
+  // 2. Decision visualizer renders platform badge + repository header
+  const html = visualizer.renderDecisionViewHtml({ ...decisionFixture(12), repository: 'SunMao666/dsh-superagent-prototype', platform: 'github' })
+  assert.match(html, /platform-github/)
+  assert.match(html, /GitHub/)
+  assert.match(html, /SunMao666\/dsh-superagent-prototype/)
+
+  // 3. Cross-repo (`__all__`) view renders platform badges and opens decision view using repoOverride
+  const h = domHarness()
+  try {
+    h.app.state.multiRepo = true
+    h.app.state.repo = '__all__'
+    h.app.state.repositories = [
+      { id: 'default:github', repository: 'SunMao666/dsh-superagent-prototype', platform: 'github' },
+      { id: 'ops-math', repository: 'sunmao666/ops-math', platform: 'gitcode' },
+    ]
+    h.app.state.workspaceSummary = {
+      totals: { repositoriesCount: 2, pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
+      repositories: [
+        { id: 'default:github', repository: 'SunMao666/dsh-superagent-prototype', platform: 'github', role: 'maintainer', pendingDecisions: 0, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
+        { id: 'ops-math', repository: 'sunmao666/ops-math', platform: 'gitcode', role: 'maintainer', pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
+      ],
+      pendingItems: [
+        { repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'c-3', priority: 'P0', title: 'Issue #3 待决', summary: '摘要', targetKind: 'issue', targetNumbers: [3] },
+      ],
+      notifications: [],
+      acknowledgedByRepo: {},
+    }
+    h.app.state.activeTab = 'all-todos'
+    h.app.updateRepoSelectLabels()
+    const repoSelectText = h.document.querySelector('#repoSelect')?.textContent || ''
+    assert.match(repoSelectText, /\[GitHub\] SunMao666\/dsh-superagent-prototype/)
+    assert.match(repoSelectText, /\[GitCode\] sunmao666\/ops-math/)
+    h.app.renderActiveTab()
+    const btn = h.document.querySelector('[data-open-decision="issue:3"]')
+    assert.ok(btn, 'cross-repo pending item should render decision button')
+    assert.equal(btn.dataset.openDecisionRepo, 'sunmao666/ops-math')
+    const reqs = []
+    h.window.fetch = async (url, init) => {
+      reqs.push({ url, headers: init.headers })
+      return { ok: true, json: async () => ({ ...decisionFixture(3), kind: 'issue', repository: 'sunmao666/ops-math', platform: 'gitcode' }) }
+    }
+    btn.click()
+    await tick()
+    assert.equal(reqs.length, 1)
+    assert.match(String(reqs[0].url), /\/gateway\/api\/items\/issue\/3\/decision-view$/)
+    assert.equal(reqs[0].headers['x-community-repo'], 'sunmao666/ops-math')
+    assert.match(h.document.querySelector('#decisionStage').textContent, /GitCode/)
+    assert.match(h.document.querySelector('#decisionStage').textContent, /sunmao666\/ops-math/)
+  } finally { h.dom.window.close() }
+})

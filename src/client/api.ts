@@ -52,17 +52,38 @@ export interface ProjectLabelLike {
   readonly gitcodeRepo?: string | null
 }
 
-/** Joins all bound GitHub / GitCode repositories for a project without duplicating identical slugs. */
+/** Formats a normalized platform identifier into its canonical display label. */
+export function formatPlatformLabel(platform?: string | null): string {
+  const key = (platform ?? '').trim().toLowerCase()
+  if (key === 'github') return 'GitHub'
+  if (key === 'gitcode') return 'GitCode'
+  if (key === 'atomgit') return 'AtomGit'
+  return ''
+}
+
+/** Formats a repository slug with its platform prefix (e.g. `[GitCode] owner/repo`). */
+export function formatRepoWithPlatform(repo: string, platform?: string | null): string {
+  const clean = repo.trim()
+  if (!clean) return ''
+  const label = formatPlatformLabel(platform)
+  return label ? `[${label}] ${clean}` : clean
+}
+
+/** Joins all bound GitHub / GitCode repositories for a project with explicit platform labels. */
 export function formatProjectRepos(p: Pick<ProjectLabelLike, 'githubRepo' | 'gitcodeRepo'>): string {
   const repos: string[] = []
   const seen = new Set<string>()
-  for (const raw of [p.githubRepo, p.gitcodeRepo]) {
+  const entries: readonly [string, string | null | undefined][] = [
+    ['github', p.githubRepo],
+    ['gitcode', p.gitcodeRepo],
+  ]
+  for (const [platform, raw] of entries) {
     const clean = raw?.trim()
     if (!clean) continue
-    const key = clean.toLowerCase()
+    const key = `${platform}:${clean.toLowerCase()}`
     if (seen.has(key)) continue
     seen.add(key)
-    repos.push(clean)
+    repos.push(formatRepoWithPlatform(clean, platform))
   }
   return repos.join(' · ')
 }

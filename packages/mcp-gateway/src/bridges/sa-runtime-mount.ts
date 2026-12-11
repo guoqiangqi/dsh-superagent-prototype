@@ -167,7 +167,7 @@ export interface SaDeveloperProfileLike {
 }
 
 export interface CreateSaPolicyEngineBridgeHostOptions {
-  readonly platform?: 'gitcode' | 'atomgit'
+  readonly platform?: 'gitcode' | 'github' | 'atomgit'
   readonly targetBranch?: string
   readonly getRepository: () => string
   /** Optional active forge source (`'gitcode' | 'github'`) used to scope dual-host runtimes (`default:gitcode` vs `default:github`). */
@@ -344,7 +344,12 @@ function hydrateSqlDraftsIntoQueue(
 export function createSaPolicyEngineBridgeGatewayHost(
   options: CreateSaPolicyEngineBridgeHostOptions,
 ): McpGatewayHost {
-  const platform = options.platform ?? 'atomgit'
+  const resolveHostPlatform = (): 'gitcode' | 'github' | 'atomgit' => {
+    const src = options.getPrimarySource?.()
+    if (src === 'github' || src === 'gitcode') return src
+    return options.platform ?? 'atomgit'
+  }
+  const platform = resolveHostPlatform()
   const fallbackTargetBranch = options.targetBranch ?? 'master'
   const decisions: ConfirmedDecisionRecord[] = []
   const receipts: OutboundGovernanceReceipt[] = []
@@ -1338,7 +1343,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
   })
 
   return {
-    platform,
+    get platform(): 'gitcode' | 'github' | 'atomgit' {
+      return resolveHostPlatform()
+    },
     get repository(): string {
       return options.getRepository() || 'default/repo'
     },
@@ -1569,7 +1576,66 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const forge = options.getForge()
       return forge ? forge.changedPaths(number).catch(() => []) : []
     },
-    getIndexedItem: options.getIndexedItem,
+    async getIndexedItem(kind: 'issue' | 'pr', number: number): Promise<IndexedCommunityItem | undefined> {
+      const fromOption = await options.getIndexedItem?.(kind, number)
+      if (fromOption) return fromOption
+      const fromCache = listIndexedItemsSync().find(i => i.kind === kind && i.number === number)
+      if (fromCache) return fromCache
+      const forge = options.getForge()
+      if (forge && typeof forge.load === 'function') {
+        try {
+          const loaded = await forge.load(number, kind === 'pr')
+          if (loaded && (loaded.pullRequest === undefined || Boolean(loaded.pullRequest) === (kind === 'pr'))) {
+            const labels = (loaded.labels ?? []).map(l => typeof l === 'string' ? l : l.name).filter(Boolean)
+            const assignees = (loaded.assignees ?? []).map(a => typeof a === 'string' ? a : a.login).filter(Boolean)
+            const state: IndexedCommunityItem['state'] = loaded.merged
+              ? 'merged'
+              : (loaded.state?.toLowerCase() === 'closed' ? 'closed' : 'open')
+            const changedPaths = kind === 'pr' && typeof forge.changedPaths === 'function'
+              ? await forge.changedPaths(number).catch(() => [])
+              : []
+            return {
+              kind,
+              number,
+              title: loaded.title || `${kind === 'pr' ? 'PR' : 'Issue'} #${number}`,
+              body: loaded.body ?? '',
+              state,
+              author: loaded.user?.login ?? '',
+              labels,
+              assignees,
+              changedPaths,
+              stage: kind === 'pr' ? (state === 'merged' ? 'P4' : 'P1') : (state === 'closed' ? 'I3' : 'I1'),
+              updatedAt: loaded.updatedAt ?? '',
+            }
+          }
+        } catch {
+          // Fall through to persisted draft/trace lookup below.
+        }
+      }
+      const repoKey = (options.getRepository() || 'default/repo').toLowerCase()
+      const persistedDraft = options.policyEngine.listDrafts?.(undefined, 200).find(d => {
+        if (d.repoKey && d.repoKey.toLowerCase() !== repoKey) return false
+        const num = Number(d.payload?.targetNumber ?? d.payload?.number)
+        const isPull = Boolean(d.payload?.isPull ?? d.payload?.pull)
+        return num === number && isPull === (kind === 'pr')
+      })
+      if (persistedDraft) {
+        return {
+          kind,
+          number,
+          title: `${kind === 'pr' ? 'PR' : 'Issue'} #${number}`,
+          body: '',
+          state: 'open',
+          author: '',
+          labels: [],
+          assignees: [],
+          changedPaths: [],
+          stage: kind === 'pr' ? 'P1' : 'I1',
+          updatedAt: persistedDraft.resolvedAt ?? persistedDraft.createdAt ?? '',
+        }
+      }
+      return undefined
+    },
     getTargetDecisionTrace: options.getTargetDecisionTrace,
     listIndexedItems: listIndexedItemsSync,
     listConfirmedDecisions: () => {

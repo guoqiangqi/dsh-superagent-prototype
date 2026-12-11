@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
-import { formatProjectDisplayName, formatProjectOptionLabel, formatProjectRepos, getActiveProject, setActiveProject } from './api.ts'
+import { formatProjectDisplayName, formatProjectOptionLabel, formatProjectRepos, formatRepoWithPlatform, getActiveProject, setActiveProject } from './api.ts'
 import {
   computeLineDiff,
   extractDraftPreview,
@@ -617,6 +617,25 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     setSimResult(undefined)
   }
 
+  const formatPolicyRepo = (repoKey?: string, explicitSource?: string): string => {
+    const clean = (repoKey ?? '').trim()
+    if (!clean) return ''
+    if (explicitSource === 'github' || explicitSource === 'gitcode' || explicitSource === 'atomgit') {
+      return formatRepoWithPlatform(clean, explicitSource)
+    }
+    const lower = clean.toLowerCase()
+    const matched = projects.find(p =>
+      p.githubRepo?.trim().toLowerCase() === lower || p.gitcodeRepo?.trim().toLowerCase() === lower,
+    )
+    if (matched) {
+      const hasGh = matched.githubRepo?.trim().toLowerCase() === lower
+      const hasGc = matched.gitcodeRepo?.trim().toLowerCase() === lower
+      if (hasGh && !hasGc) return formatRepoWithPlatform(clean, 'github')
+      if (hasGc && !hasGh) return formatRepoWithPlatform(clean, 'gitcode')
+    }
+    return clean
+  }
+
   const changeMode = async (patch: { sourceMode?: 'sa-panel' | 'hybrid' | 'repo-strict'; gate3Enforced?: boolean }) => {
     if (patch.gate3Enforced === false && effective?.gate3Enforced) {
       if (!window.confirm('关闭 AI 外发拦截后，所有草稿/影子场景将不再拦截外发，确认关闭？')) return
@@ -627,7 +646,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         : patch.sourceMode === 'hybrid'
           ? '仓库 YAML 优先（推荐）'
           : '面板兼容模式'
-      if (!window.confirm(`确认将「${effective?.repoKey ?? inspectedProject}」的策略来源切换为「${modeDesc}」？`)) return
+      if (!window.confirm(`确认将「${formatPolicyRepo(effective?.repoKey) || inspectedProject}」的策略来源切换为「${modeDesc}」？`)) return
     }
     setBusy(true); setError(''); setNotice('')
     try {
@@ -840,6 +859,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending') ?? []
   const isStrict = effective?.sourceMode === 'repo-strict'
   const isGitOpsMode = effective?.sourceMode !== 'sa-panel'
+  const activeRepoLabel = formatPolicyRepo(effective?.repoKey) || effective?.repoKey || inspectedProject
   const caps = new Set(effective?.access?.capabilities ?? [])
   const canEditOrg = !effective?.access || caps.has('policy.edit.org')
   const canEditRepo = !effective?.access || caps.has('policy.edit.repo')
@@ -1775,7 +1795,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <div className="dt-actions">
             <span className="dt-pipeline-heading">服务安全防线</span>
-            <span className="dt-tag" data-tone="outline">{effective.repoKey}</span>
+            <span className="dt-tag" data-tone="outline">{activeRepoLabel}</span>
             <button type="button" className={`dt-pill${!serviceGroup ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup(undefined)}>全部</button>
           </div>
           {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
@@ -1895,7 +1915,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <div className="dt-actions">
             <span className="dt-pipeline-heading">{t('govPipelineTitle')}（已启用 {bizEnabledCount} / {bizAllNodes.length}）</span>
-            <span className="dt-tag" data-tone="outline">{effective.repoKey}</span>
+            <span className="dt-tag" data-tone="outline">{activeRepoLabel}</span>
             <button type="button" className={`dt-pill${!businessGroup ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup(undefined)}>全部节点</button>
           </div>
           {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
@@ -2075,12 +2095,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* ===================================================================== */}
     {effective && primarySection === 'rules' && ruleSubTab === 'sop' && <section className="dt-form dt-block">
       <div className="dt-head">
-        <h3 className="dt-block-title">{t('policyCenterProceduresTitle')} — {effective.repoKey}</h3>
+        <h3 className="dt-block-title">{t('policyCenterProceduresTitle')} — {activeRepoLabel}</h3>
         <span className="dt-tag" data-tone={effective.repoPolicy?.found ? 'success' : 'warning'}>
           {effective.repoPolicy?.found ? t('policyRefRepoYamlLoaded') : t('policyCenterUsingFallback')}
         </span>
       </div>
-      <p className="dt-hint">以下标准规程由「{effective.repoKey}」当前生效的平台红线、社区底线/兜底与仓库策略实时编排生成。</p>
+      <p className="dt-hint">以下标准规程由「{activeRepoLabel}」当前生效的平台红线、社区底线/兜底与仓库策略实时编排生成。</p>
       <div className="dt-section">
         {(effective.procedures ?? []).map(proc => (
           <div key={proc.id} className="dt-event">
@@ -2139,7 +2159,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
         <section className="dt-form dt-block">
           <div className="dt-head">
-            <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {effective.repoKey}</h3>
+            <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {activeRepoLabel}</h3>
             <div className="dt-actions">
               <span className="dt-hint">快照 <code>{effective.snapshot.snapshotId}</code></span>
               <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => {
@@ -2428,7 +2448,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                           <strong>{TRIGGER_SHORT[rec.trigger] ?? rec.trigger}</strong>
                           <div className="dt-hint">
                             @{rec.actorLogin}{rec.effectiveRole ? ` (${ROLE_LABELS[rec.effectiveRole] ?? rec.effectiveRole})` : ''}
-                            {rec.repoKey ? <> · <code>{rec.repoKey}</code></> : null}
+                            {rec.repoKey ? <> · <code>{formatPolicyRepo(rec.repoKey, (rec as { targetSource?: string }).targetSource)}</code></> : null}
                           </div>
                         </td>
                         <td><span className="dt-tag" data-tone={v.tone}>{v.label}</span></td>
@@ -2454,7 +2474,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       {/* Sub-view 2: RBAC & Path Permission Quick Simulator */}
       {decisionSubTab === 'sim' && <section className="dt-form dt-block">
         <div className="dt-head">
-          <h3 className="dt-block-title">{t('policyCenterRbacSim')} — {effective.repoKey}</h3>
+          <h3 className="dt-block-title">{t('policyCenterRbacSim')} — {activeRepoLabel}</h3>
           <span className="dt-hint">只读演练，不写平台</span>
         </div>
         <div className="dt-actions">
@@ -2492,7 +2512,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
       {/* Sub-view 3: Emergency Circuits, Draft Approval Queue & Audit Ledger */}
       {decisionSubTab === 'runtime' && <section className="dt-form dt-block">
-        <h3 className="dt-block-title">{t('policyCenterCircuitsAndDrafts')} — {effective.repoKey}</h3>
+        <h3 className="dt-block-title">{t('policyCenterCircuitsAndDrafts')} — {activeRepoLabel}</h3>
         <p className="dt-hint">场景异常时可单向降级熔断（默认遵守冷却期），并在审批前展开预览草稿正文避免误发。</p>
         <div className="dt-actions">
           <select value={tripTarget} onChange={e => setTripTarget(e.target.value)}>
@@ -2541,7 +2561,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                     {preview.targetLabel && <span className="dt-tag" data-tone="info">{preview.targetLabel}</span>}
                     <strong>{preview.opLabel}</strong>
                     {scTitle && <span className="dt-tag" data-tone="neutral">{scTitle}</span>}
-                    {d.repoKey && <span className="dt-hint"><code>{d.repoKey}</code></span>}
+                    {d.repoKey && <span className="dt-hint"><code>{formatPolicyRepo(d.repoKey, typeof d.payload?.source === 'string' ? d.payload.source : undefined)}</code></span>}
                   </div>
                   <div className="dt-actions">
                     <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canResolveDraft} onClick={() => void resolveDraft(d.draftId, 'approved')}>批准发送</button>
@@ -2565,7 +2585,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <ul className="dt-list">
               {audit.snapshots.slice(0, 10).map((s, idx) => (
                 <li key={idx} className="dt-hint">
-                  <code>{s.snapshot.snapshotId}</code> · {s.savedAt?.slice(0, 19).replace('T', ' ')} · <code>{s.repoKey}</code>
+                  <code>{s.snapshot.snapshotId}</code> · {s.savedAt?.slice(0, 19).replace('T', ' ')} · <code>{formatPolicyRepo(s.repoKey)}</code>
                 </li>
               ))}
             </ul>

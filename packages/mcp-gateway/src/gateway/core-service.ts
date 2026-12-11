@@ -128,6 +128,7 @@ export class CommunityMcpGatewayService {
   /** Non-sensitive operational health & runtime observability snapshot for `/gateway/api/health`. */
   getHealthSnapshot(): {
     readonly repository: string
+    readonly platform: 'gitcode' | 'github' | 'atomgit'
     readonly targetBranch: string
     readonly demoPersonasEnabled: boolean
     readonly policySnapshotId: string
@@ -141,6 +142,7 @@ export class CommunityMcpGatewayService {
     const indexed = this.host.listIndexedItems()
     return {
       repository: this.host.repository,
+      platform: this.host.platform,
       targetBranch: this.host.targetBranch,
       demoPersonasEnabled: this.auth.listDemoPersonas().length > 0,
       policySnapshotId: compiled.snapshot.snapshotId,
@@ -168,7 +170,8 @@ export class CommunityMcpGatewayService {
     let internalTitle: string | undefined
     if (!item) {
       const status = (await this.host.getContributorStatuses(viewer.login)).find(i => i.kind === kind && i.number === number)
-      const draft = this.host.gatedForge.draftQueue.find(d => {
+      const draftQueue = this.host.gatedForge?.draftQueue ?? []
+      const draft = draftQueue.find(d => {
         return d.targetNumber === number && Boolean(d.isPull) === (kind === 'pr')
       })
       if (!status?.title) internalTitle = card?.title
@@ -189,11 +192,11 @@ export class CommunityMcpGatewayService {
     }
     const trace: TargetDecisionTrace = await this.host.getTargetDecisionTrace?.(kind, number)
       ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
-    if (!full) return buildPublicItemDecisionView(item, this.host.repository, trace)
+    if (!full) return buildPublicItemDecisionView(item, this.host.repository, trace, this.host.platform)
     const seed: MaintainerInboxCard = card ?? { cardId: `trace-${kind}-${number}`, category: 'held_draft', priority: 'P2', stage: item.stage,
       title: item.title, summary: '', rawEventsCondensed: 0, savedDownstreamRuns: 0, savedNpuJobs: 0, targetNumbers: [number], routedMaintainers: [], pairedCoReviewers: [], authorityStatus: 'Hypothesis_Pending_Human_Decision', availableActions: [] }
     const profiles = await this.host.enrichDecisionCardProfiles?.({ card: seed, ...item, includeTriage: true }) ?? seed
-    return buildFullItemDecisionView(item, this.host.repository, trace, profiles, internalTitle)
+    return buildFullItemDecisionView(item, this.host.repository, trace, profiles, internalTitle, this.host.platform)
   }
 
   // ==========================================================================
@@ -1592,6 +1595,7 @@ export class CommunityMcpGatewayService {
 
     return {
       repository: this.host.repository,
+      platform: this.host.platform,
       viewer,
       attentionQuota: {
         maxPendingPerMaintainer: maxPending,
@@ -1650,6 +1654,7 @@ export class CommunityMcpGatewayService {
     })
     return {
       repository: this.host.repository,
+      platform: this.host.platform,
       viewer,
       totalCount: items.length,
       actionNeededCount: items.filter(n => n.severity === 'action_needed').length,
@@ -1825,7 +1830,7 @@ export class CommunityMcpGatewayService {
         || (item.category === 'ops_health_alert' && item.severity === 'action_needed')
       const deliveryLevel = item.deliveryLevel ?? (urgent ? 'urgent_popup' : 'unread_dot')
       if (!byId.has(item.notificationId)) {
-        byId.set(item.notificationId, { ...item, deliveryLevel })
+        byId.set(item.notificationId, { ...item, ...(item.platform ? {} : { platform: this.host.platform }), deliveryLevel })
       }
     }
 
@@ -3459,6 +3464,7 @@ export class CommunityMcpGatewayService {
 
     return {
       repository: this.host.repository,
+      platform: this.host.platform,
       snapshot: compiled.snapshot,
       lSysRedlines: [
         { id: 'L-SYS-01', rule: `领域插件与执行沙箱强制零平台写凭据 (allowPluginWriteToken=${L_SYS_INVARIANTS.allowPluginWriteToken})`, immutable: true },
