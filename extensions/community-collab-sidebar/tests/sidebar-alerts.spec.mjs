@@ -1,3 +1,4 @@
+import * as visualizer from '../media/decision-visualizer.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createRequire, registerHooks } from 'node:module'
@@ -66,7 +67,7 @@ const vscodeMock = {
 globalThis.__sidebarVscodeMock = vscodeMock
 const hooks = registerHooks({
   resolve(specifier, ctx, next) { return specifier === 'vscode' ? { url: 'mock:vscode', shortCircuit: true } : next(specifier, ctx) },
-  load(url, ctx, next) { return url === 'mock:vscode' ? { format: 'module', source: 'const v = globalThis.__sidebarVscodeMock; export const workspace=v.workspace, Uri=v.Uri, window=v.window, commands=v.commands;', shortCircuit: true } : next(url, ctx) },
+  load(url, ctx, next) { return url === 'mock:vscode' ? { format: 'module', source: 'const v = globalThis.__sidebarVscodeMock; export const workspace=v.workspace, Uri=v.Uri, window=v.window, commands=v.commands, ViewColumn={Beside:2}, env={clipboard:{writeText:async text=>v.env?.clipboard.writeText(text)}};', shortCircuit: true } : next(url, ctx) },
 })
 const { CommunitySidebarProvider, deactivate } = await import('../extension.mjs')
 hooks.deregister()
@@ -157,12 +158,12 @@ function browserHarness() {
   const document = { hidden: false, activeElement: null, getElementById: element, createElement: () => element(Symbol()), querySelectorAll: () => [],
     addEventListener: (name, fn) => documentEvents.set(name, fn), body: { classList: { toggle() {}, add() {} } } }
   const storage = new Map()
-  const sandbox = { document, URLSearchParams, console, setTimeout, clearTimeout, setInterval: fn => intervals.push(fn),
+  const sandbox = { ...visualizer, document, URLSearchParams, console, setTimeout, clearTimeout, setInterval: fn => intervals.push(fn),
     location: { search: '?repo=org/old', origin: context.gatewayUrl }, localStorage: { getItem: key => storage.get(key), setItem: (key, val) => storage.set(key, val) },
     sessionStorage: { getItem: () => '', setItem() {} }, addEventListener: (name, fn) => globalEvents.set(name, fn),
     buildAlertScopeKey, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
     fetch: async () => { throw new Error('not configured') } }
-  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/, '')
+  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/gm, '')
     .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
     + '\n;globalThis.app = { state, refreshAll, startAutoRefreshLoop, loadThreadModal, handleActionError, receiptDisplay };'
   // Keep production binding and rendering; suppress only initial network bootstrap and timer start.
@@ -268,16 +269,16 @@ function domHarness({ hostState, savedState } = {}) {
   const { window } = dom
   const posted = []
   window.CSS = { escape: value => String(value).replace(/[^a-zA-Z0-9_-]/g, c => `\\${c}`) }
-  Object.assign(window, { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
+  Object.assign(window, { ...visualizer, buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
     fetch: async () => { throw new Error('unexpected fetch') } })
   if (hostState) {
     window.__COMMUNITY_BOOTSTRAP__ = { gatewayUrl: context.gatewayUrl, alertScopes: { [buildAlertScopeKey(context)]: hostState } }
     window.acquireVsCodeApi = () => ({ getState: () => ({ alertScopes: { [buildAlertScopeKey(context)]: savedState } }), setState() {}, postMessage: msg => posted.push(msg) })
   }
   window.HTMLElement.prototype.scrollIntoView = function () { this.dataset.scrolled = 'true' }
-  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/, '')
+  const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/gm, '')
     .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
-    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels};'
+    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, openDecisionView, closeDecisionView, clearDecisionView, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels};'
   vm.runInContext(source, dom.getInternalVMContext())
   Object.assign(window.app.state, { token: 'old-token', repo: context.repository, activeTab: 'precheck',
     viewer: { login: context.login, platform: context.platform, role: 'maintainer', capabilities: { canViewMaintainerInbox: true, canValidateRepoPolicyDraft: true } },
@@ -334,7 +335,7 @@ test('F3 real DOM: precheck/validation callbacks and errors cannot write after r
       assert.equal(requests[0].init.headers.authorization, 'Bearer old-token')
       h.app.state[changed] = changed === 'authSwitchSeq' ? 1 : 'changed'
       const bodyBefore = h.document.querySelector('#sidebarBody').innerHTML
-      const chatBefore = h.document.querySelector('#agentChatStream').innerHTML
+      const chatBefore = h.document.querySelector('#agentChatStream')?.innerHTML
       const wireBefore = h.document.querySelector('#mcpWireLog').innerHTML
       const toastBefore = h.document.querySelector('#toastBar').className
       if (fail) reject(new Error('旧仓请求失败'))
@@ -343,7 +344,7 @@ test('F3 real DOM: precheck/validation callbacks and errors cannot write after r
       assert.equal(h.app.state.precheckResult, null)
       assert.equal(h.app.state.policyValidationResult, null)
       assert.equal(h.document.querySelector('#sidebarBody').innerHTML, bodyBefore)
-      assert.equal(h.document.querySelector('#agentChatStream').innerHTML, chatBefore)
+      assert.equal(h.document.querySelector('#agentChatStream')?.innerHTML, chatBefore)
       assert.equal(h.document.querySelector('#mcpWireLog').innerHTML, wireBefore)
       assert.equal(h.document.querySelector('#toastBar').className, toastBefore)
     } finally { h.dom.window.close() }
@@ -799,5 +800,136 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
     assert.match(triageBox.textContent, /@east_yang/)
     assert.match(triageBox.textContent, /@TaoAnqi/)
     assert.match(triageBox.textContent, /过载自动避让：@qianzehong/)
+  } finally { h.dom.window.close() }
+})
+
+function decisionFixture(number = 7) {
+  const axes = ['身份归属', '交付表现', '协作跟进', '诚信守规', '社区活动', '社区互助'].map((label, i) => ({ key: `T${i + 1}`, label, score: i === 0 ? null : 60 + i, isNa: i === 0, evidence: `真实维度依据 ${i}` }))
+  return { repository: context.repository, kind: 'pr', number, title: '实际事项', stage: 'P3', visibility: 'maintainer_full', truncated: false,
+    swimlanes: Array.from({ length: 5 }, (_, i) => ({ id: `lane-${i}`, title: `阶段 ${i}`, subtitle: '仓库协作', cards: [{ id: `card-${i}`, title: '检查插件', status: i === 0 ? 'pending_approval' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', level: 'plugin', summary: '真实执行记录', evidence: [] }] })),
+    evaluations: [{ id: 'trust', title: '贡献者可信画像', axes }, { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: [
+      { handle: 'alice', tier: 'A', totalScore: 80, scoreBreakdown: { moduleFit: 90, loadHeadroom: 80, roleFit: 70, dutyBalance: 60 }, workloadSnapshot: { openIssuesAssigned: null }, matchedPaths: ['src/a'], rationale: '候选一' },
+      { handle: 'bob', tier: 'B', totalScore: 70, scoreBreakdown: { moduleFit: 40, loadHeadroom: 50, roleFit: 60, dutyBalance: 70 }, workloadSnapshot: { openIssuesAssigned: 2 }, matchedPaths: ['src/b'], rationale: '候选二' },
+    ], coReviewers: [{ handle: 'candidate', mentor: 'alice', expiresAt: '2027-01-01' }], avoidedOverloaded: ['overloaded'] }, { id: 'process', title: '事项过程质量评估', axes: axes.slice(0, 4) }], nextActions: [{ label: '交给 Coding Agent 处理', prompt: '请检查 PR #7 并运行本地检查' }] }
+}
+test('shared native renderer: five lanes, mixed N/A radar, evidence linkage and candidate switch with nullable load', () => {
+  const dom = new JSDOM('<main></main>'); const container = dom.window.document.querySelector('main')
+  const sent = []; const renderer = visualizer.mountDecisionVisualizer(container, { onSendToAgent: prompt => sent.push(prompt) })
+  renderer.update(decisionFixture())
+  assert.equal(container.querySelectorAll('.decision-lane').length, 5)
+  assert.match(container.textContent, /Hypothesis · shadow/)
+  container.querySelector('[data-decision-tab="evaluation"]').click()
+  assert.equal(container.querySelectorAll('svg .radar-na').length, 1)
+  assert.equal(container.querySelector('svg .radar-area'), null)
+  assert.match(container.textContent, /冷启动保护.*N\/A.*不按低分/)
+  container.querySelector('[data-evidence-key="T1"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+  assert.equal(container.querySelector('[data-axis-evidence="T1"]').open, true)
+  container.querySelector('[data-evaluation="triage"]').click()
+  assert.equal(container.querySelector('.decision-workload dd').textContent, '—')
+  container.querySelector('[data-candidate="bob"]').click()
+  assert.equal(container.querySelector('.decision-workload dd').textContent, '2')
+  assert.match(container.textContent, /候选二/); assert.match(container.textContent, /src\/b/)
+  container.querySelector('[data-decision-action]').click(); assert.deepEqual(sent, [decisionFixture().nextActions[0].prompt])
+  assert.doesNotMatch(visualizer.renderRadarSvg(decisionFixture().evaluations[0].axes.map(a => ({ ...a, score: null, isNa: true }))), /class="radar-area"/)
+  renderer.dispose(); dom.window.close()
+})
+test('browser workbench: real detail fetch, late repository/PAT/sequence responses ignored, drawer Escape restores focus', async () => {
+  const h = domHarness()
+  try {
+    assert.ok(h.document.querySelector('.collab-workbench'))
+    assert.equal(h.document.querySelector('.ide-left-stage'), null)
+    assert.ok(h.document.querySelector('.pane-resizer'))
+    const trigger = h.document.createElement('button'); trigger.dataset.openDecision = 'pr:7'; h.document.querySelector('#sidebarBody').appendChild(trigger)
+    const requests = []
+    h.window.fetch = (url, init) => new Promise(resolve => requests.push({ url, init, resolve }))
+    const open = h.app.openDecisionView('pr', 7, trigger)
+    assert.equal(requests[0].init.headers['x-community-repo'], context.repository)
+    requests[0].resolve({ ok: true, json: async () => decisionFixture() }); await open
+    assert.equal(h.document.querySelectorAll('.decision-lane').length, 5)
+    h.document.querySelector('[data-decision-tab="evaluation"]').click()
+    assert.ok(h.document.querySelector('.decision-radar'))
+    h.document.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    assert.equal(h.document.activeElement, trigger)
+    assert.equal(h.document.querySelector('#decisionStage').classList.contains('decision-open'), false)
+    for (const changed of ['repo', 'token', 'authSwitchSeq']) {
+      const pending = h.app.openDecisionView('pr', 7, trigger); const request = requests.at(-1)
+      h.app.state[changed] = changed === 'authSwitchSeq' ? h.app.state.authSwitchSeq + 1 : 'changed'
+      h.app.clearRepositoryView()
+      request.resolve({ ok: true, json: async () => decisionFixture(999) }); await pending
+      assert.doesNotMatch(h.document.querySelector('#decisionStage').textContent, /999/)
+      h.app.state.repo = context.repository
+    }
+    h.app.state.repo = '__all__'; await h.app.openDecisionView('pr', 7, trigger)
+    assert.equal(requests.length, 4)
+  } finally { h.dom.window.close() }
+})
+test('IDE inspector reuses panel, queues first payload until ready, rejects out-of-order/PAT responses and never sends PAT', async () => {
+  const h = await hostHarness(); const panels = []; const clipboard = []
+  vscodeMock.ViewColumn = { Beside: 2 }; vscodeMock.env = { clipboard: { writeText: async text => clipboard.push(text) } }
+  vscodeMock.window.createWebviewPanel = (...args) => {
+    const messages = eventSlot(); const disposal = eventSlot(); const posted = []
+    const panel = { args, posted, messages, reveal() {}, dispose() { void disposal.fire() }, onDidDispose: fn => disposal.on(fn), webview: { asWebviewUri: p => p, postMessage: m => posted.push(m), onDidReceiveMessage: fn => messages.on(fn) } }
+    panels.push(panel); return panel
+  }
+  try {
+    const requests = []
+    h.provider.fetchImpl = (url, init) => new Promise(resolve => requests.push({ url, init, resolve }))
+    const first = h.messages.fire({ type: 'openDecisionInspector', repository: context.repository, kind: 'pr', number: 7 })
+    assert.equal(panels.length, 1)
+    assert.equal(requests[0].init.headers.Authorization, 'Bearer test-pat')
+    requests[0].resolve({ ok: true, json: async () => decisionFixture() }); await first
+    const panel = panels[0]
+    assert.equal(panel.posted.some(m => m.type === 'renderDecisionView'), false)
+    await panel.messages.fire({ type: 'inspectorReady' })
+    assert.equal(panel.posted.filter(m => m.type === 'renderDecisionView').length, 1)
+    assert.doesNotMatch(panel.webview.html + JSON.stringify(panel.posted), /test-pat|initialToken/)
+    await panel.messages.fire({ type: 'sendToCodingAgent', prompt: decisionFixture().nextActions[0].prompt })
+    assert.equal(clipboard.at(-1), decisionFixture().nextActions[0].prompt)
+    const a = h.provider.inspector.open({ repository: context.repository, kind: 'pr', number: 8 })
+    const b = h.provider.inspector.open({ repository: context.repository, kind: 'pr', number: 9 })
+    requests[2].resolve({ ok: true, json: async () => decisionFixture(9) }); await b
+    requests[1].resolve({ ok: true, json: async () => decisionFixture(8) }); await a
+    assert.equal(panels.length, 1); assert.equal(panel.posted.filter(m => m.type === 'renderDecisionView').at(-1).view.number, 9)
+    const stale = h.provider.inspector.open({ repository: context.repository, kind: 'pr', number: 10 })
+    await h.messages.fire({ type: 'savePat', token: 'new-pat' })
+    requests[3].resolve({ ok: true, json: async () => decisionFixture(10) }); await stale
+    assert.equal(panel.posted.some(m => m.view?.number === 10), false)
+    await h.messages.fire({ type: 'saveThemeMode', mode: 'light' }); assert.equal(panel.posted.at(-1).mode, 'light')
+    await h.provider.inspector.open({ repository: '../bad', kind: 'pr', number: 1 }); assert.equal(requests.length, 4)
+  } finally { h.provider.dispose(); delete vscodeMock.window.createWebviewPanel }
+})
+
+test('F3 background refresh retains selected detail, evaluation, candidate, expanded evidence and narrow drawer', async () => {
+  const h = domHarness()
+  try {
+    Object.defineProperty(h.window, 'innerWidth', { value: 700, configurable: true })
+    const viewer = h.app.state.viewer
+    h.window.fetch = async url => ({ ok: true, json: async () => {
+      if (String(url).includes('/decision-view')) return decisionFixture()
+      if (String(url).includes('/whoami')) return { viewer, personas: [] }
+      if (String(url).includes('/maintainer/inbox')) return { repository: context.repository, cards: [], notifications: [] }
+      if (String(url).includes('/mcp')) return { result: { tools: [] } }
+      return {}
+    } })
+    await h.app.openDecisionView('pr', 7)
+    h.document.querySelector('[data-decision-tab="evaluation"]').click()
+    h.document.querySelector('[data-evaluation="triage"]').click()
+    h.document.querySelector('[data-candidate="bob"]').click()
+    const evidence = h.document.querySelector('#decisionStage details')
+    assert.ok(evidence); evidence.open = true
+    const stage = h.document.querySelector('#decisionStage')
+    const before = stage.innerHTML
+    const authSeq = h.app.state.authSwitchSeq
+    const result = await h.app.refreshAll({ background: true })
+    assert.equal(result.committed, true)
+    assert.equal(h.app.state.authSwitchSeq, authSeq)
+    assert.equal(stage.innerHTML, before)
+    assert.equal(stage.classList.contains('decision-open'), true)
+    assert.equal(evidence.open, true)
+    assert.match(stage.textContent, /候选二/)
+    // A real credential switch must still invalidate the same open detail.
+    await h.app.refreshAll({ tokenOverride: 'replacement-pat' })
+    assert.equal(stage.classList.contains('decision-open'), false)
+    assert.doesNotMatch(stage.textContent, /候选二/)
   } finally { h.dom.window.close() }
 })

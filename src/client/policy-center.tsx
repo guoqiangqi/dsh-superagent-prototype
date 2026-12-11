@@ -128,10 +128,12 @@ const TRIGGER_SHORT: Record<string, string> = {
 }
 
 const ROLE_LABELS: Record<string, string> = {
-  owner: '社区管理者（本机）',
-  admin: '社区管理员',
-  maintainer: '仓库维护者',
-  developer: '普通开发者',
+  owner: '系统管理者（本机）',
+  admin: 'Admin · 系统管理员',
+  maintainer: 'Maintainer · SIG 维护者',
+  committer: 'Committer · 仓库审批者',
+  contributor: 'Contributor · 社区贡献者',
+  developer: 'Contributor · 社区贡献者',
 }
 
 const VERDICT_META: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'danger' }> = {

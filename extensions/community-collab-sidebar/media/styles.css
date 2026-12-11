@@ -1851,3 +1851,63 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 .thread-panel pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
 .collab-card.action-pending { opacity: 0.6; }
 .collab-card.action-pending button { cursor: wait; }
+
+/* Community workbench: real IDE lives alongside this surface, never simulated here. */
+.collab-workbench { display:grid; grid-template-columns:minmax(340px,var(--sidebar-width,430px)) 6px minmax(380px,1fr); height:100vh; overflow:hidden; }
+.collab-workbench > .sidebar-panel { width:auto; min-width:0; height:100vh; }
+.pane-resizer { cursor:col-resize; background:var(--border); touch-action:none; }
+.pane-resizer:hover, .pane-resizer:focus { background:var(--accent); }
+.decision-stage { background:var(--bg-canvas); min-width:0; overflow:auto; padding:24px; }
+.decision-header { display:flex; align-items:flex-start; gap:10px; border-bottom:1px solid var(--border); padding-bottom:16px; }
+.decision-header > div { flex:1; min-width:0; overflow-wrap:anywhere; }
+.decision-header strong { font-size:17px; }
+.decision-header p, .decision-lane small { color:var(--text-muted); }
+.decision-tabs, .decision-candidates { display:flex; gap:8px; flex-wrap:wrap; margin:16px 0; }
+.decision-lanes { display:flex; flex-direction:column; gap:12px; }
+.decision-lane { display:grid; grid-template-columns:145px 1fr; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--bg-panel); }
+.decision-lane > header { padding:16px 12px; border-right:1px solid var(--border); display:flex; flex-direction:column; gap:6px; }
+.lane-number { color:var(--accent); font:600 18px var(--font-mono); }
+.lane-cards { display:flex; align-items:stretch; gap:10px; padding:12px; flex-wrap:wrap; }
+.decision-node { color:var(--text-main); background:var(--bg-card); border:1px solid var(--border-strong); border-radius:8px; padding:12px; text-align:left; display:flex; flex-direction:column; gap:8px; cursor:pointer; flex:1 1 155px; min-width:0; overflow-wrap:anywhere; }
+.decision-node.selected { border-color:var(--accent); background:var(--accent-soft); }
+.decision-status { color:var(--text-muted); font-size:12px; }
+.decision-status.done { color:var(--green); }
+.decision-status.blocked { color:var(--red); }
+.decision-status.pending_approval, .decision-status.running { color:var(--amber); }
+.decision-inspection { margin:18px 0; padding:16px; border:1px solid var(--border); border-radius:8px; background:var(--bg-panel); }
+.decision-content details { padding:9px 0; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
+.decision-content summary { cursor:pointer; }
+.decision-content summary span { float:right; color:var(--accent); }
+.decision-radar { display:block; width:100%; max-width:420px; margin:0 auto; }
+.decision-radar text { fill:var(--text-main); font-size:11px; }
+.radar-grid { stroke:var(--border-strong); fill:none; stroke-width:1; }
+.radar-area { stroke:var(--accent); fill:var(--accent-soft); stroke-width:2; }
+.radar-value { stroke:var(--accent); stroke-width:2; }
+.radar-dot { fill:var(--accent); }
+.radar-na { fill:var(--bg-panel); stroke:var(--text-muted); stroke-dasharray:2 2; stroke-width:2; }
+.decision-radar [role=button] { cursor:pointer; }
+.decision-na-legend { color:var(--text-muted); text-align:center; font-size:12px; }
+.decision-workload { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:8px; }
+.decision-workload > div { background:var(--bg-panel); border:1px solid var(--border); border-radius:6px; padding:10px; }
+.decision-workload dt { color:var(--text-muted); font-size:11px; }
+.decision-workload dd { margin:4px 0 0; font-size:18px; }
+.decision-actions { padding:18px 0; }
+.decision-empty { padding:40px 20px; text-align:center; color:var(--text-muted); }
+.decision-selected { outline:1px solid var(--accent); background:var(--accent-soft); }
+.collab-card:has(.decision-selected) { border-color:var(--accent); }
+#mcpDebugDrawer:not([hidden]) { position:fixed; bottom:0; left:0; right:0; max-height:35vh; overflow:auto; z-index:90; background:var(--bg-panel); border:1px solid var(--border); }
+.collab-workbench.sidebar-only, .collab-workbench.ide-webview { display:block; }
+.collab-workbench.sidebar-only > .pane-resizer, .collab-workbench.ide-webview > .pane-resizer { display:none; }
+.collab-workbench.sidebar-only > .decision-stage { display:none; }
+.collab-workbench.sidebar-only > .decision-stage.decision-open { display:block; position:fixed; inset:0; z-index:80; animation:decision-slide .18s ease-out; }
+.collab-workbench.ide-webview > .decision-stage { display:none !important; }
+@media (max-width:819px) {
+  .collab-workbench { display:block; }
+  .pane-resizer { display:none; }
+  .decision-stage { display:none; }
+  .decision-stage.decision-open { display:block; position:fixed; inset:0; z-index:80; animation:decision-slide .18s ease-out; padding:14px; }
+  .decision-lane { grid-template-columns:110px 1fr; }
+}
+@keyframes decision-slide { from { transform:translateX(100%); } to { transform:translateX(0); } }
+@media (prefers-reduced-motion:reduce) { .decision-stage.decision-open { animation:none !important; } }
+.decision-inspector-body { height:100vh; overflow:auto; padding:18px; }

@@ -100,8 +100,8 @@ business:
     expect(compiled.business.workflow.requireCiForMerge).toBe(true)
     expect(compiled.service.rbac.admins).toContain('org-root')
 
-    // L-Sys blocked granting pull.merge to developer
-    expect(compiled.service.rbac.permissions['pull.merge']).not.toContain('developer')
+    // L-Sys blocked granting pull.merge to contributor (legacy `developer` YAML input auto-normalized to `contributor` and clamped!)
+    expect(compiled.service.rbac.permissions['pull.merge']).not.toContain('contributor')
     expect(compiled.provenance['service.rbac.permissions.pull.merge']).toBe('l-sys')
     expect(compiled.provenance['service.ingress.guard.enabled']).toBe('l-org')
     expect(compiled.provenance['business.review.max_files']).toBe('l-repo-yaml')
@@ -232,7 +232,7 @@ business:
     })).toThrow(PolicyInvariantError)
   })
 
-  it('enforces 3-role RBAC (admin > maintainer > developer) and all L-Sys authorization invariants', () => {
+  it('enforces 4-role RBAC (admin > maintainer > committer > contributor), repo vs path Committer scoping, and all L-Sys authorization invariants', () => {
     const engine = new PolicyEngineCore({
       defaultRepoKey: 'cann/ops-nn',
       sourceMode: 'repo-strict',
@@ -320,16 +320,75 @@ business:
     expect(quarantinedAuthorClose.allowed).toBe(false)
     expect(quarantinedAuthorClose.reasonCode).toBe('QUARANTINED_ITEM_NON_MAINTAINER_BLOCKED')
 
-    // Candidate committer stays developer tier and cannot code/merge
+    // Candidate observation stays contributor role and cannot code/merge
     const candAuth = engine.authorizeAction({
       actor: { login: 'cand-dev', isHuman: true },
       action: 'pull.code',
       changedPaths: ['src/app.ts'],
     })
     expect(candAuth.allowed).toBe(false)
-    expect(candAuth.role).toBe('developer')
+    expect(candAuth.role).toBe('contributor')
     expect(candAuth.actorResolution.isCandidateCommitter).toBe(true)
     expect(candAuth.reasonCode).toBe('L_SYS_CANDIDATE_COMMITTER_NON_BINDING')
+
+    // Repo-wide vs path-scoped Committer boundaries in unified 4-role RBAC
+    const sigEngine = new PolicyEngineCore({
+      defaultRepoKey: 'cann/ops-nn',
+      sourceMode: 'repo-strict',
+      initialSigRosterBundle: {
+        sourceRepo: 'cann/community',
+        sourceBranch: 'master',
+        rosterCommitSha: 'sha_4role_sig',
+        orgMaintainers: [],
+        sigs: [
+          {
+            sigName: 'ops-nn',
+            maintainers: ['sig-maint'],
+            committers: [],
+            contributors: [],
+            candidateCommitters: [],
+            repositories: [
+              {
+                repos: ['cann/ops-nn'],
+                maintainers: [],
+                committers: ['repo-committer'],
+                contributors: [],
+                candidateCommitters: [],
+                entryConfigs: [
+                  { paths: ['ops/foreach'], maintainers: [], committers: ['foreach-committer'], candidateCommitters: [] },
+                  { paths: ['scripts'], maintainers: [], committers: ['scripts-committer'], candidateCommitters: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+    // Whole-repo Committer (`repositories[ops-nn].committers`): role='committer' (scope='repo_wide'), allowed on draft_approve & pull.merge, denied on takeover
+    const repoCommDraft = sigEngine.authorizeAction({
+      actor: { login: 'repo-committer', isHuman: true },
+      action: 'governance.draft_approve',
+      changedPaths: ['scripts/build.sh'],
+    })
+    expect(repoCommDraft.allowed).toBe(true)
+    expect(repoCommDraft.role).toBe('committer')
+    expect(repoCommDraft.actorResolution.committerScope).toBe('repo_wide')
+    expect(sigEngine.authorizeAction({
+      actor: { login: 'repo-committer', isHuman: true },
+      action: 'governance.takeover',
+    }).allowed).toBe(false)
+
+    // Path-scoped Committer (`entry_configs: [ops/foreach]`): role='committer' (scope='path_scoped'), allowed on ops/foreach, denied on mixed cross-path PR
+    expect(sigEngine.authorizeAction({
+      actor: { login: 'foreach-committer', isHuman: true },
+      action: 'governance.draft_approve',
+      changedPaths: ['ops/foreach/kernel.cc'],
+    })).toMatchObject({ allowed: true, role: 'committer', reasonCode: 'AUTHORIZED_COMMITTER' })
+    expect(sigEngine.authorizeAction({
+      actor: { login: 'foreach-committer', isHuman: true },
+      action: 'governance.draft_approve',
+      changedPaths: ['ops/foreach/kernel.cc', 'scripts/build.sh'],
+    })).toMatchObject({ allowed: false, role: 'committer', reasonCode: 'COMMITTER_OUT_OF_PATH_SCOPE' })
 
     // Quarantined item blocks developer even on explain, allows maintainer
     const qDev = engine.authorizeAction({

@@ -26,8 +26,17 @@ export interface PersistedDecisionGateStep {
   readonly summary: string
 }
 
+/** Exact target identity carried by bridge callers; persisted in the existing JSON payload. */
+export interface DecisionTargetBinding {
+  readonly targetSource?: string
+  readonly targetRepo?: string
+  readonly targetKind?: 'issue' | 'pr'
+  readonly targetNumber?: number
+  readonly ticketId?: string
+}
+
 /** Durable Policy Engine decision record stored in SQLite for the Policy Center Decision Panel. */
-export interface PersistedDecisionRecord {
+export interface PersistedDecisionRecord extends DecisionTargetBinding {
   readonly id: string
   readonly repoKey: string
   readonly source: 'runtime' | 'simulation' | 'tool_guard' | 'egress' | 'rbac'
@@ -504,6 +513,15 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       : `SELECT payload FROM policy_decisions ${where} ORDER BY seq DESC`
     if (limit >= 0) params.push(limit)
     return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as PersistedDecisionRecord))
+  }
+
+  listDecisionsForTarget(source: string, repo: string, kind: 'issue' | 'pr', number: number, ticketId?: string): readonly PersistedDecisionRecord[] {
+    return this.listDecisions(repo, 10000).filter(d => {
+      if (d.repoKey !== repo) return false
+      const hasTarget = d.targetSource !== undefined || d.targetRepo !== undefined || d.targetKind !== undefined || d.targetNumber !== undefined
+      if (hasTarget) return d.targetSource === source && d.targetRepo === repo && d.targetKind === kind && d.targetNumber === number
+      return Boolean(ticketId && d.ticketId === ticketId)
+    })
   }
 
   summarizeDecisions(repoKey?: string | readonly string[]): PolicyDecisionStats {

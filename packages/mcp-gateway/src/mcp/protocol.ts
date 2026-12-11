@@ -31,13 +31,13 @@ export interface JsonRpcResponse {
 interface McpToolDescriptor {
   readonly name: string
   readonly description: string
-  readonly minRole: 'contributor' | 'candidate_committer' | 'committer' | 'maintainer'
+  readonly minRole: 'contributor' | 'committer' | 'maintainer'
+  readonly allowCandidateObserver?: boolean
   readonly inputSchema: Record<string, unknown>
 }
 
 const ROLE_RANK: Readonly<Record<ResolvedCommunityIdentity['role'], number>> = {
   contributor: 1,
-  candidate_committer: 2,
   committer: 3,
   maintainer: 4,
 }
@@ -65,9 +65,11 @@ export const WORKSPACE_SUMMARY_TOOL: McpToolDescriptor = {
 }
 
 const MCP_TOOLS: readonly McpToolDescriptor[] = [
+  { name: 'community_get_item_journey', description: '读取具体 Issue/PR 的协作轨迹与当前角色可见的决策依据。', minRole: 'contributor',
+    inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['issue', 'pr'] }, number: { type: 'integer', minimum: 1 } }, required: ['kind', 'number'], additionalProperties: false } },
   {
     name: 'community_whoami',
-    description: '查看当前 GitCode 认证身份、在目标仓的治理角色（contributor / candidate_committer / committer / maintainer）及原位协同权限边界（与管理员运维后台物理隔离）。',
+    description: '查看当前 GitCode 认证身份、在目标仓的统一治理角色（contributor / committer / maintainer，及只读 isAdmin 标记）与原位协同权限边界（与管理员运维后台物理隔离）。',
     minRole: 'contributor',
     inputSchema: {
       type: 'object',
@@ -182,8 +184,9 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
   },
   {
     name: 'community_maintainer_inbox',
-    description: '按维护者注意力令牌桶配额拉取待决事项收件箱：包含异常刷单洪峰短路批次卡、同根 Issue 归并候选卡、多竞争 PR 选稿与候补 Committer 陪审配对卡，以及 PolicyGatedForge 暂存的 Draft 待审草稿箱（观察期候补 Committer 为只读陪审视图）。',
-    minRole: 'candidate_committer',
+    description: '按维护者注意力令牌桶配额拉取待决事项收件箱：包含异常刷单洪峰短路批次卡、同根 Issue 归并候选卡、多竞争 PR 选稿与陪审配对卡，以及 PolicyGatedForge 暂存的 Draft 待审草稿箱（带观察期陪审标签的 Contributor 为只读陪审视图）。',
+    minRole: 'committer',
+    allowCandidateObserver: true,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -303,7 +306,7 @@ export function listMcpToolsForRank(
     },
   }
   const tools = MCP_TOOLS
-    .filter(t => rank >= ROLE_RANK[t.minRole])
+    .filter(t => rank >= (t.allowCandidateObserver ? 2 : ROLE_RANK[t.minRole]))
     .map(({ name, description, inputSchema }) => {
       if (!options?.includeRepoArg) return { name, description, inputSchema }
       const origProps = (inputSchema.properties && typeof inputSchema.properties === 'object')
@@ -336,8 +339,14 @@ export function listMcpToolsForRank(
   return tools
 }
 
-export function roleRankOf(role: ResolvedCommunityIdentity['role']): number {
-  return ROLE_RANK[role]
+export function roleRankOf(viewerOrRole: Pick<ResolvedCommunityIdentity, 'role' | 'candidateObservation'> | ResolvedCommunityIdentity['role']): number {
+  if (typeof viewerOrRole === 'string') {
+    return ROLE_RANK[viewerOrRole]
+  }
+  if (viewerOrRole.role === 'contributor' && viewerOrRole.candidateObservation) {
+    return 2
+  }
+  return ROLE_RANK[viewerOrRole.role]
 }
 
 export class McpProtocolDispatcher {
@@ -445,9 +454,9 @@ export class McpProtocolDispatcher {
 
       case 'tools/list': {
         const viewer = await this.service.authenticate(token)
-        const rank = ROLE_RANK[viewer.role]
+        const rank = roleRankOf(viewer)
         const visibleTools = MCP_TOOLS
-          .filter(t => rank >= ROLE_RANK[t.minRole])
+          .filter(t => rank >= (t.allowCandidateObserver ? 2 : ROLE_RANK[t.minRole]))
           .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
         return { tools: visibleTools }
       }
@@ -619,6 +628,10 @@ export class McpProtocolDispatcher {
     token: string | undefined,
   ): Promise<unknown> {
     switch (toolName) {
+      case 'community_get_item_journey': {
+        const parsed = z.object({ kind: z.enum(['issue', 'pr']), number: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict().parse(args)
+        return this.service.getItemDecisionView(token, parsed.kind, parsed.number)
+      }
       case 'community_whoami':
         return { viewer: await this.service.authenticate(token) }
 

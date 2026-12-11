@@ -322,7 +322,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     sourceMode,
   })
 
-  // Compile 3-role RBAC permissions matrix (clamping L-Sys maintainer-only actions so `developer` can never be granted)
+  // Compile 4-role RBAC permissions matrix (clamping L-Sys non-contributor actions so `contributor` can never be granted)
   const compiledPermissions = {} as Record<PolicyAction, readonly CommunityRole[]>
   for (const action of POLICY_ACTIONS) {
     const rawRoles = pickWithProvenance<readonly CommunityRole[]>(provenance, `service.rbac.permissions.${action}`, {
@@ -335,13 +335,13 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     let roles: CommunityRole[] = [...new Set(rawRoles)]
     // Always ensure admin retains access
     if (!roles.includes('admin')) roles.push('admin')
-    if (L_SYS_MAINTAINER_ONLY_ACTIONS.has(action) && roles.includes('developer')) {
-      roles = roles.filter(r => r !== 'developer')
+    if (L_SYS_MAINTAINER_ONLY_ACTIONS.has(action) && roles.includes('contributor')) {
+      roles = roles.filter(r => r !== 'contributor')
       if (!roles.includes('maintainer')) roles.push('maintainer')
       provenance[`service.rbac.permissions.${action}`] = 'l-sys'
       warnings.push({
         code: 'LOCKED_FLOOR_CLAMPED',
-        message: `L-Sys blocked granting "${action}" to "developer" role; clamped to [${roles.join(', ')}].`,
+        message: `L-Sys blocked granting "${action}" to "contributor" role; clamped to [${roles.join(', ')}].`,
       })
     }
     compiledPermissions[action] = Object.freeze(roles)

@@ -81,38 +81,42 @@ const IdentifierSchema = z
 const NonEmptyGlobSchema = z.string().trim().min(1).max(300)
 const AcceptModeSchema = z.enum(['off', 'observe', 'auto'])
 const NonNoneRosterSchema = z.enum(['maintainers', 'owners', 'either'])
-const RoleEnumSchema = z.enum(COMMUNITY_ROLES)
+const RoleEnumSchema = z.preprocess(
+  val => (val === 'developer' ? 'contributor' : val === 'collaborator' ? 'committer' : val),
+  z.enum(COMMUNITY_ROLES),
+)
 
-const ALL_ROLES: readonly CommunityRole[] = Object.freeze(['developer', 'maintainer', 'admin'] as const)
+const ALL_ROLES: readonly CommunityRole[] = Object.freeze(['contributor', 'committer', 'maintainer', 'admin'] as const)
+const COMMITTER_AND_ABOVE: readonly CommunityRole[] = Object.freeze(['committer', 'maintainer', 'admin'] as const)
 const MAINTAINER_AND_ADMIN: readonly CommunityRole[] = Object.freeze(['maintainer', 'admin'] as const)
 
-/** Default 3-role RBAC permission matrix (`developer` < `maintainer` < `admin`). */
+/** Default 4-role RBAC permission matrix (`contributor` < `committer` < `maintainer` < `admin`). */
 export const DEFAULT_RBAC_PERMISSIONS: Readonly<Record<PolicyAction, readonly CommunityRole[]>> = Object.freeze({
   'issue.explain': ALL_ROLES,
   'issue.design': ALL_ROLES,
-  'issue.code': MAINTAINER_AND_ADMIN,
-  'issue.assign': MAINTAINER_AND_ADMIN,
-  'issue.close': MAINTAINER_AND_ADMIN,
-  'issue.stop': MAINTAINER_AND_ADMIN,
+  'issue.code': COMMITTER_AND_ABOVE,
+  'issue.assign': COMMITTER_AND_ABOVE,
+  'issue.close': COMMITTER_AND_ABOVE,
+  'issue.stop': COMMITTER_AND_ABOVE,
   'pull.explain': ALL_ROLES,
   'pull.design': ALL_ROLES,
-  'pull.code': MAINTAINER_AND_ADMIN,
-  'pull.assign': MAINTAINER_AND_ADMIN,
-  'pull.reject': MAINTAINER_AND_ADMIN,
-  'pull.close': MAINTAINER_AND_ADMIN,
-  'pull.merge': MAINTAINER_AND_ADMIN,
-  'pull.stop': MAINTAINER_AND_ADMIN,
+  'pull.code': COMMITTER_AND_ABOVE,
+  'pull.assign': COMMITTER_AND_ABOVE,
+  'pull.reject': COMMITTER_AND_ABOVE,
+  'pull.close': COMMITTER_AND_ABOVE,
+  'pull.merge': COMMITTER_AND_ABOVE,
+  'pull.stop': COMMITTER_AND_ABOVE,
   'governance.guard_override': MAINTAINER_AND_ADMIN,
-  'governance.dedup_override': MAINTAINER_AND_ADMIN,
+  'governance.dedup_override': COMMITTER_AND_ABOVE,
   'governance.pause': MAINTAINER_AND_ADMIN,
   'governance.revoke': MAINTAINER_AND_ADMIN,
   'governance.takeover': MAINTAINER_AND_ADMIN,
   'governance.resume': MAINTAINER_AND_ADMIN,
   'governance.circuit_reset': MAINTAINER_AND_ADMIN,
-  'governance.draft_approve': MAINTAINER_AND_ADMIN,
+  'governance.draft_approve': COMMITTER_AND_ABOVE,
 })
 
-/** Actions that L-Sys forbids ordinary `developer` role from holding even if repo YAML attempts to grant it. */
+/** Actions that L-Sys forbids `contributor` role from holding even if repo YAML attempts to grant it. */
 export const L_SYS_MAINTAINER_ONLY_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   'pull.merge',
   'pull.close',
@@ -130,7 +134,7 @@ export const L_SYS_MAINTAINER_ONLY_ACTIONS: ReadonlySet<PolicyAction> = new Set<
 const RbacPermissionsOverrideSchema = z
   .object(
     Object.fromEntries(
-      POLICY_ACTIONS.map(action => [action, z.array(RoleEnumSchema).min(1).max(3).optional()]),
+      POLICY_ACTIONS.map(action => [action, z.array(RoleEnumSchema).min(1).max(4).optional()]),
     ) as Record<PolicyAction, z.ZodOptional<z.ZodArray<typeof RoleEnumSchema>>>,
   )
   .strict()

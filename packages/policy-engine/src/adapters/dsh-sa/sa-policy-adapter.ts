@@ -3,7 +3,7 @@
  * Implements DSH-SA `core/ports.ts#Policy` on top of `@community-workflows/policy-engine` Gate ① (`evaluateIngress`)
  * and `RuntimeCircuitBreaker`, without modifying any upstream `superagent/` files.
  */
-import { findActiveCandidateCommitter, matchesRosterLogin } from '../../compiler/sig-roster.ts'
+import { matchesRosterLogin } from '../../compiler/sig-roster.ts'
 import { evaluateIngress } from '../../gates/gate1-ingress.ts'
 import { resolveEffectiveEgressMode } from '../../runtime/circuit-breaker.ts'
 import {
@@ -215,6 +215,12 @@ export class SaPolicyAdapter implements SaPolicyPort {
     if (this.options.resolveActorRole) {
       return this.options.resolveActorRole(actor)
     }
+    if (matchesRosterLogin(compiled.service.rbac.admins, actor.id, compiled.service.rbac.strictCaseId)) {
+      return 'admin'
+    }
+    if (matchesRosterLogin(compiled.service.rbac.maintainers, actor.id, compiled.service.rbac.strictCaseId)) {
+      return 'maintainer'
+    }
     const sigRoster = compiled.admission.sigRoster
     if (sigRoster) {
       if (matchesRosterLogin(sigRoster.maintainers, actor.id, sigRoster.strictCaseGitcodeId)) {
@@ -222,32 +228,25 @@ export class SaPolicyAdapter implements SaPolicyPort {
       }
     }
     const strictCase = sigRoster?.strictCaseGitcodeId ?? false
-    for (const owners of compiled.admission.ownersMap.values()) {
+    for (const [dirKey, owners] of compiled.admission.ownersMap.entries()) {
       if (matchesRosterLogin(owners, actor.id, strictCase)) {
-        // Distinguish SIG maintainer vs SIG committer when no local OWNERS file overrides
+        if (dirKey !== '' && dirKey !== '.' && dirKey !== '*') {
+          return 'committer'
+        }
         if (
           sigRoster
           && matchesRosterLogin(sigRoster.committers, actor.id, sigRoster.strictCaseGitcodeId)
           && !matchesRosterLogin(sigRoster.maintainers, actor.id, sigRoster.strictCaseGitcodeId)
         ) {
-          return 'collaborator'
+          return 'committer'
         }
         return 'maintainer'
       }
     }
     if (sigRoster && matchesRosterLogin(sigRoster.committers, actor.id, sigRoster.strictCaseGitcodeId)) {
-      return 'collaborator'
+      return 'committer'
     }
-    if (
-      findActiveCandidateCommitter({
-        candidates: compiled.admission.candidateCommitters,
-        login: actor.id,
-        strictCase: sigRoster?.strictCaseGitcodeId ?? true,
-        nowIso,
-      })
-    ) {
-      return 'candidate_committer'
-    }
+    void nowIso
     return 'contributor'
   }
 

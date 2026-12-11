@@ -697,6 +697,33 @@ export class CorpusStore {
     )
   }
 
+  /** Exact target lookup includes terminal items; absence is distinct from no observations. */
+  getItem(source: string, repo: string, pull: boolean, number: number): CorpusItem | undefined {
+    if (this.closed) return undefined
+    const row = this.db.prepare('SELECT * FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?')
+      .get(source, repo, pull ? 'pull' : 'issue', number) as Omit<StoredRow, 'rowid'> | undefined
+    return row ? rowToItem(row) : undefined
+  }
+
+  listPipelineEventsForTarget(source: string, repo: string, kind: 'issue' | 'pull', number: number, limit = 100) {
+    if (this.closed) return { events: [], truncated: false }
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(1000, Math.floor(limit))) : 100
+    const rows = this.db.prepare('SELECT * FROM pipeline_event WHERE source = ? AND repo = ? AND kind = ? AND number = ? ORDER BY created_at ASC, id ASC LIMIT ?')
+      .all(source, repo, kind, number, bounded + 1) as { id: number; plugin: string; outcome: string; blocked: number; saved_work: number; detail: string; created_at: string }[]
+    return { events: rows.slice(0, bounded).map(r => ({ id: r.id, plugin: r.plugin, outcome: r.outcome,
+      blocked: Boolean(r.blocked), savedWork: Boolean(r.saved_work), detail: r.detail, createdAt: r.created_at })), truncated: rows.length > bounded }
+  }
+
+  listPluginCachesForTarget(source: string, repo: string, kind: 'issue' | 'pull', number: number) {
+    if (this.closed) return []
+    const rows = this.db.prepare('SELECT * FROM plugin_cache WHERE source = ? AND repo = ? AND kind = ? AND number = ? ORDER BY plugin ASC')
+      .all(source, repo, kind, number) as { plugin: string; fingerprint: string; result_json: string; updated_at: string }[]
+    return rows.flatMap(r => {
+      try { return [{ plugin: r.plugin, fingerprint: r.fingerprint, result: JSON.parse(r.result_json) as unknown, updatedAt: r.updated_at }] }
+      catch { return [] }
+    })
+  }
+
   /** Lists all currently open Issues and/or PRs in a repository for lifecycle sweeps and conflict detection. */
   listOpen(source: string, repo: string, kind?: 'issue' | 'pull', limit = 500): CorpusItem[] {
     if (this.closed) return []

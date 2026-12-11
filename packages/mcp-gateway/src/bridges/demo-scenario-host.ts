@@ -407,6 +407,74 @@ export async function createThursdayDemoHost(options?: {
   })
 
   // Evaluate REAL CANN contributor trust & maintainer triage advisories once at initialization (never blocks boot on shadow errors)!
+  const demoTriageRoster = {
+    scope: {
+      maintainers: ['east_yang', 'Nice_try'],
+      committers: ['qianzehong'],
+    },
+    candidateCommitters: [
+      {
+        gitcode_id: 'TaoAnqi',
+        mentor: 'east_yang',
+        paths: ['ops/foreach/**', 'ops/conv/**', 'cmake/**', 'tests/ut/**'],
+        started_at: '2026-11-15',
+        expires_at: '2027-02-15',
+        source: 'sig_roster' as const,
+      },
+    ],
+    profiles: [
+      {
+        handle: 'qianzehong',
+        display_name: '钱泽宏',
+        role: 'committer',
+        modules: ['cmake'],
+        owned_paths: ['cmake/**'],
+        open_issues_assigned: 6,
+        open_prs_reviewing: 9,
+        recent_2d_handled: 26,
+        recent_7d_handled: 48,
+        module_experience: { cmake: { handled_count: 32, last_active_days_ago: 1 } },
+      },
+      {
+        handle: 'east_yang',
+        display_name: 'East Yang',
+        role: 'maintainer',
+        modules: ['cmake', 'foreach'],
+        owned_paths: ['cmake/**', 'ops/foreach/**'],
+        open_issues_assigned: 2,
+        open_prs_reviewing: 1,
+        recent_2d_handled: 3,
+        recent_7d_handled: 9,
+        module_experience: { cmake: { handled_count: 21, last_active_days_ago: 2 } },
+      },
+      {
+        handle: 'Nice_try',
+        display_name: 'Nice Try',
+        role: 'maintainer',
+        modules: ['conv'],
+        owned_paths: ['ops/conv/**'],
+        open_issues_assigned: 1,
+        open_prs_reviewing: 2,
+        recent_2d_handled: 2,
+        recent_7d_handled: 6,
+        module_experience: { conv: { handled_count: 19, last_active_days_ago: 3 } },
+      },
+      {
+        handle: 'TaoAnqi',
+        display_name: '陶安琪',
+        role: 'candidate_committer',
+        modules: ['cmake', 'foreach'],
+        recent_touched_paths: ['cmake/scripts/install_ops.sh'],
+        open_issues_assigned: 0,
+        open_prs_reviewing: 1,
+        recent_2d_handled: 1,
+        recent_7d_handled: 3,
+        module_experience: { cmake: { handled_count: 7, last_active_days_ago: 2 } },
+      },
+    ],
+    rosterCommitSha: DEMO_SIG_ROSTER_BUNDLE.rosterCommitSha,
+  }
+
   const [shiguangkeTrust, newcomerTrust, prSelectionTriage] = await Promise.all([
     enhancer.evaluateContributor({
       platform: 'gitcode',
@@ -439,73 +507,7 @@ export async function createThursdayDemoHost(options?: {
         body: '保留子进程原始 errno 退出码而非硬编码 exit 1，避免吞掉具体安装失败原因。',
         changedFiles: ['cmake/scripts/install_ops.sh', 'tests/ut/cmake/test_install_exit.py'],
       },
-      inlineRoster: {
-        scope: {
-          maintainers: ['east_yang', 'Nice_try'],
-          committers: ['qianzehong'],
-        },
-        candidateCommitters: [
-          {
-            gitcode_id: 'TaoAnqi',
-            mentor: 'east_yang',
-            paths: ['ops/foreach/**', 'ops/conv/**', 'cmake/**', 'tests/ut/**'],
-            started_at: '2026-11-15',
-            expires_at: '2027-02-15',
-            source: 'sig_roster' as const,
-          },
-        ],
-        profiles: [
-          {
-            handle: 'qianzehong',
-            display_name: '钱泽宏',
-            role: 'committer',
-            modules: ['cmake'],
-            owned_paths: ['cmake/**'],
-            open_issues_assigned: 6,
-            open_prs_reviewing: 9,
-            recent_2d_handled: 26,
-            recent_7d_handled: 48,
-            module_experience: { cmake: { handled_count: 32, last_active_days_ago: 1 } },
-          },
-          {
-            handle: 'east_yang',
-            display_name: 'East Yang',
-            role: 'maintainer',
-            modules: ['cmake', 'foreach'],
-            owned_paths: ['cmake/**', 'ops/foreach/**'],
-            open_issues_assigned: 2,
-            open_prs_reviewing: 1,
-            recent_2d_handled: 3,
-            recent_7d_handled: 9,
-            module_experience: { cmake: { handled_count: 21, last_active_days_ago: 2 } },
-          },
-          {
-            handle: 'Nice_try',
-            display_name: 'Nice Try',
-            role: 'maintainer',
-            modules: ['conv'],
-            owned_paths: ['ops/conv/**'],
-            open_issues_assigned: 1,
-            open_prs_reviewing: 2,
-            recent_2d_handled: 2,
-            recent_7d_handled: 6,
-            module_experience: { conv: { handled_count: 19, last_active_days_ago: 3 } },
-          },
-          {
-            handle: 'TaoAnqi',
-            display_name: '陶安琪',
-            role: 'candidate_committer',
-            modules: ['cmake', 'foreach'],
-            recent_touched_paths: ['cmake/scripts/install_ops.sh'],
-            open_issues_assigned: 0,
-            open_prs_reviewing: 1,
-            recent_2d_handled: 1,
-            recent_7d_handled: 3,
-            module_experience: { cmake: { handled_count: 7, last_active_days_ago: 2 } },
-          },
-        ],
-        rosterCommitSha: DEMO_SIG_ROSTER_BUNDLE.rosterCommitSha,
-      },
+      inlineRoster: demoTriageRoster,
     }).catch(() => undefined),
   ])
   void newcomerTrust
@@ -721,6 +723,13 @@ export async function createThursdayDemoHost(options?: {
 
   await seedBaseline()
 
+  const decisionDemoItems: readonly IndexedCommunityItem[] = [
+    { kind: 'issue', number: 10213, title: '构建安装失败返回码修复', body: '', state: 'open', author: 'wangpengbo26', labels: [], assignees: ['east_yang'], changedPaths: ['cmake/scripts/install_ops.sh'], stage: 'I2', goalTicketId: 'GT-2026-101', updatedAt: '2026-12-08T05:30:00Z' },
+    { kind: 'issue', number: 10819, title: 'fp16 累加轴溢出（独立根因）', body: '', state: 'open', author: 'zhangyujia77', labels: [], assignees: [], changedPaths: ['ops/foreach/foreach_add.cc'], stage: 'I2', updatedAt: '2026-12-08T05:30:00Z' },
+    { kind: 'issue', number: 10901, title: '洪峰代表事项（演示）', body: '', state: 'open', author: 'shiguangke', labels: ['needs-human-review'], assignees: [], changedPaths: [], stage: 'I0', updatedAt: '2026-12-08T05:55:00Z' },
+    { kind: 'issue', number: 10212, title: '已闭环事项（演示）', body: '', state: 'closed', author: 'wangpengbo26', labels: [], assignees: [], changedPaths: [], stage: 'I3', updatedAt: '2026-12-08T05:00:00Z' },
+  ]
+  const decisionItem = (kind: 'issue' | 'pr', number: number) => [...indexedItems, ...decisionDemoItems].find(i => i.kind === kind && i.number === number)
   return {
     platform: 'atomgit',
     repository,
@@ -738,6 +747,21 @@ export async function createThursdayDemoHost(options?: {
       const found = indexedItems.find(item => item.number === number && (item.kind === 'pr') === isPull)
       if (found && found.changedPaths.length > 0) return found.changedPaths
       return isPull ? rawForge.changedPaths(number) : []
+    },
+    getIndexedItem: (kind, number) => decisionItem(kind, number),
+    getTargetDecisionTrace: (kind, number) => {
+      const item = decisionItem(kind, number)
+      const held = gatedForge.draftQueue.filter(d => d.targetNumber === number && Boolean(d.isPull) === (kind === 'pr'))
+      const plugins = kind === 'pr' ? ['pr-check', ...(number === 18312 ? ['ci-doctor'] : [])] : ['issue-check', ...(number === 10901 ? ['intake-guard'] : ['issue-verify'])]
+      const events = item ? plugins.map((plugin, index) => ({ id: index + 1, plugin, outcome: (number === 10901 && plugin === 'intake-guard') || (number === 18312 && plugin === 'ci-doctor') ? 'failed' : 'passed', blocked: (number === 10901 && plugin === 'intake-guard') || (number === 18312 && plugin === 'ci-doctor'), savedWork: false, detail: '演示固定回执（非生产运行日志）', createdAt: item.updatedAt })) : []
+      return { demo: true, pipelineEvents: { events, truncated: false }, pluginCaches: [], decisions: [], drafts: held.map(d => ({ draftId: d.actionId, actionId: d.actionId, kind: d.kind, status: 'pending', routedMaintainers: d.routedMaintainers, createdAt: d.createdAt })),
+        ...(item?.goalTicketId && hub.writeLeases.isTicketFrozen(item.goalTicketId) ? { takeover: { active: true as const, takenOverBy: 'maintainer', reason: '演示人工接管', startedAt: '' } } : {}) }
+    },
+    async enrichDecisionCardProfiles(input) {
+      const trust = await enhancer.evaluateContributor({ repository, kind: input.kind, number: input.number, author: input.author ?? '', title: input.title ?? '', body: input.body ?? '', changedFiles: input.changedPaths })
+      return { authorProfile: input.card.authorProfile, cannTrustAdvisory: trust ?? input.card.cannTrustAdvisory,
+        cannTriageAdvisory: input.number === 18305 && input.kind === 'pr' ? prSelectionTriage
+          : await enhancer.evaluateTriage({ workItem: { repository, kind: input.kind, number: input.number, title: input.title ?? '', body: input.body ?? '', author: input.author ?? '', changedFiles: input.changedPaths }, inlineRoster: demoTriageRoster }) }
     },
     listIndexedItems: () => indexedItems,
     listConfirmedDecisions: () => decisions,

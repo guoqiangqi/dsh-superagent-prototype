@@ -1,3 +1,4 @@
+import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** Runs the issue-check plugin for one GitHub or GitCode issue and writes the comment and labels via ForgeRegistry. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
@@ -27,7 +28,7 @@ export class IssueCheckDispatch {
     private readonly store: Pick<Store, 'get' | 'set' | 'keys'>, private readonly settings: () => Settings,
     private readonly signal: AbortSignal, private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry,
-    private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string }) {
+    private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string }) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
   }
   /** Re-checks stored results from older revisions across all configured code hosts. */
@@ -97,7 +98,7 @@ export class IssueCheckDispatch {
     if (this.policyDecide) {
       const dec = this.policyDecide(
         { trigger: 'issue.opened', actorLogin: issue.user?.login || 'external', scenarioId: 'issue_missing_info' },
-        { repoKey: forge.repository, targetLabel: `${forge.source} #${number}` },
+        { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: 'issue', targetNumber: number, targetLabel: `${forge.source} #${number}` },
       )
       if (!dec.allowed) {
         this.log(`issue check ${forge.source} #${number} skipped by policy decision (${dec.reasonCode})`)

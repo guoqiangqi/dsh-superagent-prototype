@@ -480,6 +480,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/review.spec.ts` | OWNERS and MAINTAINERS selection, and which review agents post, skip or fail |
 | `tests/roster.spec.ts` | Unified source-level `MAINTAINERS`/`OWNERS` path resolution (including external community repo `owner/repo:path[@ref]` reads and LKG cache), SIG YAML parsing, and roster selection across workflow, review, and intake-guard |
 | `tests/issue-check.spec.ts` | Issue template scanning, the pass and fail reminder, and the accept block |
+| `tests/decision-trace.spec.ts` | Exact source/repository/typed-target corpus queries, ordered/truncated pipeline history, plugin caches and policy trace association |
 | `tests/dedup.spec.ts` | Shared analysis normalization/retrieval, intake dedup decision guardrails, and `DedupDispatch` duplicate/consolidate/related/accept execution |
 | `tests/governance.spec.ts` | Developer profiling, intake-guard, auto-responder, issue-triage-label, pr-check/conflicts, ci-doctor, stale-lifecycle, and weekly community insights |
 | `tests/issue-verify.spec.ts` | Issue validity verification defaults, grounded prompt/parser, verdict labeling, and formatted verification comment |

@@ -22,10 +22,9 @@ import type {
 /** Single canonical package version shared by MCP `initialize`, `GET /mcp`, and `/gateway/api/health` (`R3-07`). */
 export const MCP_GATEWAY_VERSION = '0.2.4'
 
-/** User-plane roles resolved from GitCode PAT + repository OWNERS / `cann/community` SIG roster. */
+/** Canonical user-plane roles resolved from GitCode PAT + `cann/community` SIG roster / repository OWNERS (`Admin` control plane is physically isolated on 3082). */
 export type CommunityUserRole =
   | 'contributor'
-  | 'candidate_committer'
   | 'committer'
   | 'maintainer'
 
@@ -37,8 +36,10 @@ export interface ResolvedCommunityIdentity {
   readonly role: CommunityUserRole
   /** True when matched in PolicyV2 `service.rbac.admins` (read-only indicator; Admin Panel remains physically isolated). */
   readonly isAdmin?: boolean
+  /** Distinguishes whole-repository CANN Committers (`repositories[repo].committers`) from path-scoped Committers (`entry_configs(path)`). */
+  readonly committerScope?: 'repo_wide' | 'path_scoped'
   readonly authMode: 'gitcode_pat_verified' | 'demo_persona'
-  /** Populated when `role === 'candidate_committer'`. */
+  /** Optional mentoring observation trait on `contributor` when listed in active `candidate_committers`. */
   readonly candidateObservation?: CandidateCommitterRecord
   readonly capabilities: {
     readonly canPrecheckContract: boolean
@@ -221,6 +222,7 @@ export interface CannTrustAdvisorySummary {
   readonly compileGateRecommendation: string
   readonly contributorArchetype: string
   readonly trustScore?: number | null
+  readonly radarDimensions?: readonly RadarDimensionItem[]
   readonly dimensionHighlights?: readonly string[]
   readonly triggeredSignals: readonly { readonly code: string; readonly severity: string; readonly evidence: string }[]
   readonly coldStartProtected: boolean
@@ -236,6 +238,13 @@ export interface CannTriageAdvisorySummary {
     readonly handle: string
     readonly tier: string
     readonly role: string
+    readonly totalScore?: number | null
+    readonly burnoutRisk?: string
+    readonly capacityVerified?: boolean
+    readonly scoreBreakdown?: { readonly moduleFit: number; readonly loadHeadroom: number; readonly roleFit: number; readonly dutyBalance: number }
+    readonly workloadSnapshot?: { readonly openIssuesAssigned: number | null; readonly openPrsReviewing: number | null; readonly openPrsEngaged?: number | null; readonly activeWipWeighted: number | null; readonly maxActiveWip?: number | null; readonly recent2dHandled: number | null; readonly recent7dHandled: number | null; readonly recent30dHandled?: number | null; readonly medianResponseHours?: number | null; readonly availability?: string | null; readonly loadPressureRatio?: number | null }
+    readonly matchedModules?: readonly string[]
+    readonly matchedPaths?: readonly string[]
     readonly mentorPaired: boolean
     readonly rationale: string
   }[]
@@ -574,4 +583,64 @@ export interface CrossRepoAggregatedWorkspaceView {
   readonly pendingItems: readonly CrossRepoPendingItemSummary[]
   readonly notifications: readonly RoleNotificationItem[]
   readonly acknowledgedByRepo: Readonly<Record<string, readonly string[]>>
+}
+
+export interface RadarDimensionItem {
+  readonly key: string
+  readonly label: string
+  readonly weight: number
+  readonly score: number | null
+  readonly isNa: boolean
+  readonly status: string
+  readonly evidence: string
+}
+export interface TargetDecisionTrace {
+  readonly demo?: boolean
+  readonly pipelineEvents: { readonly events: readonly { readonly id: number; readonly plugin: string; readonly outcome: string; readonly blocked: boolean; readonly savedWork: boolean; readonly detail: string; readonly createdAt: string }[]; readonly truncated: boolean }
+  readonly pluginCaches: readonly { readonly plugin: string; readonly fingerprint?: string; readonly result: unknown; readonly updatedAt: string }[]
+  readonly drafts: readonly { readonly draftId: string; readonly actionId: string; readonly kind: string; readonly scenarioId?: string; readonly status: string; readonly routedMaintainers: readonly string[]; readonly coReviewers?: readonly string[]; readonly createdAt: string; readonly resolvedAt?: string; readonly resolvedBy?: string }[]
+  readonly decisions: readonly { readonly id: string; readonly source: string; readonly trigger: string; readonly verdict: string; readonly allowed: boolean; readonly reasonCode: string; readonly effectiveEgressMode?: string; readonly blockingGate?: string; readonly gateChain: readonly { readonly gate: string; readonly passed: boolean; readonly reasonCode: string; readonly summary: string }[]; readonly summary: string; readonly recordedAt: string }[]
+  readonly takeover?: { readonly active: true; readonly takenOverBy: string; readonly reason: string; readonly startedAt: string }
+  readonly authorProfileRaw?: unknown
+}
+export interface DecisionEvidenceDimension { readonly key: string; readonly label: string; readonly evidence: string }
+export interface DecisionRadarAxis extends DecisionEvidenceDimension { readonly score: number | null; readonly isNa: boolean; readonly max?: number }
+export interface DecisionSignalItem { readonly code: string; readonly severity: string; readonly evidence: string }
+export interface DecisionNextAction { readonly label: string; readonly prompt: string }
+export interface DecisionSwimlaneCard {
+  readonly id: string
+  readonly title: string
+  readonly level: 'community' | 'repository' | 'plugin'
+  readonly status: 'done' | 'running' | 'pending_approval' | 'blocked' | 'skipped' | 'unknown' | 'idle'
+  readonly authority: 'Hypothesis' | 'Decision' | 'System'
+  readonly egressMode?: string
+  readonly summary: string
+  readonly updatedAt?: string
+  readonly evidence: readonly DecisionEvidenceDimension[]
+}
+export interface DecisionSwimlane { readonly id: string; readonly title: string; readonly subtitle: string; readonly cards: readonly DecisionSwimlaneCard[] }
+export interface DecisionEvaluationCard {
+  readonly id: 'trust' | 'triage' | 'process'
+  readonly title: string
+  readonly axes: readonly DecisionRadarAxis[]
+  readonly signals?: readonly DecisionSignalItem[]
+  readonly authorProfile?: AuthorProfileSummary
+  readonly trustScore?: number | null
+  readonly candidates?: CannTriageAdvisorySummary['recommendedPrimary']
+  readonly coReviewers?: CannTriageAdvisorySummary['coReviewers']
+  readonly avoidedOverloaded?: readonly string[]
+}
+export interface ItemDecisionView {
+  readonly demo?: boolean
+  readonly repository: string
+  readonly kind: 'issue' | 'pr'
+  readonly number: number
+  readonly title: string
+  readonly stage: string
+  readonly visibility: 'maintainer_full' | 'contributor_public'
+  readonly swimlanes: readonly DecisionSwimlane[]
+  readonly evaluations: readonly DecisionEvaluationCard[]
+  readonly nextActions: readonly DecisionNextAction[]
+  readonly truncated: boolean
+  readonly takeover?: TargetDecisionTrace['takeover']
 }

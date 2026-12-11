@@ -96,7 +96,7 @@ export class WorkflowDispatch {
       const forge = this.forges.require(source)
       const loaded = await forge.load(number, true)
       const names = await this.ownerNames(forge)
-      if (rbacRole?.isMaintainer && !names.some(n => sameName(n, actor))) names.push(actor)
+      if ((rbacRole?.isMaintainer || rbacRole?.isCommitter) && !names.some(n => sameName(n, actor))) names.push(actor)
       const assignees = (loaded.assignees ?? []).map(person => person.login)
       const isAuthor = sameName(actor, loaded.user.login)
       const isMaintainer = names.some(n => sameName(n, actor))
@@ -119,7 +119,7 @@ export class WorkflowDispatch {
     if (!action) {
       // Under PolicyEngine RBAC, silently ignore unclear chitchat mentions from unauthorized users (no public spam);
       // reply with usage guidance to admins/maintainers (and preserve legacy standalone behavior when no PolicyEngine is attached).
-      if (!this.policyEngine || admin || rbacRole?.isMaintainer) {
+      if (!this.policyEngine || admin || rbacRole?.isMaintainer || rbacRole?.isCommitter) {
         await this.reply(number, '这条 @ 没有说明要做的事。常用指令示例：`解释原因`、`给出方案`、`停止任务`，或由负责人/维护者要求 `代码开发`、`转派给 @账号`、`关闭`、`合入`、`拒绝`。', undefined, said, source, pull)
       }
       this.progress(number, 'refused', { reason: 'unclear', actor, trigger: trigger.id, said }, source)
@@ -138,7 +138,8 @@ export class WorkflowDispatch {
     const addedAssignees = assigned.filter(login => !people.some(person => sameName(person.login, login))).map(login => ({ login }))
     const item = addedAssignees.length ? { ...loaded, assignees: [...people, ...addedAssignees] } : loaded
     const names = await this.ownerNames(forge)
-    if (rbacRole?.isMaintainer && !names.some(n => sameName(n, actor))) names.push(actor)
+    const localFileMaintainer = names.some(n => sameName(n, actor))
+    if ((rbacRole?.isMaintainer || rbacRole?.isCommitter) && !localFileMaintainer) names.push(actor)
     const assignees = (item.assignees ?? []).map(person => person.login)
     const policyAction = (action === 'reject' ? 'pull.reject' : `${place}.${action}`) as Parameters<PolicyEngineBridge['authorizeAction']>[0]['action']
     const isAuthor = sameName(actor, item.user.login)
@@ -146,7 +147,7 @@ export class WorkflowDispatch {
     const isMaintainer = names.some(n => sameName(n, actor))
     const authorSelfServiceActions = new Set(['issue.close', 'issue.assign', 'issue.stop', 'pull.reject', 'pull.stop'])
     const assigneeFollowupActions = new Set(['issue.explain', 'issue.design', 'issue.code', 'issue.stop', 'pull.explain', 'pull.design', 'pull.code', 'pull.stop'])
-    const selfMergeBlocked = place === 'pull' && action === 'merge' && isAuthor && !isMaintainer && !admin
+    const selfMergeBlocked = place === 'pull' && action === 'merge' && isAuthor && !admin
     let permitted: boolean
     if (this.policyEngine) {
       const compiled = this.policyEngine.getCompiled()
@@ -156,14 +157,20 @@ export class WorkflowDispatch {
         (strictCase ? c.gitcodeId === actor : c.gitcodeId.toLowerCase() === actor.toLowerCase())
         && Date.parse(c.expiresAt) > Date.parse(nowIso),
       )
+      const changedPaths = pull ? await forge.changedPaths(number).catch(() => [] as string[]) : []
       const rbacRes = this.policyEngine.authorizeAction({
-        actor: { login: actor, isHuman: true, platformRole: admin ? 'admin' : isMaintainer ? 'maintainer' : 'contributor' },
+        actor: {
+          login: actor,
+          isHuman: true,
+          ...(admin ? { platformRole: 'admin' as const } : localFileMaintainer ? { platformRole: 'maintainer' as const } : {}),
+        },
         action: policyAction,
         authorLogin: item.user.login,
+        ...(changedPaths.length > 0 ? { changedPaths } : {}),
         mandateStrength: 'explicit',
       }, {
         repoKey: forge.repository,
-        targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
+        targetSource: forge.source, targetRepo: forge.repository, targetKind: pull ? 'pr' : 'issue', targetNumber: number, targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
       })
       // When PolicyEngine RBAC is active, honor its configured role matrix (`service.rbac.permissions`)
       // while enforcing candidate_committer read-only limits, preserving author self-service & assigned-owner follow-up rights,

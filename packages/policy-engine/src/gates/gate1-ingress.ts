@@ -1,7 +1,7 @@
 /**
  * Policy Gate ①: Ingress Authentication, 3-Lane Priority Routing & Immutable Mandate Minting.
  */
-import { resolveOwnersForPaths } from '../compiler/owners.ts'
+import { resolveOwnersForFile } from '../compiler/owners.ts'
 import { findActiveCandidateCommitter, matchesRosterLogin } from '../compiler/sig-roster.ts'
 import type {
   AllowedAction,
@@ -46,6 +46,20 @@ function makeTrace(compiled: CompiledPolicy, reasonCode: string, diagnostics?: r
   })
 }
 
+function isSynthesizedSigRootMap(
+  rootOwners: readonly string[] | undefined,
+  sigRoster: CompiledPolicy['admission']['sigRoster'],
+): boolean {
+  if (!rootOwners || !sigRoster) return false
+  const synthetic = [...new Set([...sigRoster.maintainers, ...sigRoster.committers])]
+  return (
+    synthetic.length > 0
+    && rootOwners.length === synthetic.length
+    && rootOwners.every((entry, idx) => entry === synthetic[idx])
+  )
+}
+
+/** Checks whether the actor holds SIG Maintainer / Admin authority (eligible for preempt control: pause/revoke/takeover/resume). */
 function isAuthorizedMaintainer(compiled: CompiledPolicy, input: IngressEventInput): boolean {
   if (!input.actor.isHuman || input.actor.platformRole === 'bot' || input.actor.platformRole === 'none') {
     return false
@@ -58,15 +72,50 @@ function isAuthorizedMaintainer(compiled: CompiledPolicy, input: IngressEventInp
     return true
   }
   const strictCase = sigRoster?.strictCaseGitcodeId ?? false
-  const pathOwners = resolveOwnersForPaths(input.changedPaths ?? [], compiled.admission.ownersMap).owners
-  if (matchesRosterLogin(pathOwners, input.actor.login, strictCase)) {
+  const rootOwners = compiled.admission.ownersMap.get('')
+  if (rootOwners && !isSynthesizedSigRootMap(rootOwners, sigRoster) && matchesRosterLogin(rootOwners, input.actor.login, strictCase)) {
     return true
   }
+  return false
+}
+
+/** Checks whether the actor holds Maintainer OR in-scope Committer authority (eligible for workflow delegation, review & merge). */
+function isAuthorizedCommitterOrMaintainer(compiled: CompiledPolicy, input: IngressEventInput): boolean {
+  if (isAuthorizedMaintainer(compiled, input)) return true
+  if (!input.actor.isHuman || input.actor.platformRole === 'bot' || input.actor.platformRole === 'none') {
+    return false
+  }
+  const sigRoster = compiled.admission.sigRoster
+  const strictCase = sigRoster?.strictCaseGitcodeId ?? false
+  const rootOwners = compiled.admission.ownersMap.get('')
   const isSigCommitter = sigRoster
     ? matchesRosterLogin(sigRoster.committers, input.actor.login, sigRoster.strictCaseGitcodeId)
     : false
+
+  // Repository-wide Committer (`repositories[repo].committers`) when not excluded by a local root OWNERS file
+  if (isSigCommitter && (!rootOwners || matchesRosterLogin(rootOwners, input.actor.login, strictCase))) {
+    return true
+  }
+
+  // Path-scoped Committer (`entry_configs` or subdirectory OWNERS) when EVERY changedPath falls within their owned path scope
+  if (input.changedPaths && input.changedPaths.length > 0) {
+    const allPathsOwned = input.changedPaths.every(fp => {
+      const nearest = resolveOwnersForFile(fp, compiled.admission.ownersMap)
+      return (
+        nearest.matchedDir !== undefined
+        && nearest.matchedDir !== ''
+        && matchesRosterLogin(nearest.owners, input.actor.login, strictCase)
+      )
+    })
+    if (allPathsOwned) {
+      return true
+    }
+  } else if (!rootOwners && input.actor.platformRole === 'committer') {
+    return true
+  }
+
   if (
-    (input.actor.platformRole === 'collaborator' || isSigCommitter)
+    (input.actor.platformRole === 'committer' || input.actor.platformRole === 'collaborator' || isSigCommitter)
     && input.boundTickets.some(t => matchesRosterLogin(t.assignees, input.actor.login, strictCase))
   ) {
     return true
@@ -96,6 +145,7 @@ export function isRegisteredSigContributor(compiled: CompiledPolicy, login: stri
     matchesRosterLogin(sig.maintainers, login, sig.strictCaseGitcodeId)
     || matchesRosterLogin(sig.committers, login, sig.strictCaseGitcodeId)
     || matchesRosterLogin(sig.contributors, login, sig.strictCaseGitcodeId)
+    || Object.values(sig.pathOwners).some(owners => matchesRosterLogin(owners, login, sig.strictCaseGitcodeId))
   )
 }
 
@@ -104,6 +154,7 @@ export const evaluateIngress: EvaluateIngressFn = (
   input: IngressEventInput,
 ): IngressDecision => {
   const isMaintainer = isAuthorizedMaintainer(compiled, input)
+  const isCommitterOrMaintainer = isAuthorizedCommitterOrMaintainer(compiled, input)
   const intent = input.commandIntent
 
   // 1. Preempt Control Lane (pause / revoke / takeover): ALWAYS highest priority, never blocked by queue load
@@ -231,7 +282,7 @@ export const evaluateIngress: EvaluateIngressFn = (
   // 4. Explicit Addressed Human Commands (`@agent ...`)
   if (input.addressedToAgent || intent !== undefined) {
     const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
-    const activeCandidate = !isMaintainer
+    const activeCandidate = !isCommitterOrMaintainer
       ? (input.actor.platformRole === 'candidate_committer'
           ? (findActiveCandidateCommitter({
               candidates: compiled.admission.candidateCommitters,
@@ -261,14 +312,14 @@ export const evaluateIngress: EvaluateIngressFn = (
     }
 
     const requiresMaintainerPrivilege = intent === 'delegate_code' || intent === 'merge'
-    if (requiresMaintainerPrivilege && !isMaintainer) {
+    if (requiresMaintainerPrivilege && !isCommitterOrMaintainer) {
       return {
         verdict: 'deny',
         reasonCode: 'INSUFFICIENT_ACTOR_PERMISSION',
         trace: makeTrace(compiled, 'INSUFFICIENT_ACTOR_PERMISSION'),
       }
     }
-    if (!isMaintainer && intent === 'close' && input.actor.platformRole === 'none') {
+    if (!isCommitterOrMaintainer && intent === 'close' && input.actor.platformRole === 'none') {
       return {
         verdict: 'deny',
         reasonCode: 'INSUFFICIENT_ACTOR_PERMISSION',
@@ -282,8 +333,8 @@ export const evaluateIngress: EvaluateIngressFn = (
         trace: makeTrace(compiled, 'COMMITTED_QUEUE_FULL'),
       }
     }
-    const allowedActions = isMaintainer ? EXPLICIT_MAINTAINER_ACTIONS : EXPLICIT_READONLY_ACTIONS
-    const reasonCode = isMaintainer
+    const allowedActions = isCommitterOrMaintainer ? EXPLICIT_MAINTAINER_ACTIONS : EXPLICIT_READONLY_ACTIONS
+    const reasonCode = isCommitterOrMaintainer
       ? 'EXPLICIT_MAINTAINER_DELEGATION'
       : activeCandidate
         ? 'CANDIDATE_COMMITTER_READONLY_ANALYSIS'

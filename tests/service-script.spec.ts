@@ -8,6 +8,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
+// Probe the actual capability; only socket-dependent cases skip on sandbox EPERM/EACCES.
+const canListen = await new Promise<boolean>((resolve, reject) => {
+  const probe = createServer()
+  probe.once('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPERM' || error.code === 'EACCES') resolve(false)
+    else reject(error)
+  })
+  probe.listen(0, '127.0.0.1', () => probe.close(() => resolve(true)))
+})
+const socketTest = it.skipIf(!canListen)
+
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []
@@ -60,7 +71,7 @@ async function answering(state: unknown = READY, always = false): Promise<string
     if (!always && !existsSync(join(root, 'launched'))) { response.writeHead(503).end(); return }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state))
   })
-  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(0, '127.0.0.1', resolve) })
   return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
 }
 const status = async (profile: string, url = 'http://127.0.0.1:9') =>
@@ -84,7 +95,7 @@ it('takes no `dsh plugin` command of the profile for its service', async () => {
     `${service} node node /opt/my tools/dsh --profile superagent --no-open`)
   expect(await status('superagent')).toMatchObject({ pids: [service] })
 })
-it('records the service PID at start, and still refuses a second instance the scan finds', async () => {
+socketTest('records the service PID at start, and still refuses a second instance the scan finds', async () => {
   const url = await answering()
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)
@@ -110,7 +121,7 @@ it('waits only for the process it stopped', async () => {
   processes(service(pid), `after:${pid} ${sleeper()} node node /opt/dsh --profile superagent`)
   expect(await run('stop', '--stop-timeout', '5')).toMatchObject({ code: 0, stdout: expect.stringContaining('dsh-superagent stopped') })
 }, 20_000)
-it('keeps only the newest logs it wrote for the profile', async () => {
+socketTest('keeps only the newest logs it wrote for the profile', async () => {
   const url = await answering()
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)
@@ -132,7 +143,7 @@ it('keeps only the newest logs it wrote for the profile', async () => {
   expect(logs.filter(name => name.startsWith('dsh-superagent-other-'))).toHaveLength(25)
   expect(logs).toContain('dsh-superagent-20260901-000000-1.log')
 }, 20_000)
-it('reports a service whose Feishu bot setup could not check as running, and reads an answer with keys missing', async () => {
+socketTest('reports a service whose Feishu bot setup could not check as running, and reads an answer with keys missing', async () => {
   processes(service(sleeper()))
   const feishu = { health: { runtime: { state: 'ready', detail: '' }, feishu: { state: 'paused', detail: '' } },
     setup: { problem: null, feishuProblem: { code: 'feishuNoBot', detail: 'No bot' } } }
@@ -142,7 +153,7 @@ it('reports a service whose Feishu bot setup could not check as running, and rea
   server!.close()
   expect(await run('status', '--url', await answering({ health: { runtime: { state: 'error' } } }, true))).toMatchObject({ code: 1 })
 })
-it('exits 2 while a part such as a Source reports an error, which a restart does not fix, and prints what it reports', async () => {
+socketTest('exits 2 while a part such as a Source reports an error, which a restart does not fix, and prints what it reports', async () => {
   processes(service(sleeper()))
   const github = { health: { runtime: { state: 'ready', detail: '' }, github: { state: 'error', detail: 'bad token' } }, setup: {} }
   const url = await answering(github, true)
@@ -152,7 +163,7 @@ it('exits 2 while a part such as a Source reports an error, which a restart does
   expect(await run('start', '--url', url, '--timeout', '10'))
     .toMatchObject({ code: 2, stdout: expect.stringContaining('github reports an error, which a restart does not fix: bad token') })
 }, 20_000)
-it('exits 3 while the service waits for setup, from status and from start, which a restart does not fix', async () => {
+socketTest('exits 3 while the service waits for setup, from status and from start, which a restart does not fix', async () => {
   processes(service(sleeper()))
   const waiting = { health: { runtime: { state: 'paused', detail: '' } },
     setup: { problem: { code: 'repositoryUnset', detail: 'The GitHub Source names no repository.' }, feishuProblem: null } }
@@ -161,7 +172,7 @@ it('exits 3 while the service waits for setup, from status and from start, which
   expect(await run('start', '--url', url, '--timeout', '10'))
     .toMatchObject({ code: 3, stdout: expect.stringContaining('waiting for setup: The GitHub Source names no repository.') })
 }, 20_000)
-it('restarts the service, and a restart whose graceful stop timed out does not keep recovery off', async () => {
+socketTest('restarts the service, and a restart whose graceful stop timed out does not keep recovery off', async () => {
   const url = await answering()
   const old = sleeper(), pid = sleeper()
   processes(service(old))
@@ -192,14 +203,14 @@ time.sleep(30)`], { stdio: 'ignore' })
   expect(await run('status')).toMatchObject({ code: 1,
     stderr: expect.stringContaining('Another dsh-superagent control operation is in progress') })
 }, 20_000)
-it('refuses to start a service while no process runs it but something answers at its URL', async () => {
+socketTest('refuses to start a service while no process runs it but something answers at its URL', async () => {
   const url = await answering(READY, true)
   expect(await run('start', '--url', url, '--timeout', '5'))
     .toMatchObject({ code: 1, stderr: expect.stringContaining('An existing orchestrator answers at this URL') })
   expect(readFileSync(join(root, 'tmux.log'),
     'utf8').split('---\n').filter(Boolean).map(call => call.split('\n')[0])).toEqual(['has-session'])
 }, 20_000)
-it('starts the service in a new window of the profile\'s tmux session when the session exists', async () => {
+socketTest('starts the service in a new window of the profile\'s tmux session when the session exists', async () => {
   program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
     + `case "$1" in has-session) exit 0;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
   const url = await answering()

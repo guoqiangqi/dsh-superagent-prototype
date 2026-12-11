@@ -618,7 +618,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
     const previous = this.getCompiled(key)
     if (this.enforcePanelOperatorAuth) {
       const actor = resolveActorRole(previous, { login: input.operatorLogin, isHuman: true })
-      if (actor.role === 'developer') {
+      if (actor.role === 'contributor' || actor.role === 'committer') {
         return Object.freeze({
           ok: false,
           errorCode: 'UNAUTHORIZED',

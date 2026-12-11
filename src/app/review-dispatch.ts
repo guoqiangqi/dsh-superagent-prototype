@@ -1,3 +1,4 @@
+import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** The state shown after a run. A posted review wins; a round cap with nothing left running waits for a maintainer. */
 export function reviewProgress(posted: boolean, waiting: boolean, outcomes: readonly { status: string; reason?: string }[]): ReviewStatus['state'] {
   if (posted || outcomes.some(item => item.status === 'posted')) return 'posted'
@@ -43,7 +44,7 @@ export class ReviewDispatch {
     private readonly log: (message: string) => void, private readonly settings: () => Settings,
     private readonly store: Pick<Store, 'get' | 'set'>, private readonly tell?: (id: string, text: string) => void,
     private readonly stateDir?: () => string, forges?: ForgeRegistry,
-    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
+    private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
     private readonly hasPendingReviewDraft?: (source: 'github' | 'gitcode', number: number, headSha: string) => boolean) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
@@ -135,7 +136,7 @@ export class ReviewDispatch {
     if (when !== 'requested' && this.policyDecide) {
       const dec = this.policyDecide(
         { trigger: 'pr.review', actorLogin: pull.author || 'external', scenarioId: 'pr_incremental_review' },
-        { repoKey: forge.repository, targetLabel: `${forge.source} !${number}` },
+        { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: 'pr', targetNumber: number, targetLabel: `${forge.source} !${number}` },
       )
       if (!dec.allowed) {
         this.log(`review of ${source} #${number} skipped by policy decision (${dec.reasonCode})`)

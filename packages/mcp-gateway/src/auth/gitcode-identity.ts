@@ -53,10 +53,10 @@ export const DEMO_PERSONA_PRESETS: readonly DemoPersonaPreset[] = Object.freeze(
     id: 'candidate-committer',
     tokenAlias: 'demo-pat-TaoAnqi',
     login: 'TaoAnqi',
-    displayName: '陶安琪 (观察期候补 Committer)',
-    expectedRole: 'candidate_committer',
-    badge: 'Candidate · 导师带教陪审',
-    description: '处于观察期内的候补 Committer（导师 east_yang）：可查看考察目录同单陪审视图与辅助分析，但策略闸门硬拦截其写分支、审发 Draft 与合入关单操作。',
+    displayName: '陶安琪 (观察期带教陪审贡献者)',
+    expectedRole: 'contributor',
+    badge: 'Contributor · 导师带教陪审',
+    description: '带有观察期陪审标签的 Contributor（导师 east_yang）：可查看考察目录同单陪审视图与辅助分析，但策略闸门硬拦截其写分支、审发 Draft 与合入关单操作。',
   },
   {
     id: 'sig-maintainer',
@@ -200,9 +200,12 @@ async function defaultVerifyPatWithGithubApi(
   }
 }
 
-export function buildCapabilitiesForRole(role: CommunityUserRole): ResolvedCommunityIdentity['capabilities'] {
+export function buildCapabilitiesForRole(
+  role: CommunityUserRole,
+  hasCandidateObservation = false,
+): ResolvedCommunityIdentity['capabilities'] {
   const isFormalMaintainerOrCommitter = role === 'maintainer' || role === 'committer'
-  const isCandidate = role === 'candidate_committer'
+  const isCandidate = role === 'contributor' && hasCandidateObservation
   return Object.freeze({
     canPrecheckContract: true,
     canQueryOwnProgress: true,
@@ -232,7 +235,12 @@ export function resolveRoleFromCompiledPolicy(
   nowIso: string,
   collaboratorRoles?: ReadonlyMap<string, 'maintainer' | 'committer'>,
   explicitLocalRootOwners?: readonly string[],
-): { role: CommunityUserRole; isAdmin: boolean; candidateObservation?: ResolvedCommunityIdentity['candidateObservation'] } {
+): {
+  role: CommunityUserRole
+  isAdmin: boolean
+  committerScope?: 'repo_wide' | 'path_scoped'
+  candidateObservation?: ResolvedCommunityIdentity['candidateObservation']
+} {
   const roster = compiled.admission.sigRoster
   const strictCase = roster?.strictCaseGitcodeId ?? compiled.service?.rbac?.strictCaseId ?? true
 
@@ -294,13 +302,20 @@ export function resolveRoleFromCompiledPolicy(
     return { role: 'maintainer', isAdmin }
   }
   if (hasCommitter) {
-    return { role: 'committer', isAdmin: false }
+    const rootOwners = compiled.admission.ownersMap.get('')
+    const isSigRepoCommitter = Boolean(roster && roster.committers.some(c => matchesHandle(c, login, strictCase)))
+    const isRepoWide = isSigRepoCommitter && (!rootOwners || rootOwners.some(o => matchesHandle(o, login, strictCase)))
+    return {
+      role: 'committer',
+      isAdmin: false,
+      committerScope: isRepoWide ? 'repo_wide' : 'path_scoped',
+    }
   }
 
-  // 4. Check active observation-period `candidate_committers` (auto-reverts to contributor once expired!)
+  // 4. Check optional observation-period `candidate_committers` trait on `contributor` (auto-clears once expired!)
   for (const rule of compiled.admission.candidateCommitters) {
     if (matchesHandle(rule.gitcodeId, login, strictCase) && isCandidateCommitterActive(rule, nowIso)) {
-      return { role: 'candidate_committer', isAdmin: false, candidateObservation: rule }
+      return { role: 'contributor', isAdmin: false, candidateObservation: rule }
     }
   }
 
@@ -359,9 +374,10 @@ export class GitcodeIdentityResolver {
           repository: activeRepository,
           role: resolved.role,
           ...(resolved.isAdmin ? { isAdmin: true } : {}),
+          ...(resolved.committerScope ? { committerScope: resolved.committerScope } : {}),
           authMode: 'demo_persona',
           ...(resolved.candidateObservation ? { candidateObservation: resolved.candidateObservation } : {}),
-          capabilities: buildCapabilitiesForRole(resolved.role),
+          capabilities: buildCapabilitiesForRole(resolved.role, Boolean(resolved.candidateObservation)),
         })
       }
     }
@@ -476,9 +492,10 @@ export class GitcodeIdentityResolver {
       repository: activeRepository,
       role: resolved.role,
       ...(resolved.isAdmin ? { isAdmin: true } : {}),
+      ...(resolved.committerScope ? { committerScope: resolved.committerScope } : {}),
       authMode: 'gitcode_pat_verified',
       ...(resolved.candidateObservation ? { candidateObservation: resolved.candidateObservation } : {}),
-      capabilities: buildCapabilitiesForRole(resolved.role),
+      capabilities: buildCapabilitiesForRole(resolved.role, Boolean(resolved.candidateObservation)),
     })
   }
 }

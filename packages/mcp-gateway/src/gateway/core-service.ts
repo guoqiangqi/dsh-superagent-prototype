@@ -1,3 +1,6 @@
+import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
+import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
+import type { ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 /**
  * Role-Adaptive Community MCP Collaboration Core Service (`CommunityMcpGatewayService`).
  *
@@ -152,6 +155,45 @@ export class CommunityMcpGatewayService {
   async authenticate(token: string | undefined): Promise<ResolvedCommunityIdentity> {
     const explicitRoot = this.host.getPolicyCompileContext?.().explicitLocalRootOwners
     return this.auth.resolveIdentity(token, this.host.hub.currentPolicy(), explicitRoot)
+  }
+
+  async getItemDecisionView(token: string | undefined, kind: 'issue' | 'pr', number: number): Promise<ItemDecisionView> {
+    const viewer = await this.authenticate(token)
+    if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number <= 0) throw new GatewayDomainError(400, 'INVALID_TARGET', '事项类型或编号无效')
+    let item = await this.host.getIndexedItem?.(kind, number)
+      ?? this.host.listIndexedItems().find(i => i.kind === kind && i.number === number)
+    const cards = await this.host.getStaticMaintainerCards()
+    const card = cards.find(c => (c.heldDraft?.targetNumber === number || c.targetNumbers.includes(number))
+      && (c.heldDraft ? Boolean(c.heldDraft.isPull) : c.stage.startsWith('P')) === (kind === 'pr'))
+    let internalTitle: string | undefined
+    if (!item) {
+      const status = (await this.host.getContributorStatuses(viewer.login)).find(i => i.kind === kind && i.number === number)
+      const draft = this.host.gatedForge.draftQueue.find(d => {
+        return d.targetNumber === number && Boolean(d.isPull) === (kind === 'pr')
+      })
+      if (!status?.title) internalTitle = card?.title
+      if (status || card || draft) item = { kind, number, title: status?.title || `${kind === 'pr' ? 'PR' : 'Issue'} #${number}`, body: '',
+        author: status?.author ?? '', state: status?.state ?? 'open', stage: status?.stage ?? card?.stage ?? (kind === 'pr' ? 'P0' : 'I0'), labels: [], assignees: [], changedPaths: [], updatedAt: '' }
+    }
+    if (!item) throw new GatewayDomainError(404, 'TARGET_NOT_FOUND', '目标事项不存在')
+    const compiled = this.host.hub.currentPolicy()
+    let full = viewer.role === 'maintainer' || (viewer.role === 'committer' && (viewer.committerScope === 'repo_wide' || this.isRepoWideCommitter(viewer.login, compiled)))
+    if (!full && viewer.role === 'committer') {
+      const context = await this.resolveTargetContext([number], kind === 'pr')
+      const paths = [...new Set([...item.changedPaths, ...context.changedPaths])]
+      full = paths.length > 0 && paths.every(path => {
+        if (path.startsWith('/') || path.split('/').includes('..')) return false
+        const nearest = resolveOwnersForFile(path, compiled.admission.ownersMap)
+        return nearest.matchedDir !== undefined && nearest.owners.some(o => matchesLogin(o, viewer.login, compiled.admission.sigRoster?.strictCaseGitcodeId ?? true))
+      })
+    }
+    const trace: TargetDecisionTrace = await this.host.getTargetDecisionTrace?.(kind, number)
+      ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
+    if (!full) return buildPublicItemDecisionView(item, this.host.repository, trace)
+    const seed: MaintainerInboxCard = card ?? { cardId: `trace-${kind}-${number}`, category: 'held_draft', priority: 'P2', stage: item.stage,
+      title: item.title, summary: '', rawEventsCondensed: 0, savedDownstreamRuns: 0, savedNpuJobs: 0, targetNumbers: [number], routedMaintainers: [], pairedCoReviewers: [], authorityStatus: 'Hypothesis_Pending_Human_Decision', availableActions: [] }
+    const profiles = await this.host.enrichDecisionCardProfiles?.({ card: seed, ...item, includeTriage: true }) ?? seed
+    return buildFullItemDecisionView(item, this.host.repository, trace, profiles, internalTitle)
   }
 
   // ==========================================================================
@@ -646,6 +688,16 @@ export class CommunityMcpGatewayService {
     return dirs
   }
 
+  private isRepoWideCommitter(login: string, compiled: CompiledPolicy): boolean {
+    const sig = compiled.admission.sigRoster
+    const strictCase = sig?.strictCaseGitcodeId ?? true
+    if (!sig || !sig.committers.some(c => matchesLogin(c, login, strictCase))) {
+      return false
+    }
+    const rootOwners = compiled.admission.ownersMap.get('')
+    return !rootOwners || rootOwners.some(o => matchesLogin(o, login, strictCase))
+  }
+
   private assertAuthorizedForTargetScope(
     viewer: ResolvedCommunityIdentity,
     targetPaths: readonly string[],
@@ -656,6 +708,11 @@ export class CommunityMcpGatewayService {
 
     const compiled = this.host.hub.currentPolicy()
     const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+
+    // Whole-repository CANN Committer (`sig-info.yaml` `repositories[repo].committers`) holds single-repo approval authority
+    if (viewer.role === 'committer' && (viewer.committerScope === 'repo_wide' || this.isRepoWideCommitter(viewer.login, compiled))) {
+      return
+    }
 
     // Unpathed / repository-wide items (e.g. flood batches or unpathed Issues) require a repo-level Maintainer
     if (targetPaths.length === 0) {
@@ -704,8 +761,8 @@ export class CommunityMcpGatewayService {
     changedPaths?: readonly string[],
   ): GoalMandateDraft {
     if (!viewer.capabilities.canApproveDraftAndDecision) {
-      const hint = viewer.role === 'candidate_committer'
-        ? `观察期候补 Committer (@${viewer.login}，带教导师 @${viewer.candidateObservation?.mentor ?? 'mentor'}) 仅享有同单辅助检视与非计票陪审权限，策略闸门 ① 禁止直接执行「${actionLabel}」。`
+      const hint = viewer.candidateObservation
+        ? `观察期带教陪审贡献者 (@${viewer.login}，带教导师 @${viewer.candidateObservation.mentor || 'mentor'}) 仅享有同单辅助检视与非计票陪审权限，策略闸门 ① 禁止直接执行「${actionLabel}」。`
         : `贡献者账号 (@${viewer.login}) 无权执行维护者裁决动作「${actionLabel}」。`
       throw new GatewayDomainError(403, 'EXPLICIT_MAINTAINER_AUTHORITY_REQUIRED', hint)
     }
@@ -722,7 +779,7 @@ export class CommunityMcpGatewayService {
       actor: {
         login: viewer.login,
         isHuman: true,
-        platformRole: viewer.role === 'maintainer' ? 'maintainer' : 'collaborator',
+        platformRole: viewer.role === 'maintainer' ? 'maintainer' : 'committer',
       },
       commandIntent: 'delegate_explain',
       addressedToAgent: true,
@@ -1307,7 +1364,9 @@ export class CommunityMcpGatewayService {
       return false
     }
 
-    if (viewer.role === 'candidate_committer') {
+    const isCandidateObserver = viewer.role === 'contributor' && Boolean(viewer.candidateObservation)
+
+    if (isCandidateObserver) {
       const obs = viewer.candidateObservation
       if (!obs) {
         combined = []
@@ -1336,8 +1395,8 @@ export class CommunityMcpGatewayService {
         }
         combined = filtered
       }
-    } else if (viewer.role === 'committer') {
-      // Subdirectory Committer: align visible actions with exact directory OWNERS scope (never show clickable approve buttons that 403!)
+    } else if (viewer.role === 'committer' && !(viewer.committerScope === 'repo_wide' || this.isRepoWideCommitter(viewer.login, compiled))) {
+      // Path-scoped Committer (`entry_configs` / subdirectory OWNERS): align visible actions with exact directory scope
       const scopedCards: MaintainerInboxCard[] = []
       const ownedDirs = this.collectCommitterOwnedDirs(viewer.login, compiled)
       for (const card of combined) {
@@ -1370,7 +1429,7 @@ export class CommunityMcpGatewayService {
       }
       combined = scopedCards
     } else {
-      // Repo-level Maintainer: bucket into `assigned_to_me` (routed/assigned directly to viewer) vs `repo_pool`
+      // SIG Maintainer OR Whole-Repository Committer (`repositories[repo].committers`): bucket into `assigned_to_me` vs `repo_pool`
       combined = combined.map(card => {
         const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
         const kind: 'issue' | 'pr' = isPull ? 'pr' : 'issue'
@@ -1396,7 +1455,7 @@ export class CommunityMcpGatewayService {
       return 0
     })
 
-    const actionableCards = combined.filter(c => c.scopeAccess !== 'out_of_scope_readonly' || viewer.role === 'candidate_committer')
+    const actionableCards = combined.filter(c => c.scopeAccess !== 'out_of_scope_readonly' || isCandidateObserver)
     const unresolvedCards = actionableCards.filter(c => c.authorityStatus === 'Hypothesis_Pending_Human_Decision')
     const assignedToMeCount = unresolvedCards.filter(c => c.routingBucket === 'assigned_to_me').length
     const repoPoolCount = unresolvedCards.filter(c => c.routingBucket === 'repo_pool').length
@@ -1423,7 +1482,7 @@ export class CommunityMcpGatewayService {
     const activeTakeoversMap = new Map<string, MaintainerInboxView['activeTakeovers'][number]>()
     const addActiveTakeover = (session: MaintainerInboxView['activeTakeovers'][number] | undefined): void => {
       if (!session) return
-      if (viewer.role === 'candidate_committer' && !visibleTicketIds.has(session.ticketId)) return
+      if (isCandidateObserver && !visibleTicketIds.has(session.ticketId)) return
       if (!activeTakeoversMap.has(session.ticketId)) {
         activeTakeoversMap.set(session.ticketId, session)
       }
@@ -1434,7 +1493,7 @@ export class CommunityMcpGatewayService {
       }
     }
     for (const ticket of this.host.listOpenGoalTickets()) {
-      if (viewer.role === 'candidate_committer' && !visibleTicketIds.has(ticket.ticketId)) continue
+      if (isCandidateObserver && !visibleTicketIds.has(ticket.ticketId)) continue
       addActiveTakeover(this.host.hub.writeLeases.takeoverStatus(ticket.ticketId))
     }
     for (const tid of visibleTicketIds) {
@@ -1453,7 +1512,7 @@ export class CommunityMcpGatewayService {
     }
 
     const allReceipts = this.host.listAuditReceipts()
-    const recentAuditReceipts = (viewer.role === 'candidate_committer'
+    const recentAuditReceipts = (isCandidateObserver
       ? allReceipts.filter(r => matchesVisibleCandidateReceipt(r.targetRef))
       : allReceipts
     ).slice(0, 15)
@@ -1489,8 +1548,8 @@ export class CommunityMcpGatewayService {
     const acknowledgedNotificationIds = this.host.listAckedNotificationIds?.(viewer.login) ?? []
 
     const enrichedCards: MaintainerInboxCard[] = await Promise.all(quotaBoundedCards.map(async (card) => {
-      // Strictly strip internal developer profile & anti-spam dossiers from candidate_committer & out_of_scope_readonly cards (`SA-COMP-05`)
-      if (viewer.role === 'candidate_committer' || card.scopeAccess === 'out_of_scope_readonly') {
+      // Strictly strip internal developer profile & anti-spam dossiers from candidate observers & out_of_scope_readonly cards (`SA-COMP-05`)
+      if (isCandidateObserver || card.scopeAccess === 'out_of_scope_readonly') {
         if (!card.authorProfile && !card.cannTrustAdvisory) return card
         const { authorProfile: _ap, cannTrustAdvisory: _ct, ...clean } = card
         void _ap
@@ -1759,7 +1818,7 @@ export class CommunityMcpGatewayService {
     const pushNotice = (item: Omit<RoleNotificationItem, 'deliveryLevel'> & { deliveryLevel?: RoleNotificationItem['deliveryLevel'] }): void => {
       const maintUrgent = ['sla_timeout_escalation', 'quota_overflow_reroute', 'direct_mention_reply']
       const authorUrgent = ['ci_failure_alert', 'pr_merge_conflict', 'check_remediation_required', 'sla_timeout_escalation', 'direct_mention_reply']
-      const urgent = (viewer.capabilities.canViewMaintainerInbox && viewer.role !== 'candidate_committer' && maintUrgent.includes(item.category))
+      const urgent = (viewer.capabilities.canViewMaintainerInbox && !viewer.candidateObservation && maintUrgent.includes(item.category))
         || (item.category === 'contributor_appeal' && item.severity === 'action_needed')
         || authorUrgent.includes(item.category)
         || (item.category === 'pr_review_feedback' && item.severity === 'action_needed')
@@ -1852,7 +1911,7 @@ export class CommunityMcpGatewayService {
       const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
       const label = num ? `${isPull ? 'PR' : 'Issue'} #${num}` : card.cardId
       const isCandidateSelf = card.pairedCoReviewers.some(c => matchesLogin(c, viewer.login, strictCase))
-      const isMentorSelf = viewer.role !== 'candidate_committer'
+      const isMentorSelf = !viewer.candidateObservation
         && card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
       if (isCandidateSelf) {
         pushNotice({
@@ -2343,7 +2402,7 @@ export class CommunityMcpGatewayService {
       this.quotaState = { active, epoch: this.quotaState.epoch + (active && !this.quotaState.active ? 1 : 0) }
     }
     // 5E. Maintainer SLA draft timeout escalation (`sla_timeout_escalation`) & Quota overflow reroute (`quota_overflow_reroute`)
-    if (viewer.capabilities.canViewMaintainerInbox && viewer.role !== 'candidate_committer') {
+    if (viewer.capabilities.canViewMaintainerInbox && !viewer.candidateObservation) {
       const fallbacks = ctx.quotaContext?.fallbackMaintainers ?? []
       const isFallbackViewer = fallbacks.some(f => matchesLogin(f, viewer.login, strictCase))
       for (const card of ctx.visibleCards) {

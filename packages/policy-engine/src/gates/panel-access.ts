@@ -1,6 +1,6 @@
 /**
  * Role-based Policy Panel Access Control inspired by DeepSeek Harness `@deepseek-ai/dsh-api-remote-access`.
- * Maps `ActorRoleResolution` (`admin > maintainer > developer`) + local `owner` principal to panel
+ * Maps `ActorRoleResolution` (`admin > maintainer > committer > contributor`) + local `owner` principal to panel
  * capabilities and produces a deterministic `PolicyAccessSnapshot` for both gateway enforcement and UI gating.
  */
 import type { ActorRoleResolution, CommunityRole } from '../types/index.ts'
@@ -48,7 +48,12 @@ const CAPABILITIES_BY_ROLE: Readonly<Record<PanelEffectiveRole, readonly PolicyP
     'policy.draft.resolve',
     'policy.takeover',
   ],
-  developer: [
+  committer: [
+    'policy.read',
+    'policy.simulate',
+    'policy.draft.resolve',
+  ],
+  contributor: [
     'policy.read',
     'policy.simulate',
   ],
@@ -71,13 +76,13 @@ export function buildPanelAccessSnapshot(input: {
       matchedSources: ['local-owner'],
     })
   }
-  const role: CommunityRole = input.roleResolution?.role ?? 'developer'
+  const role: CommunityRole = input.roleResolution?.role ?? 'contributor'
   return Object.freeze({
     principal: input.principal,
     owner: false,
     role,
     capabilities: CAPABILITIES_BY_ROLE[role],
-    matchedSources: input.roleResolution?.matchedSources ?? ['default-developer'],
+    matchedSources: input.roleResolution?.matchedSources ?? ['default-contributor'],
   })
 }
 

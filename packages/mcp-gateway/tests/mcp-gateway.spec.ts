@@ -8,12 +8,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer as createRawHttpServer, request as rawHttpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
+import { Server, createServer as createRawHttpServer, request as rawHttpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { after, before, describe, it } from 'node:test'
+import { after, before, describe, it, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   compilePolicy,
@@ -21,6 +21,7 @@ import {
   createSaRuntimePolicyBridge,
   InMemoryPolicyStateStore,
   type SaForgeLike,
+  type SigRosterBundle,
 } from '../../policy-engine/src/index.ts'
 import {
   CannProfileEnhancer,
@@ -65,6 +66,40 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
   let closeServer: (() => Promise<void>) | undefined
   let handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
   let useInProcessFallback = false
+
+  // Business assertions always exercise the real mounted handlers. Only transport checks need sockets.
+  function mountForTest(t: TestContext, options: Parameters<typeof mountSaRuntimeMcpGateway>[0]) {
+    if (!useInProcessFallback) return mountSaRuntimeMcpGateway(options)
+    const listen = t.mock.method(Server.prototype, 'listen', function (this: Server) { return this })
+    try { return mountSaRuntimeMcpGateway(options) } finally { listen.mock.restore() }
+  }
+
+  async function checkListener(t: TestContext, server: Server, start = false) {
+    await t.test('loopback HTTP transport', { skip: useInProcessFallback ? 'Sandbox denies loopback listen (EPERM)' : false }, async () => {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        if (server.listening) resolve()
+        else { server.once('listening', resolve); if (start) server.listen(0, '127.0.0.1') }
+      })
+      assert.ok((server.address() as AddressInfo).port > 0)
+    })
+  }
+
+  async function gatewayCall(server: Server, path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<SimpleHttpResponse> {
+    if (!useInProcessFallback) return fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, init)
+    const req = Readable.from(init.body ? [Buffer.from(init.body)] : []) as unknown as IncomingMessage
+    Object.assign(req, { url: path, method: init.method ?? 'GET', headers: { host: '127.0.0.1', ...Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])) } })
+    return new Promise((resolve, reject) => {
+      let status = 200
+      const res = { setHeader() {}, writeHead(code: number) { status = code; return this }, end(chunk?: unknown) {
+        const body = String(chunk ?? '')
+        resolve({ status, text: async () => body, json: async () => JSON.parse(body) })
+      } } as unknown as ServerResponse
+      const listeners = server.listeners('request')
+      assert.equal(listeners.length, 1)
+      try { Promise.resolve(listeners[0]!(req, res)).catch(reject) } catch (error) { reject(error) }
+    })
+  }
 
   async function httpCall(path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<SimpleHttpResponse> {
     const hasCustomHostHeader = Object.keys(init.headers ?? {}).some(k => k.toLowerCase() === 'host')
@@ -229,9 +264,9 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const candTools = await rpc('demo-pat-TaoAnqi', 'tools/list')
     const maintTools = await rpc('demo-pat-east_yang', 'tools/list')
 
-    assert.equal(contribTools.result.tools.length, 8)
-    assert.equal(candTools.result.tools.length, 9)
-    assert.equal(maintTools.result.tools.length, 13)
+    assert.equal(contribTools.result.tools.length, 9)
+    assert.equal(candTools.result.tools.length, 10)
+    assert.equal(maintTools.result.tools.length, 14)
     assert.equal(contribTools.result.tools.some((t: any) => t.name === 'community_review_draft'), false)
     assert.equal(maintTools.result.tools.some((t: any) => t.name === 'community_review_draft'), true)
   })
@@ -1571,7 +1606,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(JSON.parse(readFileSync(extPkgUrl, 'utf8')).version, MCP_GATEWAY_VERSION)
   })
 
-  it('15. supports LAN IP:Port direct-connect host/CORS allowlists, PolicyEngineBridge v2 thin mount, SQLite draft sync, and v2 YAML validation (v0.2.4)', async () => {
+  it('15. supports LAN IP:Port direct-connect host/CORS allowlists, PolicyEngineBridge v2 thin mount, SQLite draft sync, and v2 YAML validation (v0.2.4)', async (t) => {
     // 1. Default loopback bind rejects non-loopback IP and arbitrary domain Host headers
     assert.equal(isAllowedGatewayHost('127.0.0.1:3088', { bindHost: '127.0.0.1' }), true)
     assert.equal(isAllowedGatewayHost('192.168.10.88:3088', { bindHost: '127.0.0.1' }), false)
@@ -1675,7 +1710,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
 
     const disposers: (() => void)[] = []
-    const mounted = mountSaRuntimeMcpGateway({
+    const mounted = mountForTest(t, {
       runtime: {
         store: {
           tickets: {
@@ -1698,16 +1733,10 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     })
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        mounted.server.once('error', reject)
-        if (mounted.server.listening) resolve()
-        else mounted.server.once('listening', () => resolve())
-      })
-      const boundPort = (mounted.server.address() as AddressInfo).port
-      assert.ok(boundPort > 0)
+      await checkListener(t, mounted.server)
 
       // Works cleanly even before SA forge credentials are saved!
-      const preBootHealth = await fetch(`http://127.0.0.1:${boundPort}/gateway/api/health`)
+      const preBootHealth = await gatewayCall(mounted.server, `/gateway/api/health`)
       assert.equal(preBootHealth.status, 200)
       assert.equal((await preBootHealth.json() as any).version, '0.2.4')
 
@@ -1746,7 +1775,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
   })
 
-  it('16. production hardening: PolicyV2 RBAC maintainers, bidirectional draft pruning, non-comment draft execution, corpus precheck, and EADDRINUSE fault isolation', async () => {
+  it('16. production hardening: PolicyV2 RBAC maintainers, bidirectional draft pruning, non-comment draft execution, corpus precheck, and EADDRINUSE fault isolation', async (t) => {
     const stateStore = new InMemoryPolicyStateStore()
     const cordisSvc = createCordisPolicyEngineService({
       defaultRepoKey: 'cann/ops-nn',
@@ -1865,7 +1894,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
 
     const disposers: (() => void)[] = []
-    const mounted = mountSaRuntimeMcpGateway({
+    const mounted = mountForTest(t, {
       runtime: { store: { tickets: { open: () => [] } } },
       policyEngine: bridgeStub,
       getForge: () => rawForge,
@@ -1890,11 +1919,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     })
 
     try {
-      await new Promise<void>((resolveReady, rejectReady) => {
-        mounted.server.once('listening', resolveReady)
-        mounted.server.once('error', rejectReady)
-      })
-      const boundPort = (mounted.server.address() as AddressInfo).port
+      await checkListener(t, mounted.server)
 
       // A. PolicyV2 `service.rbac.maintainers` MUST resolve `east_yang` as `maintainer` even with empty OWNERS / SIG roster!
       const who = await mounted.service.authenticate('demo-pat-east_yang')
@@ -1933,19 +1958,21 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(stateStore.listDrafts({ repoKey: 'cann/ops-nn', status: 'pending' }).length, 0)
 
       // E. EADDRINUSE fault isolation: attempting to bind the SAME occupied port invokes `onError` cleanly without crashing
+      await t.test('occupied-port fault isolation', { skip: useInProcessFallback ? 'Sandbox denies loopback listen (EPERM)' : false }, async () => {
       let capturedErr: Error | undefined
       const colliding = mountSaRuntimeMcpGateway({
         runtime: { store: { tickets: { open: () => [] } } },
         policyEngine: bridgeStub,
         getForge: () => rawForge,
         getRepository: () => 'cann/ops-nn',
-        port: boundPort,
+        port: (mounted.server.address() as AddressInfo).port,
         bindHost: '127.0.0.1',
         onError: (err) => { capturedErr = err },
       })
       await new Promise<void>(r => setTimeout(r, 80))
       assert.ok(capturedErr, 'expected EADDRINUSE to be captured by onError callback instead of crashing process')
       colliding.close()
+      })
     } finally {
       for (const d of disposers) d()
       cordisSvc.dispose()
@@ -2184,7 +2211,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
   })
 
-  it('18. MCP protocol compliance: JSON-RPC -32602 on Zod invalid params, Streamable HTTP batch arrays, and fail-closed remote stdio token handling', async () => {
+  it('18. MCP protocol compliance: JSON-RPC -32602 on Zod invalid params, Streamable HTTP batch arrays, and fail-closed remote stdio token handling', async (t) => {
     // 1. Zod invalid tool params return standard JSON-RPC -32602 (`INVALID_PARAMS`) instead of -32603
     const badArgs = await httpCall('/mcp', {
       method: 'POST',
@@ -2227,6 +2254,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(emptyBatch.status, 200)
     assert.equal((await emptyBatch.json() as any).error.code, -32600)
 
+    await t.test('remote stdio authentication over loopback HTTP', { skip: useInProcessFallback ? 'Sandbox denies loopback listen (EPERM)' : false }, async () => {
     // 3. Remote `stdio -> HTTP` proxy without `GITCODE_PERSONAL_TOKEN` or `COMMUNITY_MCP_DEMO=1` does NOT send fake demo token
     const cliPath = fileURLToPath(new URL('../src/mcp/server-cli.ts', import.meta.url))
     const remoteNoToken = await new Promise<any>((resolveOut, rejectOut) => {
@@ -2249,9 +2277,11 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     })
     assert.equal(remoteNoToken.error.code, -32001)
     assert.equal(remoteNoToken.error.data.code, 'MISSING_GITCODE_CREDENTIAL')
+    })
   })
 
-  it('T19: mountSaRuntimeMcpGateway.closeAsync() closes keep-alive sockets so immediate same-port rebind never hits EADDRINUSE', async () => {
+  it('T19: mountSaRuntimeMcpGateway.closeAsync() closes keep-alive sockets so immediate same-port rebind never hits EADDRINUSE', async (t) => {
+    if (useInProcessFallback) { t.skip('Sandbox denies loopback listen (EPERM); requires socket-capable environment'); return }
     const { mountSaRuntimeMcpGateway } = await import('../src/bridges/sa-runtime-mount.ts')
     const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
     const stateStore = new InMemoryPolicyStateStore()
@@ -2345,7 +2375,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
   })
 
-  it('T20: PAT SHA-256 negative cache, GitHub dual-platform PAT auth, ci-doctor structured sharing, persisted receipts/generation, and multi-repo single-port routing', async () => {
+  it('T20: PAT SHA-256 negative cache, GitHub dual-platform PAT auth, ci-doctor structured sharing, persisted receipts/generation, and multi-repo single-port routing', async (t) => {
     const { GitcodeIdentityResolver } = await import('../src/auth/gitcode-identity.ts')
     const { mountSaRuntimeMcpGateway } = await import('../src/bridges/sa-runtime-mount.ts')
     const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
@@ -2456,7 +2486,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       getForge: () => undefined,
       getRepository: () => 'org/repo-a',
     }
-    const mounted = mountSaRuntimeMcpGateway({
+    const mounted = mountForTest(t, {
       ...targetA,
       allowDemoPersonas: true,
       resolveProjectTarget: (sel) => {
@@ -2472,32 +2502,28 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       bindHost: '127.0.0.1',
     })
     try {
-      await new Promise<void>((res, rej) => {
-        mounted.server.once('listening', () => res())
-        mounted.server.once('error', rej)
-      })
-      const port = (mounted.server.address() as { port: number }).port
+      await checkListener(t, mounted.server)
 
       // Peer multi-repo health without selector: NO default repository promoted, lists all peer repos equally
-      const hPeer = await fetch(`http://127.0.0.1:${port}/gateway/api/health`).then(r => r.json()) as any
+      const hPeer = await gatewayCall(mounted.server, `/gateway/api/health`).then(r => r.json()) as any
       assert.equal(hPeer.mode, 'multi-repo')
       assert.equal(hPeer.repository, undefined, 'multi-repo gateway MUST NOT promote any repo as implicit default')
       assert.equal(hPeer.repositories.length, 2)
 
       // Dedicated `/gateway/api/repos` lists all equal peer repositories
-      const reposResp = await fetch(`http://127.0.0.1:${port}/gateway/api/repos`).then(r => r.json()) as any
+      const reposResp = await gatewayCall(mounted.server, `/gateway/api/repos`).then(r => r.json()) as any
       assert.equal(reposResp.mode, 'multi-repo')
       assert.equal(reposResp.repositories.length, 2)
 
       // Repo-scoped REST endpoint WITHOUT repo selector returns 400 REPO_SELECTOR_REQUIRED (never silently picks a default!)
-      const whoNoRepo = await fetch(`http://127.0.0.1:${port}/gateway/api/whoami`, {
+      const whoNoRepo = await gatewayCall(mounted.server, `/gateway/api/whoami`, {
         headers: { authorization: 'Bearer demo-pat-zhangyujia77' },
       })
       assert.equal(whoNoRepo.status, 400)
       assert.equal((await whoNoRepo.json() as any).code, 'REPO_SELECTOR_REQUIRED')
 
       // Repo-scoped MCP tools/call WITHOUT repo selector returns -32602 REPO_SELECTOR_REQUIRED
-      const mcpNoRepo = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const mcpNoRepo = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'tools/call', params: { name: 'community_whoami', arguments: {} } }),
@@ -2507,7 +2533,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(mcpNoRepo.error.data.availableRepositories.length, 2)
 
       // `community_list_repositories` & `tools/list` work WITHOUT repo selector in multi-repo mode
-      const listToolsNoRepo = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const listToolsNoRepo = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 9001, method: 'tools/list', params: {} }),
@@ -2516,7 +2542,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       const whoamiTool = listToolsNoRepo.result.tools.find((t: any) => t.name === 'community_whoami')
       assert.ok(whoamiTool.inputSchema.properties.repo, 'multi-repo tools/list exposes optional repo argument')
 
-      const listReposRpc = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const listReposRpc = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 9002, method: 'tools/call', params: { name: 'community_list_repositories', arguments: {} } }),
@@ -2524,7 +2550,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(listReposRpc.result.structuredContent.repositories.length, 2)
 
       // Inline `arguments.repo` routes cleanly without requiring X-Community-Repo header!
-      const inlineRepoCall = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const inlineRepoCall = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
         body: JSON.stringify({
@@ -2537,18 +2563,18 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(inlineRepoCall.result.structuredContent.viewer.repository, 'org/repo-b')
 
       // Routed health via `X-Community-Repo: org/repo-b` hits repo-b on the SAME port!
-      const hB = await fetch(`http://127.0.0.1:${port}/gateway/api/health`, {
+      const hB = await gatewayCall(mounted.server, `/gateway/api/health`, {
         headers: { 'x-community-repo': 'org/repo-b' },
       }).then(r => r.json()) as any
       assert.equal(hB.repository, 'org/repo-b')
 
       // Unknown repo returns clean 404 UNKNOWN_COMMUNITY_REPO
-      const hUnknown = await fetch(`http://127.0.0.1:${port}/gateway/api/health?repo=no-such-repo`)
+      const hUnknown = await gatewayCall(mounted.server, `/gateway/api/health?repo=no-such-repo`)
       assert.equal(hUnknown.status, 404)
       assert.equal((await hUnknown.json() as any).code, 'UNKNOWN_COMMUNITY_REPO')
 
       // Structured SA ci-doctor diagnosis is surfaced over MCP on repo-b!
-      const ciRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const ciRes = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -2588,7 +2614,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
   })
 
-  it('T21: SA-MCP alignment — generic repo precheck without false CANN blocks, live SA prCheck DCO/maxFiles/conflict alignment, corpus-synthesized guard/dedup/competing-PR inbox cards, and dual-host source routing', async () => {
+  it('T21: SA-MCP alignment — generic repo precheck without false CANN blocks, live SA prCheck DCO/maxFiles/conflict alignment, corpus-synthesized guard/dedup/competing-PR inbox cards, and dual-host source routing', async (t) => {
     const { mountSaRuntimeMcpGateway } = await import('../src/bridges/sa-runtime-mount.ts')
     const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
 
@@ -2645,7 +2671,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       },
     ]
 
-    const mounted = mountSaRuntimeMcpGateway({
+    const mounted = mountForTest(t, {
       runtime: rt as never,
       policyEngine: bridge,
       getForge: () => undefined,
@@ -2674,11 +2700,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       bindHost: '127.0.0.1',
     })
     try {
-      await new Promise<void>((res, rej) => {
-        mounted.server.once('listening', () => res())
-        mounted.server.once('error', rej)
-      })
-      const port = (mounted.server.address() as { port: number }).port
+      await checkListener(t, mounted.server)
 
       // 1. Generic non-CANN repo: normal Bug Issue MUST NOT be blocked for missing CANN/Ascend env!
       const issuePrecheck = await mounted.service.precheckSubmission('demo-pat-zhangyujia77', {
@@ -2711,9 +2733,9 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.ok(cardIds.includes('CARD-COMPETING-PR-21'), `expected CARD-COMPETING-PR-21 in ${cardIds.join(',')}`)
 
       // 4. Dual-host switching on the SAME runtime switches repository cleanly!
-      const hGh = await fetch(`http://127.0.0.1:${port}/gateway/api/health`).then(r => r.json()) as any
+      const hGh = await gatewayCall(mounted.server, `/gateway/api/health`).then(r => r.json()) as any
       assert.equal(hGh.repository, 'acme/web-app')
-      const hGc = await fetch(`http://127.0.0.1:${port}/gateway/api/health`, {
+      const hGc = await gatewayCall(mounted.server, `/gateway/api/health`, {
         headers: { 'x-community-repo': 'acme/web-app-gitcode' },
       }).then(r => r.json()) as any
       assert.equal(hGc.repository, 'acme/web-app-gitcode')
@@ -2722,7 +2744,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     }
   })
 
-  it('T22: hides SA internal worker Ticket IDs completely from developers & maintainers and operates purely on community Issues/PRs', async () => {
+  it('T22: hides SA internal worker Ticket IDs completely from developers & maintainers and operates purely on community Issues/PRs', async (t) => {
     const { mountSaRuntimeMcpGateway } = await import('../src/bridges/sa-runtime-mount.ts')
     const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
 
@@ -2812,7 +2834,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       },
     ]
 
-    const mounted = mountSaRuntimeMcpGateway({
+    const mounted = mountForTest(t, {
       runtime: rt as never,
       policyEngine: bridge,
       getForge: () => undefined,
@@ -2824,14 +2846,10 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     })
 
     try {
-      await new Promise<void>((res, rej) => {
-        mounted.server.once('listening', () => res())
-        mounted.server.once('error', rej)
-      })
-      const port = (mounted.server.address() as { port: number }).port
+      await checkListener(t, mounted.server)
 
       // 1. `/gateway/api/health` exposes community openIssues/openPulls and ZERO SA `openGoalTickets`
-      const health = await fetch(`http://127.0.0.1:${port}/gateway/api/health`).then(r => r.json()) as any
+      const health = await gatewayCall(mounted.server, `/gateway/api/health`).then(r => r.json()) as any
       assert.equal(health.openIssues, 2)
       assert.equal(health.openPulls, 1)
       assert.equal('openGoalTickets' in health, false)
@@ -2863,7 +2881,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
 
       // 4. MCP `community_preempt_takeover` with community `{ targetKind: 'issue', targetNumber: 10 }` silently freezes
       //    BOTH `community:issue:10` AND bound internal SA ticket `BOUND_SA_HEX`, while returning ONLY public `Issue #10` / `issue#10`!
-      const rpcTakeover = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const rpcTakeover = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -2893,7 +2911,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(inboxFrozen.cards.find(c => c.cardId === 'CARD-ISSUE-10')?.authorityStatus, 'Taken_Over_By_Human')
 
       // 5. Resume via `{ targetRef: 'issue#10', mode: 'resume' }` restores BOTH `community:issue:10` AND bound SA ticket cleanly!
-      const rpcResume = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const rpcResume = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -4722,7 +4740,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     cordisSvc.dispose()
   })
 
-  it('T38: aggregates cross-repo workspace summary across peer repos via HTTP API, MCP tool, and MCP resource without repo selector', async () => {
+  it('T38: aggregates cross-repo workspace summary across peer repos via HTTP API, MCP tool, and MCP resource without repo selector', async (t) => {
     const makePeerBundle = (repoName: string, maintLogins: string[], hasDraft: boolean, authorPrNum?: number) => {
       const store = new InMemoryPolicyStateStore()
       const cordis = createCordisPolicyEngineService({
@@ -4832,12 +4850,11 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
         return undefined
       },
     })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
-    const port = (server.address() as { port: number }).port
+    await checkListener(t, server, true)
 
     try {
       // 1. REST `/gateway/api/workspace/summary` works WITHOUT `X-Community-Repo`
-      const wsRes = await fetch(`http://127.0.0.1:${port}/gateway/api/workspace/summary`, {
+      const wsRes = await gatewayCall(server, `/gateway/api/workspace/summary`, {
         headers: { authorization: 'Bearer demo-pat-TaoAnqi' },
       })
       assert.equal(wsRes.status, 200)
@@ -4857,14 +4874,14 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.ok(ws.pendingItems.some((p: any) => p.repository === 'cann/repo-b' && p.kind === 'contributor_work'))
 
       // 2. MCP `tools/list` exposes `community_workspace_summary`, and both `tools/call` and `resources/read` succeed without repo selector
-      const listRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const listRes = await gatewayCall(server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-TaoAnqi' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
       }).then(r => r.json()) as any
       assert.ok(listRes.result.tools.some((t: any) => t.name === 'community_workspace_summary'))
       // Also visible when client pins a specific X-Community-Repo header in multi-repo mode
-      const scopedListRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const scopedListRes = await gatewayCall(server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-TaoAnqi', 'x-community-repo': 'cann/repo-b' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} }),
@@ -4872,7 +4889,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.ok(scopedListRes.result.tools.some((t: any) => t.name === 'community_workspace_summary'))
       assert.ok(scopedListRes.result.tools.some((t: any) => t.name === 'community_list_repositories'))
 
-      const toolRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const toolRes = await gatewayCall(server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-TaoAnqi' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'community_workspace_summary', arguments: {} } }),
@@ -4880,7 +4897,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(toolRes.result.structuredContent.totals.pendingDecisions, 1)
       assert.equal(toolRes.result.structuredContent.totals.openContributorItems, 1)
 
-      const resourceRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const resourceRes = await gatewayCall(server, `/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-TaoAnqi' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'community://workspace/all-repos-summary' } }),
@@ -5251,8 +5268,12 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(mixed.scopeAccess, 'out_of_scope_readonly'); assert.deepEqual(mixed.availableActions, [])
     await assert.rejects(() => f.service.reviewHeldDraft('demo-pat-qianzehong', { actionId: 'draft_ev_mixed42', decision: 'approve' }), (err: any) => err.statusCode === 403)
     const compiled = f.host.hub.currentPolicy()
-    assert.equal(resolveRoleFromCompiledPolicy('TaoAnqi', compiled, '2026-12-10T12:00:00Z').role, 'candidate_committer')
-    assert.equal(resolveRoleFromCompiledPolicy('TaoAnqi', compiled, '2027-03-01T12:00:00Z').role, 'contributor')
+    const activeTao = resolveRoleFromCompiledPolicy('TaoAnqi', compiled, '2026-12-10T12:00:00Z')
+    assert.equal(activeTao.role, 'contributor')
+    assert.ok(activeTao.candidateObservation)
+    const expiredTao = resolveRoleFromCompiledPolicy('TaoAnqi', compiled, '2027-03-01T12:00:00Z')
+    assert.equal(expiredTao.role, 'contributor')
+    assert.equal(expiredTao.candidateObservation, undefined)
     f.signals.push({ kind: 'pr', number: 421, directMentions: [{ mentionedLogin: 'zhangyujia77', actor: 'east_yang', excerpt: '请补充', at: f.now }], latestCommentAtByActor: {} })
     assert.ok((await f.service.getRoleNotifications('demo-pat-zhangyujia77')).items.some(n => n.category === 'direct_mention_reply'))
     f.signals[0].latestCommentAtByActor.zhangyujia77 = new Date(Date.parse(f.now) + 1000).toISOString()
@@ -5262,7 +5283,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(f.host.listAppeals?.('pending').length, 1)
   })
 
-  it('T45: /gateway/api/workspace/summary aligns unread & urgent counts with deliveryLevel (excludes silent self-audit)', async () => {
+  it('T45: /gateway/api/workspace/summary aligns unread & urgent counts with deliveryLevel (excludes silent self-audit)', async (t) => {
     const f = await uxFixture()
     f.add(431, { labels: ['needs-human-review'] })
     f.seed('draft_ev_ws45', 431)
@@ -5283,10 +5304,9 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       listAvailableProjects: () => [{ id: 'repo-a', repository: f.host.repository, platform: 'gitcode' }],
       resolveRepoService: () => ({ id: 'repo-a', repository: f.host.repository, service: f.service, dispatcher }),
     })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    await checkListener(t, server, true)
     try {
-      const addr = server.address() as AddressInfo
-      const res = await fetch(`http://127.0.0.1:${addr.port}/gateway/api/workspace/summary`, {
+      const res = await gatewayCall(server, `/gateway/api/workspace/summary`, {
         headers: { authorization: 'Bearer demo-pat-east_yang' },
       })
       assert.equal(res.status, 200)
@@ -5564,6 +5584,95 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     } finally {
       cordis.dispose()
     }
+  })
+
+  it('T47: unified 4-role CANN model — SIG Maintainer spans multiple repos while whole-repo Committer (zero OWNERS) governs only their assigned repository', async () => {
+    const cannSigBundle: SigRosterBundle = {
+      sourceRepo: 'cann/community',
+      sourceBranch: 'master',
+      rosterCommitSha: 'sha_cann_4role_t47',
+      orgMaintainers: [],
+      sigs: [
+        {
+          sigName: 'ops-nn',
+          maintainers: ['eyehwan'],
+          committers: [],
+          contributors: [],
+          candidateCommitters: [],
+          repositories: [
+            {
+              repos: ['cann/ops-nn'],
+              maintainers: [],
+              committers: ['ops_nn_repo_committer'],
+              contributors: [],
+              candidateCommitters: [],
+              entryConfigs: [
+                { paths: ['ops/foreach'], maintainers: [], committers: ['foreach_path_committer'], candidateCommitters: [] },
+              ],
+            },
+            {
+              repos: ['cann/ops-transformer'],
+              maintainers: [],
+              committers: ['transformer_repo_committer'],
+              contributors: [],
+              candidateCommitters: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    const compiledOpsNn = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn',
+      targetBranch: 'master',
+      baselineCommitSha: 'sha_ops_nn_t47',
+      sourceMode: 'repo-strict',
+      ownersFilesContent: {}, // Zero OWNERS files in real CANN ops-nn!
+      sigRosterBundle: cannSigBundle,
+    })
+    const compiledOpsTrans = compilePolicy({
+      repoKey: 'atomgit:cann/ops-transformer',
+      targetBranch: 'master',
+      baselineCommitSha: 'sha_ops_trans_t47',
+      sourceMode: 'repo-strict',
+      ownersFilesContent: {},
+      sigRosterBundle: cannSigBundle,
+    })
+
+    // 1. SIG Maintainer (@eyehwan) resolves as `maintainer` across BOTH SIG repositories
+    assert.equal(resolveRoleFromCompiledPolicy('eyehwan', compiledOpsNn, '2026-12-10T12:00:00Z').role, 'maintainer')
+    assert.equal(resolveRoleFromCompiledPolicy('eyehwan', compiledOpsTrans, '2026-12-10T12:00:00Z').role, 'maintainer')
+
+    // 2. Whole-repo Committer (`ops_nn_repo_committer`) is `committer` (`repo_wide`) on `ops-nn`, and `contributor` on sibling `ops-transformer`!
+    const opsNnCommOnOpsNn = resolveRoleFromCompiledPolicy('ops_nn_repo_committer', compiledOpsNn, '2026-12-10T12:00:00Z')
+    assert.equal(opsNnCommOnOpsNn.role, 'committer')
+    assert.equal(opsNnCommOnOpsNn.committerScope, 'repo_wide')
+    const opsNnCommOnTrans = resolveRoleFromCompiledPolicy('ops_nn_repo_committer', compiledOpsTrans, '2026-12-10T12:00:00Z')
+    assert.equal(opsNnCommOnTrans.role, 'contributor')
+
+    // 3. Whole-repo Committer on `ops-nn` (with zero OWNERS files) can approve held drafts across `ops-nn` without false 403!
+    const demoHost = await createThursdayDemoHost()
+    demoHost.hub.applyProtectedBaselineUpdate(compiledOpsNn, [])
+    const verifyFn = async (pat: string) => {
+      if (pat === 'pat-repo-comm') return { login: 'ops_nn_repo_committer', name: 'OpsNN Repo Committer' }
+      if (pat === 'pat-path-comm') return { login: 'foreach_path_committer', name: 'Foreach Path Committer' }
+      throw new Error('401')
+    }
+    const svc = new CommunityMcpGatewayService({
+      host: demoHost,
+      auth: new GitcodeIdentityResolver({ repository: 'cann/ops-nn', verifyPatWithApi: verifyFn }),
+    })
+    const repoCommInbox = await svc.getMaintainerInbox('pat-repo-comm')
+    assert.equal(repoCommInbox.viewer.role, 'committer')
+    assert.equal(repoCommInbox.viewer.committerScope, 'repo_wide')
+    assert.ok(repoCommInbox.cards.length > 0)
+    assert.ok(repoCommInbox.cards.every(c => c.scopeAccess === 'authorized'))
+
+    // Path-scoped `entry_configs` Committer stays strictly scoped to `ops/foreach`
+    const pathCommInbox = await svc.getMaintainerInbox('pat-path-comm')
+    assert.equal(pathCommInbox.viewer.role, 'committer')
+    assert.equal(pathCommInbox.viewer.committerScope, 'path_scoped')
+    assert.ok(pathCommInbox.cards.some(c => c.scopeAccess === 'out_of_scope_readonly'))
   })
 
 })

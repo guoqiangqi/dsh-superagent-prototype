@@ -22,6 +22,13 @@ export interface RawSigMember {
   readonly email?: string
 }
 
+export interface ParsedSigEntryConfig {
+  readonly paths: readonly string[]
+  readonly maintainers: readonly string[]
+  readonly committers: readonly string[]
+  readonly candidateCommitters: readonly CandidateCommitterRecord[]
+}
+
 export interface ParsedSigRepoRule {
   readonly repos: readonly string[]
   readonly paths?: readonly string[]
@@ -29,6 +36,7 @@ export interface ParsedSigRepoRule {
   readonly committers: readonly string[]
   readonly contributors: readonly string[]
   readonly candidateCommitters: readonly CandidateCommitterRecord[]
+  readonly entryConfigs?: readonly ParsedSigEntryConfig[]
 }
 
 export interface ParsedSigInfo {
@@ -127,6 +135,40 @@ function extractCandidateCommitters(rawList: unknown, defaultPaths: readonly str
   return records
 }
 
+function normalizePathList(rawPath: unknown): string[] {
+  if (typeof rawPath === 'string' && rawPath.trim()) {
+    return [rawPath.trim()]
+  }
+  if (Array.isArray(rawPath)) {
+    return rawPath
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .map(p => p.trim())
+  }
+  return []
+}
+
+function extractEntryConfigs(rawEntries: unknown): ParsedSigEntryConfig[] {
+  if (!Array.isArray(rawEntries)) return []
+  const out: ParsedSigEntryConfig[] = []
+  for (const raw of rawEntries) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const rec = raw as Record<string, unknown>
+    const paths = normalizePathList(rec.path ?? rec.paths ?? rec.file_list)
+    if (paths.length === 0) continue
+    const maintainers = extractMemberIds(rec.maintainers)
+    const committers = extractMemberIds(rec.committers)
+    const candidateCommitters = extractCandidateCommitters(rec.candidate_committers, paths)
+    if (maintainers.length === 0 && committers.length === 0 && candidateCommitters.length === 0) continue
+    out.push({
+      paths,
+      maintainers,
+      committers,
+      candidateCommitters,
+    })
+  }
+  return out
+}
+
 /** Parses one `CANN/sigs/<sig-name>/sig-info.yaml` document. */
 export function parseSigInfoYaml(yamlContent: string, fallbackSigName: string): ParsedSigInfo {
   const raw = parseYaml(yamlContent)
@@ -156,24 +198,34 @@ export function parseSigInfoYaml(yamlContent: string, fallbackSigName: string): 
     for (const item of doc.repositories) {
       if (!item || typeof item !== 'object') continue
       const rec = item as Record<string, unknown>
-      const repos = normalizeRepoList(rec.repo ?? rec.repositories ?? rec.name)
+      const repos = normalizeRepoList(rec.repo ?? rec.repositories ?? rec.repos ?? rec.name)
       if (repos.length === 0) continue
 
-      const rawPaths = rec.paths ?? rec.file_list
-      const paths = Array.isArray(rawPaths)
-        ? rawPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map(p => p.trim())
-        : undefined
+      const rawPaths = normalizePathList(rec.paths ?? rec.file_list)
+      const paths = rawPaths.length > 0 ? rawPaths : undefined
+
+      const entryConfigs: ParsedSigEntryConfig[] = [...extractEntryConfigs(rec.entry_configs)]
+      const branchCommitters: string[] = []
+      if (Array.isArray(rec.branch_configs)) {
+        for (const bcRaw of rec.branch_configs) {
+          if (!bcRaw || typeof bcRaw !== 'object' || Array.isArray(bcRaw)) continue
+          const bc = bcRaw as Record<string, unknown>
+          branchCommitters.push(...extractMemberIds(bc.committers))
+          entryConfigs.push(...extractEntryConfigs(bc.entry_configs))
+        }
+      }
 
       repositories.push({
         repos,
-        ...(paths && paths.length > 0 ? { paths } : {}),
+        ...(paths ? { paths } : {}),
         maintainers: extractMemberIds(rec.maintainers),
-        committers: extractMemberIds(rec.committers),
+        committers: [...extractMemberIds(rec.committers), ...branchCommitters],
         contributors: [
           ...extractMemberIds(rec.contributors),
           ...extractMemberIds(rec.reviewers),
         ],
         candidateCommitters: extractCandidateCommitters(rec.candidate_committers, paths ?? ['**']),
+        ...(entryConfigs.length > 0 ? { entryConfigs } : {}),
       })
     }
   }
@@ -188,7 +240,7 @@ export function parseSigInfoYaml(yamlContent: string, fallbackSigName: string): 
   }
 }
 
-/** Parses optional `CANN/org-info.yaml` top-level maintainers and inline SIG entries. */
+/** Parses optional `CANN/org-info.yaml` top-level maintainers and inline SIG entries (`sigs[].sig_name`). */
 export function parseOrgInfoYaml(yamlContent: string): {
   readonly orgMaintainers: readonly string[]
   readonly inlineSigs: readonly ParsedSigInfo[]
@@ -209,10 +261,12 @@ export function parseOrgInfoYaml(yamlContent: string): {
     for (const sigEntry of doc.sigs) {
       if (!sigEntry || typeof sigEntry !== 'object') continue
       const rec = sigEntry as Record<string, unknown>
-      const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'org-sig'
+      const rawName = typeof rec.sig_name === 'string' && rec.sig_name.trim()
+        ? rec.sig_name.trim()
+        : (typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'org-sig')
       const repos = normalizeRepoList(rec.repositories ?? rec.repos ?? rec.repo)
       inlineSigs.push({
-        sigName: name,
+        sigName: rawName,
         maintainers: extractMemberIds(rec.maintainers),
         committers: extractMemberIds(rec.committers),
         contributors: extractMemberIds(rec.contributors),
@@ -274,6 +328,25 @@ export function resolveRepoSigRoster(params: {
   const candidateCommitters: CandidateCommitterRecord[] = []
   const pathCommitters: Record<string, string[]> = {}
 
+  // Index SIG-level entries by lowercase sigName so `CANN/org-info.yaml` (`sigs[].sig_name -> maintainers`)
+  // merges naturally with `CANN/sigs/<sig>/sig-info.yaml` (`repositories[]`)!
+  const sameNameSigsByLower = new Map<string, ParsedSigInfo[]>()
+  for (const sig of params.bundle.sigs) {
+    const key = sig.sigName.toLowerCase()
+    const list = sameNameSigsByLower.get(key) ?? []
+    list.push(sig)
+    sameNameSigsByLower.set(key, list)
+  }
+
+  const recordScopedPath = (rawPath: string, scopedPeople: readonly string[]): void => {
+    const cleanDir = rawPath.trim().replace(/^\/+|\/+$/g, '').replace(/\/\*\*$/, '').replace(/\/\*$/, '')
+    // Never map leading-wildcard globs (e.g. `*/*/README.md`) to root `''` or `'*'`, which would elevate to repo root
+    if (!cleanDir || cleanDir === '.' || cleanDir === '*' || cleanDir.startsWith('*')) return
+    const list = pathCommitters[cleanDir] ?? []
+    list.push(...scopedPeople)
+    pathCommitters[cleanDir] = list
+  }
+
   for (const sig of params.bundle.sigs) {
     if (sigFilter && !sigFilter.has(sig.sigName.toLowerCase())) continue
 
@@ -283,25 +356,34 @@ export function resolveRepoSigRoster(params: {
     if (matchingRules.length === 0) continue
 
     matchedSigs.push(sig.sigName)
-    // SIG-level maintainers govern all repositories under that SIG
-    maintainers.push(...sig.maintainers)
-    committers.push(...sig.committers)
-    contributors.push(...sig.contributors)
-    candidateCommitters.push(...sig.candidateCommitters)
+    // Merge SIG-level maintainers/committers/candidates across both `sig-info.yaml` and `org-info.yaml` (`sigs[].sig_name`)
+    for (const peerSig of sameNameSigsByLower.get(sig.sigName.toLowerCase()) ?? [sig]) {
+      maintainers.push(...peerSig.maintainers)
+      committers.push(...peerSig.committers)
+      contributors.push(...peerSig.contributors)
+      candidateCommitters.push(...peerSig.candidateCommitters)
+    }
 
     for (const rule of matchingRules) {
-      maintainers.push(...rule.maintainers)
-      committers.push(...rule.committers)
-      contributors.push(...rule.contributors)
-      candidateCommitters.push(...rule.candidateCommitters)
-
       if (rule.paths && rule.paths.length > 0) {
         const scopedPeople = [...rule.maintainers, ...rule.committers]
         for (const p of rule.paths) {
-          const cleanDir = p.trim().replace(/^\/+|\/+$/g, '').replace(/\/\*\*$/, '').replace(/\/\*$/, '')
-          const list = pathCommitters[cleanDir] ?? []
-          list.push(...scopedPeople)
-          pathCommitters[cleanDir] = list
+          recordScopedPath(p, scopedPeople)
+        }
+      } else {
+        maintainers.push(...rule.maintainers)
+        committers.push(...rule.committers)
+      }
+      contributors.push(...rule.contributors)
+      candidateCommitters.push(...rule.candidateCommitters)
+
+      if (rule.entryConfigs && rule.entryConfigs.length > 0) {
+        for (const entry of rule.entryConfigs) {
+          candidateCommitters.push(...entry.candidateCommitters)
+          const scopedPeople = [...entry.maintainers, ...entry.committers]
+          for (const p of entry.paths) {
+            recordScopedPath(p, scopedPeople)
+          }
         }
       }
     }

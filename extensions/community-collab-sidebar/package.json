@@ -53,6 +53,10 @@
       {
         "command": "communityCollab.openStandalonePreview",
         "title": "社区协同：在浏览器打开原位协同预览"
+      },
+      {
+        "command": "communityCollab.openDecisionInspector",
+        "title": "Community Collab: 决策轨迹与依据"
       }
     ],
     "configuration": {

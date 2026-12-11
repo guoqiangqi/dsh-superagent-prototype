@@ -609,7 +609,7 @@ locked_floors:
 
     const devAccess = await callAs('ext-dev', 'GET', 'policy/access')
     expect(devAccess.status).toBe(200)
-    expect(devAccess.body.role).toBe('developer')
+    expect(devAccess.body.role).toBe('contributor')
 
     const devEditRepo = await callAs('ext-dev', 'POST', 'policy/apply-patch', { patch: { business: { dedup: { enabled: false } } } })
     expect(devEditRepo.status).toBe(403)
@@ -3229,7 +3229,7 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
-  it('serializes truly overlapping draft resolutions and releases claims on failure', async () => {
+  it('serializes truly overlapping draft resolutions across MCP and Policy Center, releases claims on failure', async () => {
     const dir = createTempDir(); dirs.push(dir)
     const store = new Store(join(dir, 'orchestrator.sqlite'))
     let release!: () => void; let entered!: () => void
@@ -3245,7 +3245,11 @@ locked_floors:
     try {
       await forges.require('github').comment(401, '<!-- dsh-superagent-auto-responder -->\n需要确认的答复', false)
       const draftId = bridge.listDrafts('pending')[0]!.draftId
-      const one = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'maint-alice' })
+      const { createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver } = await import('../../packages/mcp-gateway/src/index.ts')
+      const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge as unknown as Parameters<typeof createSaPolicyEngineBridgeGatewayHost>[0]['policyEngine'], getRepository: () => 'cann/ops-nn', getPrimarySource: () => 'github', getForge: () => forge })
+      const gateway = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: 'cann/ops-nn', verifyPatWithApi: async () => ({ login: 'maint-alice' }) }) })
+      const actionId = host.gatedForge.draftQueue.find(d => d.payload.__draftId === draftId)?.actionId ?? draftId
+      const one = gateway.reviewHeldDraft('test-token', { actionId, decision: 'approve' })
       await started
       const two = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'core-bob' })
       const conflict = await two

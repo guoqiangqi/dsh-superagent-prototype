@@ -48,15 +48,16 @@ export type PolicySourceMode = 'repo-strict' | 'hybrid' | 'sa-panel'
 /** Origin layer for field-level provenance auditing across the 3-tier policy hierarchy + runtime overrides. */
 export type PolicyOriginLayer = 'l-sys' | 'l-org' | 'l-repo-yaml' | 'panel' | 'circuit'
 
-/** Unified 3-role community developer RBAC model (Service Rule `service.rbac`). */
-export const COMMUNITY_ROLES = ['admin', 'maintainer', 'developer'] as const
+/** Unified 4-role CANN & community RBAC model (Service Rule `service.rbac`): `admin > maintainer > committer > contributor`. */
+export const COMMUNITY_ROLES = ['admin', 'maintainer', 'committer', 'contributor'] as const
 export type CommunityRole = (typeof COMMUNITY_ROLES)[number]
 
-/** Strict hierarchy rank for 3-role RBAC: developer < maintainer < admin. */
+/** Strict hierarchy rank for 4-role RBAC: contributor < committer < maintainer < admin. */
 export const COMMUNITY_ROLE_RANK: Readonly<Record<CommunityRole, number>> = Object.freeze({
-  developer: 0,
-  maintainer: 1,
-  admin: 2,
+  contributor: 0,
+  committer: 1,
+  maintainer: 2,
+  admin: 3,
 })
 
 /** Roster source selector used by workflow, review, intake-guard, and triage plugins. */
@@ -396,11 +397,14 @@ export interface CompiledPolicy {
 export type PlatformActorRole =
   | 'admin'
   | 'maintainer'
-  | 'collaborator'
-  | 'candidate_committer'
+  | 'committer'
   | 'contributor'
   | 'bot'
   | 'none'
+  /** @deprecated Legacy alias normalized to `'committer'` */
+  | 'collaborator'
+  /** @deprecated Legacy alias normalized to `'contributor'` (with optional `candidate_committers` observation trait) */
+  | 'candidate_committer'
 
 export type CommandIntent =
   | 'pause'
@@ -713,8 +717,10 @@ export type ValidateTuningAdviceFn = (advice: {
 }
 
 // ============================================================================
-// Service Rule RBAC (3-Role: developer / maintainer / admin) & Roster Routing
+// Service Rule RBAC (4-Role: contributor / committer / maintainer / admin) & Roster Routing
 // ============================================================================
+
+export type CommitterGovernanceScope = 'repo_wide' | 'path_scoped'
 
 export interface ActorRoleInput {
   readonly login: string
@@ -731,6 +737,8 @@ export interface ActorRoleResolution {
   readonly isTrustedBot: boolean
   readonly isAdmin: boolean
   readonly isMaintainer: boolean
+  readonly isCommitter: boolean
+  readonly committerScope?: CommitterGovernanceScope
   readonly isSigMaintainer: boolean
   readonly isSigCommitter: boolean
   readonly isPathOwner: boolean

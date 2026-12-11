@@ -1,10 +1,10 @@
 /**
- * Service Rule Gate: 3-Role Developer RBAC (`admin` > `maintainer` > `developer`).
+ * Service Rule Gate: Unified 4-Role CANN & Community RBAC (`admin` > `maintainer` > `committer` > `contributor`).
  * Single source of truth for actor role resolution (`resolveActorRole`) and declarative action
- * authorization (`authorizeAction`), enforcing L-Sys invariants and full causal tracing.
+ * authorization (`authorizeAction`), enforcing L-Sys invariants, repository vs path Committer scoping, and full causal tracing.
  */
 import { matchesAnyGlob } from '../compiler/glob.ts'
-import { resolveOwnersForPaths } from '../compiler/owners.ts'
+import { resolveOwnersForFile, resolveOwnersForPaths } from '../compiler/owners.ts'
 import { findActiveCandidateCommitter, matchesRosterLogin } from '../compiler/sig-roster.ts'
 import { L_SYS_MAINTAINER_ONLY_ACTIONS } from '../schema/policy-v2.ts'
 import type {
@@ -12,6 +12,7 @@ import type {
   ActionAuthInput,
   ActorRoleInput,
   ActorRoleResolution,
+  CommitterGovernanceScope,
   CommunityRole,
   CompiledPolicy,
   PolicyAction,
@@ -40,6 +41,13 @@ const AUTHOR_SELF_SERVICE_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAct
   'pull.stop',
 ])
 
+const READONLY_EXPLAIN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
+  'issue.explain',
+  'issue.design',
+  'pull.explain',
+  'pull.design',
+])
+
 function buildRbacTrace(
   compiled: CompiledPolicy,
   reasonCode: string,
@@ -62,10 +70,23 @@ function loginsEqual(a: string, b: string, strictCase: boolean): boolean {
   return strictCase ? a.trim() === b.trim() : a.trim().toLowerCase() === b.trim().toLowerCase()
 }
 
+function isSynthesizedSigRootOwners(
+  rootOwners: readonly string[] | undefined,
+  sig: CompiledPolicy['admission']['sigRoster'],
+): boolean {
+  if (!rootOwners || !sig) return false
+  const synthetic = [...new Set([...sig.maintainers, ...sig.committers])]
+  return (
+    synthetic.length > 0
+    && rootOwners.length === synthetic.length
+    && rootOwners.every((entry, idx) => entry === synthetic[idx])
+  )
+}
+
 /**
- * Resolves a platform actor into the unified 3-role RBAC hierarchy (`admin` | `maintainer` | `developer`)
- * together with rich community context (`isSigMaintainer`, `isSigCommitter`, `isPathOwner`,
- * `isCandidateCommitter`, `isTrustedContributor`, `matchedModules`, `matchedSources`).
+ * Resolves a platform actor into the unified 4-role RBAC hierarchy (`admin` | `maintainer` | `committer` | `contributor`)
+ * together with rich CANN community context (`committerScope: 'repo_wide' | 'path_scoped'`,
+ * `isSigMaintainer`, `isSigCommitter`, `isPathOwner`, `isCandidateCommitter`, `isTrustedContributor`).
  */
 export function resolveActorRole(
   compiled: CompiledPolicy,
@@ -82,10 +103,11 @@ export function resolveActorRole(
   if (!isHuman || !login) {
     return Object.freeze({
       login,
-      role: 'developer' as const,
+      role: 'contributor' as const,
       isTrustedBot,
       isAdmin: false,
       isMaintainer: false,
+      isCommitter: false,
       isSigMaintainer: false,
       isSigCommitter: false,
       isPathOwner: false,
@@ -113,10 +135,16 @@ export function resolveActorRole(
   let isSigCommitter = false
   let isPathOwner = false
   let isExplicitMaintainer = false
+  let isExplicitCommitter = false
+  let isLocalRootOwner = false
+  let ownsAnySubdir = false
 
   if (input.platformRole === 'maintainer') {
     isExplicitMaintainer = true
     matchedSources.push('platform:maintainer')
+  } else if (input.platformRole === 'committer' || input.platformRole === 'collaborator') {
+    isExplicitCommitter = true
+    matchedSources.push('platform:committer')
   }
   if (matchesRosterLogin(compiled.service.rbac.maintainers, login, strictCase)) {
     isExplicitMaintainer = true
@@ -132,6 +160,22 @@ export function resolveActorRole(
     if (matchesRosterLogin(sig.committers, login, sig.strictCaseGitcodeId)) {
       isSigCommitter = true
       matchedSources.push(`sigRoster:${sig.sourceRepo}:committers`)
+    }
+  }
+
+  // Check local root OWNERS/MAINTAINERS vs subdirectory / `sig-info.yaml` `entry_configs` path ownership
+  const rootOwners = compiled.admission.ownersMap.get('')
+  const rootIsSynthesizedSig = isSynthesizedSigRootOwners(rootOwners, sig)
+  if (rootOwners && !rootIsSynthesizedSig && matchesRosterLogin(rootOwners, login, strictCase)) {
+    isLocalRootOwner = true
+    matchedSources.push('ownersMap:root')
+  }
+
+  for (const [dir, owners] of compiled.admission.ownersMap.entries()) {
+    if (dir === '' || dir === '.' || dir === '*') continue
+    if (matchesRosterLogin(owners, login, strictCase)) {
+      ownsAnySubdir = true
+      break
     }
   }
 
@@ -166,10 +210,26 @@ export function resolveActorRole(
     }
   }
 
-  const isMaintainer = isAdmin || isExplicitMaintainer || isSigMaintainer || isSigCommitter || isPathOwner
+  const hasMaintainerTier = isAdmin || isExplicitMaintainer || isSigMaintainer || isLocalRootOwner
+  const hasRepoWideCommitter =
+    !hasMaintainerTier
+    && (isSigCommitter || (isExplicitCommitter && !ownsAnySubdir))
+    && (!rootOwners || matchesRosterLogin(rootOwners, login, strictCase))
+  const hasPathScopedCommitter =
+    !hasMaintainerTier
+    && !hasRepoWideCommitter
+    && (ownsAnySubdir || isPathOwner || isSigCommitter || isExplicitCommitter)
 
-  // 3. Check Candidate Committer & Trusted Contributor (strictly developer tier — never escalates to maintainer!)
-  const activeCandidate = !isMaintainer
+  const isCommitter = hasRepoWideCommitter || hasPathScopedCommitter
+  const committerScope: CommitterGovernanceScope | undefined = hasRepoWideCommitter
+    ? 'repo_wide'
+    : hasPathScopedCommitter
+      ? 'path_scoped'
+      : undefined
+  const isMaintainer = isAdmin || hasMaintainerTier
+
+  // 3. Check optional Candidate Committer & Registered Contributor traits on `contributor` role
+  const activeCandidate = !isMaintainer && !isCommitter
     ? findActiveCandidateCommitter({
         candidates: compiled.admission.candidateCommitters,
         login,
@@ -190,16 +250,24 @@ export function resolveActorRole(
     matchedSources.push('trusted_contributor')
   }
 
-  const role: CommunityRole = isAdmin ? 'admin' : isMaintainer ? 'maintainer' : 'developer'
+  const role: CommunityRole = isAdmin
+    ? 'admin'
+    : hasMaintainerTier
+      ? 'maintainer'
+      : isCommitter
+        ? 'committer'
+        : 'contributor'
   const reasonCode = isAdmin
     ? 'ROLE_ADMIN'
-    : isMaintainer
+    : hasMaintainerTier
       ? 'ROLE_MAINTAINER'
-      : isCandidateCommitter
-        ? 'ROLE_DEVELOPER_CANDIDATE_COMMITTER'
-        : isTrustedContributor
-          ? 'ROLE_DEVELOPER_TRUSTED_CONTRIBUTOR'
-          : 'ROLE_DEVELOPER'
+      : isCommitter
+        ? (committerScope === 'repo_wide' ? 'ROLE_COMMITTER_REPO_WIDE' : 'ROLE_COMMITTER_PATH_SCOPED')
+        : isCandidateCommitter
+          ? 'ROLE_CONTRIBUTOR_CANDIDATE_OBSERVATION'
+          : isTrustedContributor
+            ? 'ROLE_CONTRIBUTOR_REGISTERED'
+            : 'ROLE_CONTRIBUTOR'
 
   return Object.freeze({
     login,
@@ -207,6 +275,8 @@ export function resolveActorRole(
     isTrustedBot: false,
     isAdmin,
     isMaintainer,
+    isCommitter,
+    ...(committerScope ? { committerScope } : {}),
     isSigMaintainer,
     isSigCommitter,
     isPathOwner,
@@ -219,16 +289,17 @@ export function resolveActorRole(
 }
 
 /**
- * Evaluates whether an actor is authorized to perform `input.action` under the compiled 3-role RBAC rules
- * and non-overridable L-Sys safety invariants.
+ * Evaluates whether an actor is authorized to perform `input.action` under the compiled 4-role RBAC rules,
+ * Committer repository/path scoping, and non-overridable L-Sys safety invariants.
  */
 export function authorizeAction(
   compiled: CompiledPolicy,
   input: ActionAuthInput,
 ): ActionAuthDecision {
+  const effectivePaths = input.changedPaths ?? input.actor.changedPaths
   const actorResolution = resolveActorRole(compiled, {
     ...input.actor,
-    changedPaths: input.changedPaths ?? input.actor.changedPaths,
+    changedPaths: effectivePaths,
     labels: input.labels ?? input.actor.labels,
     nowIso: input.nowIso ?? input.actor.nowIso,
   })
@@ -282,26 +353,66 @@ export function authorizeAction(
     return deny('L_SYS_CANDIDATE_COMMITTER_NON_BINDING', [`candidate=${actorResolution.login}`, `action=${input.action}`])
   }
 
-  // Quarantine guard: quarantined items block all non-maintainer interactions
-  if (input.isQuarantined && actorResolution.role === 'developer') {
+  // Quarantine guard: quarantined items block all ordinary contributor interactions
+  if (input.isQuarantined && actorResolution.role === 'contributor') {
     return deny('QUARANTINED_ITEM_NON_MAINTAINER_BLOCKED', [`actor=${actorResolution.login}`, `action=${input.action}`])
   }
 
   // Explicit blocked author deny-list from intake-guard
   if (
-    actorResolution.role === 'developer'
+    actorResolution.role === 'contributor'
     && matchesRosterLogin(compiled.service.ingress.guard.blockedAuthors, actorResolution.login, false)
   ) {
     return deny('BLOCKED_AUTHOR_DENIED', [`actor=${actorResolution.login}`])
   }
 
-  // Declarative 3-role RBAC permission matrix check
+  // Declarative 4-role RBAC permission matrix check
   if (actorResolution.role === 'admin') {
     return allow('AUTHORIZED_ADMIN')
   }
   if (requiredRoles.includes(actorResolution.role)) {
-    return allow(actorResolution.role === 'maintainer' ? 'AUTHORIZED_MAINTAINER' : 'AUTHORIZED_DEVELOPER')
+    // Path-scoped Committer (`entry_configs` / subdirectory OWNERS) must stay within owned paths on write/approval actions
+    if (
+      actorResolution.role === 'committer'
+      && actorResolution.committerScope === 'path_scoped'
+      && !READONLY_EXPLAIN_ACTIONS.has(input.action)
+    ) {
+      const strictCase = compiled.service.rbac.strictCaseId
+      const pathAuthorized =
+        Boolean(effectivePaths && effectivePaths.length > 0)
+        && effectivePaths!.every(fp => {
+          const nearest = resolveOwnersForFile(fp, compiled.admission.ownersMap)
+          return (
+            nearest.matchedDir !== undefined
+            && nearest.matchedDir !== ''
+            && matchesRosterLogin(nearest.owners, actorResolution.login, strictCase)
+          )
+        })
+      if (pathAuthorized) {
+        return allow('AUTHORIZED_COMMITTER')
+      }
+      if (
+        input.authorLogin
+        && loginsEqual(actorResolution.login, input.authorLogin, false)
+        && AUTHOR_SELF_SERVICE_ACTIONS.has(input.action)
+      ) {
+        return allow('AUTHORIZED_AUTHOR_SELF_SERVICE')
+      }
+      return deny('COMMITTER_OUT_OF_PATH_SCOPE', [
+        `actor=${actorResolution.login}`,
+        `action=${input.action}`,
+      ])
+    }
+
+    return allow(
+      actorResolution.role === 'maintainer'
+        ? 'AUTHORIZED_MAINTAINER'
+        : actorResolution.role === 'committer'
+          ? 'AUTHORIZED_COMMITTER'
+          : 'AUTHORIZED_CONTRIBUTOR',
+    )
   }
+
   // Author self-service on their own non-quarantined, non-blocked item (placed strictly after all L-Sys, quarantine, and deny-list guards).
   if (
     input.authorLogin

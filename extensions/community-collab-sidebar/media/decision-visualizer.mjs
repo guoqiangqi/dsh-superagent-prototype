@@ -1,0 +1,63 @@
+/** Shared native ESM renderer: only typed, role-filtered view data enters this module. */
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+const statusLabels = { done: '已完成', running: '执行中', pending_approval: '待维护者审发', blocked: '门禁阻断', skipped: '已跳过', unknown: '未知或未观测', idle: '待进入' }
+const levelLabels = { community: '社区级', repository: '仓库级', plugin: '插件策略' }
+const point = (index, count, radius) => [180 + radius * Math.cos(index * 2 * Math.PI / count - Math.PI / 2), 165 + radius * Math.sin(index * 2 * Math.PI / count - Math.PI / 2)]
+const xy = p => p.map(v => v.toFixed(2)).join(',')
+const missing = axis => axis.isNa === true || axis.score == null || !Number.isFinite(axis.score)
+export function renderRadarSvg(axes = [], opts = {}) {
+  if (axes.length < 3 || axes.length > 6) return '<p class="decision-empty">暂无可绘制的维度</p>'
+  const n = axes.length
+  const points = axes.map((axis, i) => missing(axis) ? null : point(i, n, 100 * Math.max(0, Math.min(1, axis.score / (axis.max || 100)))))
+  const grids = [0.25, 0.5, 0.75, 1].map(r => `<polygon class="radar-grid" points="${axes.map((_, i) => xy(point(i, n, 100 * r))).join(' ')}"/>`).join('')
+  // A missing axis has no numeric coordinate. Do not close a polygon through N/A as zero.
+  const shape = points.every(Boolean) ? `<polygon class="radar-area" points="${points.map(xy).join(' ')}"/>` : points.map((p, i) => p && points[(i + 1) % n] ? `<line class="radar-value" x1="${p[0]}" y1="${p[1]}" x2="${points[(i + 1) % n][0]}" y2="${points[(i + 1) % n][1]}"/>` : '').join('')
+  return `<svg class="decision-radar" viewBox="0 0 360 330" role="img" aria-label="${esc(opts.label || '多维评估雷达图')}">${grids}${shape}${axes.map((axis, i) => {
+    const end = point(i, n, 100); const label = point(i, n, 132); const p = points[i] ?? end
+    return `<line class="radar-grid" x1="180" y1="165" x2="${end[0]}" y2="${end[1]}"/><g data-evidence-key="${esc(axis.key)}" tabindex="0" role="button" aria-label="查看${esc(axis.label)}依据"><circle class="${missing(axis) ? 'radar-na' : 'radar-dot'}" cx="${p[0]}" cy="${p[1]}" r="5"/><text x="${label[0]}" y="${label[1]}" text-anchor="middle">${esc(axis.label)}<tspan x="${label[0]}" dy="16">${missing(axis) ? 'N/A' : esc(axis.score)}</tspan></text></g>`
+  }).join('')}</svg>${axes.some(missing) ? '<p class="decision-na-legend">冷启动保护：样本不足记 N/A，不按低分处理</p>' : ''}`
+}
+export function renderSwimlanesHtml(swimlanes = [], selectedCardId) {
+  const cards = swimlanes.flatMap(l => l.cards)
+  const selected = cards.find(c => c.id === selectedCardId) ?? cards[0]
+  return `<div class="decision-lanes">${swimlanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${lane.cards.map(card => `<button type="button" class="decision-node ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"><span class="tag">${esc(levelLabels[card.level])}</span><strong>${esc(card.title)}</strong><span class="decision-status ${esc(card.status)}">● ${esc(statusLabels[card.status])}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3><p>${esc(selected.summary)}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(selected.updatedAt || '—')}</p>${selected.evidence.map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
+}
+const breakdownAxes = candidate => ['moduleFit', 'loadHeadroom', 'roleFit', 'dutyBalance'].map((key, i) => ({ key, label: ['模块匹配', '负荷余量', '角色匹配', '职责均衡'][i], score: candidate?.scoreBreakdown?.[key] ?? null, isNa: candidate?.scoreBreakdown?.[key] == null, evidence: candidate?.rationale ?? '暂无推荐依据' }))
+const workloadLabels = { openIssuesAssigned: '在途 Issue', openPrsReviewing: '待审 PR', openPrsEngaged: '参与 PR', activeWipWeighted: '在途加权', maxActiveWip: '负荷上限', recent2dHandled: '近 2 日处理', recent7dHandled: '近 7 日处理', recent30dHandled: '近 30 日处理', medianResponseHours: '响应中位数（小时）', availability: '可用性', loadPressureRatio: '负荷压力' }
+function renderEvaluation(view, ui) {
+  const evaluation = view.evaluations.find(e => e.id === ui.evaluation) ?? view.evaluations[0]
+  if (!evaluation) return '<p>暂无评估</p>'
+  const candidate = evaluation.candidates?.find(c => c.handle === ui.candidate) ?? evaluation.candidates?.[0]
+  const axes = evaluation.id === 'triage' ? breakdownAxes(candidate) : evaluation.axes
+  return `<nav class="decision-tabs">${view.evaluations.map(e => `<button type="button" class="btn ${e.id === evaluation.id ? 'primary' : ''}" data-evaluation="${esc(e.id)}">${esc(e.title)}</button>`).join('')}</nav>${evaluation.id === 'triage' ? `<div class="decision-candidates">${(evaluation.candidates ?? []).map(c => `<button type="button" class="btn ${c === candidate ? 'primary' : ''}" data-candidate="${esc(c.handle)}">@${esc(c.handle)} · ${esc(c.tier)} · ${esc(c.totalScore ?? '—')}</button>`).join('') || '暂无候选人'}</div>` : ''}
+    ${evaluation.authorProfile ? `<p>@${esc(evaluation.authorProfile.login)} · ${esc(evaluation.authorProfile.guidanceText)} · L1 ${esc(evaluation.authorProfile.trustTier)} · 合入 ${esc(evaluation.authorProfile.prsMerged)} / 提交 ${esc(evaluation.authorProfile.prsOpened)}</p>` : ''}
+    ${renderRadarSvg(axes, { label: evaluation.title })}<div class="decision-evidence">${axes.map(axis => `<details data-axis-evidence="${esc(axis.key)}" ${ui.evidence === axis.key ? 'open' : ''}><summary>${esc(axis.label)} <span>${missing(axis) ? 'N/A' : esc(axis.score)}</span></summary><p>${esc(axis.evidence)}</p></details>`).join('')}</div>
+    ${candidate ? `<p>${esc(candidate.rationale)}</p><p>负荷核验：${candidate.capacityVerified ? '已核验' : '未核验'} · 过载风险：${esc(candidate.burnoutRisk ?? '—')}</p><dl class="decision-workload">${Object.entries(workloadLabels).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(candidate.workloadSnapshot?.[key] ?? '—')}</dd></div>`).join('')}</dl><p>匹配模块：${esc(candidate.matchedModules?.join('、') || '—')}</p><p>匹配路径：${esc(candidate.matchedPaths?.join('、') || '—')}</p>` : ''}
+    ${evaluation.id === 'triage' ? `<p>观察期陪审（非独立放行）：${(evaluation.coReviewers ?? []).map(c => `@${esc(c.handle)} / 导师 @${esc(c.mentor)} · ${esc(c.expiresAt)}`).join('；') || '—'}</p><p>过载避让：${esc(evaluation.avoidedOverloaded?.join('、') || '—')}</p>` : ''}
+    ${(evaluation.signals ?? []).map(s => `<details><summary>${esc(s.code)} · ${esc(s.severity)}</summary><p>${esc(s.evidence)}</p></details>`).join('')}`
+}
+export function renderDecisionViewHtml(view, ui = {}) {
+  if (!view) return '<div class="decision-empty">选择具体事项，查看决策轨迹与依据</div>'
+  return `<header class="decision-header"><div><strong>${esc(view.kind.toUpperCase())} #${view.number} · ${esc(view.title)}</strong><p><span class="tag">${esc(view.stage)}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}</div><footer class="decision-actions">${view.nextActions.map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
+}
+export function mountDecisionVisualizer(container, callbacks = {}) {
+  let view = null; let ui = {}
+  const render = () => { container.innerHTML = renderDecisionViewHtml(view, ui) }
+  const click = event => {
+    const button = event.target.closest?.('[data-decision-tab], [data-evaluation], [data-candidate], [data-decision-card], [data-evidence-key], [data-decision-refresh], [data-decision-close], [data-decision-action]')
+    if (!button || !container.contains(button)) return
+    const d = button.dataset
+    if (d.decisionRefresh !== undefined) return callbacks.onRefresh?.()
+    if (d.decisionClose !== undefined) return callbacks.onClose?.()
+    if (d.decisionAction !== undefined) return callbacks.onSendToAgent?.(view?.nextActions[Number(d.decisionAction)]?.prompt)
+    if (d.decisionTab) ui.tab = d.decisionTab
+    if (d.evaluation) { ui.evaluation = d.evaluation; ui.candidate = undefined }
+    if (d.candidate) ui.candidate = d.candidate
+    if (d.decisionCard) ui.selectedCardId = d.decisionCard
+    if (d.evidenceKey) ui.evidence = ui.evidence === d.evidenceKey ? undefined : d.evidenceKey
+    render()
+  }
+  const key = event => { if ((event.key === 'Enter' || event.key === ' ') && event.target.matches?.('[data-evidence-key]')) { event.preventDefault(); click(event) } }
+  container.addEventListener('click', click); container.addEventListener('keydown', key); render()
+  return { update(next) { view = next; render() }, clear() { view = null; ui = {}; render() }, dispose() { container.removeEventListener('click', click); container.removeEventListener('keydown', key) } }
+}

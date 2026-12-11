@@ -91,7 +91,8 @@ export class CommunityDispatch {
     const config = this.settings().guard
     const existing = this.corpus.getDeveloperProfile(source, repo, login)
     const preserveRosterMaintainer = config.trustRoster !== 'none' && existing?.trustTier === 'maintainer'
-    const engineMaintainer = this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer ?? false
+    const resolvedRole = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    const engineMaintainer = Boolean(resolvedRole?.isMaintainer || resolvedRole?.isCommitter)
     recordDeveloperSignal(this.corpus, {
       source,
       repo,
@@ -183,8 +184,9 @@ export class CommunityDispatch {
       }
 
       const login = item.user.login
+      const resolvedActor = this.policyEngine?.resolveActorRole({ login, isHuman: true })
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
-        || Boolean(this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer)
+        || Boolean(resolvedActor?.isMaintainer || resolvedActor?.isCommitter)
       const inTrusted = config.trustedLogins.some(t => sameName(t, login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, login)
       const profileCtx: ProfileContext = {
@@ -222,6 +224,7 @@ export class CommunityDispatch {
       if (decision.blocked) {
         this.policyEngine?.recordIngressDecision({
           trigger: pull ? 'pr.opened' : 'issue.opened',
+          targetSource: forge.source, targetRepo: forge.repository, targetKind: pull ? 'pr' : 'issue', targetNumber: number,
           actorLogin: login,
           blocked: true,
           quarantine: decision.quarantine,
@@ -275,8 +278,9 @@ export class CommunityDispatch {
     const forge = this.forges.get(input.source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     try {
+      const resolvedCommentActor = this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true })
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
-        || Boolean(this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true }).isMaintainer)
+        || Boolean(resolvedCommentActor?.isMaintainer || resolvedCommentActor?.isCommitter)
       const inTrusted = config.trustedLogins.some(t => sameName(t, input.login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, input.login)
       const isMaintainer = listedAllowed || inTrusted || inRoster
@@ -288,6 +292,7 @@ export class CommunityDispatch {
           const reason = `当前条目处于 \`${config.quarantineLabel}\` 隔离状态，需由维护者人工核验放行后再 @ 智能体。`
           this.policyEngine?.recordIngressDecision({
             trigger: 'command.mention',
+            targetSource: forge.source, targetRepo: forge.repository, targetKind: input.pull ? 'pr' : 'issue', targetNumber: input.number,
             actorLogin: input.login,
             blocked: true,
             quarantine: true,
@@ -325,6 +330,7 @@ export class CommunityDispatch {
       if (decision.blocked) {
         this.policyEngine?.recordIngressDecision({
           trigger: 'command.mention',
+          targetSource: forge.source, targetRepo: forge.repository, targetKind: input.pull ? 'pr' : 'issue', targetNumber: input.number,
           actorLogin: input.login,
           blocked: true,
           quarantine: decision.quarantine,
@@ -545,7 +551,7 @@ export class CommunityDispatch {
     if (this.policyEngine) {
       const dec = this.policyEngine.decide(
         { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' },
-        { repoKey: forge.repository, targetLabel: `${forge.source} #${current.number}` },
+        { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: 'issue', targetNumber: current.number, targetLabel: `${forge.source} #${current.number}` },
       )
       if (!dec.allowed) {
         this.log(`auto-responder ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
@@ -612,7 +618,7 @@ export class CommunityDispatch {
     if (this.policyEngine) {
       const dec = this.policyEngine.decide(
         { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'reviewer_recommendation' },
-        { repoKey: forge.repository, targetLabel: `${forge.source} #${current.number}` },
+        { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: 'issue', targetNumber: current.number, targetLabel: `${forge.source} #${current.number}` },
       )
       if (!dec.allowed) {
         this.log(`issue-triage-label ${forge.source} #${current.number} skipped by policy decision (${dec.reasonCode})`)
@@ -809,7 +815,7 @@ export class CommunityDispatch {
       if (this.policyEngine) {
         const dec = this.policyEngine.decide(
           { trigger: 'ci.failed', actorLogin: pr.user?.login || 'ci-runner', scenarioId: 'pr_ci_diagnosis' },
-          { repoKey: forge.repository, targetLabel: `${forge.source} !${number}` },
+          { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: 'pr', targetNumber: number, targetLabel: `${forge.source} !${number}` },
         )
         if (!dec.allowed) {
           this.log(`ci-doctor ${source} #${number} skipped by policy decision (${dec.reasonCode})`)
@@ -1054,7 +1060,8 @@ export class CommunityDispatch {
   /** True when `login` is an admin (`allowedSender` or `service.rbac`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
   async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
     if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
-    if (this.policyEngine?.resolveActorRole({ login, isHuman: true }).isMaintainer) return true
+    const resolvedTrust = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    if (resolvedTrust?.isMaintainer || resolvedTrust?.isCommitter) return true
     if (this.effectiveGuardConfig().trustedLogins.some(t => sameName(t, login))) return true
     return this.isRosterMaintainer(forge, login)
   }

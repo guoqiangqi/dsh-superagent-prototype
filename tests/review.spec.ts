@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { expect, it } from 'vitest'
+import { afterAll, expect, it, vi } from 'vitest'
 import { reviewProgress } from '../src/app/review-dispatch.ts'
 import { implementHoldRelay, issueCheckRelay, reviewRelay, reviewSummaryRelay } from '../src/app/notices.ts'
 import { judgeIntent } from '../src/app/intent.ts'
@@ -14,6 +14,16 @@ import { earlierReviews, type ReviewPost } from '../src/plugins/review/format.ts
 import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/plugins/review/registry.ts'
 import { reviewerOf } from '../src/plugins/review/reviewer.ts'
 import { ReviewSettingsSchema, appliedReview } from '../src/plugins/review/settings.ts'
+
+// Keep Claude fixture transcripts in an isolated temporary home, never the user's real profile.
+const reviewTestHome = vi.hoisted(() => ({ path: '' }))
+vi.mock('node:os', async importOriginal => {
+  const os = await importOriginal<typeof import('node:os')>()
+  const { mkdtempSync } = await import('node:fs')
+  reviewTestHome.path = mkdtempSync(os.tmpdir() + '/sa-review-home-')
+  return { ...os, homedir: () => reviewTestHome.path }
+})
+afterAll(() => { if (reviewTestHome.path) rmSync(reviewTestHome.path, { recursive: true, force: true }) })
 
 const rule = { ownership: 'either' as const, ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS' }
 const agent = (id: string, enabled = true, model: ReviewAgent['model'] = { provider: 'moark', model: 'flash' }): ReviewAgent =>

@@ -1,3 +1,4 @@
+import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** Schedules the intake-dedup plugin before Issue Check / Triage and before PR Triage / Review across GitHub and GitCode. */
 import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CorpusStatusEntry } from '../analysis/corpus.ts'
@@ -52,7 +53,7 @@ export class DedupDispatch {
     corpus?: CorpusStore,
     onMergedPull?: (forge: Forge, item: CorpusItem) => void,
     private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
-    private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
+    private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
     onClosedItem?: (forge: Forge, item: CorpusItem) => void,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
@@ -216,7 +217,7 @@ export class DedupDispatch {
           actorLogin: item.user.login || 'external',
           scenarioId: 'issue_root_cause_dedup',
         },
-        { repoKey: forge.repository, targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}` },
+        { repoKey: forge.repository, targetSource: forge.source, targetRepo: forge.repository, targetKind: pull ? 'pr' : 'issue', targetNumber: number, targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}` },
       )
       if (!dec.allowed) {
         this.log(`intake-dedup ${forge.source} ${pull ? 'PR' : 'issue'} #${number} skipped by policy decision (${dec.reasonCode})`)

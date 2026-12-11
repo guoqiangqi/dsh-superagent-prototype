@@ -316,7 +316,7 @@ export function createGatewayRequestHandler(
 
         const unresolvedCards = (inbox?.cards ?? []).filter(
           c => c.authorityStatus === 'Hypothesis_Pending_Human_Decision'
-            && (c.scopeAccess !== 'out_of_scope_readonly' || viewer.role === 'candidate_committer'),
+            && (c.scopeAccess !== 'out_of_scope_readonly' || Boolean(viewer.candidateObservation)),
         )
         const assignedDecisions = unresolvedCards.filter(c => c.routingBucket === 'assigned_to_me')
 
@@ -615,11 +615,11 @@ export function createGatewayRequestHandler(
           const svc = options.resolveRepoService(item.repository)?.service ?? options.resolveRepoService(item.id)?.service
           if (!svc) continue
           const viewer = await svc.authenticate(token)
-          maxRank = Math.max(maxRank, roleRankOf(viewer.role))
+          maxRank = Math.max(maxRank, roleRankOf(viewer))
         }
         if (maxRank === 0) {
           const viewer = await fallbackService.authenticate(token)
-          maxRank = roleRankOf(viewer.role)
+          maxRank = roleRankOf(viewer)
         }
         return {
           jsonrpc: '2.0',
@@ -868,6 +868,16 @@ export function createGatewayRequestHandler(
       if (pathname.startsWith('/gateway/api/')) {
         const activeSvc = requirePeerService()
         if (!activeSvc) return
+
+        if (method === 'GET' && pathname.startsWith('/gateway/api/items/')) {
+          const target = /^\/gateway\/api\/items\/(issue|pr)\/([1-9]\d*)\/decision-view$/.exec(pathname)
+          if (!target || !Number.isSafeInteger(Number(target[2]))) {
+            await activeSvc.authenticate(token)
+            sendJson(res, 400, { error: 'INVALID_TARGET' }); return
+          }
+          sendJson(res, 200, await activeSvc.getItemDecisionView(token, target[1] as 'issue' | 'pr', Number(target[2])))
+          return
+        }
 
         if (pathname === '/gateway/api/whoami' && method === 'GET') {
           const viewer = await activeSvc.authenticate(token)

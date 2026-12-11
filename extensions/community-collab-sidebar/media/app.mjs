@@ -1,3 +1,4 @@
+import { mountDecisionVisualizer } from './decision-visualizer.mjs'
 import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications as countUnread, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
 /**
  * Shared Client Controller for VS Code / Antigravity / OpenCode Sidebar Webview & Standalone IDE Split Preview (`app.mjs`).
@@ -183,6 +184,7 @@ const renderGate = createRenderGate(() => renderActiveTab(), pending => {
   if (el) el.hidden = !pending
 }, editingInteractionActive)
 function clearRepositoryView() {
+  clearDecisionView()
   state.maintainerInbox = null
   state.notificationsFeed = null
   state.contributorOverview = null
@@ -492,6 +494,7 @@ function syncShellMode() {
   const shell = document.getElementById('ideShell')
   const expandBtn = document.getElementById('btnExpandIdeStage')
   if (!shell) return
+  shell.classList.toggle('ide-webview', Boolean(vscodeApi))
   if (state.sidebarOnly) {
     shell.classList.add('sidebar-only')
     if (!vscodeApi && expandBtn) expandBtn.style.display = 'inline-block'
@@ -501,13 +504,18 @@ function syncShellMode() {
   }
 }
 
-function roleLabel(role, isAdmin = false) {
+function roleLabel(role, isAdmin = false, viewer = null) {
   if (isAdmin && role === 'maintainer') return 'Admin · Maintainer 协同视图'
   switch (role) {
-    case 'maintainer': return 'Maintainer · 正式维护者'
-    case 'committer': return 'Committer · 模块评审人'
-    case 'candidate_committer': return 'Candidate · 观察期陪审'
-    default: return 'Contributor · 社区贡献者'
+    case 'maintainer': return 'Maintainer · SIG 维护者'
+    case 'committer':
+      return viewer?.committerScope === 'path_scoped'
+        ? 'Committer · 路径审批者'
+        : 'Committer · 仓库审批者'
+    default:
+      return viewer?.candidateObservation
+        ? 'Contributor · 观察期陪审'
+        : 'Contributor · 社区贡献者'
   }
 }
 
@@ -537,6 +545,7 @@ function updateRepoSelectLabels() {
 
 async function switchToRepo(repoName, preferredTab = '') {
   if (!repoName) return
+  clearDecisionView()
   ++state.authSwitchSeq
   clearRepositoryView()
   state.repo = repoName
@@ -548,11 +557,17 @@ async function switchToRepo(repoName, preferredTab = '') {
   }
 }
 
+let refreshSeq = 0
 async function refreshAll(options = {}) {
   const { rethrowOnError = false, tokenOverride, background = false } = options
   const candidateRepo = state.repo
   const candidateToken = tokenOverride !== undefined ? tokenOverride : state.token
-  const switchSeq = ++state.authSwitchSeq
+  const requestSeq = ++refreshSeq
+  const keepDecision = background && candidateToken === state.token && candidateRepo !== ALL_REPOS_VALUE
+    && (!selectedDecision || actionContextCurrent(selectedDecision.context))
+  if (!keepDecision) { clearDecisionView(); ++state.authSwitchSeq }
+  const switchSeq = state.authSwitchSeq
+  const superseded = () => requestSeq !== refreshSeq || switchSeq !== state.authSwitchSeq || candidateRepo !== state.repo
   try {
     // Multi-repo Aggregated Workspace mode (`__all__`)
     if (state.multiRepo && candidateRepo === ALL_REPOS_VALUE) {
@@ -560,7 +575,7 @@ async function refreshAll(options = {}) {
         apiFetch('/gateway/api/workspace/summary', { tokenOverride: candidateToken, repoOverride: '' }),
         fetch(`${state.gatewayUrl}/gateway/api/personas`).then(r => r.json()).catch(() => ({ personas: [] })),
       ])
-      if (switchSeq !== state.authSwitchSeq) {
+      if (superseded()) {
         return { committed: false, superseded: true }
       }
       state.token = candidateToken
@@ -575,11 +590,11 @@ async function refreshAll(options = {}) {
           ? 'maintainer'
           : summary.repositories.some(r => r.role === 'committer')
             ? 'committer'
-            : summary.repositories.some(r => r.role === 'candidate_committer')
-              ? 'candidate_committer'
-              : 'contributor',
+            : 'contributor',
         isAdmin: summary.repositories.some(r => r.isAdmin),
-        capabilities: { canViewMaintainerInbox: summary.repositories.some(r => r.role !== 'contributor') },
+        capabilities: {
+          canViewMaintainerInbox: summary.repositories.some(r => r.role !== 'contributor' || Boolean(r.candidateObservation)),
+        },
       }
       const validAllTabs = ['all-todos', 'all-notices']
       if (!validAllTabs.includes(state.activeTab)) {
@@ -597,7 +612,7 @@ async function refreshAll(options = {}) {
     }
 
     const who = await apiFetch('/gateway/api/whoami', { tokenOverride: candidateToken, repoOverride: candidateRepo })
-    if (switchSeq !== state.authSwitchSeq) return { committed: false, superseded: true }
+    if (superseded()) return { committed: false, superseded: true }
     const nextViewer = who.viewer
     const nextPersonas = who.personas ?? []
     const isMaintView = Boolean(nextViewer.capabilities.canViewMaintainerInbox)
@@ -618,7 +633,7 @@ async function refreshAll(options = {}) {
     ])
 
     // Ignore out-of-order stale completions when a newer PAT / persona switch already started (`R3-06`)
-    if (switchSeq !== state.authSwitchSeq) {
+    if (superseded()) {
       return { committed: false, superseded: true }
     }
 
@@ -655,7 +670,7 @@ async function refreshAll(options = {}) {
       state.activeTab = validTabs[0]
     }
 
-    syncViewerHeader(state.viewer, roleLabel(state.viewer.role, Boolean(state.viewer.isAdmin)))
+    syncViewerHeader(state.viewer, roleLabel(state.viewer.role, Boolean(state.viewer.isAdmin), state.viewer))
 
     renderPersonaSelector()
 
@@ -676,7 +691,7 @@ async function refreshAll(options = {}) {
     renderGate.request(background && isEditing(document.activeElement))
     return { committed: true, superseded: false }
   } catch (err) {
-    if (switchSeq !== state.authSwitchSeq) {
+    if (superseded()) {
       return { committed: false, superseded: true }
     }
     const sameRepoView = Boolean(state.viewer) && (
@@ -1170,7 +1185,7 @@ function renderMaintainerInbox(container) {
   const q = inbox.attentionQuota
   const totalSavedRuns = inbox.cards.reduce((s, c) => s + c.savedDownstreamRuns, 0)
   const totalSavedNpu = inbox.cards.reduce((s, c) => s + c.savedNpuJobs, 0)
-  const isCandidate = inbox.viewer.role === 'candidate_committer'
+  const isCandidate = Boolean(inbox.viewer.candidateObservation)
 
   let html = `
     <div class="quota-banner">
@@ -1275,6 +1290,8 @@ function renderMaintainerInbox(container) {
 
     const hasStructuredReview = Boolean(card.heldDraft?.structuredReview)
     cardHtml += `<article data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
+    const decisionKind = card.heldDraft ? (card.heldDraft.isPull ? 'pr' : 'issue') : (String(card.stage).startsWith('P') ? 'pr' : 'issue')
+    cardHtml += (card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number)).join('')
     if (!hasStructuredReview) {
       cardHtml += `
         <div class="card-meta-row">
@@ -1928,6 +1945,7 @@ function renderNotificationsTab(container) {
     const tone = noticeTone(n, isRead)
     const targetRef = n.targetKind !== 'repo' && n.targetNumber ? `${n.targetKind === 'pr' ? 'PR' : 'Issue'} #${n.targetNumber}` : ''
     const actions = `
+      ${decisionButton(n.targetKind, n.targetNumber)}
       ${n.localCodingAgentCommand ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-notice-send-agent="${esc(n.localCodingAgentCommand)}" data-pr-num="${esc(n.targetNumber ?? '')}">交给 Agent 修复</button>` : ''}
       ${targetRef ? `<button class="btn ${!n.localCodingAgentCommand && tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(n.notificationId)}">${ICONS.check}已知晓</button>` : ''}
@@ -2223,7 +2241,7 @@ function renderContributorWorkTab(container) {
             ${item.linkedGoalTicketId && item.linkedGoalTicketId.toLowerCase() !== `${item.kind}#${item.number}` ? `<span class="tag">${esc(formatTargetRefLabel(item.linkedGoalTicketId))}</span>` : ''}
           </div>
         </div>
-        <div class="card-title">${esc(item.title)}</div>
+        <div class="card-title">${esc(item.title)}</div>${decisionButton(item.kind, item.number)}
         <div style="font-size:12px;color:${statusColor};font-weight:600;">${esc(item.statusSummary)}</div>
 
         ${hasPrReview ? `
@@ -2832,6 +2850,7 @@ function bindGlobalChrome() {
 
   document.getElementById('repoSelect')?.addEventListener('change', async (e) => {
     const selected = String(e.target.value || '').trim()
+    clearDecisionView()
     ++state.authSwitchSeq
     clearRepositoryView()
     state.repo = selected
@@ -2859,6 +2878,7 @@ function bindGlobalChrome() {
       if (msg.scopeKey === buildAlertScopeKey(alertContext())) navigateToAlert(msg)
     }
     if (msg?.type === 'tokenUpdated'  && typeof msg.token === 'string') {
+      clearDecisionView()
       ++state.authSwitchSeq
       clearRepositoryView()
       await refreshAll({ tokenOverride: msg.token })
@@ -3009,6 +3029,69 @@ document.getElementById('urgentAlertView')?.addEventListener('click', () => {
   document.getElementById('urgentAlert').hidden = true
 })
 document.getElementById('urgentAlertDismiss')?.addEventListener('click', () => { document.getElementById('urgentAlert').hidden = true })
+let decisionSeq = 0
+let selectedDecision = null
+let decisionTrigger = null
+let decisionRenderer = null
+function decisionButton(kind, number) {
+  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1) return ''
+  const key = `${kind}:${number}`
+  return `<button class="btn compact ${selectedDecision?.key === key ? 'decision-selected' : ''}" type="button" data-open-decision="${key}">决策轨迹与依据</button>`
+}
+function clearDecisionView() {
+  ++decisionSeq
+  selectedDecision = null
+  decisionRenderer?.clear()
+  document.getElementById('decisionStage')?.classList.remove('decision-open')
+  document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.remove('decision-selected'))
+}
+function closeDecisionView() { clearDecisionView(); decisionTrigger?.focus?.(); decisionTrigger = null }
+async function openDecisionView(kind, number, trigger) {
+  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1 || !state.repo || state.repo === '__all__') return
+  if (trigger) decisionTrigger = trigger
+  const seq = ++decisionSeq
+  const context = captureActionContext()
+  selectedDecision = { kind, number, key: `${kind}:${number}`, context }
+  document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.toggle('decision-selected', b.dataset.openDecision === selectedDecision.key))
+  if (vscodeApi) { vscodeApi.postMessage({ type: 'openDecisionInspector', repository: state.repo, kind, number }); return }
+  const stage = document.getElementById('decisionStage')
+  stage?.classList.add('decision-open')
+  if (stage) stage.innerHTML = '<p class="decision-empty" role="status">正在加载决策轨迹…</p>'
+  try {
+    const view = await apiFetch(`/gateway/api/items/${kind}/${number}/decision-view`)
+    if (seq !== decisionSeq || !actionContextCurrent(context)) return
+    decisionRenderer?.update(view)
+    stage?.querySelector('[data-decision-close]')?.focus()
+  } catch (error) {
+    if (seq !== decisionSeq || !actionContextCurrent(context)) return
+    if (stage) stage.innerHTML = `<p class="decision-empty">${esc(error.message)}</p><button class="btn" data-decision-close>关闭</button>`
+  }
+}
+function initDecisionWorkbench() {
+  const stage = document.getElementById('decisionStage')
+  if (stage) decisionRenderer = mountDecisionVisualizer(stage, { onClose: closeDecisionView,
+    onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number),
+    onSendToAgent: async prompt => { if (typeof prompt !== 'string') return; await navigator.clipboard?.writeText(prompt); showToast('协同指令已复制，可粘贴到真实 Coding Agent。') } })
+  document.addEventListener('click', event => {
+    const trigger = event.target.closest?.('[data-open-decision]')
+    if (!trigger) return
+    const match = /^(issue|pr):([1-9]\d*)$/.exec(trigger.dataset.openDecision)
+    if (match) void openDecisionView(match[1], Number(match[2]), trigger)
+  })
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && selectedDecision) closeDecisionView() })
+  const debug = document.getElementById('mcpDebugDrawer')
+  if (debug) debug.hidden = urlParams.get('debug') !== 'mcp'
+  const resizer = document.querySelector?.('.pane-resizer')
+  const resize = width => document.getElementById('ideShell')?.style.setProperty('--sidebar-width', `${Math.max(340, Math.min(width, (globalThis.innerWidth || 1200) - 390))}px`)
+  resizer?.addEventListener('pointerdown', event => {
+    resizer.setPointerCapture?.(event.pointerId)
+    const move = e => resize(e.clientX)
+    const stop = () => { resizer.removeEventListener('pointermove', move); resizer.removeEventListener('pointerup', stop); resizer.removeEventListener('pointercancel', stop) }
+    resizer.addEventListener('pointermove', move); resizer.addEventListener('pointerup', stop); resizer.addEventListener('pointercancel', stop)
+  })
+  resizer?.addEventListener('keydown', event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); resize(resizer.getBoundingClientRect().left + (event.key === 'ArrowLeft' ? -20 : 20)) } })
+}
+initDecisionWorkbench()
 initTheme()
 syncShellMode()
 bindGlobalChrome()

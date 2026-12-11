@@ -16,9 +16,85 @@ const HERE = fileURLToPath(new URL('.', import.meta.url))
 const SECRET_KEY = 'communityCollab.gitcodePat'
 
 const providers = new Set()
+export class DecisionInspectorPanel {
+  constructor(provider) { this.provider = provider; this.requestSeq = 0; this.ready = false; this.pending = null; this.panel = null; this.target = null }
+  clear() {
+    ++this.requestSeq; this.target = null; this.pending = null; this.allowedPrompts = new Set()
+    this.panel?.webview.postMessage({ type: 'clearDecisionView' })
+  }
+  theme(mode) { this.panel?.webview.postMessage({ type: 'themeMode', mode }) }
+  dispose() { this.clear(); const panel = this.panel; this.panel = null; panel?.dispose() }
+  ensurePanel() {
+    if (this.panel) { this.panel.reveal(vscode.ViewColumn.Beside); return }
+    const mediaRoot = vscode.Uri.file(join(HERE, 'media'))
+    const panel = vscode.window.createWebviewPanel('communityCollab.decisionInspector', '决策轨迹与依据', vscode.ViewColumn.Beside,
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [mediaRoot] })
+    this.panel = panel; this.ready = false
+    const uri = file => String(panel.webview.asWebviewUri(vscode.Uri.file(join(HERE, 'media', file))))
+    const css = uri('styles.css'); const renderer = uri('decision-visualizer.mjs')
+    // Independent HTML: neither the bootstrap nor any credential is copied from the sidebar.
+    panel.webview.html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="${css}"></head><body class="decision-inspector-body"><main id="inspector"></main><script type="module">
+      import { mountDecisionVisualizer } from '${renderer}';
+      const api = acquireVsCodeApi();
+      let mode = 'system';
+      function theme() { const light = mode === 'light' || (mode === 'system' && (document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light'))); document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark'); document.documentElement.setAttribute('data-theme-mode', mode); }
+      new MutationObserver(theme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+      const renderer = mountDecisionVisualizer(document.getElementById('inspector'), { onRefresh: () => api.postMessage({ type: 'refreshDecisionInspector' }), onClose: () => api.postMessage({ type: 'closeDecisionInspector' }), onSendToAgent: prompt => api.postMessage({ type: 'sendToCodingAgent', prompt }) });
+      window.addEventListener('message', ({data}) => { if (data.type === 'renderDecisionView') renderer.update(data.view); if (data.type === 'clearDecisionView') renderer.clear(); if (data.type === 'inspectorError') { renderer.clear(); document.getElementById('inspector').textContent = data.message; } if (data.type === 'themeMode') { mode = data.mode; theme(); } });
+      theme(); api.postMessage({ type: 'inspectorReady' });
+    </script></body></html>`
+    panel.onDidDispose(() => { if (this.panel === panel) { this.clear(); this.panel = null; this.ready = false } })
+    panel.webview.onDidReceiveMessage(async msg => {
+      if (this.panel !== panel) return
+      if (msg?.type === 'inspectorReady') {
+        this.ready = true; this.theme(this.provider.themeStore().get('communityCollab.themeMode', 'system'))
+        if (this.pending) panel.webview.postMessage(this.pending)
+        this.pending = null
+      } else if (msg?.type === 'refreshDecisionInspector' && this.target) await this.open(this.target)
+      else if (msg?.type === 'closeDecisionInspector') this.dispose()
+      else if (msg?.type === 'sendToCodingAgent' && typeof msg.prompt === 'string') {
+        // Only prompts from the latest authorized payload may leave this panel.
+        if (this.allowedPrompts?.has(msg.prompt)) await this.provider.sendToCodingAgent(msg.prompt)
+      }
+    })
+  }
+  async open(target) {
+    const { repository, kind, number } = target ?? {}
+    if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1
+      || typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || repository.split('/').some(p => p === '.' || p === '..')) return
+    if (this.provider.alertContext && this.provider.alertContext.repository !== repository) return
+    if (!this.provider.savedToken) {
+      const readSeq = ++this.requestSeq; const readEpoch = this.provider.epoch
+      const savedToken = await this.provider.context.secrets.get(SECRET_KEY) ?? ''
+      if (readSeq !== this.requestSeq || readEpoch !== this.provider.epoch) return
+      this.provider.savedToken = savedToken
+    }
+    if (!this.provider.savedToken) return
+    this.ensurePanel()
+    this.target = { repository, kind, number }
+    const seq = ++this.requestSeq; const epoch = this.provider.epoch; const token = this.provider.savedToken; const panel = this.panel
+    this.allowedPrompts = new Set(); this.pending = null; panel.webview.postMessage({ type: 'clearDecisionView' })
+    const current = () => seq === this.requestSeq && epoch === this.provider.epoch && token === this.provider.savedToken && this.panel === panel
+    try {
+      const res = await this.provider.fetchImpl(`${this.provider.getGatewayUrl()}/gateway/api/items/${kind}/${number}/decision-view`, { headers: { Authorization: `Bearer ${token}`, 'X-Community-Repo': repository } })
+      if (!res.ok) throw new Error(`决策轨迹加载失败（HTTP ${res.status}）`)
+      const view = await res.json()
+      if (!current()) return
+      this.allowedPrompts = new Set((view.nextActions ?? []).map(a => a.prompt))
+      const message = { type: 'renderDecisionView', view }
+      if (this.ready) panel.webview.postMessage(message); else this.pending = message
+    } catch (error) {
+      if (!current()) return
+      const message = { type: 'inspectorError', message: error instanceof Error ? error.message : '决策轨迹加载失败' }
+      if (this.ready) panel.webview.postMessage(message); else this.pending = message
+    }
+  }
+}
+
 export class CommunitySidebarProvider {
   constructor(context, { fetchImpl = globalThis.fetch, pollIntervalMs = 30_000, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval } = {}) {
     this.context = context
+    this.inspector = new DecisionInspectorPanel(this)
     this.view = undefined
     this.fetchImpl = fetchImpl
     this.pollIntervalMs = pollIntervalMs
@@ -60,7 +136,7 @@ export class CommunitySidebarProvider {
     const context = { gatewayUrl: msg.gatewayUrl, repository: msg.repository, platform: msg.platform ?? '', login: msg.viewerLogin,
       canViewMaintainerInbox: Boolean(msg.canViewMaintainerInbox) }
     const key = buildAlertScopeKey(context)
-    if (!this.alertContext || key !== buildAlertScopeKey(this.alertContext)) ++this.epoch
+    if (!this.alertContext || key !== buildAlertScopeKey(this.alertContext)) { ++this.epoch; this.inspector.clear() }
     this.alertContext = context
     const previous = this.alertScopes[key] ?? {}
     // Compare-and-swap: delayed page snapshots cannot replace a newer host poll.
@@ -124,13 +200,35 @@ export class CommunitySidebarProvider {
   }
   disposeView() {
     ++this.epoch
+    this.inspector.clear()
     if (this.timer) this.clearIntervalImpl(this.timer)
     this.timer = undefined
     this.probeController?.abort()
     for (const disposable of this.disposables.splice(0)) disposable.dispose()
     this.view = undefined
   }
-  dispose() { this.disposeView(); providers.delete(this) }
+  dispose() { this.inspector.dispose(); this.disposeView(); providers.delete(this) }
+
+  async sendToCodingAgent(prompt) {
+        let chatOpened = false
+        try {
+          await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt })
+          chatOpened = true
+        } catch {
+          chatOpened = false
+        }
+        try {
+          await vscode.env.clipboard.writeText(prompt)
+          if (!chatOpened) {
+            vscode.window.showInformationMessage('协同指令已复制至剪贴板，请直接在当前 IDE Coding Agent 对话框粘贴执行。')
+          }
+        } catch (err) {
+          if (!chatOpened) {
+            const notify = vscode.window.showErrorMessage ?? vscode.window.showInformationMessage
+            notify(`派发协同指令失败：${err instanceof Error ? err.message : String(err)}`)
+          }
+        }
+  }
 
   getGatewayUrl() {
     return vscode.workspace.getConfiguration('communityCollab').get('gatewayUrl', 'http://127.0.0.1:3088')
@@ -170,16 +268,18 @@ export class CommunitySidebarProvider {
 
     this.disposables.push(webviewView.onDidChangeVisibility(() => {
       ++this.epoch
+      this.inspector.clear()
       if (webviewView.visible) this.syncToWebview()
       this.updatePolling()
     }), webviewView.onDidDispose(() => this.disposeView()))
     this.disposables.push(webviewView.webview.onDidReceiveMessage(async (msg) => {
       if (!msg || typeof msg !== 'object') return
 
+      if (msg.type === 'openDecisionInspector') { await this.inspector.open(msg); return }
       if (msg.type === 'syncAlertState') { await this.receiveAlertState(msg); return }
       if (msg.type === 'saveThemeMode') {
         // Appearance is a per-user preference, kept across workspaces.
-        if (['light', 'dark', 'system'].includes(msg.mode)) await this.themeStore().update('communityCollab.themeMode', msg.mode)
+        if (['light', 'dark', 'system'].includes(msg.mode)) { await this.themeStore().update('communityCollab.themeMode', msg.mode); this.inspector.theme(msg.mode) }
         return
       }
       if (msg.type === 'requestAlertState') {
@@ -188,6 +288,7 @@ export class CommunitySidebarProvider {
       }
       if (msg.type === 'clearAlertContext') {
         ++this.epoch
+        this.inspector.clear()
         this.alertContext = null
         this.probeController?.abort()
         this.setBadge(0)
@@ -196,6 +297,7 @@ export class CommunitySidebarProvider {
       }
       if (msg.type === 'savePat'  && typeof msg.token === 'string') {
         ++this.epoch
+        this.inspector.clear()
         this.savedToken = msg.token.trim()
         await this.context.secrets.store(SECRET_KEY, this.savedToken)
         this.updatePolling()
@@ -203,24 +305,7 @@ export class CommunitySidebarProvider {
       }
 
       if (msg.type === 'sendToCodingAgent' && typeof msg.prompt === 'string') {
-        let chatOpened = false
-        try {
-          await vscode.commands.executeCommand('workbench.action.chat.open', { query: msg.prompt })
-          chatOpened = true
-        } catch {
-          chatOpened = false
-        }
-        try {
-          await vscode.env.clipboard.writeText(msg.prompt)
-          if (!chatOpened) {
-            vscode.window.showInformationMessage('协同指令已复制至剪贴板，请直接在当前 IDE Coding Agent 对话框粘贴执行。')
-          }
-        } catch (err) {
-          if (!chatOpened) {
-            const notify = vscode.window.showErrorMessage ?? vscode.window.showInformationMessage
-            notify(`派发协同指令失败：${err instanceof Error ? err.message : String(err)}`)
-          }
-        }
+        await this.sendToCodingAgent(msg.prompt)
       }
 
       if (msg.type === 'openYamlDraft' && typeof msg.yamlText === 'string') {
@@ -250,6 +335,7 @@ export class CommunitySidebarProvider {
 export function activate(context) {
   const provider = new CommunitySidebarProvider(context)
   context.subscriptions.push(provider)
+  context.subscriptions.push(vscode.commands.registerCommand('communityCollab.openDecisionInspector', target => provider.inspector.open(target)))
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('communityCollab.sidebarView', provider, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -266,6 +352,7 @@ export function activate(context) {
       })
       if (pat !== undefined) {
         ++provider.epoch
+        provider.inspector.clear()
         provider.savedToken = pat.trim()
         provider.alertContext = null
         provider.setBadge(0)

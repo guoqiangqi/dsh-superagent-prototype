@@ -175,6 +175,8 @@ export interface CreateSaPolicyEngineBridgeHostOptions {
   readonly policyEngine: SaPolicyEngineBridgeLike
   readonly getForge: () => SaForgeLike | PolicyGatedForge | undefined
   readonly runtime?: SaRuntimeLike
+  readonly getIndexedItem?: McpGatewayHost['getIndexedItem']
+  readonly getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']
   readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
   readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
   /** Optional reader for SA `ci-doctor` structured SQLite diagnosis cache (`plugin_cache`). */
@@ -1567,6 +1569,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const forge = options.getForge()
       return forge ? forge.changedPaths(number).catch(() => []) : []
     },
+    getIndexedItem: options.getIndexedItem,
+    getTargetDecisionTrace: options.getTargetDecisionTrace,
     listIndexedItems: listIndexedItemsSync,
     listConfirmedDecisions: () => {
       const persisted = options.policyEngine.listConfirmedDecisions?.(200)
@@ -2426,6 +2430,8 @@ export interface SaMcpProjectMountTarget {
   readonly getRepository: () => string
   readonly getPrimarySource?: () => 'gitcode' | 'github'
   readonly getGitcodeApiBase?: () => string | undefined
+  readonly getIndexedItem?: McpGatewayHost['getIndexedItem']
+  readonly getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']
   readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
   readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
   readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
@@ -2480,6 +2486,8 @@ export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOption
       policyEngine: target.policyEngine,
       getForge: target.getForge,
       runtime: target.runtime,
+      getIndexedItem: target.getIndexedItem,
+      getTargetDecisionTrace: target.getTargetDecisionTrace,
       ...(target.listCorpusItems ? { listCorpusItems: target.listCorpusItems } : {}),
       ...(target.listMaintainerCards ? { listMaintainerCards: target.listMaintainerCards } : {}),
       ...(target.getCiDiagnosis ? { getCiDiagnosis: target.getCiDiagnosis } : {}),

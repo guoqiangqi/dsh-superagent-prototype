@@ -21,67 +21,7 @@
   </script>
 </head>
 <body>
-  <div id="ideShell" class="ide-shell">
-    <!-- Left Stage: Browser IDE Split-Screen Simulation (Auto-hidden inside actual VS Code / Antigravity sidebar) -->
-    <section class="ide-left-stage" aria-label="IDE 原位协同与 MCP 协议实时联动演示区">
-      <header class="ide-stage-topbar">
-        <div class="stage-brand">
-          <span>VS Code / Antigravity / OpenCode 本地工作区</span>
-          <span class="stage-pill">零新增独立门户 · MCP 原位无感协同</span>
-        </div>
-        <div class="btn-row" style="margin:0;">
-          <button id="btnCopyMcpJson" class="btn" type="button">复制 MCP 配置</button>
-          <button id="btnTestIsolation" class="btn" type="button" title="验证用户 MCP 网关与 Admin Panel 物理权限隔离">验证运维台物理隔离 (403)</button>
-          <button id="btnToggleEmbedView" class="btn" type="button">切换纯侧边栏视图</button>
-        </div>
-      </header>
-
-      <div class="ide-workspace-grid">
-        <div class="code-context-banner">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span id="repoBannerTab" class="code-file-tab">community-repo · loading...</span>
-            <span id="branchBannerTag" class="tag">目标分支: loading...</span>
-            <span id="snapshotBadgeLeft" class="tag">Snapshot: loading...</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--text-muted);">
-            工程交付效率 × 贡献者与维护者体验 × 合入质量与安全
-          </div>
-        </div>
-
-        <div class="agent-chat-pane">
-          <!-- Coding Agent @ Collaboration Chat -->
-          <div class="chat-column">
-            <div class="pane-subheader">
-              <span>本地 Coding Agent 对话区（共享同一套 @community-workflows/mcp-gateway）</span>
-              <span id="activeToolsCountBadge" class="tag">MCP Tools: --</span>
-            </div>
-            <div id="agentChatStream" class="chat-stream"></div>
-            <div class="chat-composer">
-              <div class="quick-at-chips">
-                <button class="chip-btn" type="button" data-mcp-quick="whoami">@ 查看当前 GitCode 角色与可用 MCP 工具</button>
-                <button class="chip-btn" type="button" data-mcp-quick="contract">@ 拉取生效仓规只读预检契约</button>
-                <button class="chip-btn" type="button" data-mcp-quick="diagnose-ci">@ 诊断本人失败 PR 门禁报错</button>
-                <button class="chip-btn" type="button" data-mcp-quick="maintainer-inbox">@ 拉取维护者配额内待决收件箱</button>
-              </div>
-              <div class="composer-row">
-                <input id="chatPromptInput" class="composer-input" type="text" placeholder="输入 @community-collab 指令，或点击右侧侧边栏「@ 发送至本地 Coding Agent」..." />
-                <button id="btnSendChatPrompt" class="btn primary" type="button">通过 MCP 执行</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Real-Time MCP JSON-RPC 2.0 Wire Log -->
-          <div class="mcp-wire-column">
-            <div class="pane-subheader">
-              <span>POST /mcp 实时 JSON-RPC 2.0 报文</span>
-              <button id="btnClearWireLog" class="btn" type="button" style="padding:1px 6px;font-size:10.5px;">清空</button>
-            </div>
-            <div id="mcpWireLog" class="mcp-wire-log"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
+  <div id="ideShell" class="collab-workbench">
     <!-- Right Stage: Embeddable Sidebar Webview Panel -->
     <aside class="sidebar-panel" aria-label="社区原位协同侧边栏插件面板">
       <div id="urgentAlert" class="urgent-alert" role="alert" hidden>
@@ -100,6 +40,7 @@
         <div class="titlebar">
           <span class="titlebar-label">社区协同</span>
           <div class="header-actions">
+            <button id="btnCopyMcpJson" class="btn ghost compact" type="button">复制 MCP 配置</button>
             <button id="btnThemeToggle" class="btn ghost compact icon-btn theme-toggle" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统（点击切换）">
               <svg class="ic-light" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>
               <svg class="ic-dark" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13.2 9.6A5.5 5.5 0 0 1 6.4 2.8a5.5 5.5 0 1 0 6.8 6.8Z"/></svg>
@@ -146,6 +87,9 @@
 
       <footer id="toastBar" class="toast-bar" role="status"></footer>
     </aside>
+    <div class="pane-resizer" role="separator" aria-label="调整协同栏宽度" tabindex="0"></div>
+    <section id="decisionStage" class="decision-stage" aria-label="决策轨迹与依据"></section>
+    <details id="mcpDebugDrawer" hidden><summary>MCP 报文调试</summary><div id="mcpWireLog" class="mcp-wire-log"></div></details>
   </div>
 
   <script type="module" src="./app.mjs"></script>

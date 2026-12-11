@@ -72,6 +72,7 @@ import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import {
   SqlitePolicyStateStore,
+  type DecisionTargetBinding,
   type PersistedConfirmedDecisionRecord,
   type PersistedDecisionRecord,
   type PolicyDecisionStats,
@@ -291,6 +292,7 @@ export class PolicyEngineBridge {
   private readonly onDraftResolved?: PolicyEngineBridgeOptions['onDraftResolved']
   private readonly health?: HealthEntry
   private readonly log: (message: string) => void
+  private readonly decisionTargetStorage = new AsyncLocalStorage<DecisionTargetBinding>()
   private readonly scopeStorage = new AsyncLocalStorage<{ readonly scope: EgressExecutionScope; readonly authorSelfService?: boolean }>()
   private readonly evalHistory = new Map<ScenarioId, boolean[]>()
   private readonly bridgeDisposers: (() => void)[] = []
@@ -518,6 +520,8 @@ export class PolicyEngineBridge {
         id: `dec_${id}`,
         repoKey,
         source: 'tool_guard',
+        ...this.decisionBinding(),
+        ...(opts?.ticketId ? { ticketId: opts.ticketId } : {}),
         trigger: `tool:${execution.name}`,
         actorLogin: opts?.sessionRole ?? 'agent',
         verdict: 'deny',
@@ -654,13 +658,24 @@ export class PolicyEngineBridge {
     return compileGovernanceProcedures(compiled, this.service.getCircuitBreaker().snapshot())
   }
 
+  private decisionBinding(input?: DecisionTargetBinding): DecisionTargetBinding {
+    const binding = input ?? this.decisionTargetStorage.getStore()
+    return {
+      ...(binding?.targetSource ? { targetSource: binding.targetSource } : {}),
+      ...(binding?.targetRepo ? { targetRepo: binding.targetRepo } : {}),
+      ...(binding?.targetKind ? { targetKind: binding.targetKind } : {}),
+      ...(Number.isSafeInteger(binding?.targetNumber) && binding!.targetNumber! > 0 ? { targetNumber: binding!.targetNumber } : {}),
+      ...(binding?.ticketId ? { ticketId: binding.ticketId } : {}),
+    }
+  }
+
   /**
    * Unified 5-gate Policy Decision Engine entrypoint (`G1 Ingress -> G_RBAC -> G2 Procedure -> G0 ToolGuard -> G3 Egress`).
    * Used by both SuperAgent runtime dispatchers and the Policy Center Decision Simulator; durably records every decision.
    */
   decide(
     request: PolicyDecisionRequest,
-    opts?: { readonly source?: 'runtime' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
+    opts?: DecisionTargetBinding & { readonly source?: 'runtime' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
   ): PolicyDecisionResult {
     const repoKey = this.currentRepoKey()
     const recordRepoKey = opts?.repoKey?.trim() || repoKey
@@ -707,6 +722,7 @@ export class PolicyEngineBridge {
       id,
       repoKey: recordRepoKey,
       source: opts?.source ?? 'runtime',
+      ...this.decisionBinding(opts),
       trigger: request.trigger,
       actorLogin: request.actorLogin,
       verdict: result.verdict,
@@ -724,7 +740,7 @@ export class PolicyEngineBridge {
   }
 
   /** Records a live Gate ① (`intake-guard`) block or quarantine event into the durable Policy Center decision ledger. */
-  recordIngressDecision(input: {
+  recordIngressDecision(input: DecisionTargetBinding & {
     readonly trigger: 'issue.opened' | 'pr.opened' | 'command.mention'
     readonly actorLogin: string
     readonly blocked: boolean
@@ -742,6 +758,7 @@ export class PolicyEngineBridge {
       id: `dec_${id}`,
       repoKey: recordRepoKey,
       source: 'runtime',
+      ...this.decisionBinding(input),
       trigger: input.trigger,
       actorLogin: input.actorLogin || 'external',
       verdict: input.blocked ? (input.quarantine ? 'quarantine' : 'deny') : 'allow_auto',
@@ -900,7 +917,7 @@ export class PolicyEngineBridge {
 
   authorizeAction(
     input: ActionAuthInput,
-    opts?: { readonly source?: 'rbac' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
+    opts?: DecisionTargetBinding & { readonly source?: 'rbac' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
   ): ActionAuthDecision {
     const repoKey = this.currentRepoKey()
     const recordRepoKey = opts?.repoKey?.trim() || repoKey
@@ -916,6 +933,7 @@ export class PolicyEngineBridge {
       id: `dec_${id}`,
       repoKey: recordRepoKey,
       source: opts?.source ?? 'rbac',
+      ...this.decisionBinding(opts),
       trigger: `action:${input.action}`,
       actorLogin: input.actor.login || 'unknown',
       verdict: decision.allowed ? 'allow_auto' : 'deny',
@@ -1090,7 +1108,7 @@ export class PolicyEngineBridge {
         }
         const res = this.resolveActorRole({ login: actorLogin, isHuman: true })
         return {
-          stillAuthorized: res.role === 'admin' || res.role === 'maintainer',
+          stillAuthorized: res.role === 'admin' || res.role === 'maintainer' || res.role === 'committer',
           checkedAt: now,
           freshnessTtlMs: 0,
         }
@@ -1224,6 +1242,8 @@ export class PolicyEngineBridge {
           id: `dec_${id}`,
           repoKey,
           source: 'egress',
+          ...this.decisionBinding(),
+          effectiveEgressMode: mappedVerdict === 'record_shadow' ? 'shadow' : mappedVerdict === 'hold_draft' ? 'draft' : mappedVerdict === 'allow_auto' ? 'auto' : 'off',
           trigger: `egress:${kind}`,
           actorLogin: forge.login || 'agent',
           verdict: mappedVerdict,
@@ -1256,10 +1276,21 @@ export class PolicyEngineBridge {
         if (typeof val !== 'function') return val
         return (...args: unknown[]) => {
           const activeScope = bridge.scopeStorage.getStore()?.scope
-          if (activeScope) {
-            return target.withScope(activeScope, () => Promise.resolve((val as (...a: unknown[]) => unknown).apply(target, args)))
-          }
-          return (val as (...a: unknown[]) => unknown).apply(target, args)
+          const invoke = () => activeScope
+            ? target.withScope(activeScope, () => Promise.resolve((val as (...a: unknown[]) => unknown).apply(target, args)))
+            : (val as (...a: unknown[]) => unknown).apply(target, args)
+          // Capture the actual Forge arguments, including send_auto (which has no draft/shadow ledger entry).
+          // updateComment's first argument is a comment ID, never an item number.
+          const method = String(prop)
+          const numbered = ['comment', 'addAssignee', 'setLabels', 'closeIssue', 'closePull', 'merge', 'publishReview'].includes(method)
+          const number = args[0]
+          const pull = ['closePull', 'merge', 'publishReview'].includes(method)
+            || (method === 'setLabels' ? args[4] === true : ['comment', 'addAssignee'].includes(method) && args[2] === true)
+          const binding = numbered && typeof number === 'number' && Number.isSafeInteger(number) && number > 0
+            ? { targetSource: forge.source, targetRepo: repoKey, targetKind: pull ? 'pr' as const : 'issue' as const, targetNumber: number,
+                ...(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : {}) }
+            : bridge.decisionBinding(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : undefined)
+          return bridge.decisionTargetStorage.run(binding, invoke)
         }
       },
     })
@@ -1760,6 +1791,23 @@ export class PolicyEngineBridge {
       reason: reason ?? `Eval-L1 rolling failure rate ${failures}/${history.length} >= ${EVAL_CIRCUIT_FAILURE_RATIO * 100}%`,
     })
     return { tripped: true, circuit }
+  }
+
+  /** Read only, exact repository + typed target association. Never infer from summaries. */
+  getTargetDecisionTrace(source: string, repoKey: string, kind: 'issue' | 'pr', number: number, ticketId?: string) {
+    const drafts = this.stateStore.listDrafts({ repoKey, limit: 10000 }).filter(d =>
+      d.repoKey === repoKey && (d.payload.targetNumber ?? d.payload.number) === number
+      && Boolean(d.payload.isPull ?? d.payload.pull) === (kind === 'pr')
+      && (d.payload.source === undefined || d.payload.source === source))
+      .map(({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }) =>
+        ({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }))
+    const decisions = this.stateStore.listDecisionsForTarget(source, repoKey, kind, number, ticketId)
+      .map(({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt }) =>
+        ({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt }))
+    const session = [ticketId, `community:${kind}:${number}`].filter((id): id is string => Boolean(id))
+      .map(id => this.stateStore.getTakeoverSession(id)).find(t => t?.repoKey === repoKey && t.phase !== 'resumed')
+    return { drafts, decisions, ...(session ? { takeover: { active: true as const, takenOverBy: session.operatorLogin,
+      reason: session.reason ?? '', startedAt: session.startedAt } } : {}) }
   }
 
   listDrafts(status?: DraftQueueRecord['status'], limit = 50): readonly DraftQueueRecord[] {

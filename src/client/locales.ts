@@ -638,7 +638,7 @@ const TEXT = {
   policyRefClampedHint: ['部分字段已受社区底线或平台红线锁定保护', 'Some fields are locked by community floors or platform red-lines'],
   policyRefBackToSetting: ['返回对应配置页', 'Open feature page'],
   policyCenterShowAll: ['展开全部模块', 'Show all modules'],
-  'policySection.rbac': ['服务规则 · 三角色 RBAC 与名册源', 'Service · 3-Role RBAC & Rosters'],
+  'policySection.rbac': ['服务规则 · 四角色 RBAC 与社区名册源', 'Service · 4-Role RBAC & Rosters'],
   'policySection.guard': ['服务规则 · 准入风控底线 (intake-guard)', 'Service · Intake Guard Floor'],
   'policySection.egress': ['服务规则 · 评估与四态出口 (egress)', 'Service · Eval & 4-State Egress'],
   'policySection.sandbox': ['服务规则 · 单调工具守卫与沙箱隔离 (sandbox)', 'Service · Monotonic Tool Guard & Sandbox'],

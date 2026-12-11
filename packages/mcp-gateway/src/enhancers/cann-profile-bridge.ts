@@ -14,9 +14,32 @@
  * - Optional enhancer worker failures degrade gracefully (`undefined` or exact pinned fixture) and never block core collaboration service startup.
  */
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { CannTriageAdvisorySummary, CannTrustAdvisorySummary } from '../types.ts'
+
+const RADAR_LABELS: Record<string, string> = { T1_identity: '身份归属', T2_delivery: '交付表现', T3_collaboration: '协作跟进', T4_integrity: '诚信守规', T5_activity: '社区活动', T6_peer_help: '社区互助' }
+export function mapTrustDimensions(dimensions: Record<string, any> = {}) {
+  return Object.entries(RADAR_LABELS).map(([key, label]) => {
+    const d = dimensions[key] ?? {}
+    const score = typeof d.score === 'number' && Number.isFinite(d.score) ? d.score : null
+    return { key, label, weight: typeof d.weight === 'number' ? d.weight : 0, score, isNa: score === null,
+      status: String(d.tier ?? 'unknown'), evidence: (Array.isArray(d.sub_metrics) ? d.sub_metrics : [])
+        .map((m: Record<string, unknown>) => typeof m.evidence === 'string' ? m.evidence.trim() : '').filter(Boolean).join('；') }
+  })
+}
+const nullableNumber = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) ? v : null
+export function mapTriageDetails(item: Record<string, any>) {
+  const b = item.score_breakdown
+  const w = item.workload_snapshot
+  return { totalScore: nullableNumber(item.total_score), burnoutRisk: String(item.burnout_risk ?? 'unknown'), capacityVerified: item.capacity_verified === true,
+    ...(b ? { scoreBreakdown: { moduleFit: b.module_fit, loadHeadroom: b.load_headroom, roleFit: b.role_fit, dutyBalance: b.duty_balance } } : {}),
+    ...(w ? { workloadSnapshot: { openIssuesAssigned: nullableNumber(w.open_issues_assigned), openPrsReviewing: nullableNumber(w.open_prs_reviewing), openPrsEngaged: nullableNumber(w.open_prs_engaged),
+      activeWipWeighted: nullableNumber(w.active_wip_weighted), maxActiveWip: nullableNumber(w.max_active_wip), recent2dHandled: nullableNumber(w.recent_2d_handled), recent7dHandled: nullableNumber(w.recent_7d_handled), recent30dHandled: nullableNumber(w.recent_30d_handled), medianResponseHours: nullableNumber(w.median_response_hours), availability: typeof w.availability === 'string' ? w.availability : null, loadPressureRatio: nullableNumber(w.load_pressure_ratio) } } : {}),
+    matchedModules: Array.isArray(item.matched_modules) ? item.matched_modules.filter((v: unknown) => typeof v === 'string') : [],
+    matchedPaths: Array.isArray(item.matched_paths) ? item.matched_paths.filter((v: unknown) => typeof v === 'string') : [] }
+}
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 function resolveDefaultPluginDir(envValue: string | undefined, pluginDirName: string): string {
@@ -66,144 +89,461 @@ function canonicalizeValue(value: unknown): string {
  * (`evaluated_at: 2026-12-08T06:00:00Z`). Returned ONLY when repository matches `cann/ops-nn`
  * and author matches a recorded sample; unknown repos/authors return `undefined` (explicitly unavailable).
  */
-const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySummary>> = Object.freeze({
-  shiguangke: Object.freeze({
-    pluginId: 'dsh-community-contributor-trust-gate',
-    pluginVersion: '0.2.1',
-    authority: 'Hypothesis',
-    egressMode: 'shadow',
-    verdict: 'intercept',
-    queuePriority: 'rejected_at_gate',
-    compileGateRecommendation: 'block_compile',
-    contributorArchetype: 'suspected_points_farmer',
-    triggeredSignals: Object.freeze([
+// Calibrated by deterministic local plugin execution against bundled cann/ops-nn samples,
+// evaluated_at 2026-12-08T06:00:00Z (trust 0.2.1 / triage 0.6.1).
+const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySummary>> = {
+  "shiguangke": {
+    "pluginId": "dsh-community-contributor-trust-gate",
+    "pluginVersion": "0.2.1",
+    "authority": "Hypothesis",
+    "egressMode": "shadow",
+    "verdict": "intercept",
+    "queuePriority": "rejected_at_gate",
+    "compileGateRecommendation": "block_compile",
+    "contributorArchetype": "suspected_points_farmer",
+    "trustScore": 20,
+    "radarDimensions": [
       {
-        code: 'S1_machine_burst',
-        severity: 'critical',
-        evidence: '单日峰值提交 276 单，单日同类型 <2 分钟连续提交 19 次。',
+        "key": "T1_identity",
+        "label": "身份归属",
+        "weight": 0.15,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
       },
       {
-        code: 'S2_quota_throttled',
-        severity: 'critical',
-        evidence: '历史因触发 SIG 在途上限被维护者限流关单 3 单；当前在途 Open Issue 13/15、Open PR 10/10。',
+        "key": "T2_delivery",
+        "label": "交付表现",
+        "weight": 0.25,
+        "score": 20,
+        "isNa": false,
+        "status": "low",
+        "evidence": "历史已结项 PR 190 个（合入 70 个），半衰期 180d 加权达成率 36.7%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确结论的关闭 Issue 24 个（有效 0 个，驳回/冗余占CI/限流 24 个），半衰期 180d 加权有效率 0.0%。"
       },
       {
-        code: 'S3_low_yield_graveyard',
-        severity: 'critical',
-        evidence: '已结项 PR 190 个中未合入关闭 120 个（未合入率 63.2%）；有明确结论的关闭 Issue 24 个中被驳回/冗余占CI/限流清理 24 个（废单率 100.0%）。',
+        "key": "T3_collaboration",
+        "label": "协作跟进",
+        "weight": 0.2,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需持续修改/补证事项为 0 个（少于 3），记 N/A。"
       },
       {
-        code: 'S5_template_cloning',
-        severity: 'warning',
-        evidence: '最大同骨架模板批量提交簇规模 27 单（簇内已证实未合入/驳回率 55.6%），典型骨架：fix(<OP>): <OP>。',
+        "key": "T4_integrity",
+        "label": "诚信守规",
+        "weight": 0.2,
+        "score": 20,
+        "isNa": false,
+        "status": "low",
+        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；存在未纠正违规：Issue#10758 触发 SIG 在途 15 单上限被清理；Issue#10757 触发 SIG 在途 15 单上限被清理；Issue#10756 触发 SIG 在途 15 单上限被清理。"
       },
       {
-        code: 'S6_cross_repo_farming',
-        severity: 'warning',
-        evidence: '近期公开跨仓摘要显示单日集中批量 Fork 峰值 12 个仓库，外仓出现高频/秒刷异常行为的仓库 1 个（Ascend/model-agent）。',
-      },
-    ]),
-    coldStartProtected: false,
-  }),
-  karanocave: Object.freeze({
-    pluginId: 'dsh-community-contributor-trust-gate',
-    pluginVersion: '0.2.1',
-    authority: 'Hypothesis',
-    egressMode: 'shadow',
-    verdict: 'intercept',
-    queuePriority: 'rejected_at_gate',
-    compileGateRecommendation: 'block_compile',
-    contributorArchetype: 'suspected_points_farmer',
-    triggeredSignals: Object.freeze([
-      {
-        code: 'S1_machine_burst',
-        severity: 'critical',
-        evidence: '单日峰值提交 526 单，单日同类型 <2 分钟连续提交 494 次。',
+        "key": "T5_activity",
+        "label": "社区活动",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
       },
       {
-        code: 'S2_quota_throttled',
-        severity: 'critical',
-        evidence: '历史因触发 SIG 在途上限被维护者限流关单 1 单；当前在途 Open Issue 14/15、Open PR 10/10。',
+        "key": "T6_peer_help",
+        "label": "社区互助",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+      }
+    ],
+    "triggeredSignals": [
+      {
+        "code": "S1_machine_burst",
+        "severity": "critical",
+        "evidence": "单日峰值提交 276 单，单日同类型 <2 分钟连续提交 19 次。"
       },
       {
-        code: 'S3_low_yield_graveyard',
-        severity: 'critical',
-        evidence: '已结项 PR 190 个中未合入关闭 190 个（未合入率 100.0%）；有明确结论的关闭 Issue 1 个中被驳回/冗余占CI/限流清理 1 个（废单率 100.0%）。',
+        "code": "S2_quota_throttled",
+        "severity": "critical",
+        "evidence": "历史因触发 SIG 在途上限被维护者限流关单 3 单；当前在途 Open Issue 13/15、Open PR 10/10。"
       },
       {
-        code: 'S4_compile_command_abuse',
-        severity: 'critical',
-        evidence: '单 PR 无新代码推送连刷 /compile 峰值 9 次，建单秒刷 /compile 0 次，密集整点定时轮询刷门禁=是。',
+        "code": "S3_low_yield_graveyard",
+        "severity": "critical",
+        "evidence": "已结项 PR 190 个中未合入关闭 120 个（未合入率 63.2%）；有明确结论的关闭 Issue 24 个中被驳回/冗余占CI/限流清理 24 个（废单率 100.0%）。"
       },
       {
-        code: 'S5_template_cloning',
-        severity: 'critical',
-        evidence: '最大同骨架模板批量提交簇规模 13 单（簇内已证实未合入/驳回率 100.0%），典型骨架：[docs] <OP>。',
+        "code": "S5_template_cloning",
+        "severity": "warning",
+        "evidence": "最大同骨架模板批量提交簇规模 27 单（簇内已证实未合入/驳回率 55.6%），典型骨架：fix(<OP>): <OP>。"
       },
-    ]),
-    coldStartProtected: false,
-  }),
-  wangpengbo26: Object.freeze({
-    pluginId: 'dsh-community-contributor-trust-gate',
-    pluginVersion: '0.2.1',
-    authority: 'Hypothesis',
-    egressMode: 'shadow',
-    verdict: 'admit',
-    queuePriority: 'normal',
-    compileGateRecommendation: 'standard_queue',
-    contributorArchetype: 'regular_contributor',
-    triggeredSignals: Object.freeze([]),
-    coldStartProtected: false,
-  }),
-  zhangyujia77: Object.freeze({
-    pluginId: 'dsh-community-contributor-trust-gate',
-    pluginVersion: '0.2.1',
-    authority: 'Hypothesis',
-    egressMode: 'shadow',
-    verdict: 'admit',
-    queuePriority: 'normal',
-    compileGateRecommendation: 'standard_queue',
-    contributorArchetype: 'cold_start_newcomer',
-    triggeredSignals: Object.freeze([]),
-    coldStartProtected: true,
-  }),
-})
+      {
+        "code": "S6_cross_repo_farming",
+        "severity": "warning",
+        "evidence": "近期公开跨仓摘要显示单日集中批量 Fork 峰值 12 个仓库，外仓出现高频/秒刷异常行为的仓库 1 个（Ascend/model-agent）。"
+      }
+    ],
+    "coldStartProtected": false
+  },
+  "karanocave": {
+    "pluginId": "dsh-community-contributor-trust-gate",
+    "pluginVersion": "0.2.1",
+    "authority": "Hypothesis",
+    "egressMode": "shadow",
+    "verdict": "intercept",
+    "queuePriority": "rejected_at_gate",
+    "compileGateRecommendation": "block_compile",
+    "contributorArchetype": "suspected_points_farmer",
+    "trustScore": 48.72,
+    "radarDimensions": [
+      {
+        "key": "T1_identity",
+        "label": "身份归属",
+        "weight": 0.15,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+      },
+      {
+        "key": "T2_delivery",
+        "label": "交付表现",
+        "weight": 0.25,
+        "score": 20,
+        "isNa": false,
+        "status": "low",
+        "evidence": "历史已结项 PR 190 个（合入 0 个），半衰期 180d 加权达成率 0.0%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=1），记 N/A。"
+      },
+      {
+        "key": "T3_collaboration",
+        "label": "协作跟进",
+        "weight": 0.2,
+        "score": 73.33,
+        "isNa": false,
+        "status": "medium",
+        "evidence": "需回应事项 11 条，首次实质回应中位耗时 2.0 个自然工作日。；需回应评论 11 条中实质响应 7 条（63.6%，已排除纯收到/表情与 /compile）。；需持续跟进事项 11 个，最终闭环 7 个（63.6%）。"
+      },
+      {
+        "key": "T4_integrity",
+        "label": "诚信守规",
+        "weight": 0.2,
+        "score": 60,
+        "isNa": false,
+        "status": "medium",
+        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；历史曾有规则提醒或轻微违规，但均已纠正。"
+      },
+      {
+        "key": "T5_activity",
+        "label": "社区活动",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
+      },
+      {
+        "key": "T6_peer_help",
+        "label": "社区互助",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+      }
+    ],
+    "triggeredSignals": [
+      {
+        "code": "S1_machine_burst",
+        "severity": "critical",
+        "evidence": "单日峰值提交 526 单，单日同类型 <2 分钟连续提交 494 次。"
+      },
+      {
+        "code": "S2_quota_throttled",
+        "severity": "critical",
+        "evidence": "历史因触发 SIG 在途上限被维护者限流关单 1 单；当前在途 Open Issue 14/15、Open PR 10/10。"
+      },
+      {
+        "code": "S3_low_yield_graveyard",
+        "severity": "critical",
+        "evidence": "已结项 PR 190 个中未合入关闭 190 个（未合入率 100.0%）；有明确结论的关闭 Issue 1 个中被驳回/冗余占CI/限流清理 1 个（废单率 100.0%）。"
+      },
+      {
+        "code": "S4_compile_command_abuse",
+        "severity": "critical",
+        "evidence": "单 PR 无新代码推送连刷 /compile 峰值 9 次，建单秒刷 /compile 0 次，密集整点定时轮询刷门禁=是。"
+      },
+      {
+        "code": "S5_template_cloning",
+        "severity": "critical",
+        "evidence": "最大同骨架模板批量提交簇规模 13 单（簇内已证实未合入/驳回率 100.0%），典型骨架：[docs] <OP>。"
+      }
+    ],
+    "coldStartProtected": false
+  },
+  "wangpengbo26": {
+    "pluginId": "dsh-community-contributor-trust-gate",
+    "pluginVersion": "0.2.1",
+    "authority": "Hypothesis",
+    "egressMode": "shadow",
+    "verdict": "admit",
+    "queuePriority": "normal",
+    "compileGateRecommendation": "standard_queue",
+    "contributorArchetype": "regular_contributor",
+    "trustScore": 100,
+    "radarDimensions": [
+      {
+        "key": "T1_identity",
+        "label": "身份归属",
+        "weight": 0.15,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+      },
+      {
+        "key": "T2_delivery",
+        "label": "交付表现",
+        "weight": 0.25,
+        "score": 100,
+        "isNa": false,
+        "status": "high",
+        "evidence": "历史已结项 PR 29 个（合入 28 个），半衰期 180d 加权达成率 96.5%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。"
+      },
+      {
+        "key": "T3_collaboration",
+        "label": "协作跟进",
+        "weight": 0.2,
+        "score": 100,
+        "isNa": false,
+        "status": "high",
+        "evidence": "需回应事项 6 条，首次实质回应中位耗时 0.0 个自然工作日。；需回应评论 6 条中实质响应 6 条（100.0%，已排除纯收到/表情与 /compile）。；需持续跟进事项 6 个，最终闭环 6 个（100.0%）。"
+      },
+      {
+        "key": "T4_integrity",
+        "label": "诚信守规",
+        "weight": 0.2,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；未发现已确认违规记录，按规则记 N/A（不虚抬总分）。"
+      },
+      {
+        "key": "T5_activity",
+        "label": "社区活动",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
+      },
+      {
+        "key": "T6_peer_help",
+        "label": "社区互助",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+      }
+    ],
+    "triggeredSignals": [],
+    "coldStartProtected": false
+  },
+  "zhangyujia77": {
+    "pluginId": "dsh-community-contributor-trust-gate",
+    "pluginVersion": "0.2.1",
+    "authority": "Hypothesis",
+    "egressMode": "shadow",
+    "verdict": "admit",
+    "queuePriority": "normal",
+    "compileGateRecommendation": "standard_queue",
+    "contributorArchetype": "cold_start_newcomer",
+    "trustScore": null,
+    "radarDimensions": [
+      {
+        "key": "T1_identity",
+        "label": "身份归属",
+        "weight": 0.15,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+      },
+      {
+        "key": "T2_delivery",
+        "label": "交付表现",
+        "weight": 0.25,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "历史已结项且有合入统计的 PR 不足 3 个（当前已结项=0），记 N/A。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。"
+      },
+      {
+        "key": "T3_collaboration",
+        "label": "协作跟进",
+        "weight": 0.2,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需持续修改/补证事项为 0 个（少于 3），记 N/A。"
+      },
+      {
+        "key": "T4_integrity",
+        "label": "诚信守规",
+        "weight": 0.2,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；未发现已确认违规记录，按规则记 N/A（不虚抬总分）。"
+      },
+      {
+        "key": "T5_activity",
+        "label": "社区活动",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
+      },
+      {
+        "key": "T6_peer_help",
+        "label": "社区互助",
+        "weight": 0.1,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+      }
+    ],
+    "triggeredSignals": [],
+    "coldStartProtected": true
+  }
+}
 
-const PINNED_OPS_NN_18305_TRIAGE_SNAPSHOT: CannTriageAdvisorySummary = Object.freeze({
-  pluginId: 'dsh-community-maintainer-triage',
-  pluginVersion: '0.6.1',
-  authority: 'Hypothesis',
-  egressMode: 'shadow',
-  rosterCommitSha: PINNED_ROSTER_SHA,
-  recommendedPrimary: Object.freeze([
+const PINNED_OPS_NN_18305_TRIAGE_SNAPSHOT: CannTriageAdvisorySummary = {
+  "pluginId": "dsh-community-maintainer-triage",
+  "pluginVersion": "0.6.1",
+  "authority": "Hypothesis",
+  "egressMode": "shadow",
+  "rosterCommitSha": "7e4e8541c0e6cb06becd21b90fea2a825f1e4486",
+  "recommendedPrimary": [
     {
-      handle: 'east_yang',
-      tier: 'A',
-      role: 'maintainer',
-      mentorPaired: true,
-      rationale: '负责路径命中 1/2 个改动文件；模块 cmake 历史处理 21 次（2 天前活跃）；当前负荷充裕（在途加权 2.9/10.0，Issue 2 / 待审 PR 1，近 2 日 3 单 / 近 7 日 9 单）；相关模块正式 Committer 当前均高负荷或不可用，由 SIG Maintainer 兜底升级承接；命中候补观察期 Committer（@TaoAnqi）带教导师，优先同单陪审把关',
+      "totalScore": 87.2,
+      "burnoutRisk": "low",
+      "capacityVerified": true,
+      "scoreBreakdown": {
+        "moduleFit": 100,
+        "loadHeadroom": 77.4,
+        "roleFit": 90,
+        "dutyBalance": 70
+      },
+      "workloadSnapshot": {
+        "openIssuesAssigned": 2,
+        "openPrsReviewing": 1,
+        "openPrsEngaged": null,
+        "activeWipWeighted": 2.9,
+        "maxActiveWip": 10,
+        "recent2dHandled": 3,
+        "recent7dHandled": 9,
+        "recent30dHandled": null,
+        "medianResponseHours": null,
+        "availability": "available",
+        "loadPressureRatio": 0.29
+      },
+      "matchedModules": [
+        "cmake"
+      ],
+      "matchedPaths": [
+        "cmake/scripts/install_ops.sh"
+      ],
+      "handle": "east_yang",
+      "tier": "A",
+      "role": "maintainer",
+      "mentorPaired": true,
+      "rationale": "负责路径命中 1/2 个改动文件；模块 cmake 历史处理 21 次（2 天前活跃）；当前负荷充裕（在途加权 2.9/10.0，Issue 2 / 待审 PR 1，近 2 日 3 单 / 近 7 日 9 单）；相关模块正式 Committer 当前均高负荷或不可用，由 SIG Maintainer 兜底升级承接；命中候补观察期 Committer（@TaoAnqi）带教导师，优先同单陪审把关"
     },
     {
-      handle: 'Nice_try',
-      tier: 'C',
-      role: 'maintainer',
-      mentorPaired: false,
-      rationale: '与当前事项模块/路径无直接命中，仅作备选参考；当前负荷充裕（在途加权 3.7/10.0，Issue 1 / 待审 PR 2，近 2 日 2 单 / 近 7 日 6 单）；相关模块正式 Committer 当前均高负荷或不可用，由 SIG Maintainer 兜底升级承接',
+      "totalScore": 37.1,
+      "burnoutRisk": "low",
+      "capacityVerified": true,
+      "scoreBreakdown": {
+        "moduleFit": 0,
+        "loadHeadroom": 71.1,
+        "roleFit": 90,
+        "dutyBalance": 15
+      },
+      "workloadSnapshot": {
+        "openIssuesAssigned": 1,
+        "openPrsReviewing": 2,
+        "openPrsEngaged": null,
+        "activeWipWeighted": 3.7,
+        "maxActiveWip": 10,
+        "recent2dHandled": 2,
+        "recent7dHandled": 6,
+        "recent30dHandled": null,
+        "medianResponseHours": null,
+        "availability": "available",
+        "loadPressureRatio": 0.37
+      },
+      "matchedModules": [],
+      "matchedPaths": [],
+      "handle": "Nice_try",
+      "tier": "C",
+      "role": "maintainer",
+      "mentorPaired": false,
+      "rationale": "与当前事项模块/路径无直接命中，仅作备选参考；当前负荷充裕（在途加权 3.7/10.0，Issue 1 / 待审 PR 2，近 2 日 2 单 / 近 7 日 6 单）；相关模块正式 Committer 当前均高负荷或不可用，由 SIG Maintainer 兜底升级承接"
     },
     {
-      handle: 'qianzehong',
-      tier: 'C',
-      role: 'committer',
-      mentorPaired: false,
-      rationale: '负责路径命中 1/2 个改动文件；模块 cmake 历史处理 32 次（1 天前活跃）；触发防过载避让（强制降为 C 档）：当前在途加权负荷 17.7/10.0（Issue 6 / 待审 PR 9），近 2 日处理 26 单（阈值 15）、近 7 日 48 单',
-    },
-  ]),
-  coReviewers: Object.freeze([
-    { handle: 'TaoAnqi', mentor: 'east_yang', nonBinding: true as const, expiresAt: '2027-02-15' },
-  ]),
-  avoidedOverloaded: Object.freeze(['qianzehong']),
-  executiveSummary: 'cann/ops-nn #18305（PR 派审，识别模块：cmake）首选 A 档 @east_yang（SIG Maintainer，综合分 87.2）。同步配对候补观察期陪审（非独立放行计票）：@TaoAnqi（导师 @east_yang）。已对高负荷相关维护者 @qianzehong 触发防过载避让（见 avoided_overloaded）。',
-})
+      "totalScore": 35.8,
+      "burnoutRisk": "high",
+      "capacityVerified": true,
+      "scoreBreakdown": {
+        "moduleFit": 100,
+        "loadHeadroom": 0,
+        "roleFit": 100,
+        "dutyBalance": 0
+      },
+      "workloadSnapshot": {
+        "openIssuesAssigned": 6,
+        "openPrsReviewing": 9,
+        "openPrsEngaged": null,
+        "activeWipWeighted": 17.7,
+        "maxActiveWip": 10,
+        "recent2dHandled": 26,
+        "recent7dHandled": 48,
+        "recent30dHandled": null,
+        "medianResponseHours": null,
+        "availability": "available",
+        "loadPressureRatio": 1.77
+      },
+      "matchedModules": [
+        "cmake"
+      ],
+      "matchedPaths": [
+        "cmake/scripts/install_ops.sh"
+      ],
+      "handle": "qianzehong",
+      "tier": "C",
+      "role": "committer",
+      "mentorPaired": false,
+      "rationale": "负责路径命中 1/2 个改动文件；模块 cmake 历史处理 32 次（1 天前活跃）；触发防过载避让（强制降为 C 档）：当前在途加权负荷 17.7/10.0（Issue 6 / 待审 PR 9），近 2 日处理 26 单（阈值 15）、近 7 日 48 单"
+    }
+  ],
+  "coReviewers": [
+    {
+      "handle": "TaoAnqi",
+      "mentor": "east_yang",
+      "nonBinding": true,
+      "expiresAt": "2027-02-15"
+    }
+  ],
+  "avoidedOverloaded": [
+    "qianzehong"
+  ],
+  "executiveSummary": "cann/ops-nn #18305（PR 派审，识别模块：cmake）首选 A 档 @east_yang（SIG Maintainer，综合分 87.2）。同步配对候补观察期陪审（非独立放行计票）：@TaoAnqi（导师 @east_yang）。已对高负荷相关维护者 @qianzehong 触发防过载避让（见 avoided_overloaded）。"
+}
 
 interface TriageWorkItemInput {
   readonly platform?: string
@@ -376,11 +716,23 @@ function portableFallbackTriageAdvisory(params: {
     : undefined
 }
 
+function resolveDefaultPythonPath(explicit?: string): string {
+  const trimmed = (explicit ?? process.env.CANN_PYTHON_BIN ?? '').trim()
+  if (trimmed) return trimmed
+  const localPy312 = join(homedir(), '.local', 'py312-env', 'bin', 'python3')
+  if (existsSync(localPy312)) return localPy312
+  for (const bin of ['/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3.10']) {
+    if (existsSync(bin)) return bin
+  }
+  return 'python3'
+}
+
 export interface CannProfileEnhancerOptions {
   readonly trustGateDir?: string
   readonly maintainerTriageDir?: string
   readonly contributorStorePath?: string
   readonly maintainerStorePath?: string
+  readonly pythonPath?: string
   readonly evaluatedAt?: string
   /** Dynamic clock for live production evaluations (defaults to ISO now when `liveMode: true`). */
   readonly now?: () => string
@@ -403,6 +755,7 @@ export class CannProfileEnhancer {
   private readonly contributorStorePath: string
   private readonly explicitContributorStore: boolean
   private readonly maintainerStorePath: string
+  private readonly pythonPath: string
   private readonly evaluatedAtOption?: string
   private readonly nowFn: () => string
   private readonly allowPortableSnapshots: boolean
@@ -432,6 +785,7 @@ export class CannProfileEnhancer {
         ? bundledSamplesCatlass
         : (existsSync(runtimeCatlass) ? runtimeCatlass : fallbackMock))
     this.evaluatedAtOption = options.evaluatedAt
+    this.pythonPath = resolveDefaultPythonPath(options.pythonPath)
     this.nowFn = options.now ?? (liveMode ? () => new Date().toISOString() : () => '2026-12-08T06:00:00Z')
     this.liveMode = liveMode
     this.allowPortableSnapshots = options.allowPortableSnapshots ?? !liveMode
@@ -548,7 +902,7 @@ export class CannProfileEnhancer {
           ...(hasInline ? { profile: workItem.inlineProfile } : {}),
           evaluated_at: evaluatedAt,
           llm_mode: 'deterministic',
-        }, undefined, { timeoutMs: this.timeoutMs })
+        }, undefined, { pythonPath: this.pythonPath, timeoutMs: this.timeoutMs })
       } catch {
         return this.allowPortableSnapshots
           ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
@@ -606,7 +960,8 @@ export class CannProfileEnhancer {
         queuePriority: String(raw.queue_priority ?? 'normal'),
         compileGateRecommendation: String(raw.compile_gate_recommendation ?? 'standard_queue'),
         contributorArchetype: archetype,
-        ...(this.liveMode && trustScore !== undefined ? { trustScore } : {}),
+        ...(trustScore !== undefined ? { trustScore } : {}),
+        radarDimensions: mapTrustDimensions(rawDims),
         ...(this.liveMode && dimensionHighlights.length > 0 ? { dimensionHighlights: Object.freeze(dimensionHighlights.slice(0, 6)) } : {}),
         triggeredSignals: Object.freeze(signals),
         coldStartProtected,
@@ -673,7 +1028,7 @@ export class CannProfileEnhancer {
 
       let raw: Record<string, any>
       try {
-        raw = await fn(input, undefined, { timeoutMs: this.timeoutMs })
+        raw = await fn(input, undefined, { pythonPath: this.pythonPath, timeoutMs: this.timeoutMs })
       } catch {
         return this.allowPortableSnapshots ? portableFallbackTriageAdvisory(fallbackCtx) : undefined
       }
@@ -688,6 +1043,7 @@ export class CannProfileEnhancer {
             .filter((v, idx, arr): v is string => typeof v === 'string' && v.trim().length > 0 && arr.indexOf(v) === idx)
             .join('；')
           return {
+            ...mapTriageDetails(item),
             handle: String(item.handle ?? ''),
             tier: String(item.priority_tier ?? item.tier ?? 'B'),
             role: String(item.role ?? 'committer'),

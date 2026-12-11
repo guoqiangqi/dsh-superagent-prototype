@@ -13,6 +13,7 @@ import {
   ForgeCommunityRosterLoader,
   isRegisteredSigContributor,
   parseRepoPolicyYaml,
+  parseOrgInfoYaml,
   parseSigInfoYaml,
   PolicyGovernanceHub,
   PolicyInvariantError,
@@ -853,5 +854,72 @@ repositories:
     })
     expect(promotedPolicy.admission.candidateCommitters).toHaveLength(0)
     expect(promotedPolicy.admission.sigRoster?.committers).toContain('Alice_Candidate')
+  })
+
+  it('8. Authentic CANN `org-info.yaml` (`sigs[].sig_name`) + `sig-info.yaml` (`repositories[].entry_configs`) compiles path-scoped Committers with zero `OWNERS` files', () => {
+    const parsedOrg = parseOrgInfoYaml(`
+sigs:
+  - sig_name: ops-nn
+    maintainers:
+      - gitcode_id: eyehwan
+        name: Eyehwan
+`)
+    const parsedSig = parseSigInfoYaml(
+      `
+name: ops-nn
+committers: []
+repositories:
+  - repo:
+      - cann/ops-nn
+    committers:
+      - gitcode_id: repo_wide_committer
+    entry_configs:
+      - path:
+          - "*/*/README.md"
+        committers:
+          - gitcode_id: doc_wildcard_committer
+      - path:
+          - ops/foreach
+        committers:
+          - gitcode_id: foreach_committer
+      - path:
+          - scripts
+        committers:
+          - gitcode_id: scripts_committer
+    candidate_committers:
+      - gitcode_id: bob_candidate
+        mentor: eyehwan
+        paths:
+          - "ops/foreach/**"
+        started_at: "2026-12-01"
+        expires_at: "2027-05-01"
+`,
+      'ops-nn',
+    )
+
+    const compiled = compilePolicy({
+      repoKey: REPO_KEY,
+      targetBranch: 'master',
+      baselineCommitSha: 'sha_cann_native_1',
+      ownersFilesContent: {},
+      sigRosterBundle: {
+        sourceRepo: 'cann/community',
+        sourceBranch: 'master',
+        rosterCommitSha: 'sha_comm_native_1',
+        orgMaintainers: parsedOrg.orgMaintainers,
+        sigs: [...parsedOrg.inlineSigs, parsedSig],
+      },
+    })
+
+    expect(compiled.admission.sigRoster?.maintainers).toContain('eyehwan')
+    expect(compiled.admission.sigRoster?.committers).toContain('repo_wide_committer')
+    // Path-scoped `entry_configs` committers MUST NOT leak into repo-wide `sigRoster.committers` or root `ownersMap.get('')`
+    expect(compiled.admission.sigRoster?.committers).not.toContain('foreach_committer')
+    expect(compiled.admission.ownersMap.get('')).not.toContain('foreach_committer')
+    expect(compiled.admission.ownersMap.get('')).not.toContain('doc_wildcard_committer')
+    expect(compiled.admission.ownersMap.get('ops/foreach')).toEqual(['foreach_committer'])
+    expect(compiled.admission.ownersMap.get('scripts')).toEqual(['scripts_committer'])
+    expect(isRegisteredSigContributor(compiled, 'foreach_committer', '2026-12-20T00:00:00Z')).toBe(true)
+    expect(compiled.admission.candidateCommitters.some(c => c.gitcodeId === 'bob_candidate' && c.mentor === 'eyehwan')).toBe(true)
   })
 })

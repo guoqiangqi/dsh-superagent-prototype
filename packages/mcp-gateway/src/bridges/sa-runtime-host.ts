@@ -8,7 +8,6 @@
  * - Never modifies or pushes `.community-workflow/policy.yaml` (`SA-COMP-06`).
  */
 import {
-  findActiveCandidateCommitter,
   matchesRosterLogin,
   parseOwnersContent,
   PolicyGatedForge,
@@ -33,6 +32,7 @@ import {
 import { redactDiagnosticText } from '../gateway/desensitize.ts'
 import type {
   AuthorProfileSummary,
+  TargetDecisionTrace,
   CannTriageAdvisorySummary,
   CannTrustAdvisorySummary,
   CollisionCandidate,
@@ -195,6 +195,8 @@ export interface HostPrecheckRules {
 }
 
 export interface McpGatewayHost {
+  getIndexedItem?(kind: 'issue' | 'pr', number: number): IndexedCommunityItem | undefined | Promise<IndexedCommunityItem | undefined>
+  getTargetDecisionTrace?(kind: 'issue' | 'pr', number: number): TargetDecisionTrace | Promise<TargetDecisionTrace>
   getDraftResolution?(actionId: string): { status: 'approved' | 'discarded'; operatorLogin?: string; resolvedAt?: string; targetNumber?: number; isPull?: boolean } | undefined
   readonly platform: 'gitcode' | 'atomgit'
   readonly repository: string
@@ -559,29 +561,23 @@ export function resolveSaEngineActorRole(params: {
     return 'maintainer'
   }
   const strictCase = sigRoster?.strictCaseGitcodeId ?? false
-  for (const owners of compiled.admission.ownersMap.values()) {
+  for (const [dirKey, owners] of compiled.admission.ownersMap.entries()) {
     if (matchesRosterLogin(owners, actor.id, strictCase)) {
+      if (dirKey !== '' && dirKey !== '.' && dirKey !== '*') {
+        return 'committer'
+      }
       if (
         sigRoster
         && matchesRosterLogin(sigRoster.committers, actor.id, sigRoster.strictCaseGitcodeId)
         && !matchesRosterLogin(sigRoster.maintainers, actor.id, sigRoster.strictCaseGitcodeId)
       ) {
-        return 'collaborator'
+        return 'committer'
       }
       return 'maintainer'
     }
   }
   if (sigRoster && matchesRosterLogin(sigRoster.committers, actor.id, sigRoster.strictCaseGitcodeId)) {
-    return 'collaborator'
-  }
-  if (
-    findActiveCandidateCommitter({
-      candidates: compiled.admission.candidateCommitters,
-      login: actor.id,
-      strictCase: sigRoster?.strictCaseGitcodeId ?? true,
-    })
-  ) {
-    return 'candidate_committer'
+    return 'committer'
   }
   return 'contributor'
 }

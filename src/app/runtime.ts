@@ -387,7 +387,7 @@ export class Runtime extends Service implements SourceHost {
             if (mandate.scope && policyEngine.isTicketTakenOver(mandate.scope)) return false
             if (mandate.basis.via === 'delegation' && mandate.basis.task === 'code') {
               const role = policyEngine.resolveActorRole({ login: mandate.actor.id, isHuman: true })
-              if (role.role === 'admin' || role.role === 'maintainer') return true
+              if (role.role === 'admin' || role.role === 'maintainer' || role.role === 'committer') return true
             }
             return base.revalidate(mandate)
           },
@@ -567,6 +567,16 @@ export class Runtime extends Service implements SourceHost {
         }
         return res
       }
+      const resolveIndexedTarget = (kind: 'issue' | 'pr', number: number, sourceOverride?: 'gitcode' | 'github') => {
+        const primary = getActiveSource(sourceOverride)
+        const sources = sourceOverride ? [primary] : [primary, primary === 'gitcode' ? 'github' as const : 'gitcode' as const]
+        const pairs = sources.map(source => ({ source, repo: getActiveRepo(source) }))
+        for (const pair of pairs) {
+          const item = corpus.getItem(pair.source, pair.repo, kind === 'pr', number)
+          if (item) return { ...pair, item }
+        }
+        return { ...pairs[0]!, item: undefined }
+      }
       this.buildMcpTarget = (sourceOverride?: 'gitcode' | 'github') => ({
         runtime: this,
         policyEngine,
@@ -578,6 +588,22 @@ export class Runtime extends Service implements SourceHost {
         getPrimarySource: () => getActiveSource(sourceOverride),
         getGitcodeApiBase,
         getPrecheckRules,
+        getIndexedItem: (kind: 'issue' | 'pr', number: number) => {
+          const { source, item } = resolveIndexedTarget(kind, number, sourceOverride)
+          if (!item) return undefined
+          const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
+          return { ...item, kind, assignees: [], changedPaths: item.changedPaths ?? [],
+            stage: bound?.stage ?? (kind === 'pr' ? (item.state === 'merged' ? 'P4' : 'P1') : (item.state === 'closed' ? 'I3' : 'I1')),
+            goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
+        },
+        getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number) => {
+          const { source, repo, item } = resolveIndexedTarget(kind, number, sourceOverride)
+          const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
+          return { pipelineEvents: corpus.listPipelineEventsForTarget(source, repo, kind === 'pr' ? 'pull' : 'issue', number),
+            pluginCaches: corpus.listPluginCachesForTarget(source, repo, kind === 'pr' ? 'pull' : 'issue', number),
+            ...policyEngine.getTargetDecisionTrace(source, repo, kind, number, bound?.ticketId),
+            authorProfileRaw: item?.author ? corpus.getDeveloperProfile(source, repo, item.author) : undefined }
+        },
         getDeveloperProfile: (login: string) => {
           const repo = getActiveRepo(sourceOverride)
           const primarySource = getActiveSource(sourceOverride)

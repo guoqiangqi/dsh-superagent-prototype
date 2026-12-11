@@ -1831,3 +1831,25 @@ it('P1-1: publishing a passed PR check resumes triage and review once without re
   expect((await bridge.resolveDraft({ draftId: draft.draftId, decision: 'approved', operatorLogin: 'alice', override: { outcome: 'publish' } })).code).toBe('DRAFT_ALREADY_HANDLED')
   expect(review).toHaveBeenCalledTimes(1)
 })
+
+it('MCP decision trace reads terminal targets and keeps explicit source mounts isolated', async () => {
+  const { CorpusStore } = await import('../src/analysis/corpus.ts')
+  const corpus = new CorpusStore(join(directory, 'corpus.sqlite'))
+  const repo = 'acme/widgets'
+  try {
+    corpus.upsert('github', repo, [{ number: 101, pull: true, state: 'merged', title: 'Merged PR', body: '', author: 'alice', labels: [] }])
+    corpus.upsert('gitcode', repo, [{ number: 101, pull: true, state: 'open', title: 'Other source', body: '', author: 'bob', labels: [] }])
+    corpus.recordEvent({ source: 'github', repo, kind: 'pull', number: 101, plugin: 'review', outcome: 'approved', blocked: false })
+    corpus.recordEvent({ source: 'gitcode', repo, kind: 'pull', number: 101, plugin: 'intake-guard', outcome: 'blocked', blocked: true })
+    corpus.setPluginCache('github', repo, 'review', 'pull', 101, 'head', { verdict: 'approved' })
+    const target = runtime.mcpMountTarget('github') as {
+      getIndexedItem: (kind: 'issue' | 'pr', number: number) => { title: string; state: string } | undefined
+      getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number) => { pipelineEvents: { events: { plugin: string }[] }; pluginCaches: { plugin: string }[] }
+    }
+    expect(target.getIndexedItem('pr', 101)).toMatchObject({ title: 'Merged PR', state: 'merged' })
+    expect(target.getIndexedItem('issue', 101)).toBeUndefined()
+    const trace = target.getTargetDecisionTrace('pr', 101)
+    expect(trace.pipelineEvents.events.map(e => e.plugin)).toEqual(['review'])
+    expect(trace.pluginCaches.map(c => c.plugin)).toEqual(['review'])
+  } finally { corpus.close() }
+})

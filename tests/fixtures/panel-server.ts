@@ -476,7 +476,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST policy/sync-settings': { answer: () => ({ ok: true, effective: ROUTES['GET policy/effective'].answer({ params: {} as never, query: {}, body: undefined as never }) as ApiResponse<'GET policy/effective'> }) },
   'POST policy/simulate-rbac': { body: true, answer: () => ({
     allowed: true, role: 'maintainer', requiredRoles: ['maintainer', 'admin'], reasonCode: 'AUTHORIZED_MAINTAINER',
-    actorResolution: { login: 'alice', role: 'maintainer', isTrustedBot: false, isAdmin: false, isMaintainer: true, isSigMaintainer: false, isSigCommitter: false, isPathOwner: true, isCandidateCommitter: false, isTrustedContributor: false, matchedModules: [], matchedSources: [], trace: { snapshotId: 'snap_test', evaluatedDomainHash: 'srbac_1', baselineCommitSha: 'panel:test', gate: 'G_RBAC', circuitTripped: false, reasonCode: 'ROLE_MAINTAINER' } },
+    actorResolution: { login: 'alice', role: 'maintainer', isTrustedBot: false, isAdmin: false, isMaintainer: true, isCommitter: false, isSigMaintainer: false, isSigCommitter: false, isPathOwner: true, isCandidateCommitter: false, isTrustedContributor: false, matchedModules: [], matchedSources: [], trace: { snapshotId: 'snap_test', evaluatedDomainHash: 'srbac_1', baselineCommitSha: 'panel:test', gate: 'G_RBAC', circuitTripped: false, reasonCode: 'ROLE_MAINTAINER' } },
     trace: { snapshotId: 'snap_test', evaluatedDomainHash: 'srbac_1', baselineCommitSha: 'panel:test', gate: 'G_RBAC', circuitTripped: false, reasonCode: 'AUTHORIZED_MAINTAINER' },
   }) },
   'POST policy/decide': { body: true, answer: () => ({
