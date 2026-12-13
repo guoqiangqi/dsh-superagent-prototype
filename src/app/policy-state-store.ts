@@ -37,6 +37,10 @@ export interface DecisionTargetBinding {
 
 /** Durable Policy Engine decision record stored in SQLite for the Policy Center Decision Panel. */
 export interface PersistedDecisionRecord extends DecisionTargetBinding {
+  readonly scenarioId?: string
+  readonly actionKind?: string
+  readonly draftId?: string
+  readonly plugin?: string
   readonly id: string
   readonly repoKey: string
   readonly source: 'runtime' | 'simulation' | 'tool_guard' | 'egress' | 'rbac'

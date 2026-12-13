@@ -1,10 +1,10 @@
 # 贡献者可信画像准入拦截与评审分流插件 · 团队交付与 SA 接入指南（BUNDLE_GUIDE）
 
-- **插件包名**：`dsh-community-contributor-trust-gate`（封版版本 **`0.2.1`**）
+- **插件包名**：`dsh-community-contributor-trust-gate`（封版版本 **`0.3.0`**）
 - **Cordis 插件 ID**：`community-contributor-trust-gate`
 - **注册工具名**：`community_evaluate_contributor_trust_gate`
-- **适用工作流节点**：**Issue 提交准入（`I0_issue_admission_gate`）**、**PR 提交准入（`P0_pr_admission_gate`）** 与 **外部 PR 静态检查后 Compile 门禁/评审队列汇聚（`P2_pr_compile_queue_gate`）**
-- **指标与架构基线**：对齐 `oss-compass/community-agentic-workflows` v1.0 架构 L4 无状态只读规范、红韵《可信画像设计》及升保《VIT 审核分流指标体系》（完整支持 `T1~T6` 权重与时间衰减，扩展 `T2.issue_validity` 双轨口径、`S1~S6` 六维反刷单窃贼检测器、三档准入裁决与静态检查 `remediated_pass` 履约加分飞轮）
+- **标准工作流插槽**：`issue.intake-dedup`（Issue 准入查重插件）、`pr.intake-dedup`（PR 准入查重插件）、`pr.eval-dispatch`（PR 评估调度插件）
+- **指标与架构基线**：对齐 `oss-compass/community-agentic-workflows` L4 无状态只读规范与新版四维三级《可信画像设计》（**四大维度：`身份清晰度 T1–T2` · `参与态度 T3–T5` · `交付质量 T6` · `社区认可度 T7–T8`** × **三级机制：`红线项拦截` / `建议项调优` / `优选项加分`**，融合 Issue 双轨有效度、`S1~S6` 反刷单检测器、静态检查 `remediated_pass` 履约飞轮与高潜贡献者候补 Committer 培养提名）
 - **安全与权限边界**：无状态 L4 只读插件，零平台写凭据、热路径零远程网络请求；所有输出标记 `authority: "Hypothesis"` 与 `egress_mode_recommended: "shadow"`。随包离线样本已全量脱敏，未携带任何发送方本机路径、会话记录、私人邮箱或 API 密钥。
 
 ---
@@ -87,7 +87,7 @@ python3 scripts/install.py \
 - `verdict`：`"intercept"`（建议入口拦截）| `"defer"`（建议置入评审队列末尾、暂缓自动 Compile）| `"admit"`（正常准入）
 - `queue_priority`：`"rejected_at_gate"` | `"lowest_defer"` | `"normal"` | `"expedite"`
 - `compile_gate_recommendation`：`"block_compile"` | `"hold_manual_review"` | `"standard_queue"` | `"prioritize_compile"`
-- `trust_profile`：总分 `trust_score`（样本不足记 `null` 公平对待冷启动新人）、`T1~T6` 分维明细与证据
+- `trust_profile`：四维三级可信画像（`redline_triggered`、`triggered_redlines`、`advisory_score`、`preferred_bonus`、`trust_score`、`review_depth_policy`、`talent_cultivation` 候补培养提名，以及 `D1_identity_clarity` / `D2_participation_attitude` / `D3_delivery_quality` / `D4_community_recognition` 四维 `T1~T8` 明细）
 - `anti_abuse`：`risk_level`（`"none" | "watch" | "elevated" | "critical"`）及 `S1~S6` 触发明细与脱敏实证片段
 - `maintainer_queue_digest`：供评审队列看板直接渲染的结构化汇聚卡片（静态检查修复状态 + 历史 `T` 履约摘要 + 建议排队动作）
 - `data_freshness` & `trace` & `analysis`：含 `snapshot_fresh`、`author_evidence_complete`（失鲜/截断/仅抽样详情时自动取消外部优先直通）、`skill_feedback_observation`（记录高可信开发者忽略某项 Bot 建议的旁路观测信号）、`evaluation_sha256` 与 Token 用量。
@@ -114,8 +114,8 @@ python3 scripts/install.py \
 
 ## 5. 随包目录结构
 
-- `index.mjs` / `bridge.mjs` / `plugin-manifest.json` / `cordis.patch.yml`：Harness 插件入口、JSONL 桥接与静态契约清单（`0.2.1`）
-- `python/`：零外部依赖 Python 确定性 `T1~T6` 双轨评分、`S1~S6` 反刷单检测、两阶段 YAML AST 解析与 GitCode v5 只读同步核心
+- `index.mjs` / `bridge.mjs` / `plugin-manifest.json` / `cordis.patch.yml`：Harness 插件入口、JSONL 桥接与静态契约清单（`0.3.0`）
+- `python/`：零外部依赖 Python 确定性四维 `T1~T8` 三级评估、`S1~S6` 反刷单检测、两阶段 YAML AST 解析与 GitCode v5 只读同步核心
 - `data/cann_ops_nn-contributor-profiles.sqlite` & `.json`：`cann/ops-nn` 8 位实仓账号脱敏画像双库（逐字段一致、零邮箱/Token 残留）
 - `examples/`：7 条覆盖两类实仓窃贼拦截、冷启动新人保护、采样快照稳健放行、低信誉暂缓、静态检查加分飞轮与外部知名专家试水的标准用例（详见 [examples/README.md](examples/README.md)）
 - `docs/贡献者可信画像与准入拦截指标对齐清单_v0.1.md`：指标体系、三档裁决矩阵与跨角色（红韵/升保/国强/霞姐）对接说明

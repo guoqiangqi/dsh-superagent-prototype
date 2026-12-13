@@ -158,11 +158,18 @@ export class WorkflowDispatch {
         && Date.parse(c.expiresAt) > Date.parse(nowIso),
       )
       const changedPaths = pull ? await forge.changedPaths(number).catch(() => [] as string[]) : []
+      // Only fall back to platformRole='maintainer' for local MAINTAINERS/OWNERS files when PolicyEngine
+      // has not already resolved a more specific role (e.g. committer from sigRoster / subdirectory OWNERS).
+      const engineResolvedElevated = rbacRole !== undefined && rbacRole.role !== 'contributor'
       const rbacRes = this.policyEngine.authorizeAction({
         actor: {
           login: actor,
           isHuman: true,
-          ...(admin ? { platformRole: 'admin' as const } : localFileMaintainer ? { platformRole: 'maintainer' as const } : {}),
+          ...(admin
+            ? { platformRole: 'admin' as const }
+            : localFileMaintainer && !engineResolvedElevated
+              ? { platformRole: 'maintainer' as const }
+              : {}),
         },
         action: policyAction,
         authorLogin: item.user.login,
@@ -172,9 +179,9 @@ export class WorkflowDispatch {
         repoKey: forge.repository,
         targetSource: forge.source, targetRepo: forge.repository, targetKind: pull ? 'pr' : 'issue', targetNumber: number, targetLabel: `${forge.source} ${pull ? '!' : '#'}${number}`,
       })
-      // When PolicyEngine RBAC is active, honor its configured role matrix (`service.rbac.permissions`)
-      // while enforcing candidate_committer read-only limits, preserving author self-service & assigned-owner follow-up rights,
-      // and blocking non-maintainer PR self-merge.
+      // When PolicyEngine RBAC is active, honor its configured 4-role matrix (`admin > maintainer > committer > contributor`)
+      // while enforcing observation-period `candidate_committers` read-only limits, preserving author self-service &
+      // assigned-owner follow-up rights, and blocking non-maintainer PR self-merge.
       const nativeAllowed = allowed(action, place, actor, item.user.login, assignees, names, admin)
       const candidateWriteBlocked = isObservationCandidate && !isAuthor && ['merge', 'close', 'reject', 'assign', 'code'].includes(action)
       permitted = !selfMergeBlocked

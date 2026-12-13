@@ -1076,11 +1076,13 @@ export class CommunityDispatch {
     return (await this.rosterCache.getOrFetch(cacheKey, () => forge.maintainers(path, this.signal)).catch(() => '')) ?? ''
   }
 
-  /** Checks whether `login` is listed in the Source's configured roster file(s) selected by `guard.trustRoster`. Fails closed (false) on fetch errors. */
+  /** Checks whether `login` is listed in the Source's configured roster file(s) or compiled PolicyEngine SIG/OWNERS roster selected by `guard.trustRoster`. Fails closed (false) on fetch errors. */
   private async isRosterMaintainer(forge: Forge, login: string): Promise<boolean> {
     const settings = this.settings()
     const choice = settings.guard.trustRoster
     if (choice === 'none') return false
+    const resolved = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    if (resolved?.isMaintainer || resolved?.isCommitter) return true
     const files = resolveSourceRosterFiles(settings, forge.source)
     const paths = selectRosterPaths(choice, files)
     for (const path of paths) {

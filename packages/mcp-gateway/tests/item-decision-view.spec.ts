@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createThursdayDemoHost, CommunityMcpGatewayService, GitcodeIdentityResolver, McpProtocolDispatcher, createGatewayRequestHandler } from '../src/index.ts'
 import type { McpGatewayHost, IndexedCommunityItem } from '../src/bridges/sa-runtime-host.ts'
 import type { ResolvedCommunityIdentity, TargetDecisionTrace } from '../src/types.ts'
-import { buildPublicItemDecisionView } from '../src/gateway/item-decision-view.ts'
+import { buildPublicItemDecisionView, buildFullItemDecisionView } from '../src/gateway/item-decision-view.ts'
 import { mapTrustDimensions, mapTriageDetails } from '../src/enhancers/cann-profile-bridge.ts'
 let base: McpGatewayHost
 before(async () => { base = await createThursdayDemoHost() })
@@ -42,8 +42,8 @@ test('decision visibility: maintainer/admin/repo-wide, all-files directory scope
 })
 test('public builder never reads private subtrees; hostile title is sanitized; terminal target with no logs is 200', async () => {
   const privateTrace = { pipelineEvents: trace.pipelineEvents, get pluginCaches(): never { throw Error('private caches read') }, get authorProfileRaw(): never { throw Error('profile read') }, get drafts(): never { throw Error('draft read') }, get decisions(): never { throw Error('decision read') } }
-  const view = buildPublicItemDecisionView({ ...item, title: '信用分 20 T1_identity S1 active_wip_weighted' }, 'cann/ops-nn', privateTrace)
-  assert.doesNotMatch(JSON.stringify(view), /信用分|T1_identity|\bS1\b|active_wip_weighted/)
+  const view = buildPublicItemDecisionView({ ...item, title: '信用分 20 D1_identity_clarity T1_identity S1 active_wip_weighted' }, 'cann/ops-nn', privateTrace)
+  assert.doesNotMatch(JSON.stringify(view), /信用分|D1_identity_clarity|T1_identity|\bS1\b|active_wip_weighted/)
   const { service, host } = serviceFor('contributor')
   host.getTargetDecisionTrace = () => ({ pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] })
   const noEvents = await service.getItemDecisionView('token', 'pr', 1)
@@ -51,9 +51,16 @@ test('public builder never reads private subtrees; hostile title is sanitized; t
   assert.equal(noEvents.swimlanes[4]!.cards[0]!.status, 'done')
   await assert.rejects(service.getItemDecisionView('token', 'issue', 999), { statusCode: 404 })
 })
-test('structured plugin mapping preserves mixed N/A, submetrics, real dimension labels, nullable workload', () => {
-  const dims = mapTrustDimensions({ T1_identity: { dimension: 'T1_identity', weight: .15, score: null, tier: 'N/A', sub_metrics: [{ evidence: '身份未知' }] }, T2_delivery: { score: 73, tier: 'high', sub_metrics: [{ evidence: '实际合入' }, { evidence: '' }, { evidence: '评审确认' }] } })
-  assert.equal(dims[0]!.isNa, true); assert.equal(dims[1]!.score, 73); assert.equal(dims[1]!.label, '交付表现'); assert.equal(dims[1]!.evidence, '实际合入；评审确认')
+test('structured plugin mapping preserves mixed N/A, submetrics, real 4D dimension labels, nullable workload', () => {
+  const dims = mapTrustDimensions({
+    D1_identity_clarity: { dimension: 'D1_identity_clarity', weight: 0.15, score: null, tier: 'N/A', sub_metrics: [{ evidence: '身份未知' }] },
+    D3_delivery_quality: { score: 73, tier: 'medium', sub_metrics: [{ evidence: '实际合入' }, { evidence: '' }, { evidence: '评审确认' }] },
+  })
+  assert.equal(dims.length, 4)
+  assert.equal(dims[0]!.isNa, true)
+  assert.equal(dims[2]!.score, 73)
+  assert.equal(dims[2]!.label, '交付质量')
+  assert.equal(dims[2]!.evidence, '实际合入；评审确认')
   const candidate = mapTriageDetails({ total_score: 81, capacity_verified: false, workload_snapshot: { open_issues_assigned: null, open_prs_reviewing: 0, recent_2d_handled: null }, score_breakdown: { module_fit: 80, load_headroom: 70, role_fit: 90, duty_balance: 60 } })
   assert.equal(candidate.workloadSnapshot?.openIssuesAssigned, null); assert.equal(candidate.workloadSnapshot?.openPrsReviewing, 0); assert.equal(candidate.scoreBreakdown?.loadHeadroom, 70)
 })
@@ -113,8 +120,9 @@ test('F1 aggregate-only targets never expose maintainer anti-abuse titles to pub
 
 test('F4 verdicts distinguish pending approval, nonblocking shadow, allow and policy blocks', async () => {
   const { service, host } = serviceFor('maintainer')
+  host.getIndexedItem = () => ({ ...item, state: 'open' })
   const verdicts = ['hold_draft', 'record_shadow', 'allow_auto', 'deny', 'quarantine'] as const
-  host.getTargetDecisionTrace = () => ({ ...trace, decisions: verdicts.map(verdict => ({ id: verdict, source: 'runtime', trigger: 'pr.review', verdict, allowed: verdict === 'allow_auto', reasonCode: verdict, summary: '门禁依据', effectiveEgressMode: verdict === 'record_shadow' ? 'shadow' : 'draft', gateChain: [{ gate: 'G3_EGRESS', passed: false, reasonCode: 'TEST', summary: '处理策略' }], recordedAt: '' })) })
+  host.getTargetDecisionTrace = () => ({ ...trace, drafts: [{ draftId: 'pending', actionId: 'pending', kind: 'hold_draft', status: 'pending', routedMaintainers: [], createdAt: '' }], decisions: verdicts.map(verdict => ({ id: verdict, actionKind: verdict, source: 'runtime', trigger: 'pr.review', verdict, allowed: verdict === 'allow_auto', reasonCode: verdict, summary: '门禁依据', effectiveEgressMode: verdict === 'record_shadow' ? 'shadow' : 'draft', gateChain: [{ gate: 'G3_EGRESS', passed: false, reasonCode: 'TEST', summary: '处理策略' }], recordedAt: '' })) })
   const cards = (await service.getItemDecisionView('token', 'pr', 1)).swimlanes.flatMap(l => l.cards)
   const get = (v: string) => cards.find(c => c.id === `decision-${v}`)!
   assert.equal(get('hold_draft').status, 'pending_approval'); assert.equal(get('hold_draft').authority, 'Hypothesis'); assert.match(get('hold_draft').summary, /待维护者审发/)
@@ -125,7 +133,7 @@ test('F4 verdicts distinguish pending approval, nonblocking shadow, allow and po
 
 test('H1 Coding Agent prompts identify same-number targets by repository, kind and number', () => {
   for (const repository of ['cann/ops-nn', 'other/same-number']) {
-    const prompt = buildPublicItemDecisionView(item, repository).nextActions[0]!.prompt
+    const prompt = buildPublicItemDecisionView({ ...item, state: 'open' }, repository).nextActions[0]!.prompt
     assert.ok(prompt.includes(`repository=${repository}`)); assert.match(prompt, /kind=pr，number=1/)
     assert.match(prompt, /先核对 MCP 目标仓库.*一致，再调用/)
     assert.doesNotMatch(prompt, /信用分|[TS][1-6]|负荷|trust|burnout|loadHeadroom/)
@@ -134,10 +142,116 @@ test('H1 Coding Agent prompts identify same-number targets by repository, kind a
 
 test('platform propagation on ItemDecisionView and Coding Agent prompt', async () => {
   const { service, host } = serviceFor('maintainer')
+  host.getIndexedItem = () => ({ ...item, state: 'open' })
   const viewWithPlatform = await service.getItemDecisionView('token', 'pr', 1)
   assert.equal(viewWithPlatform.platform, host.platform)
   assert.ok(viewWithPlatform.nextActions[0]!.prompt.includes(`platform=${host.platform}`))
-  const ghView = buildPublicItemDecisionView(item, 'SunMao666/dsh-superagent-prototype', undefined, 'github')
+  const ghView = buildPublicItemDecisionView({ ...item, state: 'open' }, 'SunMao666/dsh-superagent-prototype', undefined, 'github')
   assert.equal(ghView.platform, 'github')
   assert.ok(ghView.nextActions[0]!.prompt.includes('platform=github'))
+})
+
+const emptyTrace: TargetDecisionTrace = { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
+const reviewFeedback = (verdict: 'approved' | 'commented' | 'changes_requested') => ({ verdict, verdictLabel: verdict, summary: '公开评审依据', reviewers: ['reviewer'], findingCount: 1, findings: [], localCodingAgentCommand: '' })
+test('legacy public labels are conservative, review comments and merged state never invent approval', () => {
+  for (const labels of [[], ['issue-check-passed'], ['issue-check-failed'], ['issue-check-passed', 'issue-check-failed']]) {
+    const view = buildPublicItemDecisionView({ ...item, kind: 'issue', state: 'open', labels }, 'org/repo')
+    const passed = labels.includes('issue-check-passed') && !labels.includes('issue-check-failed')
+    assert.equal(view.evaluations[0]!.axes[0]!.score, passed ? 100 : null)
+    if (labels.length) assert.equal(view.swimlanes[0]!.cards[0]!.status, passed ? 'done' : 'blocked')
+  }
+  for (const verdict of ['approved', 'commented', 'changes_requested'] as const) {
+    const view = buildPublicItemDecisionView(item, 'org/repo', { ...emptyTrace, prReviewFeedback: reviewFeedback(verdict) })
+    assert.equal(view.swimlanes[3]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
+    assert.equal(view.evaluations[0]!.axes[3]!.score, verdict === 'approved' ? 100 : null)
+  }
+  const merged = buildPublicItemDecisionView(item, 'org/repo', emptyTrace)
+  assert.equal(merged.evaluations[0]!.axes[3]!.score, null)
+  assert.match(merged.evaluations[0]!.axes[3]!.evidence, /已合入/)
+  for (const state of ['merged', 'closed'] as const) assert.deepEqual(buildPublicItemDecisionView({ ...item, state }, 'org/repo').nextActions, [])
+})
+test('structured routing keeps actions separate, collapses history, and retires resolved or terminal holds', () => {
+  const decision = (id: string, extra = {}): TargetDecisionTrace['decisions'][number] => ({ id, source: 'egress', trigger: 'egress:post_comment', verdict: 'hold_draft', allowed: false, reasonCode: 'DRAFT', gateChain: [], summary: '需要审发', recordedAt: '2026-12-11T00:00:00Z', ...extra })
+  const draft = { draftId: 'd1', actionId: 'a1', kind: 'post_comment', scenarioId: 'issue_missing_info', status: 'approved', routedMaintainers: [], createdAt: '', resolvedAt: '2026-12-11T01:00:00Z' }
+  const current = { ...emptyTrace, drafts: [draft], decisions: [
+    decision('held', { scenarioId: 'issue_missing_info', actionKind: 'post_comment', draftId: 'd1' }),
+    decision('labels', { scenarioId: 'issue_missing_info', actionKind: 'set_labels', verdict: 'allow_auto' }),
+    decision('old', { scenarioId: 'reviewer_recommendation', actionKind: 'assign_reviewer' }),
+    decision('latest', { scenarioId: 'reviewer_recommendation', actionKind: 'assign_reviewer', verdict: 'allow_auto', recordedAt: '2026-12-11T02:00:00Z' }),
+    decision('verify', { plugin: 'issue-verify' }), decision('review', { scenarioId: 'pr_incremental_review' }),
+    decision('close', { actionKind: 'close' }), decision('legacy'),
+  ] }
+  const view = buildFullItemDecisionView({ ...item, kind: 'issue', state: 'open' }, 'org/repo', current, {})
+  const lane = (id: string) => view.swimlanes.find(l => l.cards.some(c => c.id === id))!
+  assert.equal(lane('decision-held').id, 'lane-0'); assert.equal(lane('draft-d1').id, 'lane-0')
+  assert.equal(lane('decision-labels').id, 'lane-0'); assert.equal(lane('decision-legacy').id, 'lane-0')
+  assert.equal(lane('decision-latest').id, 'lane-1'); assert.equal(lane('decision-verify').id, 'lane-2')
+  assert.equal(lane('decision-review').id, 'lane-3'); assert.equal(lane('decision-close').id, 'lane-4')
+  const cards = view.swimlanes.flatMap(l => l.cards)
+  assert.equal(cards.find(c => c.id === 'decision-held')!.status, 'done')
+  assert.ok(!cards.some(c => c.id === 'decision-old'))
+  assert.match(JSON.stringify(cards.find(c => c.id === 'decision-latest')!.evidence), /old/)
+  assert.equal(cards.find(c => c.id === 'decision-labels')!.title, '策略门禁 · 更新标签')
+  const terminal = buildFullItemDecisionView(item, 'org/repo', current, {})
+  assert.ok(terminal.swimlanes.flatMap(l => l.cards).every(c => c.status !== 'pending_approval'))
+  for (const status of ['approved', 'rejected', 'discarded', 'expired']) {
+    const resolved = buildFullItemDecisionView({ ...item, state: 'open' }, 'org/repo', { ...emptyTrace, drafts: [{ ...draft, status }], decisions: [decision('held', { draftId: 'd1' })] }, {})
+    assert.ok(resolved.swimlanes.flatMap(l => l.cards).every(c => c.status !== 'pending_approval'))
+  }
+})
+test('advisories precede empty placeholders, caches merge into event evidence without replacing current state/time', () => {
+  const current: TargetDecisionTrace = { ...emptyTrace,
+    pipelineEvents: { events: [{ id: 9, plugin: 'issue-check', outcome: 'passed', blocked: false, savedWork: false, detail: 'ok', createdAt: '2026-12-11T05:00:00Z' }], truncated: false },
+    pluginCaches: [{ plugin: 'issue-check', result: { verdict: 'blocked', summary: '旧依据' }, updatedAt: '2026-12-10T00:00:00Z' }, { plugin: 'ci-doctor', result: { summary: '尚有诊断依据' }, updatedAt: '' }, { plugin: 'review', result: {}, updatedAt: '' }],
+  }
+  const view = buildFullItemDecisionView({ ...item, state: 'open' }, 'org/repo', current, {})
+  for (const lane of view.swimlanes) assert.ok(!(lane.cards.length > 1 && lane.cards.some(c => c.title === '尚未观测')))
+  const cards = view.swimlanes.flatMap(l => l.cards)
+  const card = cards.find(c => c.id === 'event-9')!
+  assert.equal(card.status, 'done'); assert.equal(card.updatedAt, '2026-12-11T05:00:00Z')
+  assert.equal(card.title, 'Issue 规范检查'); assert.equal(card.summary, '检查已通过')
+  assert.match(JSON.stringify(card.evidence), /旧依据/)
+  assert.ok(!cards.some(c => c.id === 'cache-issue-check' || c.id === 'cache-review'))
+  assert.equal(cards.filter(c => c.id === 'cache-ci-doctor').length, 1)
+})
+test('latest event or newer public review retires a historical held event; evidence retains earlier rounds', () => {
+  const event = (id: number, outcome: string, createdAt: string) => ({ id, plugin: 'review', outcome, createdAt, blocked: outcome === 'changes_requested', savedWork: false, detail: outcome })
+  const held = event(1, 'held_draft', '2026-12-11T01:00:00Z')
+  const approved = event(2, 'approved', '2026-12-11T02:00:00Z')
+  const current = { ...emptyTrace, pipelineEvents: { events: [held, approved], truncated: false } }
+  const full = buildFullItemDecisionView({ ...item, state: 'open' }, 'org/repo', current, {})
+  assert.equal(full.swimlanes[3]!.cards.length, 1)
+  assert.equal(full.swimlanes[3]!.cards[0]!.status, 'done')
+  assert.match(JSON.stringify(full.swimlanes[3]!.cards[0]!.evidence), /held_draft/)
+  const publicReview = { ...reviewFeedback('approved'), findings: [{ reviewer: 'human', excerpt: 'LGTM', updatedAt: '2026-12-11T03:00:00Z' }] }
+  const view = buildPublicItemDecisionView({ ...item, state: 'open' }, 'org/repo', { ...emptyTrace, pipelineEvents: { events: [held], truncated: false }, prReviewFeedback: publicReview })
+  assert.equal(view.swimlanes[3]!.cards[0]!.status, 'done')
+  assert.equal(view.evaluations[0]!.axes[3]!.score, 100)
+  const newerBlock = buildPublicItemDecisionView(item, 'org/repo', { ...emptyTrace, pipelineEvents: { events: [event(3, 'changes_requested', '2026-12-11T04:00:00Z')], truncated: false }, prReviewFeedback: publicReview })
+  assert.equal(newerBlock.evaluations[0]!.axes[3]!.score, null)
+})
+
+test('F4: legacy holds retire without matching pending drafts and never swallow another action', () => {
+  const legacy = { id: 'old-comment', source: 'egress', trigger: 'egress:post_comment', verdict: 'hold_draft', allowed: false, reasonCode: 'DRAFT', summary: '历史回复', recordedAt: '', gateChain: [] }
+  for (const status of ['approved', 'rejected', 'discarded', 'expired', 'absent']) {
+    const drafts = status === 'absent' ? [] : [{ draftId: 'd', actionId: 'a', kind: 'post_comment', status, routedMaintainers: [], createdAt: '' }]
+    const view = buildFullItemDecisionView({ ...item, state: 'open' }, 'org/repo', { ...emptyTrace, drafts: [...drafts,
+      { draftId: 'labels', actionId: 'labels', kind: 'set_labels', status: 'pending', routedMaintainers: [], createdAt: '' }],
+      decisions: [legacy, { ...legacy, id: 'label-hold', trigger: 'egress:set_labels' }] }, {})
+    const cards = view.swimlanes.flatMap(l => l.cards)
+    const old = cards.find(c => c.id === 'decision-old-comment')!
+    assert.notEqual(old.status, 'pending_approval', status)
+    assert.equal(old.title, '策略门禁 · 历史审批')
+    assert.equal(cards.find(c => c.id === 'decision-label-hold')!.status, 'pending_approval')
+  }
+})
+
+test('F3: incomplete review events cannot become full approval through their successfully published subset', () => {
+  const feedback = reviewFeedback('approved')
+  const view = buildPublicItemDecisionView({ ...item, state: 'open' }, 'org/repo', { ...emptyTrace,
+    pipelineEvents: { events: [{ id: 1, plugin: 'review', outcome: 'failed', blocked: false, savedWork: false, detail: 'LGTM; security: timeout', createdAt: '2026-12-11T01:00:00Z' }], truncated: false },
+    prReviewFeedback: { ...feedback, findings: [{ reviewer: 'correctness', excerpt: 'LGTM', updatedAt: '2026-12-11T02:00:00Z' }] },
+  })
+  assert.equal(view.evaluations[0]!.axes[3]!.score, null)
+  assert.equal(view.swimlanes[3]!.cards[0]!.status, 'blocked')
 })

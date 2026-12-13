@@ -1,12 +1,66 @@
+import { resolveWorkflowPluginSlot, type WorkflowStage } from '../../../policy-engine/src/index.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
 import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, CommunityRepoPlatform, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 import { detectPublicDesensitizationViolation, redactDiagnosticText } from './desensitize.ts'
 
 const EMPTY_TRACE: TargetDecisionTrace = { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
 const PUBLIC_PLUGINS = new Set(['issue-check', 'issue-verify', 'issue-triage-label', 'pr-check', 'ci-doctor', 'review', 'reviewer', 'stale-lifecycle'])
-const laneIndex = (plugin: string) => /triage/.test(plugin) ? 1 : /verify|ci-doctor/.test(plugin) ? 2 : /review/.test(plugin) ? 3 : /lifecycle/.test(plugin) ? 4 : 0
+const PUBLIC_OUTCOMES = new Set(['passed', 'pass', 'success', 'valid', 'approved', 'changes_requested', 'commented', 'failed', 'partial_failed', 'blocked', 'ok', 'skipped'])
+
+const DEFAULT_TRUST_AXES = [
+  ['D1_identity_clarity', '身份清晰度'],
+  ['D2_participation_attitude', '参与态度'],
+  ['D3_delivery_quality', '交付质量'],
+  ['D4_community_recognition', '社区认可度'],
+] as const
+
+const pluginTitles: Record<string, string> = {
+  'intake-guard': '准入风控检查', 'intake-dedup': '同根查重与归并', 'issue-check': 'Issue 规范检查',
+  'pr-check': 'PR 规范检查', 'auto-responder': '首响自动回复', 'issue-triage-label': '自动分类打标',
+  'issue-verify': '有效性核验', 'ci-doctor': 'CI 故障诊断', review: 'AI 代码评审', reviewer: 'AI 代码评审',
+  'stale-lifecycle': '生命周期追踪', 'dsh-contributor-trust-gate': '贡献者可信画像', 'dsh-maintainer-triage': '维护者分诊推荐',
+}
+const actionTitles: Record<string, string> = { post_comment: '发布回复', set_labels: '更新标签', assign_reviewer: '指派责任人', assign: '指派责任人', request_review: '指派评审人', publish_review: '代码评审', review: '代码评审', close: '关闭事项', merge: '合入变更', close_or_merge: '关闭或合入', sync_check_status: '同步检查状态', push_branch: '推送修复分支' }
+const epoch = (value?: string) => { const ms = Date.parse(value ?? ''); return Number.isFinite(ms) ? ms : 0 }
+
+function laneIndex(value: string): number | undefined {
+  const key = value.replaceAll('-', '_')
+  if (/lifecycle|close|merge/.test(key)) return 4
+  if (/intake|issue_check|issue_missing_info|pr_check|dedup/.test(key)) return 0
+  if (/triage|assign|set_labels|reviewer_recommendation/.test(key)) return 1
+  if (/verify|ci_doctor/.test(key)) return 2
+  if (/review/.test(key)) return 3
+  if (/auto_responder|trust_gate/.test(key)) return 0
+  return undefined
+}
+function recordLane(item: IndexedCommunityItem, record: { plugin?: string; scenarioId?: string; actionKind?: string; kind?: string }): number {
+  for (const value of [record.plugin, record.scenarioId, record.actionKind, record.kind]) {
+    const lane = value ? laneIndex(value) : undefined
+    if (lane !== undefined) return lane
+  }
+  return item.kind === 'pr' ? 3 : 0
+}
+function recordTitle(record: { scenarioId?: string; actionKind?: string; kind?: string }): string {
+  const action = record.actionKind ?? record.kind
+  if (record.scenarioId === 'pr_incremental_review' && (!action || action === 'post_comment')) return '代码评审'
+  if (action && actionTitles[action]) return actionTitles[action]!
+  const lane = laneIndex(record.scenarioId ?? '')
+  return ['规范检查', '分诊指派', '有效性验证', '代码评审', '事项闭环'][lane ?? 0]!
+}
+function decisionAction(d: TargetDecisionTrace['decisions'][number]): string | undefined {
+  return d.actionKind ?? (/^egress:([a-z_]+)$/.exec(d.trigger)?.[1])
+}
+function outcomeSummary(outcome: string, detail?: string): string {
+  if (detail?.trim() && !/^(ok|pass|passed|success)$/i.test(detail.trim())) return detail
+  return ({ passed: '检查已通过', pass: '检查已通过', success: '检查已通过', approved: '评审明确批准', changes_requested: '评审要求修改', commented: '已发布评审评论，尚无明确批准结论', held_draft: '结果已生成，待维护者审发', failed: '执行或发布失败', blocked: '检查未通过', ok: '检查已完成' } as Record<string, string>)[outcome] ?? '已记录执行结果'
+}
+function fillEmptyLanes(swimlanes: readonly DecisionSwimlane[]): DecisionSwimlane[] {
+  return swimlanes.map(lane => ({ ...lane, cards: lane.cards.length ? lane.cards : [{ id: `${lane.id}-unknown`, title: '尚未观测', level: 'repository', authority: 'System', status: 'unknown', summary: '未找到该阶段的执行记录', evidence: [] }] }))
+}
 const publicText = (text: string): string => {
-  const safe = redactDiagnosticText(text, 2000).replace(/\b(?:[TS][1-6](?:_\w+)?|burnoutRisk|burnout_risk|activeWipWeighted|active_wip_weighted|loadHeadroom|load_headroom|capacityVerified|capacity_verified|trustScore)\b/gi, '[已隐藏]')
+  const safe = redactDiagnosticText(text, 2000)
+    .replace(/dsh-contributor-trust-gate|dsh-maintainer-triage|intake-guard|intake-dedup|auto-responder/gi, '[已隐藏]')
+    .replace(/\b(?:D[1-4](?:_\w+)?|T[1-8](?:[._]\w+)?|S[1-6](?:_\w+)?|burnoutRisk|burnout_risk|activeWipWeighted|active_wip_weighted|loadHeadroom|load_headroom|capacityVerified|capacity_verified|trustScore|advisoryScore|advisory_score|preferredBonus|preferred_bonus|redlineTriggered|redline_triggered|talentCultivation|talent_cultivation|eligibleForCandidateCommitter|eligible_for_candidate_committer|reviewDepthPolicy|review_depth_policy)\b/gi, '[已隐藏]')
   return detectPublicDesensitizationViolation(safe).violated ? '内容已脱敏' : safe
 }
 function sanitizeStrings<T>(value: T): T {
@@ -15,60 +69,114 @@ function sanitizeStrings<T>(value: T): T {
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sanitizeStrings(v)])) as T
   return value
 }
+function slotMeta(pluginId: string, kind: 'issue' | 'pr', stage?: string) {
+  const slot = resolveWorkflowPluginSlot(pluginId, {
+    kind,
+    ...(stage && /^(?:I[0-3]|P[0-8])$/.test(stage) ? { stage: stage as WorkflowStage } : {}),
+  })
+  return slot ? { slotId: slot.slotId, slotDisplayName: slot.displayName } : {}
+}
 function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boolean): DecisionSwimlane[] {
   const titles = item.kind === 'pr'
-    ? ['CLA 与规范准入', '开发与分诊', 'CI 构建与测试', 'SIG 评审', '批准与合入']
-    : ['提交与初筛', '定级与认领', '复现与有效性核验', '修复与关联 PR', '验收与闭环']
-  const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: ['社区准入', '仓库协作', '验证证据', '人工评审', '事项闭环'][i]!, cards: [] }))
-  for (const event of trace.pipelineEvents?.events ?? []) {
+    ? ['PR 准入查重', 'PR 评估调度', 'CI 智能编排', 'AI 代码检视', 'PR 合入验收与交付闭环']
+    : ['Issue 准入查重', 'Issue 分诊派单', 'Issue 沙箱复现', 'Issue 辅助修复', '验收与交付闭环']
+  const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: ['社区准入', '分诊调度', '验证证据', '检视修复', '事项闭环'][i]!, cards: [] }))
+  const events = (trace.pipelineEvents?.events ?? []).filter(e => full || (PUBLIC_PLUGINS.has(e.plugin) && PUBLIC_OUTCOMES.has(e.outcome)))
+  const latestEvents = [...events].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id)
+    .filter((event, index, all) => all.findIndex(e => e.plugin === event.plugin) === index)
+  for (const event of latestEvents) {
     if (!full && !PUBLIC_PLUGINS.has(event.plugin)) continue
-    result[laneIndex(event.plugin)]!.cards.push({ id: `event-${event.id}`, title: event.plugin, level: 'plugin', authority: 'System',
-      status: event.blocked ? 'blocked' : /skip/.test(event.outcome) ? 'skipped' : /running|pending/.test(event.outcome) ? 'running' : 'done',
-      summary: full ? event.detail || event.outcome : event.blocked ? '检查尚未通过，请查看公开反馈' : '已观测到检查结果',
-      updatedAt: event.createdAt, evidence: full ? [{ key: 'outcome', label: '执行结果', evidence: event.outcome }] : [] })
+    const slot = full ? slotMeta(event.plugin, item.kind, item.stage) : {}
+    const feedback = /^(review|reviewer)$/.test(event.plugin) ? trace.prReviewFeedback : undefined
+    const feedbackTime = Math.max(0, ...(feedback?.findings.map(f => epoch(f.updatedAt)) ?? []))
+    const newerFeedback = feedback && !/^(failed|partial_failed)$/.test(event.outcome) && feedbackTime > epoch(event.createdAt)
+    const outcome = newerFeedback ? feedback.verdict : event.outcome
+    const resolvedDraft = full && outcome === 'held_draft' && (trace.drafts ?? []).some(d =>
+      recordLane(item, d) === (laneIndex(event.plugin) ?? 0) && d.status !== 'pending' && epoch(d.resolvedAt) >= epoch(event.createdAt))
+    result[laneIndex(event.plugin) ?? 0]!.cards.push({ id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? '自动化检查', ...slot, level: 'plugin', authority: 'System',
+      status: (newerFeedback ? outcome === 'changes_requested' : event.blocked) || /^(failed|partial_failed)$/.test(outcome) ? 'blocked' : outcome === 'held_draft' ? (item.state === 'open' && !resolvedDraft ? 'pending_approval' : 'skipped') : /skip/.test(outcome) ? 'skipped' : /running|pending/.test(outcome) ? 'running' : 'done',
+      summary: resolvedDraft ? '历史评审草稿已处理' : full ? outcomeSummary(outcome, newerFeedback ? feedback.summary : event.detail) : publicText(outcomeSummary(outcome)),
+      updatedAt: newerFeedback ? new Date(feedbackTime).toISOString() : event.createdAt,
+      evidence: full ? [{ key: 'plugin', label: '执行插件', evidence: event.plugin }, { key: 'outcome', label: '执行结果', evidence: outcome },
+        ...events.filter(e => e.plugin === event.plugin && e.id !== event.id).map(e => ({ key: `event-${e.id}`, label: '历史执行记录', evidence: `${e.createdAt} · ${e.outcome} · ${redactDiagnosticText(e.detail, 1200)}` }))] : [] })
+  }
+  if (item.kind === 'issue' && !events.some(e => e.plugin === 'issue-check') && item.labels.some(l => /^(issue-check-passed|issue-check-failed)$/.test(l))) {
+    const failed = item.labels.includes('issue-check-failed')
+    result[0]!.cards.push({ id: 'public-issue-check', title: pluginTitles['issue-check']!, level: 'plugin', authority: 'System', status: failed ? 'blocked' : 'done', summary: failed ? '公开标签显示规范检查未通过或存在冲突' : '公开标签显示规范检查已通过', evidence: [] })
+  }
+  const feedback = trace.prReviewFeedback
+  if (item.kind === 'pr' && !events.some(e => /^(review|reviewer)$/.test(e.plugin)) && feedback) {
+    result[3]!.cards.push({ id: 'public-review', title: pluginTitles.review!, level: 'plugin', authority: 'System', status: feedback.verdict === 'changes_requested' ? 'blocked' : 'done', summary: publicText(outcomeSummary(feedback.verdict)), evidence: [{ key: 'public-review', label: '公开评审结论', evidence: full ? feedback.summary : publicText(feedback.summary) }] })
   }
   if (full) {
     for (const cache of trace.pluginCaches ?? []) {
       const raw = cache.result && typeof cache.result === 'object' ? cache.result as Record<string, unknown> : {}
-      const evidence = ['verdict', 'summary', 'reason', 'outcome'].flatMap(key => typeof raw[key] === 'string'
-        ? [{ key, label: key, evidence: redactDiagnosticText(raw[key] as string, 1200) }] : [])
-      if (evidence.length) result[laneIndex(cache.plugin)]!.cards.push({ id: `cache-${cache.plugin}`, title: `${cache.plugin} · 缓存依据`, level: 'plugin', authority: 'System', status: 'unknown', summary: '已保存的结构化依据；执行状态以事件记录为准', updatedAt: cache.updatedAt, evidence })
+      const evidence = ['verdict', 'summary', 'reason', 'outcome'].flatMap(key => typeof raw[key] === 'string' && (raw[key] as string).trim()
+        ? [{ key: `cache-${key}`, label: '缓存依据', evidence: redactDiagnosticText(raw[key] as string, 1200) }] : [])
+      if (!evidence.length) continue
+      const slot = slotMeta(cache.plugin, item.kind, item.stage)
+      const eventIds = new Set(events.filter(e => e.plugin === cache.plugin).map(e => `event-${e.id}`))
+      const lane = result[laneIndex(cache.plugin) ?? 0]!
+      const index = lane.cards.reduce((best, card, i) => eventIds.has(card.id) && (best < 0 || epoch(card.updatedAt) > epoch(lane.cards[best]!.updatedAt)) ? i : best, -1)
+      if (index >= 0) lane.cards[index] = { ...lane.cards[index]!, evidence: [...lane.cards[index]!.evidence, ...evidence] }
+      else lane.cards.push({ id: `cache-${cache.plugin}`, title: pluginTitles[cache.plugin] ?? '自动化检查', ...slot, level: 'plugin', authority: 'System', status: 'idle', summary: '已保存检查依据，尚无执行回执', updatedAt: cache.updatedAt, evidence })
     }
-    for (const d of trace.drafts ?? []) result[3]!.cards.push({ id: `draft-${d.draftId}`, title: d.kind, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: `审发状态：${d.status}`, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: (d.routedMaintainers ?? []).join(', ') }] })
+    for (const d of trace.drafts ?? []) {
+      const stateLabel = ({ pending: '待维护者审发', approved: '已批准', rejected: '已拒绝', discarded: '已丢弃', expired: '已过期' } as Record<string, string>)[d.status] ?? '历史状态'
+      result[recordLane(item, d)]!.cards.push({ id: `draft-${d.draftId}`, title: `待审草稿 · ${recordTitle(d)}`, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' && item.state === 'open' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: item.state !== 'open' && d.status === 'pending' ? '事项已结束，无需审发历史草稿' : stateLabel, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: (d.routedMaintainers ?? []).join(', ') }] })
+    }
+    const groups = new Map<string, TargetDecisionTrace['decisions'][number][]>()
     for (const d of trace.decisions ?? []) {
-      const pending = d.verdict === 'hold_draft'
+      const key = `${recordLane(item, d)}:${d.scenarioId ?? ''}:${decisionAction(d) ?? d.trigger}:${d.draftId ?? `${item.kind}:${item.number}`}`
+      groups.set(key, [...(groups.get(key) ?? []), d])
+    }
+    for (const history of groups.values()) {
+      // Store queries return newest first; stable ties preserve that ordering for old records without timestamps.
+      history.sort((a, b) => epoch(b.recordedAt) - epoch(a.recordedAt))
+      const d = history[0]!
+      const action = decisionAction(d)
+      const matchingDrafts = trace.drafts.filter(draft => d.draftId ? draft.draftId === d.draftId
+        : Boolean(action && (draft.actionKind ?? draft.kind) === action && (!d.scenarioId || draft.scenarioId === d.scenarioId)))
+      const draft = matchingDrafts.find(draft => draft.status === 'pending') ?? matchingDrafts[0]
+      // A historical hold is not evidence of a currently pending approval.
+      const pending = d.verdict === 'hold_draft' && draft?.status === 'pending' && item.state === 'open'
       const shadow = d.verdict === 'record_shadow'
       const blocked = d.verdict === 'deny' || d.verdict === 'quarantine'
-      const disposition = pending ? '待维护者审发' : shadow ? '仅影子观察，不阻断主流程' : blocked ? '出口/准入策略判定' : '策略放行'
-      result[3]!.cards.push({ id: `decision-${d.id}`, title: '策略决策', level: 'community',
-        authority: pending || shadow ? 'Hypothesis' : 'Decision',
-        egressMode: shadow ? 'shadow' : pending ? 'draft' : d.effectiveEgressMode,
-        status: pending ? 'pending_approval' : blocked ? 'blocked' : 'done',
+      const disposition = pending ? '待维护者审发' : d.verdict === 'hold_draft' ? '历史审发已收敛' : shadow ? '仅影子观察，不阻断主流程' : blocked ? '出口/准入策略判定' : '策略放行'
+      result[recordLane(item, d)]!.cards.push({ id: `decision-${d.id}`, title: `策略门禁 · ${!d.scenarioId && !d.actionKind && !d.plugin ? '历史审批' : recordTitle(d)}`, level: 'community',
+        authority: pending || shadow ? 'Hypothesis' : 'Decision', egressMode: shadow ? 'shadow' : pending ? 'draft' : d.effectiveEgressMode,
+        status: pending ? 'pending_approval' : blocked ? 'blocked' : d.verdict === 'hold_draft' && draft?.status !== 'approved' ? 'skipped' : 'done',
         summary: `${disposition}：${d.summary}`, updatedAt: d.recordedAt,
-        evidence: (d.gateChain ?? []).map(g => ({ key: g.gate, label: g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })) })
+        evidence: [...(d.gateChain ?? []).map(g => ({ key: g.gate, label: g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })), ...history.slice(1).map(old => ({ key: old.id, label: '历史决策', evidence: `${old.recordedAt} · ${old.verdict} · ${old.summary}` }))] })
     }
   }
   if (item.state !== 'open') result[4]!.cards.push({ id: 'terminal', title: item.state === 'merged' ? '已合入' : '已关闭', level: 'repository', authority: 'System', status: 'done', summary: '来自事项当前状态', updatedAt: item.updatedAt, evidence: [] })
-  for (const lane of result) if (!lane.cards.length) lane.cards.push({ id: `${lane.id}-unknown`, title: '尚未观测', level: 'repository', authority: 'System', status: 'unknown', summary: '未找到该阶段的执行记录', evidence: [] })
   return result
 }
 
 /** Public assembly deliberately never accesses profile, caches, drafts or policy reasoning. */
 export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE, platform?: CommunityRepoPlatform): ItemDecisionView {
-  const publicTrace = { ...EMPTY_TRACE, pipelineEvents: trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents }
-  const swimlanes = lanes(item, publicTrace, false)
+  const pipelineEvents = trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents
+  const publicTrace = { ...EMPTY_TRACE, pipelineEvents: { ...pipelineEvents,
+    events: pipelineEvents.events.filter(e => PUBLIC_PLUGINS.has(e.plugin) && PUBLIC_OUTCOMES.has(e.outcome)) }, prReviewFeedback: trace.prReviewFeedback }
+  const swimlanes = fillEmptyLanes(lanes(item, publicTrace, false))
   const labels = item.kind === 'pr' ? ['规范与关联合规', '安全与敏感文件', 'CI 构建与测试', '评审闭环'] : ['描述完整度', '复现证据', '有效性核验', '闭环进展']
   const plugins = item.kind === 'pr' ? ['pr-check', 'security-check', 'ci-doctor', 'review'] : ['issue-check', 'reproduction', 'issue-verify', 'stale-lifecycle']
   const eventsList = publicTrace.pipelineEvents.events ?? []
   const platformPrefix = platform ? `platform=${platform}，` : ''
   const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes,
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
-      const event = [...eventsList].reverse().find(e => e.plugin === plugins[i] && PUBLIC_PLUGINS.has(e.plugin))
-      // No synthetic quality score from a timestamp or from absence of a blocked flag.
-      const passed = event && /^(pass|passed|success|valid|approved)$/.test(event.outcome)
-      return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence: passed ? '已记录明确通过的检查结果' : '缺少可量化的公开验证结果' }
+      const event = [...eventsList].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id).find(e => (e.plugin === plugins[i] || (plugins[i] === 'review' && e.plugin === 'reviewer')) && PUBLIC_PLUGINS.has(e.plugin))
+      const labelPassed = !event && plugins[i] === 'issue-check' && item.labels.includes('issue-check-passed') && !item.labels.includes('issue-check-failed')
+      const review = plugins[i] === 'review'
+      const feedback = review ? trace.prReviewFeedback : undefined
+      const feedbackNewer = feedback && !/^(failed|partial_failed)$/.test(event?.outcome ?? '') && Math.max(0, ...feedback.findings.map(f => epoch(f.updatedAt))) > epoch(event?.createdAt)
+      const verdict = feedbackNewer ? feedback.verdict : event?.outcome ?? feedback?.verdict
+      const passed = labelPassed || (review ? verdict === 'approved' && (feedbackNewer || !event?.blocked) : Boolean(event && !event.blocked && /^(pass|passed|success|valid|approved)$/.test(event.outcome)))
+      const evidence = passed ? '已记录明确通过的检查结果' : review && verdict === 'changes_requested' ? '评审要求修改，尚未闭环' : review && verdict === 'commented' ? '已观测到评审评论，尚无明确批准记录' : review && item.state === 'merged' ? '已合入，尚无明确批准记录' : '缺少可量化的公开验证结果'
+      return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence }
     }) }],
-    nextActions: [{ label: '交给 Coding Agent 处理', prompt: publicText(`目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
+    nextActions: item.state !== 'open' ? [] : [{ label: '交给 Coding Agent 处理', prompt: publicText(`目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
   const safe = sanitizeStrings(view)
   if (process.env.NODE_ENV !== 'production' && detectPublicDesensitizationViolation(JSON.stringify(safe)).violated) throw new Error('Public decision view contains internal metrics')
   return safe
@@ -87,13 +195,16 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
   const trust = profiles.cannTrustAdvisory
   const triage = profiles.cannTriageAdvisory
   const swimlanes = lanes(item, trace, true)
-  const advisory = (id: string, title: string, summary?: string): DecisionSwimlaneCard => ({ id, title, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] })
+  const advisory = (id: string, pluginId: string, summary?: string): DecisionSwimlaneCard => {
+    const slot = slotMeta(pluginId, item.kind, item.stage)
+    return { id, title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId, ...slot, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] }
+  }
   swimlanes[0] = { ...swimlanes[0]!, cards: [...swimlanes[0]!.cards,
     ...((trace.pipelineEvents?.events ?? []).some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')]),
     advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
   swimlanes[1] = { ...swimlanes[1]!, cards: [...swimlanes[1]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
-  return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes, takeover: trace.takeover, evaluations: [
-    { id: 'trust', title: '贡献者可信画像', authorProfile, trustScore: trust?.trustScore, axes: (trust?.radarDimensions ?? ['身份归属', '交付表现', '协作跟进', '诚信守规', '社区活动', '社区互助'].map((label, i) => ({ key: `T${i + 1}`, label, score: null, isNa: true, evidence: '暂无样本' }))).map(d => ({ key: d.key, label: d.label, score: d.score, isNa: d.isNa, evidence: d.evidence })), signals: trust?.triggeredSignals ?? [] },
+  return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes: fillEmptyLanes(swimlanes), takeover: trace.takeover, evaluations: [
+    { id: 'trust', title: '贡献者可信画像', authorProfile, trustScore: trust?.trustScore, ...(trust?.redlineTriggered !== undefined ? { redlineTriggered: trust.redlineTriggered } : {}), ...(trust?.reviewDepthPolicy ? { reviewDepthPolicy: trust.reviewDepthPolicy } : {}), ...(trust?.talentCultivation ? { talentCultivation: trust.talentCultivation } : {}), axes: (trust?.radarDimensions ?? DEFAULT_TRUST_AXES.map(([key, label]) => ({ key, label, score: null, isNa: true, evidence: '暂无样本' }))).map(d => ({ key: d.key, label: d.label, score: d.score, isNa: d.isNa, evidence: d.evidence })), signals: trust?.triggeredSignals ?? [] },
     { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: triage?.recommendedPrimary ?? [], coReviewers: triage?.coReviewers ?? [], avoidedOverloaded: triage?.avoidedOverloaded ?? [] },
     ...base.evaluations,
   ] }

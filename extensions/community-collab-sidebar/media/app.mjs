@@ -1351,7 +1351,7 @@ function renderMaintainerInbox(container) {
       : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage).startsWith('P') ? 'pr' : 'issue')
     const cardRepo = inbox.repository || state.repo
     const cardPlatform = resolveRepoPlatform(cardRepo, inbox.platform || state.viewer?.platform)
-    cardHtml += `<div class="card-meta-row" style="margin-bottom:4px;"><div class="badge-group">${renderRepoWithPlatformHtml(cardRepo, cardPlatform, { short: true })}</div><div class="badge-group">${(card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number, cardRepo)).join('')}</div></div>`
+    cardHtml += `<div class="card-meta-row" style="margin-bottom:4px;"><div class="badge-group">${renderRepoWithPlatformHtml(cardRepo, cardPlatform, { short: true })}</div><div class="badge-group">${(card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number, cardRepo, (card.targetNumbers?.length ?? 0) > 1 ? `决策轨迹 #${number}` : '决策轨迹与依据', cardPlatform)).join('')}</div></div>`
     if (!hasStructuredReview) {
       cardHtml += `
         <div class="card-meta-row">
@@ -1406,14 +1406,21 @@ function renderMaintainerInbox(container) {
             <span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
               ${badgeInfo ? `<span class="tag ${esc(badgeInfo.cls)}">${esc(badgeInfo.text)}</span>` : ''}
               ${vInfo ? `<span class="tag ${esc(vInfo.cls)}">${esc(vInfo.text)}</span>` : ''}
+              ${adv?.redlineTriggered ? '<span class="tag p0">触发红线项</span>' : ''}
+              ${adv?.talentCultivation?.eligibleForCandidateCommitter ? '<span class="tag decision">🌟 高潜 Committer 培养</span>' : ''}
               ${adv?.coldStartProtected ? '<span class="tag shadow">冷启动 N/A</span>' : ''}
             </span>
           </div>
           ${prof ? `<div style="font-size:11.5px;color:var(--text-muted);">${esc(l1Meta)}${prof.guidanceText ? ` — ${esc(prof.guidanceText)}` : ''}</div>` : ''}
           ${adv ? `
             <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-              L2 建议：队列 <code>${esc(adv.queuePriority)}</code> · Compile 门禁 <code>${esc(adv.compileGateRecommendation)}</code>${adv.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(adv.trustScore))}</strong>` : ''}${dimLine ? ` · ${esc(dimLine)}` : ''}
+              L2 建议：队列 <code>${esc(adv.queuePriority)}</code> · Compile 门禁 <code>${esc(adv.compileGateRecommendation)}</code>${adv.reviewDepthPolicy ? ` · 检视深度 <code>${esc(adv.reviewDepthPolicy)}</code>` : ''}${adv.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(adv.trustScore))}</strong>` : ''}${dimLine ? ` · ${esc(dimLine)}` : ''}
             </div>
+            ${adv.talentCultivation?.eligibleForCandidateCommitter && adv.talentCultivation.reason ? `
+              <div style="font-size:11.5px;color:var(--ca-emerald, #22c55e);margin-top:3px;" data-talent-cultivation="${esc(card.cardId)}">
+                🌟 人才培养建议：${esc(adv.talentCultivation.reason)}
+              </div>
+            ` : ''}
             ${adv.triggeredSignals?.length ? `
               <ul class="signal-list">
                 ${adv.triggeredSignals.slice(0, 4).map(s => `<li><strong>[${esc(s.severity)}] ${esc(s.code)}</strong>：${esc(s.evidence)}</li>`).join('')}
@@ -1679,8 +1686,9 @@ function renderMaintainerInbox(container) {
         <div class="card-title" style="font-size:12px;">最近处理记录</div>
         ${inbox.recentAuditReceipts.map(r => `
           <div class="receipt-item">
-            <div><strong>${esc(receiptDisplay(r).action)}</strong> · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
+            <div><strong>${esc(r.stepLabel || receiptDisplay(r).action)}</strong>${r.targetState ? ` <span class="tag">${({ open: '进行中', merged: '已合入', closed: '已关闭' })[r.targetState] || ''}</span>` : ''} · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
             <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
+            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${/^https:\/\//i.test(r.targetUrl || '') ? `<a class="btn compact decision-pill" href="${esc(r.targetUrl)}" target="_blank" rel="noopener noreferrer">查看原帖</a>` : ''}</div>
           </div>
         `).join('')}
       </div>
@@ -2304,8 +2312,9 @@ function renderContributorWorkTab(container) {
             ${hasPrReview && !hasPrReviewAction ? `<span class="tag ${reviewApproved ? 'decision' : ''}">${reviewApproved ? 'PR 评审已通过' : 'PR 评审已评论'}</span>` : ''}
             ${item.linkedGoalTicketId && item.linkedGoalTicketId.toLowerCase() !== `${item.kind}#${item.number}` ? `<span class="tag">${esc(formatTargetRefLabel(item.linkedGoalTicketId))}</span>` : ''}
           </div>
+          ${decisionButton(item.kind, item.number, state.repo || state.viewer?.repository, '决策轨迹与依据', item.platform || state.viewer?.platform)}
         </div>
-        <div class="card-title">${esc(item.title)}</div>${decisionButton(item.kind, item.number)}
+        <div class="card-title">${esc(item.title)}</div>
         <div style="font-size:12px;color:${statusColor};font-weight:600;">${esc(item.statusSummary)}</div>
 
         ${hasPrReview ? `
@@ -3097,13 +3106,13 @@ let decisionSeq = 0
 let selectedDecision = null
 let decisionTrigger = null
 let decisionRenderer = null
-function decisionButton(kind, number, repository = '') {
+function decisionButton(kind, number, repository = '', label = '决策轨迹与依据', platform = '') {
   const num = Number(number)
   if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1) return ''
   const targetRepo = String(repository || '').trim()
   const key = `${kind}:${num}`
   const repoAttr = targetRepo && targetRepo !== ALL_REPOS_VALUE ? ` data-open-decision-repo="${esc(targetRepo)}"` : ''
-  return `<button class="btn compact ${selectedDecision?.key === key && (!targetRepo || selectedDecision?.repository === targetRepo) ? 'decision-selected' : ''}" type="button" data-open-decision="${key}"${repoAttr}>决策轨迹与依据</button>`
+  return `<button class="btn compact decision-pill ${selectedDecision?.key === key && (!targetRepo || selectedDecision?.repository === targetRepo) ? 'decision-selected' : ''}" type="button" data-open-decision="${key}"${repoAttr}${platform ? ` data-open-decision-platform="${esc(platform)}"` : ''}>${esc(label)}</button>`
 }
 function clearDecisionView() {
   ++decisionSeq
@@ -3113,14 +3122,14 @@ function clearDecisionView() {
   document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.remove('decision-selected'))
 }
 function closeDecisionView() { clearDecisionView(); decisionTrigger?.focus?.(); decisionTrigger = null }
-async function openDecisionView(kind, number, trigger, repoOverride = '') {
+async function openDecisionView(kind, number, trigger, repoOverride = '', platformOverride = '') {
   const num = Number(number)
   const targetRepo = String(repoOverride || (state.repo && state.repo !== ALL_REPOS_VALUE ? state.repo : '')).trim()
   if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1 || !targetRepo) return
   if (trigger) decisionTrigger = trigger
   const seq = ++decisionSeq
   const context = captureActionContext()
-  selectedDecision = { kind, number: num, repository: targetRepo, key: `${kind}:${num}`, context }
+  selectedDecision = { kind, number: num, repository: targetRepo, platform: platformOverride, key: `${kind}:${num}`, context }
   document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.toggle(
     'decision-selected',
     b.dataset.openDecision === selectedDecision.key && (!b.dataset.openDecisionRepo || b.dataset.openDecisionRepo === targetRepo),
@@ -3133,7 +3142,7 @@ async function openDecisionView(kind, number, trigger, repoOverride = '') {
     const view = await apiFetch(`/gateway/api/items/${kind}/${num}/decision-view`, { repoOverride: targetRepo })
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
     const enrichedView = view && !view.platform
-      ? { ...view, platform: resolveRepoPlatform(view.repository || targetRepo) || undefined }
+      ? { ...view, platform: platformOverride || resolveRepoPlatform(view.repository || targetRepo) || undefined }
       : view
     decisionRenderer?.update(enrichedView)
     stage?.querySelector('[data-decision-close]')?.focus()
@@ -3145,13 +3154,13 @@ async function openDecisionView(kind, number, trigger, repoOverride = '') {
 function initDecisionWorkbench() {
   const stage = document.getElementById('decisionStage')
   if (stage) decisionRenderer = mountDecisionVisualizer(stage, { onClose: closeDecisionView,
-    onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number, undefined, selectedDecision.repository),
+    onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number, undefined, selectedDecision.repository, selectedDecision.platform),
     onSendToAgent: async prompt => { if (typeof prompt !== 'string') return; await navigator.clipboard?.writeText(prompt); showToast('协同指令已复制，可粘贴到真实 Coding Agent。') } })
   document.addEventListener('click', event => {
     const trigger = event.target.closest?.('[data-open-decision]')
     if (!trigger) return
     const match = /^(issue|pr):([1-9]\d*)$/.exec(trigger.dataset.openDecision)
-    if (match) void openDecisionView(match[1], Number(match[2]), trigger, trigger.dataset.openDecisionRepo || '')
+    if (match) void openDecisionView(match[1], Number(match[2]), trigger, trigger.dataset.openDecisionRepo || '', trigger.dataset.openDecisionPlatform || '')
   })
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && selectedDecision) closeDecisionView() })
   const debug = document.getElementById('mcpDebugDrawer')

@@ -16,6 +16,7 @@ import type {
   PolicyTraceMeta,
   ScenarioId,
   TakeoverSession,
+  WorkflowPluginSlotId,
   WorkflowStage,
 } from '../../policy-engine/src/index.ts'
 
@@ -142,6 +143,7 @@ export interface PrecheckSubmissionResult {
 export type CommunityRepoPlatform = 'gitcode' | 'github' | 'atomgit'
 
 export interface ContributorWorkItemStatus {
+  readonly updatedAt?: string
   readonly number: number
   readonly kind: 'issue' | 'pr'
   readonly platform?: CommunityRepoPlatform
@@ -224,6 +226,14 @@ export interface CannTrustAdvisorySummary {
   readonly queuePriority: string
   readonly compileGateRecommendation: string
   readonly contributorArchetype: string
+  readonly redlineTriggered?: boolean
+  readonly advisoryScore?: number | null
+  readonly preferredBonus?: number
+  readonly reviewDepthPolicy?: string
+  readonly talentCultivation?: {
+    readonly eligibleForCandidateCommitter: boolean
+    readonly reason: string
+  }
   readonly trustScore?: number | null
   readonly radarDimensions?: readonly RadarDimensionItem[]
   readonly dimensionHighlights?: readonly string[]
@@ -479,6 +489,11 @@ export interface MaintainerInboxView {
 }
 
 export interface OutboundGovernanceReceipt {
+  readonly stepLabel?: string
+  readonly targetKind?: 'issue' | 'pr'
+  readonly targetNumber?: number
+  readonly targetState?: 'open' | 'closed' | 'merged'
+  readonly targetUrl?: string
   readonly actionId?: string
   readonly receiptId: string
   readonly timestamp: string
@@ -603,11 +618,12 @@ export interface RadarDimensionItem {
   readonly evidence: string
 }
 export interface TargetDecisionTrace {
+  readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
   readonly demo?: boolean
   readonly pipelineEvents: { readonly events: readonly { readonly id: number; readonly plugin: string; readonly outcome: string; readonly blocked: boolean; readonly savedWork: boolean; readonly detail: string; readonly createdAt: string }[]; readonly truncated: boolean }
   readonly pluginCaches: readonly { readonly plugin: string; readonly fingerprint?: string; readonly result: unknown; readonly updatedAt: string }[]
-  readonly drafts: readonly { readonly draftId: string; readonly actionId: string; readonly kind: string; readonly scenarioId?: string; readonly status: string; readonly routedMaintainers: readonly string[]; readonly coReviewers?: readonly string[]; readonly createdAt: string; readonly resolvedAt?: string; readonly resolvedBy?: string }[]
-  readonly decisions: readonly { readonly id: string; readonly source: string; readonly trigger: string; readonly verdict: string; readonly allowed: boolean; readonly reasonCode: string; readonly effectiveEgressMode?: string; readonly blockingGate?: string; readonly gateChain: readonly { readonly gate: string; readonly passed: boolean; readonly reasonCode: string; readonly summary: string }[]; readonly summary: string; readonly recordedAt: string }[]
+  readonly drafts: readonly { readonly draftId: string; readonly actionId: string; readonly kind: string; readonly actionKind?: string; readonly plugin?: string; readonly scenarioId?: string; readonly status: string; readonly routedMaintainers: readonly string[]; readonly coReviewers?: readonly string[]; readonly createdAt: string; readonly resolvedAt?: string; readonly resolvedBy?: string }[]
+  readonly decisions: readonly { readonly id: string; readonly scenarioId?: string; readonly actionKind?: string; readonly draftId?: string; readonly plugin?: string; readonly source: string; readonly trigger: string; readonly verdict: string; readonly allowed: boolean; readonly reasonCode: string; readonly effectiveEgressMode?: string; readonly blockingGate?: string; readonly gateChain: readonly { readonly gate: string; readonly passed: boolean; readonly reasonCode: string; readonly summary: string }[]; readonly summary: string; readonly recordedAt: string }[]
   readonly takeover?: { readonly active: true; readonly takenOverBy: string; readonly reason: string; readonly startedAt: string }
   readonly authorProfileRaw?: unknown
 }
@@ -618,6 +634,8 @@ export interface DecisionNextAction { readonly label: string; readonly prompt: s
 export interface DecisionSwimlaneCard {
   readonly id: string
   readonly title: string
+  readonly slotId?: WorkflowPluginSlotId
+  readonly slotDisplayName?: string
   readonly level: 'community' | 'repository' | 'plugin'
   readonly status: 'done' | 'running' | 'pending_approval' | 'blocked' | 'skipped' | 'unknown' | 'idle'
   readonly authority: 'Hypothesis' | 'Decision' | 'System'
@@ -634,6 +652,9 @@ export interface DecisionEvaluationCard {
   readonly signals?: readonly DecisionSignalItem[]
   readonly authorProfile?: AuthorProfileSummary
   readonly trustScore?: number | null
+  readonly redlineTriggered?: boolean
+  readonly reviewDepthPolicy?: string
+  readonly talentCultivation?: CannTrustAdvisorySummary['talentCultivation']
   readonly candidates?: CannTriageAdvisorySummary['recommendedPrimary']
   readonly coReviewers?: CannTriageAdvisorySummary['coReviewers']
   readonly avoidedOverloaded?: readonly string[]

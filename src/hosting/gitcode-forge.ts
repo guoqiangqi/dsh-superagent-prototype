@@ -30,6 +30,7 @@ interface RawItem {
   updated_at?: string | null
 }
 interface RawComment {
+  state?: string
   id?: number | string
   body?: string | null
   user?: Person | null
@@ -105,8 +106,8 @@ function commentsOf(rows: readonly RawComment[], agentLogin?: string, trustedMir
           ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
         }).effectiveLogin
       : ''
-    const own = actor && row.body && !seen.has(id)
-      ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor, text: `${where}${row.body}`,
+    const own = actor && (row.body || row.state) && !seen.has(id)
+      ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor, text: `${where}${row.body ?? ''}`, ...(row.state ? { reviewState: row.state } : {}),
           ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
       : []
     if (own.length) seen.add(id)
@@ -247,8 +248,9 @@ export class GitcodeForge implements Forge {
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
-      const cacheKey = `gitcode:ext:${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
-      return this.externalCache.getOrFetch(cacheKey, () => gitcodeFile(this.client, path, undefined, signal))
+      const effectiveRef = parsed.ref ?? ref
+      const cacheKey = `gitcode:ext:${parsed.repository}:${parsed.path}@${effectiveRef ?? ''}`
+      return this.externalCache.getOrFetch(cacheKey, () => gitcodeFile(this.client, path, effectiveRef, signal))
     }
     return gitcodeFile(this.client, path, ref, signal)
   }
@@ -308,6 +310,19 @@ export class GitcodeForge implements Forge {
     return items.slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
+    const parsed = parseRosterPath(path)
+    if (parsed?.external) {
+      const encoded = parsed.path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+      const effectiveRef = parsed.ref ?? ref
+      const query = effectiveRef ? `?ref=${encodeURIComponent(effectiveRef)}` : ''
+      let listed: RawEntry[] | RawEntry
+      try { listed = await this.client.getRepo<RawEntry[] | RawEntry>(parsed.owner, parsed.repo, `contents/${encoded}${query}`, signal) }
+      catch (error) { if (error instanceof GitcodeError && error.status === 404) return []; throw error }
+      if (!Array.isArray(listed)) throw new Error(`${path} is not a directory`)
+      return listed.flatMap(item => item.name
+        ? [{ name: item.name, path: item.path || `${parsed.path.replace(/\/+$/, '')}/${item.name}`, type: item.type === 'dir' ? 'dir' as const : 'file' as const }]
+        : [])
+    }
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     let listed: RawEntry[] | RawEntry

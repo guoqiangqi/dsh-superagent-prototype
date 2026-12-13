@@ -3367,3 +3367,143 @@ locked_floors:
   })
 
 })
+
+it('walkthrough metadata survives existing SQLite payloads, new gated writes, and reopening without column migration', async () => {
+  const dir = createTempDir()
+  const path = join(dir, 'orchestrator.sqlite')
+  let store = new Store(path)
+  let bridge: PolicyEngineBridge | undefined
+  try {
+    const state = new SqlitePolicyStateStore(store.db)
+    state.appendDecision({ id: 'legacy', repoKey: 'cann/ops-nn', source: 'runtime', trigger: 'issue.opened', actorLogin: 'author', verdict: 'hold_draft', allowed: false, reasonCode: 'LEGACY', summary: '旧库记录', gateChain: [], snapshotId: 'old', recordedAt: '2026-12-10T00:00:00Z', targetSource: 'github', targetRepo: 'cann/ops-nn', targetKind: 'issue', targetNumber: 7 })
+    bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', initialSourceMode: 'hybrid', initialGate3Enforced: true })
+    bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['admin-alice'], maintainers: ['core-maint'] }, egress: { scenarios: { issue_missing_info: 'draft', pr_incremental_review: 'draft' } } } }, 'admin-alice')
+    const forge = bridge.wrapForge(makeFakeForge())
+    await forge.comment(7, '<!-- dsh-superagent-issue-check -->\n请补齐复现信息。')
+    await forge.publishReview(8, 'head', { body: '<!-- dsh-superagent-review:correctness:head -->\nLGTM', summary: 'LGTM', comments: [] }, [])
+    const issue = bridge.getTargetDecisionTrace('github', 'cann/ops-nn', 'issue', 7)
+    expect(issue.decisions.find(d => d.id === 'legacy')).toMatchObject({ scenarioId: undefined, actionKind: undefined })
+    const decision = issue.decisions.find(d => d.source === 'egress')!
+    expect(decision).toMatchObject({ scenarioId: 'issue_missing_info', actionKind: 'post_comment', plugin: 'issue-check', verdict: 'hold_draft' })
+    expect(decision.draftId).toBe(issue.drafts[0]?.draftId)
+    const review = bridge.getTargetDecisionTrace('github', 'cann/ops-nn', 'pr', 8)
+    expect(review.decisions[0]).toMatchObject({ scenarioId: 'pr_incremental_review', actionKind: 'publish_review', plugin: 'review' })
+    expect(review.drafts[0]).toMatchObject({ actionKind: 'publish_review', plugin: 'review' })
+    bridge.dispose(); bridge = undefined; store.close()
+    store = new Store(path)
+    const reopened = new SqlitePolicyStateStore(store.db)
+    const restored = reopened.listDecisions('cann/ops-nn')
+    expect(restored.some(d => d.id === 'legacy' && d.scenarioId === undefined)).toBe(true)
+    expect(restored.find(d => d.id === decision.id)).toMatchObject({ scenarioId: 'issue_missing_info', actionKind: 'post_comment', draftId: decision.draftId, plugin: 'issue-check' })
+  } finally { bridge?.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('wires ForgeCommunityRosterLoader, dynamic OWNERS paths, and dual-host forge routing on baseline refresh', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  let bridge: PolicyEngineBridge | undefined
+  try {
+    const readCalls: { source: string; path: string; ref?: string }[] = []
+    const policyYaml = [
+      'version: 2',
+      'service:',
+      '  rbac:',
+      '    owners_files:',
+      '      - OWNERS',
+      '      - ops/OWNERS',
+      '    community_roster:',
+      '      enabled: true',
+      '      repo: cann/community',
+      '      branch: master',
+      '      sigs_dir: CANN/sigs',
+      '      org_info_path: CANN/org-info.yaml',
+      '      sig_names: [sig-ops-nn]',
+    ].join('\n')
+    const orgInfoYaml = [
+      'maintainers:',
+      '  - gitcode_id: org-lead',
+    ].join('\n')
+    const sigInfoYaml = [
+      'name: sig-ops-nn',
+      'maintainers:',
+      '  - gitcode_id: sig-maint-bob',
+      'repositories:',
+      '  - repo:',
+      '      - cann/ops-nn',
+      '    committers:',
+      '      - gitcode_id: ops-committer-eve',
+      '    entry_configs:',
+      '      - path: ops/kernel/**',
+      '        committers:',
+      '          - gitcode_id: entry-owner-lin',
+    ].join('\n')
+    const gitcodeForge = makeFakeForge({
+      source: 'gitcode',
+      hostLabel: 'GitCode',
+      repository: 'cann/ops-nn',
+      readFile: async (path: string, ref?: string) => {
+        readCalls.push({ source: 'gitcode', path, ref })
+        if (path === '.community-workflow/policy.yaml') return policyYaml
+        if (path === 'ops/OWNERS') return 'approvers:\n  - path-owner-zoe\n'
+        if (path === 'cann/community:CANN/org-info.yaml@master') return orgInfoYaml
+        if (path === 'cann/community:CANN/sigs/sig-ops-nn/sig-info.yaml@master') return sigInfoYaml
+        return undefined
+      },
+      listDirectory: async (path: string) => {
+        if (path === 'cann/community:CANN/sigs@master') {
+          return [{ name: 'sig-ops-nn', path: 'CANN/sigs/sig-ops-nn', type: 'dir' as const }]
+        }
+        return []
+      },
+    })
+    const githubForge = makeFakeForge({
+      source: 'github',
+      hostLabel: 'GitHub',
+      repository: 'other/secondary-repo',
+      readFile: async (path: string, ref?: string) => {
+        readCalls.push({ source: 'github', path, ref })
+        if (path === '.community-workflow/policy.yaml') return 'version: 2\nbusiness:\n  review:\n    max_files: 19\n'
+        return undefined
+      },
+    })
+    const forges = new ForgeRegistry({ github: () => githubForge, gitcode: () => gitcodeForge })
+    store.saveSettings(SettingsSchema.parse({
+      executor: { defaultForge: 'github' },
+      sources: {
+        github: { config: { repository: 'other/secondary-repo' } },
+        gitcode: { config: { repository: 'cann/ops-nn' } },
+      },
+    }))
+    bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+    })
+    const res = await bridge.refreshBaseline({ targetBranch: 'master', force: true })
+    expect(res.usedFallback).toBe(false)
+    // Primary repoKey 'cann/ops-nn' routed to gitcodeForge (not primaryForge githubForge!)
+    expect(readCalls.some(c => c.source === 'gitcode' && c.path === '.community-workflow/policy.yaml')).toBe(true)
+    expect(readCalls.some(c => c.source === 'gitcode' && c.path === 'ops/OWNERS')).toBe(true)
+    // Secondary bound repo 'other/secondary-repo' routed to githubForge
+    expect(readCalls.some(c => c.source === 'github' && c.path === '.community-workflow/policy.yaml')).toBe(true)
+    // Centralized SIG roster & custom OWNERS file compiled and resolved 4-role model cleanly
+    expect(bridge.resolveActorRole({ login: 'sig-maint-bob', isHuman: true })).toMatchObject({ role: 'maintainer', isSigMaintainer: true })
+    expect(bridge.resolveActorRole({ login: 'path-owner-zoe', isHuman: true }).role).toBe('maintainer')
+    expect(bridge.resolveActorRole({ login: 'ops-committer-eve', isHuman: true })).toMatchObject({ role: 'committer', isSigCommitter: true })
+    expect(bridge.resolveActorRole({ login: 'entry-owner-lin', isHuman: true, changedPaths: ['ops/kernel/attn.cc'] })).toMatchObject({ role: 'committer', committerScope: 'path_scoped', isPathOwner: true })
+    const view = bridge.effectiveView()
+    expect(view.repoPolicy.branch).toBe('master')
+    expect(view.repoPolicy.sigRoster).toMatchObject({
+      sourceRepo: 'cann/community',
+      sourceBranch: 'master',
+      matchedSigs: ['sig-ops-nn'],
+    })
+    expect(view.repoPolicy.sigRoster?.maintainers).toContain('sig-maint-bob')
+    expect(view.repoPolicy.sigRoster?.committers).toContain('ops-committer-eve')
+  } finally {
+    bridge?.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

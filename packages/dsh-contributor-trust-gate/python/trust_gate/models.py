@@ -1,4 +1,10 @@
-"""Validated domain models and policy configuration for contributor trust & anti-abuse admission gate (v0.2.1)."""
+"""Validated domain models and policy configuration for contributor trust & anti-abuse admission gate (v0.3.0).
+
+Aligned with `可信画像设计(4).md`:
+- Four top-level dimensions: 身份清晰度 (T1-T2) · 参与态度 (T3-T5) · 交付质量 (T6) · 社区认可度 (T7-T8)
+- Three-tier evaluation mechanism: 红线项 (redline) · 建议项 (advisory) · 优选项 (preferred)
+- Issue + PR dual-track coverage, S1-S6 machine anti-abuse detectors, and high-potential talent cultivation nomination.
+"""
 
 from __future__ import annotations
 
@@ -53,6 +59,7 @@ VALID_COMPLIANCE_STATUSES = frozenset(
         "banned_or_revoked",
     }
 )
+VALID_PARTICIPATION_NATURES = frozenset({"duty_assigned", "voluntary"})
 
 
 def _reject_lone_surrogates(text: str, field_name: str) -> str:
@@ -123,7 +130,7 @@ def _check_part_le_whole(part: int | None, whole: int | None, part_name: str, wh
 
 @dataclass(frozen=True)
 class StaticCheckContext:
-    """Current submission's static check / Review Skill fulfillment state (Meeting Segment 2 flywheel)."""
+    """Current submission's static check / Review Skill fulfillment state."""
 
     status: str = "not_run"
     findings_total: int | None = None
@@ -286,29 +293,36 @@ class WorkItem:
 
 @dataclass(frozen=True)
 class ContributorProfile:
-    """Read-only contributor trust & behavioral profile (VIT-T1..T6 + S1..S6 anti-abuse evidence)."""
+    """Read-only contributor trust & behavioral profile (4-Dimension T1..T8 + S1..S6 anti-abuse evidence)."""
 
     handle: str
     display_name: str = ""
     account_created_at: str | None = None
 
-    # T1 Identity & Affiliation
+    # Dimension 1 (身份清晰度: T1 个人身份 & T2 所属单位) + Dimension 4 (T7.1 社区席位)
     community_role: str = "external"  # maintainer | committer | sig_member | org_member | other_repo_role | external
     role_active: bool = True
-    affiliation_tier: str = "unverified"  # lead_org | partner_org | unrelated_or_expired | unverified
+    real_name_verified: bool | None = None  # T1.1 个人实名 (preferred)
+    participation_nature: str | None = None  # T1.2 参与性质: duty_assigned | voluntary (preferred)
+    personal_banned: bool = False  # T1.3 个人禁令 (redline)
+    identity_falsified: bool = False  # T1.4 身份造假 (redline)
+    affiliation_tier: str = "unverified"  # T2.1/T2.2: lead_org | partner_org | unrelated_or_expired | unverified
     affiliation_type: str | None = None  # enterprise | university | research_institute | individual
+    org_banned: bool = False  # T2.3 单位禁令 (redline)
     verified_external_expert: bool = False
     role_authoritative_source: str | None = None
 
-    # T2 Delivery & Validity (PR + Issue dual track)
+    # Dimension 3 (交付质量: T6 交付可靠性 — PR + Issue dual track) & Dimension 2 (T5.1 交付数量)
     total_prs_submitted: int | None = None
     open_prs_count: int | None = None
     closed_prs_total: int | None = None
     merged_prs_count: int | None = None
     closed_unmerged_prs_count: int | None = None
     pr_completion_rate_decayed: float | None = None
-    attributed_regressions_resolved: int = 0
-    attributed_regressions_unresolved: int = 0
+    first_pass_ci_rate: float | None = None  # T6.2 测试首次通过情况 (advisory)
+    review_rework_rate: float | None = None  # T6.3 评审返工比例 (advisory)
+    attributed_regressions_resolved: int = 0  # T6.4 交付后缺陷 (已修复)
+    attributed_regressions_unresolved: int = 0  # T6.4 交付后缺陷 (未解决)
 
     total_issues_submitted: int | None = None
     open_issues_count: int | None = None
@@ -318,29 +332,34 @@ class ContributorProfile:
     rejected_or_throttled_issues_count: int | None = None
     issue_validity_rate_decayed: float | None = None
 
-    # T3 Collaboration & Follow-up (PR reviews + Issue evidence requests)
+    # Dimension 2 (参与态度: T3 响应跟进, T4 诚信守规, T5 社区投入)
     actionable_review_items_count: int | None = None
-    median_response_workdays: float | None = None
-    effective_responses_count: int | None = None
+    median_response_workdays: float | None = None  # T3.1 响应及时性 (advisory)
+    effective_responses_count: int | None = None  # T3.2 跟进落实 (advisory)
     followup_required_items_count: int | None = None
-    followup_completed_items_count: int | None = None
+    followup_completed_items_count: int | None = None  # T3.2 跟进落实 (advisory)
 
-    # T4 Integrity & Compliance
     verifiable_declarations_count: int | None = None
-    inconsistent_declarations_count: int | None = None
+    inconsistent_declarations_count: int | None = None  # T4.1 陈述真实性 (advisory)
     compliance_status: str = "clean_or_unknown"  # clean_or_unknown | violation_resolved | active_violation | banned_or_revoked
+    cla_dco_signed: bool | None = None  # T4.3 社区文化遵守 (preferred)
+    confirmed_malicious_behavior: bool = False  # T4.4 恶意行为 (redline)
     violation_notes: tuple[str, ...] = ()
 
-    # T5 Community Activities (off-repo)
-    activity_types_count: int | None = None
+    active_months_count: int | None = None  # T5.2 参与持续性 (preferred)
+    activity_types_count: int | None = None  # T5.4 活动投入 (preferred)
     activity_highest_depth: str | None = None  # None | participated | produced_outcome | organized_or_mentored
-
-    # T6 Peer Help (in others' Issues/PRs)
-    peer_help_comments_count: int | None = None
+    peer_help_comments_count: int | None = None  # T5.3 社区互助 & T8.2 互助评价
     peer_help_accepted_count: int | None = None
     peer_help_multi_thread_multi_week: bool | None = None
 
-    # S1..S6 Anti-Abuse / Community Thief Empirical Signals
+    # Dimension 4 (社区认可度: T7 正式评价 & T8 成员反馈)
+    community_honors_count: int | None = None  # T7.2 社区荣誉 (preferred)
+    formal_sanctions_count: int = 0  # T7.3 正式处分 (advisory)
+    positive_delivery_feedback_count: int | None = None  # T8.1 交付评价 (advisory)
+    negative_delivery_feedback_count: int | None = None  # T8.1 交付评价 (advisory)
+
+    # S1..S6 Anti-Abuse / Machine Points-Farming Empirical Signals (feed T4.4 redline & queue hold)
     max_24h_submissions: int = 0
     sub_2min_intervals_count: int = 0
     paired_self_issue_pr_burst_count: int = 0
@@ -365,6 +384,7 @@ class ContributorProfile:
         if not isinstance(raw, dict):
             raise TrustGateError("profile 条目须为对象。", code="input_error")
         handle = normalize_handle(raw.get("handle"), field_name="profile.handle", required=True)
+
         def _opt_clean_str(key: str, max_len: int, default: str | None = None) -> str | None:
             v = raw.get(key)
             if v is None:
@@ -384,6 +404,12 @@ class ContributorProfile:
         comp_status = (_opt_clean_str("compliance_status", 64, "clean_or_unknown") or "clean_or_unknown").lower()
         if comp_status not in VALID_COMPLIANCE_STATUSES:
             raise TrustGateError(f"profile.compliance_status 非法：{comp_status!r}", code="input_error")
+
+        part_nature = _opt_clean_str("participation_nature", 64, None)
+        if part_nature is not None:
+            part_nature = part_nature.lower()
+            if part_nature not in VALID_PARTICIPATION_NATURES:
+                raise TrustGateError(f"profile.participation_nature 非法：{part_nature!r}", code="input_error")
 
         depth = raw.get("activity_highest_depth")
         if depth is not None:
@@ -450,8 +476,13 @@ class ContributorProfile:
             account_created_at=_opt_clean_str("account_created_at", 64, None),
             community_role=role,
             role_active=bool(_strict_bool(raw.get("role_active"), "role_active", default=True)),
+            real_name_verified=_strict_bool(raw.get("real_name_verified"), "real_name_verified", default=None),
+            participation_nature=part_nature,
+            personal_banned=bool(_strict_bool(raw.get("personal_banned"), "personal_banned", default=False)),
+            identity_falsified=bool(_strict_bool(raw.get("identity_falsified"), "identity_falsified", default=False)),
             affiliation_tier=aff_tier,
             affiliation_type=_opt_clean_str("affiliation_type", 64, None),
+            org_banned=bool(_strict_bool(raw.get("org_banned"), "org_banned", default=False)),
             verified_external_expert=bool(
                 _strict_bool(raw.get("verified_external_expert"), "verified_external_expert", default=False)
             ),
@@ -462,6 +493,8 @@ class ContributorProfile:
             merged_prs_count=merged_prs,
             closed_unmerged_prs_count=unmerged_prs,
             pr_completion_rate_decayed=_opt_ratio(raw.get("pr_completion_rate_decayed"), "pr_completion_rate_decayed"),
+            first_pass_ci_rate=_opt_ratio(raw.get("first_pass_ci_rate"), "first_pass_ci_rate"),
+            review_rework_rate=_opt_ratio(raw.get("review_rework_rate"), "review_rework_rate"),
             attributed_regressions_resolved=_opt_nonneg_int(
                 raw.get("attributed_regressions_resolved", 0), "attributed_regressions_resolved"
             )
@@ -487,13 +520,29 @@ class ContributorProfile:
             verifiable_declarations_count=verif_decl,
             inconsistent_declarations_count=incons_decl,
             compliance_status=comp_status,
+            cla_dco_signed=_strict_bool(raw.get("cla_dco_signed"), "cla_dco_signed", default=None),
+            confirmed_malicious_behavior=bool(
+                _strict_bool(raw.get("confirmed_malicious_behavior"), "confirmed_malicious_behavior", default=False)
+            ),
             violation_notes=_str_tuple("violation_notes", cap=16, max_len=240),
+            active_months_count=_opt_nonneg_int(raw.get("active_months_count"), "active_months_count"),
             activity_types_count=_opt_nonneg_int(raw.get("activity_types_count"), "activity_types_count"),
             activity_highest_depth=depth,
             peer_help_comments_count=help_cmts,
             peer_help_accepted_count=help_acc,
             peer_help_multi_thread_multi_week=_strict_bool(
                 raw.get("peer_help_multi_thread_multi_week"), "peer_help_multi_thread_multi_week", default=None
+            ),
+            community_honors_count=_opt_nonneg_int(raw.get("community_honors_count"), "community_honors_count"),
+            formal_sanctions_count=_opt_nonneg_int(
+                raw.get("formal_sanctions_count", 0), "formal_sanctions_count"
+            )
+            or 0,
+            positive_delivery_feedback_count=_opt_nonneg_int(
+                raw.get("positive_delivery_feedback_count"), "positive_delivery_feedback_count"
+            ),
+            negative_delivery_feedback_count=_opt_nonneg_int(
+                raw.get("negative_delivery_feedback_count"), "negative_delivery_feedback_count"
             ),
             max_24h_submissions=_opt_nonneg_int(raw.get("max_24h_submissions", 0), "max_24h_submissions") or 0,
             sub_2min_intervals_count=_opt_nonneg_int(
@@ -539,8 +588,13 @@ class ContributorProfile:
             "account_created_at": self.account_created_at,
             "community_role": self.community_role,
             "role_active": self.role_active,
+            "real_name_verified": self.real_name_verified,
+            "participation_nature": self.participation_nature,
+            "personal_banned": self.personal_banned,
+            "identity_falsified": self.identity_falsified,
             "affiliation_tier": self.affiliation_tier,
             "affiliation_type": self.affiliation_type,
+            "org_banned": self.org_banned,
             "verified_external_expert": self.verified_external_expert,
             "role_authoritative_source": self.role_authoritative_source,
             "total_prs_submitted": self.total_prs_submitted,
@@ -549,6 +603,8 @@ class ContributorProfile:
             "merged_prs_count": self.merged_prs_count,
             "closed_unmerged_prs_count": self.closed_unmerged_prs_count,
             "pr_completion_rate_decayed": self.pr_completion_rate_decayed,
+            "first_pass_ci_rate": self.first_pass_ci_rate,
+            "review_rework_rate": self.review_rework_rate,
             "attributed_regressions_resolved": self.attributed_regressions_resolved,
             "attributed_regressions_unresolved": self.attributed_regressions_unresolved,
             "total_issues_submitted": self.total_issues_submitted,
@@ -566,12 +622,19 @@ class ContributorProfile:
             "verifiable_declarations_count": self.verifiable_declarations_count,
             "inconsistent_declarations_count": self.inconsistent_declarations_count,
             "compliance_status": self.compliance_status,
+            "cla_dco_signed": self.cla_dco_signed,
+            "confirmed_malicious_behavior": self.confirmed_malicious_behavior,
             "violation_notes": list(self.violation_notes),
+            "active_months_count": self.active_months_count,
             "activity_types_count": self.activity_types_count,
             "activity_highest_depth": self.activity_highest_depth,
             "peer_help_comments_count": self.peer_help_comments_count,
             "peer_help_accepted_count": self.peer_help_accepted_count,
             "peer_help_multi_thread_multi_week": self.peer_help_multi_thread_multi_week,
+            "community_honors_count": self.community_honors_count,
+            "formal_sanctions_count": self.formal_sanctions_count,
+            "positive_delivery_feedback_count": self.positive_delivery_feedback_count,
+            "negative_delivery_feedback_count": self.negative_delivery_feedback_count,
             "max_24h_submissions": self.max_24h_submissions,
             "sub_2min_intervals_count": self.sub_2min_intervals_count,
             "paired_self_issue_pr_burst_count": self.paired_self_issue_pr_burst_count,
@@ -593,15 +656,14 @@ class ContributorProfile:
 
 @dataclass(frozen=True)
 class TrustGatePolicy:
-    """Deterministic scoring weights and anti-abuse thresholds (aligned with VIT-T & ops-nn empirical baseline)."""
+    """Deterministic 4-dimension (T1..T8) 3-tier trust policy & S1..S6 anti-abuse thresholds."""
 
-    # VIT-T weights (sum = 1.00)
-    weight_t1_identity: float = 0.15
-    weight_t2_delivery: float = 0.25
-    weight_t3_collaboration: float = 0.20
-    weight_t4_integrity: float = 0.20
-    weight_t5_activity: float = 0.10
-    weight_t6_peer_help: float = 0.10
+    # 4 Top-Level Dimension weights (sum = 1.00)
+    weight_d1_identity_clarity: float = 0.15
+    weight_d2_participation_attitude: float = 0.35
+    weight_d3_delivery_quality: float = 0.30
+    weight_d4_community_recognition: float = 0.20
+    max_preferred_bonus: float = 10.0
 
     min_sample_size: int = 3
     history_lookback_days: int = 365
@@ -613,6 +675,7 @@ class TrustGatePolicy:
     trust_static_credit_expedite_threshold: float = 60.0
     trust_defer_threshold: float = 40.0
     enable_static_check_credit_flywheel: bool = True
+    cultivation_min_merged_prs: int = 10
 
     # SIG open-item quota caps (nn-sig charter: 15 open issues, 10 open PRs)
     sig_open_issues_cap: int = 15
@@ -686,15 +749,13 @@ class TrustGatePolicy:
 
         inst = cls(**kwargs)
         weight_sum = (
-            inst.weight_t1_identity
-            + inst.weight_t2_delivery
-            + inst.weight_t3_collaboration
-            + inst.weight_t4_integrity
-            + inst.weight_t5_activity
-            + inst.weight_t6_peer_help
+            inst.weight_d1_identity_clarity
+            + inst.weight_d2_participation_attitude
+            + inst.weight_d3_delivery_quality
+            + inst.weight_d4_community_recognition
         )
         if weight_sum <= 0:
-            raise TrustGateError("policy 中 T1~T6 权重之和须大于 0。", code="input_error")
+            raise TrustGateError("policy 中四大可信维度权重之和须大于 0。", code="input_error")
         return inst
 
     def to_dict(self) -> dict[str, Any]:

@@ -29,8 +29,8 @@ class ScoringAndGateTests(unittest.TestCase):
             for key, exp_val in expected.items():
                 self.assertEqual(res[key], exp_val, f"{path.name} mismatch on {key}: got {res[key]!r}")
 
-    def test_shengbao_vit_t_exact_backward_compatibility(self) -> None:
-        # Shengbao VIT Section 6.3: T3 timeliness=100 (5 workdays), effectiveness=100 (90%), followup=N/A (<3), others=N/A -> T=100
+    def test_four_dimension_three_tier_trust_model_and_cultivation(self) -> None:
+        # 1. T3 response & follow-up advisory items: timeliness=100 (5 workdays), followup=100 (90%), others=N/A -> D2=100, trust_score=100
         prof = ContributorProfile(
             handle="vit_sec_6_3_author",
             actionable_review_items_count=10,
@@ -40,20 +40,78 @@ class ScoringAndGateTests(unittest.TestCase):
             followup_completed_items_count=1,
         )
         out = compute_trust_dimensions(prof, TrustGatePolicy())
-        self.assertEqual(out["dimensions"]["T3_collaboration"]["score"], 100.0)
+        self.assertEqual(out["dimensions"]["D2_participation_attitude"]["advisory_score"], 100.0)
         self.assertEqual(out["trust_score"], 100.0)
         self.assertTrue(out["behavioral_evidence_sufficient"])
+        self.assertEqual(out["review_depth_policy"], "determined_by_change_impact_only")
 
-        # Shengbao Section 5.4: Only T1/T5 available, T2/T3/T4/T6 all N/A -> behavioral_evidence_sufficient=False, trust_score=None
+        # 2. Anti-shell-queueing: Only preferred activity (T5.4) available, zero advisory items -> behavioral_evidence_sufficient=False, trust_score=None
         only_t5 = ContributorProfile(
             handle="activity_only_user",
             activity_types_count=3,
             activity_highest_depth="produced_outcome",
         )
         out_t5 = compute_trust_dimensions(only_t5, TrustGatePolicy())
-        self.assertEqual(out_t5["dimensions"]["T5_activity"]["score"], 100.0)
+        self.assertEqual(out_t5["dimensions"]["D2_participation_attitude"]["preferred_score"], 100.0)
         self.assertFalse(out_t5["behavioral_evidence_sufficient"])
         self.assertIsNone(out_t5["trust_score"])
+
+        # 3. All 4 Redlines (T1.3 personal ban, T1.4 identity fraud, T2.3 org ban, T4.4 malicious behavior) NEVER offset by high T6/T7!
+        for redline_field, expected_code in (
+            ("personal_banned", "T1.3_personal_ban"),
+            ("identity_falsified", "T1.4_identity_fraud"),
+            ("org_banned", "T2.3_org_ban"),
+            ("confirmed_malicious_behavior", "T4.4_malicious_behavior"),
+        ):
+            rl_res = evaluate_contributor_trust_gate(
+                {
+                    "work_item": {"repository": "cann/ops-nn", "kind": "pr", "number": 77, "author": "redline_actor"},
+                    "profile": {
+                        "handle": "redline_actor",
+                        "closed_prs_total": 20,
+                        "merged_prs_count": 20,
+                        "community_honors_count": 3,
+                        redline_field: True,
+                    },
+                    "llm_mode": "deterministic",
+                }
+            )
+            self.assertEqual(rl_res["verdict"], "intercept", redline_field)
+            self.assertTrue(rl_res["trust_profile"]["redline_triggered"], redline_field)
+            rl_codes = [r["code"] for r in rl_res["trust_profile"]["triggered_redlines"]]
+            self.assertIn(expected_code, rl_codes)
+
+        # 4. Delivery quality (T6) & Community recognition (T7.3 sanction) NEVER trigger redlines (only de-prioritize to defer!)
+        flawed_but_non_malicious = evaluate_contributor_trust_gate(
+            {
+                "work_item": {"repository": "cann/ops-nn", "kind": "pr", "number": 78, "author": "flawed_dev"},
+                "profile": {
+                    "handle": "flawed_dev",
+                    "closed_prs_total": 5,
+                    "merged_prs_count": 1,
+                    "attributed_regressions_unresolved": 2,
+                    "formal_sanctions_count": 1,
+                },
+                "llm_mode": "deterministic",
+            }
+        )
+        self.assertFalse(flawed_but_non_malicious["trust_profile"]["redline_triggered"])
+        self.assertEqual(flawed_but_non_malicious["verdict"], "defer")
+
+        # 5. Talent cultivation (Use Case 5): sustained external contributor with >=10 merged PRs & D3>=80 flagged for candidate_committers
+        cultiv_prof = ContributorProfile(
+            handle="rising_star_ext",
+            community_role="external",
+            closed_prs_total=15,
+            merged_prs_count=14,
+            closed_unmerged_prs_count=1,
+            actionable_review_items_count=6,
+            median_response_workdays=2.0,
+            effective_responses_count=6,
+            active_months_count=6,
+        )
+        out_cultiv = compute_trust_dimensions(cultiv_prof, TrustGatePolicy(time_decay_half_life_days=None))
+        self.assertTrue(out_cultiv["talent_cultivation"]["eligible_for_candidate_committer"])
 
     def test_time_decay_weights_and_null_half_life_equal_weight_fallback(self) -> None:
         self.assertAlmostEqual(exponential_time_decay_weight(0, 180.0), 1.0, places=6)
@@ -320,7 +378,7 @@ class ScoringAndGateTests(unittest.TestCase):
             with self.assertRaises(TrustGateError):
                 ContributorProfile.from_dict(bad_prof)
 
-        # #20: closed_prs_total=15 with merged_prs_count=None -> T2 pr_completion is None (not 0%!) and S3 is NOT triggered
+        # #20: closed_prs_total=15 with merged_prs_count=None -> D3 T6.1a_pr_completion is None (not 0%!) and S3 is NOT triggered
         partial = ContributorProfile(handle="partial_counts_user", closed_prs_total=15, merged_prs_count=None)
         res_partial = evaluate_contributor_trust_gate(
             {
@@ -329,19 +387,19 @@ class ScoringAndGateTests(unittest.TestCase):
                 "llm_mode": "deterministic",
             }
         )
-        t2_subs = {m["name"]: m["score"] for m in res_partial["trust_profile"]["dimensions"]["T2_delivery"]["sub_metrics"]}
-        self.assertIsNone(t2_subs["pr_completion"])
+        d3_subs = {m["name"]: m["score"] for m in res_partial["trust_profile"]["dimensions"]["D3_delivery_quality"]["sub_metrics"]}
+        self.assertIsNone(d3_subs["T6.1a_pr_completion"])
         self.assertNotIn("S3_low_yield_graveyard", res_partial["anti_abuse"]["triggered_codes"])
 
-        # #21: Inactive committer who is currently in lead_org gets max(20, 100) = 100 on T1
+        # #21: Inactive committer who is currently in lead_org gets 100 on D1_identity_clarity without false sanction
         multi_id = ContributorProfile(
             handle="multi_id_dev",
             community_role="committer",
             role_active=False,
             affiliation_tier="lead_org",
         )
-        t1_out = compute_trust_dimensions(multi_id, TrustGatePolicy())
-        self.assertEqual(t1_out["dimensions"]["T1_identity"]["score"], 100.0)
+        d1_out = compute_trust_dimensions(multi_id, TrustGatePolicy())
+        self.assertEqual(d1_out["dimensions"]["D1_identity_clarity"]["score"], 100.0)
 
         # #22: 1 verified false declaration with 0 closed PRs MUST score T=20 (defer), not cold-start N/A!
         false_decl = ContributorProfile(

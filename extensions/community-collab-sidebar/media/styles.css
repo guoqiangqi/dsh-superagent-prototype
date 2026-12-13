@@ -1887,7 +1887,7 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 .radar-na { fill:var(--bg-panel); stroke:var(--text-muted); stroke-dasharray:2 2; stroke-width:2; }
 .decision-radar [role=button] { cursor:pointer; }
 .decision-na-legend { color:var(--text-muted); text-align:center; font-size:12px; }
-.decision-workload { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:8px; }
+.decision-workload { display:grid; grid-template-columns:repeat(auto-fit,minmax(78px,1fr)); gap:8px; }
 .decision-workload > div { background:var(--bg-panel); border:1px solid var(--border); border-radius:6px; padding:10px; }
 .decision-workload dt { color:var(--text-muted); font-size:11px; }
 .decision-workload dd { margin:4px 0 0; font-size:18px; }
@@ -1900,7 +1900,7 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 .platform-badge.platform-gitcode { border-color:rgba(218,54,51,0.45); background:rgba(218,54,51,0.12); color:var(--ca-red, #f85149); }
 .platform-badge.platform-atomgit { border-color:rgba(88,166,255,0.45); background:rgba(88,166,255,0.12); color:var(--ca-blue, #58a6ff); }
 .repo-platform-inline { display:inline-flex; align-items:center; gap:4px; min-width:0; }
-.decision-repo-meta { display:inline-flex; align-items:center; gap:6px; margin-bottom:4px; font-size:12px; color:var(--text-muted); font-family:var(--font-mono); }
+.decision-repo-meta { display:flex; align-items:center; gap:6px; margin-bottom:4px; font-size:12px; color:var(--text-muted); font-family:var(--font-mono); }
 #mcpDebugDrawer:not([hidden]) { position:fixed; bottom:0; left:0; right:0; max-height:35vh; overflow:auto; z-index:90; background:var(--bg-panel); border:1px solid var(--border); }
 .collab-workbench.sidebar-only, .collab-workbench.ide-webview { display:block; }
 .collab-workbench.sidebar-only > .pane-resizer, .collab-workbench.ide-webview > .pane-resizer { display:none; }
@@ -1917,3 +1917,12 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 @keyframes decision-slide { from { transform:translateX(100%); } to { transform:translateX(0); } }
 @media (prefers-reduced-motion:reduce) { .decision-stage.decision-open { animation:none !important; } }
 .decision-inspector-body { height:100vh; overflow:auto; padding:18px; }
+
+/* Compact target navigation keeps cross-repository cards legible at narrow widths. */
+.decision-pill { border-radius:999px; white-space:nowrap; flex-shrink:0; width:auto; }
+.receipt-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.decision-node-summary { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; font-size:12px; color:var(--text-muted); }
+.decision-content { padding-bottom:32px; }
+#btnTogglePatInput { white-space:nowrap; flex-shrink:0; }
+/* Overlay does not alter either pane's header position. */
+.urgent-alert { position:fixed; top:8px; left:12px; right:12px; z-index:100; max-height:35vh; overflow:auto; }

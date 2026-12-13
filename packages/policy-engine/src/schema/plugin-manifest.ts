@@ -2,13 +2,14 @@
  * Static PluginManifest Schema & L-Sys Zero-Write-Credential Validator.
  */
 import { z } from 'zod'
-import { SCENARIO_IDS, WORKFLOW_STAGES, type PluginManifest } from '../types/index.ts'
+import { SCENARIO_IDS, WORKFLOW_PLUGIN_SLOT_IDS, WORKFLOW_STAGES, type PluginManifest } from '../types/index.ts'
 import { PolicyInvariantError } from './l-sys.ts'
 
 export const PluginManifestSchema = z
   .object({
     pluginId: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
     version: z.string().trim().min(1).max(64),
+    slotId: z.enum(WORKFLOW_PLUGIN_SLOT_IDS).optional(),
     triggersOnStages: z.array(z.enum(WORKFLOW_STAGES)).min(1),
     scenarioId: z.enum(SCENARIO_IDS).optional(),
     readOnlyDataSources: z.array(z.enum(['platform_api', 'corpus_sqlite', 'ci_logs', 'git_tree', 'gate_rules_db'])),

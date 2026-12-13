@@ -1,3 +1,5 @@
+import { reviewConclusion } from './dispatch-event-recorder.ts'
+import type { PipelineEventInput } from '../analysis/corpus.ts'
 import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** The state shown after a run. A posted review wins; a round cap with nothing left running waits for a maintainer. */
 export function reviewProgress(posted: boolean, waiting: boolean, outcomes: readonly { status: string; reason?: string }[]): ReviewStatus['state'] {
@@ -45,7 +47,8 @@ export class ReviewDispatch {
     private readonly store: Pick<Store, 'get' | 'set'>, private readonly tell?: (id: string, text: string) => void,
     private readonly stateDir?: () => string, forges?: ForgeRegistry,
     private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
-    private readonly hasPendingReviewDraft?: (source: 'github' | 'gitcode', number: number, headSha: string) => boolean) {
+    private readonly hasPendingReviewDraft?: (source: 'github' | 'gitcode', number: number, headSha: string) => boolean,
+    private readonly recordEvent?: (event: PipelineEventInput) => void) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       gitcode: () => {
@@ -79,6 +82,7 @@ export class ReviewDispatch {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`review of ${source} #${number} failed: ${message}`)
       this.note(number, '', 'failed', [{ id: '*', name: '*', status: 'failed', reason: message.slice(0, 240) }], source)
+      this.record(source, number, 'failed', message)
       this.report(number, '', when, [{ agentId: '*', status: 'failed', reason: message }], source)
     })
   }
@@ -151,6 +155,7 @@ export class ReviewDispatch {
       const capped = using.agents.some(agent => agent.enabled) && !limited.agents.some(agent => agent.enabled)
       const active = limited.agents.filter(agent => agent.enabled)
       if (active.length) this.note(number, pull.head, 'running', active.map(agent => ({ id: agent.id, name: agent.name, status: 'running' })), source)
+      let reviewOutcome: 'approved' | 'changes_requested' | 'commented' | 'held_draft' | undefined
       let combined: { summary: string; comments: number } | undefined
       const outcomes = limited.agents.some(agent => agent.enabled) ? await review.schedule({
         when, number: pull.number, head: pull.head, title: pull.title, body: pull.body, files,
@@ -160,6 +165,9 @@ export class ReviewDispatch {
         cursor: agents => this.enqueue(`${source}:${number}`, () => this.claudeReview(forge, number, pull.head, pull.base, pull.title, pull.body, agents, hist.discussion)),
         publish: async post => {
           const posted = await forge.publishReview(number, pull.head, post, files, this.signal)
+          const content = `${post.summary}\n${post.body}`
+          reviewOutcome = this.hasPendingReviewDraft?.(forge.source, number, pull.head) ? 'held_draft'
+            : reviewConclusion(content)
           combined = { summary: post.summary, comments: posted }
         },
       }, this.signal, limited) : []
@@ -172,6 +180,10 @@ export class ReviewDispatch {
         ...(outcome.reason ? { reason: outcome.reason.slice(0, 240) } : {}),
       })), source)
       const failed = outcomes.some(outcome => outcome.status === 'failed')
+      // already-posted is a replay, not a newly produced review.
+      if (failed) this.record(source, number, 'failed', [combined?.summary,
+        ...outcomes.filter(o => o.status === 'failed').map(o => `${o.agentId}: ${o.reason ?? '评审执行失败'}`)].filter(Boolean).join('; '))
+      else if (combined && reviewOutcome) this.record(source, number, reviewOutcome, combined.summary)
       if (!combined || failed) this.report(number, pull.head, when, outcomes, source)
       if (combined) this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
       if (when === 'requested' && !combined && !failed) {
@@ -199,6 +211,12 @@ export class ReviewDispatch {
         }
       }
     } finally { this.inflight.delete(token) }
+  }
+  private record(source: string, number: number, outcome: string, detail: string): void {
+    const forge = this.forges.get(source)
+    if (!forge) return
+    try { this.recordEvent?.({ source: forge.source, repo: forge.repository, plugin: 'review', kind: 'pull', number, outcome, blocked: outcome === 'changes_requested', savedWork: false, detail }) }
+    catch (error) { this.log(`review event write failed: ${String(error)}`) }
   }
   /** A reviewer left on the DSH default uses the deployment's current default model, falling back to eval/executor role models. */
   private async inherit(plan: ReviewPlan): Promise<ReviewPlan> {

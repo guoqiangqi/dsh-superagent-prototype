@@ -1,3 +1,4 @@
+import { recordDispatchEvent } from './dispatch-event-recorder.ts'
 /** Application composition root and lifecycle manager for dsh-superagent. */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -596,10 +597,12 @@ export class Runtime extends Service implements SourceHost {
             stage: bound?.stage ?? (kind === 'pr' ? (item.state === 'merged' ? 'P4' : 'P1') : (item.state === 'closed' ? 'I3' : 'I1')),
             goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
         },
-        getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number) => {
+        getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full') => {
           const { source, repo, item } = resolveIndexedTarget(kind, number, sourceOverride)
+          const pipelineEvents = corpus.listPipelineEventsForTarget(source, repo, kind === 'pr' ? 'pull' : 'issue', number)
+          if (visibility === 'public') return { pipelineEvents, pluginCaches: [], drafts: [], decisions: [] }
           const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
-          return { pipelineEvents: corpus.listPipelineEventsForTarget(source, repo, kind === 'pr' ? 'pull' : 'issue', number),
+          return { pipelineEvents,
             pluginCaches: corpus.listPluginCachesForTarget(source, repo, kind === 'pr' ? 'pull' : 'issue', number),
             ...policyEngine.getTargetDecisionTrace(source, repo, kind, number, bound?.ticketId),
             authorProfileRaw: item?.author ? corpus.getDeveloperProfile(source, repo, item.author) : undefined }
@@ -779,7 +782,11 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const reviews = new ReviewDispatch(ctx, () => commands, this.lifetime, log, () => store.settings(), store, tell, () => machine.stateDir, forges,
         (req, opts) => policyEngine.decide(req, opts),
-        (source, number, headSha) => policyEngine.hasPendingReviewDraft(source, number, headSha))
+        (source, number, headSha) => policyEngine.hasPendingReviewDraft(source, number, headSha),
+        event => {
+          const delivery = policyEngine.latestEgressForRelay({ source: event.source, place: 'pull', number: event.number, scenarioId: 'pr_incremental_review' })
+          recordDispatchEvent(event, event => corpus.recordEvent(event), delivery)
+        })
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
         (forge, login) => community.isTrustedMaintainer(forge, login),
@@ -809,7 +816,11 @@ export class Runtime extends Service implements SourceHost {
       const community: CommunityDispatch = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
         () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine)
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges,
-        (req, opts) => policyEngine.decide(req, opts))
+        (req, opts) => policyEngine.decide(req, opts),
+        event => {
+          const delivery = policyEngine.latestEgressForRelay({ source: event.source, place: 'issue', number: event.number, scenarioId: 'issue_missing_info' })
+          recordDispatchEvent(event, event => corpus.recordEvent(event), delivery)
+        })
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
         const hit = this.itemCache.get(cacheKey)

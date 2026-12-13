@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Dict
 
 from .adapter import resolve_repo_context
 from .errors import TriageError
@@ -24,7 +24,7 @@ PLUGIN_ID = "dsh-community-maintainer-triage"
 PLUGIN_VERSION = "0.6.1"
 MAX_OUTPUT_UTF8_BYTES = 1_390_000
 
-ModelCallback = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+ModelCallback = Callable[[str, str, Dict[str, Any]], Dict[str, Any]]
 
 VALID_PRIMARY_ACTIONS = (
     "assign_top_candidate",

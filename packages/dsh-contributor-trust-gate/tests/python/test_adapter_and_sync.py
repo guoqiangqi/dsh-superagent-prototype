@@ -119,7 +119,7 @@ repositories:
                 "llm_mode": "deterministic",
             }
         )
-        self.assertIsNone(spoof_res["trust_profile"]["dimensions"]["T1_identity"]["score"])
+        self.assertIsNone(spoof_res["trust_profile"]["dimensions"]["D4_community_recognition"]["preferred_score"])
         self.assertEqual(spoof_res["queue_priority"], "normal")
 
         real_res = evaluate_contributor_trust_gate(
@@ -134,7 +134,7 @@ repositories:
                 "llm_mode": "deterministic",
             }
         )
-        self.assertEqual(real_res["trust_profile"]["dimensions"]["T1_identity"]["score"], 100.0)
+        self.assertEqual(real_res["trust_profile"]["dimensions"]["D4_community_recognition"]["score"], 100.0)
         self.assertEqual(real_res["queue_priority"], "expedite")
         self.assertNotIn("@huawei.com", str(real_res))
 
@@ -148,7 +148,7 @@ repositories:
                 "llm_mode": "deterministic",
             }
         )
-        self.assertEqual(non_gov_res["trust_profile"]["dimensions"]["T1_identity"]["score"], 100.0)
+        self.assertEqual(non_gov_res["trust_profile"]["dimensions"]["D4_community_recognition"]["preferred_score"], 100.0)
 
     def test_flat_json_repo_binding_inline_rate_invalidation_and_sig_readme_fences(self) -> None:
         # #14: Flat JSON store bound to `other/repo` or unbound cannot grant T1=100 on `cann/ops-nn`
@@ -172,7 +172,7 @@ repositories:
                     "llm_mode": "deterministic",
                 }
             )
-            self.assertIsNone(res_wrong["trust_profile"]["dimensions"]["T1_identity"]["score"])
+            self.assertIsNone(res_wrong["trust_profile"]["dimensions"]["D4_community_recognition"]["preferred_score"])
 
             unbound_store = Path(tmp) / "unbound.json"
             unbound_store.write_text(
@@ -192,7 +192,7 @@ repositories:
                     "llm_mode": "deterministic",
                 }
             )
-            self.assertIsNone(res_unbound["trust_profile"]["dimensions"]["T1_identity"]["score"])
+            self.assertIsNone(res_unbound["trust_profile"]["dimensions"]["D4_community_recognition"]["preferred_score"])
 
             # #15 & R2-03 & R2-14: Inline raw count patch (`merged_prs_count=0`) EVEN WITH explicit `pr_completion_rate_decayed: None`
             # MUST invalidate stale store `pr_completion_rate_decayed=1.0`, and malformed patch types must raise TrustGateError (`input_error`)
@@ -263,7 +263,7 @@ repositories:
                     "llm_mode": "deterministic",
                 }
             )
-            self.assertIsNone(res_conflict["trust_profile"]["dimensions"]["T1_identity"]["score"])
+            self.assertIsNone(res_conflict["trust_profile"]["dimensions"]["D4_community_recognition"]["preferred_score"])
 
         # #16 & R2-09: SIG README fenced code blocks AND nested subheadings under Emeritus MUST inherit inactive status
         readme_md = """
@@ -629,7 +629,8 @@ repositories:
                 }
             )
             self.assertEqual(res["verdict"], "intercept")
-            self.assertEqual(res["trust_profile"]["trust_score"], 37.78)
+            self.assertTrue(res["trust_profile"]["redline_triggered"])
+            self.assertEqual(res["trust_profile"]["trust_tier"], "redline")
 
     def test_title_skeleton_collapses_operator_variants(self) -> None:
         s1 = normalize_title_skeleton("[Bug-Report|缺陷反馈]: ForeachMaximumList 比较脚本可能将错误结果判为通过")

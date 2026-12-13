@@ -14,11 +14,15 @@ import {
   evaluatePanelAccess,
   evaluatePolicyDecision,
   exportCommunityPolicyYaml,
+  ForgeCommunityRosterLoader,
   fromSaSettingsV2,
+  isSafeRepoRelativePath,
   normalizePolicyInput,
   parseCommunityPolicyYaml,
   parsePolicyYaml,
   PolicyGatedForge,
+  inferScenarioFromText,
+  type ForgeDirectoryReadPort,
   type PolicyV2Input,
   type ActionAuthDecision,
   type ActionAuthInput,
@@ -62,6 +66,7 @@ import {
   type RosterResolutionResult,
   type ScenarioId,
   type ShadowLedgerRecord,
+  type SigRosterBundle,
   type TakeoverSessionRecord,
   type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
@@ -112,6 +117,15 @@ export interface PolicyEffectiveView {
     readonly syncedAt?: string
     readonly rawYaml?: string
     readonly error?: string
+    readonly sigRoster?: {
+      readonly sourceRepo: string
+      readonly sourceBranch: string
+      readonly rosterCommitSha: string
+      readonly matchedSigs: readonly string[]
+      readonly maintainers: readonly string[]
+      readonly committers: readonly string[]
+      readonly activeCandidatesCount: number
+    }
   }
   readonly orgBaseline: {
     readonly communityName: string
@@ -292,8 +306,11 @@ export class PolicyEngineBridge {
   private readonly onDraftResolved?: PolicyEngineBridgeOptions['onDraftResolved']
   private readonly health?: HealthEntry
   private readonly log: (message: string) => void
+  private readonly decisionActionStorage = new AsyncLocalStorage<{ scenarioId?: string; actionKind?: string; plugin?: string }>()
   private readonly decisionTargetStorage = new AsyncLocalStorage<DecisionTargetBinding>()
   private readonly scopeStorage = new AsyncLocalStorage<{ readonly scope: EgressExecutionScope; readonly authorSelfService?: boolean }>()
+  private readonly refreshContextStorage = new AsyncLocalStorage<{ readonly repoKey: string; fetchedYaml?: string }>()
+  private readonly sigRosterLoaders = new Map<string, ForgeCommunityRosterLoader>()
   private readonly evalHistory = new Map<ScenarioId, boolean[]>()
   private readonly bridgeDisposers: (() => void)[] = []
   private revision: number
@@ -363,6 +380,7 @@ export class PolicyEngineBridge {
       }
     }
     this.panelOverlayRaw = mergedOverlay
+    const bridgeRef = this
 
     this.service = createCordisPolicyEngineService({
       defaultRepoKey: repoKey,
@@ -374,19 +392,28 @@ export class PolicyEngineBridge {
       baselineFetcher: {
         reader: {
           readFileAtProtectedSha: async (path, ref) => {
-            const forge = this.primaryForge()
+            const refreshCtx = this.refreshContextStorage.getStore()
+            const forge = this.resolveForgeForRepo(refreshCtx?.repoKey)
             if (!forge) return undefined
             const isSynthetic = !ref || ref.startsWith('protected:') || ref.startsWith('panel:') || ref.startsWith('baseline:')
             const gitRef = isSynthetic ? undefined : ref
-            return await forge.readFile(path, gitRef).catch(() => undefined)
+            const content = await forge.readFile(path, gitRef).catch(() => undefined)
+            if (refreshCtx && path === '.community-workflow/policy.yaml' && content !== undefined) {
+              refreshCtx.fetchedYaml = content
+            }
+            return content
           },
         },
         loadExternalRosterFile: async (ref) => {
-          const forge = this.primaryForge()
+          const refreshCtx = this.refreshContextStorage.getStore()
+          const forge = this.resolveForgeForRepo(refreshCtx?.repoKey)
           if (!forge) return undefined
           return await forge.maintainers(ref).catch(() => undefined)
         },
-        ownersCandidatePaths: ['OWNERS', 'MAINTAINERS'],
+        loadSigRosterBundle: async (req) => this.loadSigRosterBundleForRefresh(req),
+        get ownersCandidatePaths(): readonly string[] {
+          return bridgeRef.resolveOwnersCandidatePaths()
+        },
       },
     // Only bind the singleton Cordis `policyEngine` service on the primary `default` runtime;
     // child project runtimes under `CommunityManager` share the parent Cordis fiber (`ctx.extend()`)
@@ -724,6 +751,7 @@ export class PolicyEngineBridge {
       source: opts?.source ?? 'runtime',
       ...this.decisionBinding(opts),
       trigger: request.trigger,
+      scenarioId: request.scenarioId,
       actorLogin: request.actorLogin,
       verdict: result.verdict,
       allowed: result.allowed,
@@ -803,6 +831,146 @@ export class PolicyEngineBridge {
     const settings = this.store.settings()
     const pref: ForgeSource = settings.executor.defaultForge === 'gitcode' ? 'gitcode' : 'github'
     return forges.get(pref) ?? forges.get(pref === 'github' ? 'gitcode' : 'github')
+  }
+
+  /** Resolves the Forge matching `repoKey` across all mounted hosts (`github` / `gitcode`), optionally falling back to `primaryForge()`. */
+  private resolveForgeForRepo(repoKey?: string, fallbackToPrimary = true): Forge | undefined {
+    const forges = this.getForges?.()
+    if (!forges) return undefined
+    const normalized = repoKey?.trim().toLowerCase()
+    if (normalized) {
+      for (const source of ['gitcode', 'github'] as const) {
+        const candidate = forges.get(source)
+        if (candidate?.repository.trim().toLowerCase() === normalized) {
+          return candidate
+        }
+      }
+    }
+    return fallbackToPrimary ? this.primaryForge() : undefined
+  }
+
+  /** Collects safe repo-relative OWNERS/MAINTAINERS candidate paths (including custom & subdirectory paths from policy YAML). */
+  private resolveOwnersCandidatePaths(): readonly string[] {
+    const paths = new Set<string>(['OWNERS', 'MAINTAINERS'])
+    const addCandidate = (raw?: string): void => {
+      if (!raw) return
+      const trimmed = raw.trim()
+      if (!trimmed || trimmed.includes(':')) return
+      if (isSafeRepoRelativePath(trimmed)) paths.add(trimmed)
+    }
+    const refreshCtx = this.refreshContextStorage.getStore()
+    const yamlText = refreshCtx?.fetchedYaml ?? this.service?.core.getRepoYaml(refreshCtx?.repoKey ?? this.currentRepoKey())
+    if (yamlText?.trim()) {
+      try {
+        const normalized = normalizePolicyInput(parsePolicyYaml(yamlText))
+        for (const p of normalized.v1.admission?.owners_files ?? []) addCandidate(p)
+        for (const p of normalized.v2.service?.rbac?.owners_files ?? []) addCandidate(p)
+        addCandidate(normalized.v2.service?.rbac?.owners_file)
+        addCandidate(normalized.v2.service?.rbac?.maintainers_file)
+      } catch {
+        // Invalid YAML is surfaced by SafePolicyCompiler without blocking baseline OWNERS discovery.
+      }
+    }
+    const settings = this.store.settings()
+    addCandidate(settings.policy.workflow.maintainersFile)
+    addCandidate(settings.review.maintainersFile)
+    addCandidate(settings.review.ownersFile)
+    return [...paths]
+  }
+
+  /**
+   * Loads centralized cross-repo SIG roster (`CANN/org-info.yaml` + `CANN/sigs/*\/sig-info.yaml`) via
+   * `ForgeCommunityRosterLoader` (10-minute TTL + LKG) whenever `.community-workflow/policy.yaml` configures
+   * `community_roster` pointing at a repository whitelisted by `L-Org allowed_roster_repos`.
+   */
+  private async loadSigRosterBundleForRefresh(req: {
+    readonly repoKey: string
+    readonly targetBranch: string
+    readonly baselineCommitSha: string
+  }): Promise<SigRosterBundle | undefined> {
+    const refreshCtx = this.refreshContextStorage.getStore()
+    const yamlText = refreshCtx?.fetchedYaml ?? this.service.core.getRepoYaml(req.repoKey)
+    if (!yamlText?.trim()) return undefined
+
+    let rosterCfg: {
+      readonly enabled?: boolean
+      readonly repo?: string
+      readonly branch?: string
+      readonly sigs_dir?: string
+      readonly org_info_path?: string
+      readonly sig_names?: readonly string[]
+    } | undefined
+    try {
+      const normalized = normalizePolicyInput(parsePolicyYaml(yamlText))
+      rosterCfg = normalized.v1.admission?.community_roster
+    } catch {
+      return undefined
+    }
+    if (!rosterCfg || rosterCfg.enabled === false) return undefined
+
+    const org = this.service.core.getOrgBaseline()
+    const sourceRepo = (rosterCfg.repo ?? org.defaultRosterConfig.repo).trim()
+    const allowedLower = new Set(org.allowedRosterRepos.map(r => r.toLowerCase()))
+    if (!allowedLower.has(sourceRepo.toLowerCase())) {
+      this.log(`policy-engine: skipping sig_roster load for non-whitelisted repo "${sourceRepo}"`)
+      return undefined
+    }
+
+    const forge = this.resolveForgeForRepo(sourceRepo, false) ?? this.resolveForgeForRepo(req.repoKey)
+    if (!forge) return undefined
+
+    const branch = (rosterCfg.branch ?? org.defaultRosterConfig.branch ?? 'master').trim()
+    const sigsDir = (rosterCfg.sigs_dir ?? org.defaultRosterConfig.sigsDir ?? 'CANN/sigs').trim()
+    const orgInfoPath = (rosterCfg.org_info_path ?? org.defaultRosterConfig.orgInfoPath ?? 'CANN/org-info.yaml').trim()
+    const filterSigDirs = rosterCfg.sig_names?.length ? [...rosterCfg.sig_names] : undefined
+    const sameRepo = forge.repository.trim().toLowerCase() === sourceRepo.toLowerCase()
+
+    const loaderKey = `${forge.source}:${sourceRepo}:${branch}:${sigsDir}:${orgInfoPath}:${(filterSigDirs ?? []).join(',')}`
+    let loader = this.sigRosterLoaders.get(loaderKey)
+    if (!loader) {
+      const toGitRef = (shaOrSynthetic: string): string => {
+        const isSynthetic = !shaOrSynthetic
+          || shaOrSynthetic.startsWith('protected:')
+          || shaOrSynthetic.startsWith('panel:')
+          || shaOrSynthetic.startsWith('baseline:')
+          || shaOrSynthetic.startsWith('sig-roster:')
+        return isSynthetic ? branch : shaOrSynthetic
+      }
+      const communityPort: ForgeDirectoryReadPort = {
+        repository: sourceRepo,
+        readFile: async (path, ref, signal) => {
+          const gitRef = toGitRef(ref ?? '')
+          const targetPath = sameRepo ? path : `${sourceRepo}:${path}@${gitRef}`
+          return forge.readFile(targetPath, sameRepo ? gitRef : undefined, signal)
+        },
+        listDirectory: async (path, ref, signal) => {
+          const gitRef = toGitRef(ref ?? '')
+          const targetPath = sameRepo ? path : `${sourceRepo}:${path}@${gitRef}`
+          return forge.listDirectory(targetPath, sameRepo ? gitRef : undefined, signal)
+        },
+      }
+      loader = new ForgeCommunityRosterLoader(communityPort, {
+        branch,
+        sigsDir,
+        orgInfoPath,
+        ...(filterSigDirs ? { filterSigDirs } : {}),
+      })
+      this.sigRosterLoaders.set(loaderKey, loader)
+    }
+
+    const rosterSha = req.baselineCommitSha.startsWith('protected:')
+      ? `sig-roster:${branch}`
+      : req.baselineCommitSha
+    try {
+      const loaded = await loader.loadBundle(rosterSha)
+      if (loaded.error) {
+        this.log(`policy-engine: sig_roster load used LKG for ${sourceRepo}: ${loaded.error.message}`)
+      }
+      return loaded.bundle
+    } catch (err) {
+      this.log(`policy-engine: sig_roster load failed for ${sourceRepo}: ${err instanceof Error ? err.message : String(err)}`)
+      return undefined
+    }
   }
 
   private toLegacySettingsLike(settings: Settings): Parameters<typeof fromSaSettingsV2>[0] {
@@ -1126,7 +1294,9 @@ export class PolicyEngineBridge {
         const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
         this.stateStore.appendTrace({ id: `tr_${id}`, repoKey, trace: decision.trace, recordedAt: nowIso })
         const nowMs = Date.now()
+        let eventContext: { scenarioId?: string; actionKind?: string; draftId?: string; plugin?: string } = { actionKind: kind, ...this.decisionActionStorage.getStore() }
         const recordRecentEgress = (state: RelayEgressState, targetNum?: number, isPullFlag?: boolean): void => {
+          eventContext = { ...eventContext, ...(state.scenarioId ? { scenarioId: state.scenarioId } : {}), ...(state.draftId ? { draftId: state.draftId } : {}) }
           if (!targetNum) return
           const place = isPullFlag ? 'pull' : 'issue'
           const entry = { ...state, at: nowMs }
@@ -1198,6 +1368,8 @@ export class PolicyEngineBridge {
             coReviewers: decision.coReviewers,
             payload: {
               ...(last?.payload ?? {}),
+              ...(eventContext.plugin ? { plugin: eventContext.plugin } : {}),
+              ...(eventContext.actionKind ? { actionKind: eventContext.actionKind } : {}),
               ...(coercedTarget !== undefined ? { targetNumber: coercedTarget } : {}),
               ...(last?.isPull !== undefined ? { isPull: last.isPull } : {}),
               source: forge.source,
@@ -1243,6 +1415,7 @@ export class PolicyEngineBridge {
           repoKey,
           source: 'egress',
           ...this.decisionBinding(),
+          ...eventContext,
           effectiveEgressMode: mappedVerdict === 'record_shadow' ? 'shadow' : mappedVerdict === 'hold_draft' ? 'draft' : mappedVerdict === 'allow_auto' ? 'auto' : 'off',
           trigger: `egress:${kind}`,
           actorLogin: forge.login || 'agent',
@@ -1290,7 +1463,13 @@ export class PolicyEngineBridge {
             ? { targetSource: forge.source, targetRepo: repoKey, targetKind: pull ? 'pr' as const : 'issue' as const, targetNumber: number,
                 ...(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : {}) }
             : bridge.decisionBinding(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : undefined)
-          return bridge.decisionTargetStorage.run(binding, invoke)
+          const body = ['comment', 'updateComment'].includes(method) && typeof args[1] === 'string' ? args[1] : ''
+          const inferred = inferScenarioFromText(body)
+          const scenarioId = activeScope?.scenarioId ?? inferred.scenarioId
+            ?? (method === 'publishReview' ? 'pr_incremental_review' : undefined)
+          const plugin = activeScope?.readSet?.pluginId ?? inferred.pluginId ?? (method === 'publishReview' ? 'review' : undefined)
+          const actionKind = ({ publishReview: 'publish_review', setLabels: 'set_labels', addAssignee: 'assign_reviewer', comment: 'post_comment', updateComment: 'post_comment', closeIssue: 'close', closePull: 'close', merge: 'merge' } as Record<string, string>)[method]
+          return bridge.decisionActionStorage.run({ scenarioId, actionKind, plugin }, () => bridge.decisionTargetStorage.run(binding, invoke))
         }
       },
     })
@@ -1388,6 +1567,9 @@ export class PolicyEngineBridge {
       repoPolicy: (() => {
         const rawYaml = this.service.core.getRepoYaml(repoKey)
         const found = Boolean(rawYaml && rawYaml.trim())
+        const sigRoster = eff.compiled.admission.sigRoster
+        const nowMs = Date.now()
+        const activeCandidatesCount = eff.compiled.admission.candidateCommitters.filter(c => Date.parse(c.expiresAt) > nowMs).length
         return {
           path: '.community-workflow/policy.yaml' as const,
           found,
@@ -1396,6 +1578,17 @@ export class PolicyEngineBridge {
           ...(this.lastRepoSyncAt ? { syncedAt: this.lastRepoSyncAt } : {}),
           ...(found ? { rawYaml } : {}),
           ...(this.lastRepoSyncError ? { error: this.lastRepoSyncError } : {}),
+          ...(sigRoster ? {
+            sigRoster: {
+              sourceRepo: sigRoster.sourceRepo,
+              sourceBranch: sigRoster.sourceBranch,
+              rosterCommitSha: sigRoster.rosterCommitSha,
+              matchedSigs: sigRoster.matchedSigs,
+              maintainers: sigRoster.maintainers,
+              committers: sigRoster.committers,
+              activeCandidatesCount,
+            },
+          } : {}),
         }
       })(),
       orgBaseline: {
@@ -1707,21 +1900,39 @@ export class PolicyEngineBridge {
     }
   }
 
-  async refreshBaseline(params?: { readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
-    const repoKey = this.currentRepoKey()
-    const targetBranch = params?.targetBranch ?? 'main'
+  async refreshBaseline(params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
+    const repoKey = params?.repoKey?.trim() || this.currentRepoKey()
+    const currentBranch = this.service.getSnapshot(repoKey).targetBranch
+    const targetBranch = params?.targetBranch?.trim() || currentBranch || 'main'
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
-    const res = await this.service.refreshBaseline({
-      repoKey,
-      targetBranch,
-      baselineCommitSha,
-      force: params?.force,
-    })
+    const res = await this.refreshContextStorage.run({ repoKey }, () =>
+      this.service.refreshBaseline({
+        repoKey,
+        targetBranch,
+        baselineCommitSha,
+        force: params?.force,
+      }),
+    )
     this.lastRepoSyncAt = new Date().toISOString()
     this.lastRepoSyncError = res.usedFallback && res.error ? res.error.message : undefined
-    if (res.changed) {
+    if (res.changed && repoKey === this.currentRepoKey()) {
       this.syncEffectiveToStore(res.compiled)
       this.bumpRevision()
+    }
+    // In dual-host mode (e.g. GitHub + GitCode bound to the same project), also refresh secondary repos best-effort.
+    if (!params?.repoKey) {
+      const secondaryRepos = this.activeRepoKeys().filter(k => k !== repoKey)
+      for (const secondaryRepo of secondaryRepos) {
+        const secBranch = params?.targetBranch?.trim() || this.service.getSnapshot(secondaryRepo).targetBranch || 'main'
+        await this.refreshContextStorage.run({ repoKey: secondaryRepo }, () =>
+          this.service.refreshBaseline({
+            repoKey: secondaryRepo,
+            targetBranch: secBranch,
+            baselineCommitSha: `protected:${secBranch}:${Date.now()}`,
+            force: params?.force,
+          }),
+        ).catch(() => {})
+      }
     }
     return res
   }
@@ -1799,11 +2010,11 @@ export class PolicyEngineBridge {
       d.repoKey === repoKey && (d.payload.targetNumber ?? d.payload.number) === number
       && Boolean(d.payload.isPull ?? d.payload.pull) === (kind === 'pr')
       && (d.payload.source === undefined || d.payload.source === source))
-      .map(({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }) =>
-        ({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }))
+      .map(({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy, payload }) =>
+        ({ draftId, actionId, kind, actionKind: typeof payload.actionKind === 'string' ? payload.actionKind : payload.op === 'publishReview' ? 'publish_review' : kind, plugin: typeof payload.plugin === 'string' ? payload.plugin : undefined, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }))
     const decisions = this.stateStore.listDecisionsForTarget(source, repoKey, kind, number, ticketId)
-      .map(({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt }) =>
-        ({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt }))
+      .map(({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }) =>
+        ({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }))
     const session = [ticketId, `community:${kind}:${number}`].filter((id): id is string => Boolean(id))
       .map(id => this.stateStore.getTakeoverSession(id)).find(t => t?.repoKey === repoKey && t.phase !== 'resumed')
     return { drafts, decisions, ...(session ? { takeover: { active: true as const, takenOverBy: session.operatorLogin,

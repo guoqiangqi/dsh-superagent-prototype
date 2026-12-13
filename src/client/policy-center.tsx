@@ -988,27 +988,31 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     },
     {
       id: 'rbac-maintainers',
-      name: '维护者名单与花名册文件（Maintainer）',
-      desc: '维护者通过仓库 YAML 定制规则，有权审批草稿、触发熔断与合入他人 PR。',
+      name: '维护者 / Committer 名册与跨仓 SIG 花名册',
+      desc: '维护者（SIG/全仓）与 Committer（单仓/目录）通过 OWNERS / MAINTAINERS 或跨仓 SIG 名册生效；维护者有权审批草稿、触发熔断与合入他人 PR。',
       lSys: <span className="dt-tag" data-tone="danger">严禁外部 PR 作者自合入</span>,
       lOrg: <input type="text" placeholder="跨仓名册白名单 (如 cann/community)" value={orgForm.allowedRepos} disabled={orgDisabled}
         onChange={e => setOrgForm(f => ({ ...f, allowedRepos: e.target.value }))} style={{ width: '100%' }} />,
       lRepo: repoReadCell(
         'service.rbac.maintainers',
-        (effective.service.rbac?.maintainers ?? []).join(', ') || `${repoMaintFile} / ${repoOwnersFile}`,
+        effective.repoPolicy?.sigRoster
+          ? `SIG 名册 ${effective.repoPolicy.sigRoster.sourceRepo}@${effective.repoPolicy.sigRoster.sourceBranch} (${effective.repoPolicy.sigRoster.matchedSigs.join(', ') || '全部'})`
+          : ((effective.service.rbac?.maintainers ?? []).join(', ') || `${repoMaintFile} / ${repoOwnersFile}`),
         <div className="dt-actions">
           <input type="text" placeholder="维护者 login" value={repoMaintainers} disabled={repoDisabled} onChange={e => setRepoMaintainers(e.target.value)} />
           <input type="text" placeholder="MAINTAINERS" value={repoMaintFile} disabled={repoDisabled} onChange={e => setRepoMaintFile(e.target.value)} style={{ width: '110px' }} />
           <input type="text" placeholder="OWNERS" value={repoOwnersFile} disabled={repoDisabled} onChange={e => setRepoOwnersFile(e.target.value)} style={{ width: '90px' }} />
         </div>,
       ),
-      effectiveValue: (effective.service.rbac?.maintainers ?? []).join(', ') || `文件: ${(effective.service.rbac?.ownersFiles ?? ['OWNERS']).join(', ')}`,
+      effectiveValue: effective.repoPolicy?.sigRoster
+        ? `Maintainers(${effective.repoPolicy.sigRoster.maintainers.length}) · Committers(${effective.repoPolicy.sigRoster.committers.length}) · 观察期候补(${effective.repoPolicy.sigRoster.activeCandidatesCount})`
+        : ((effective.service.rbac?.maintainers ?? []).join(', ') || `文件: ${(effective.service.rbac?.ownersFiles ?? ['OWNERS']).join(', ')}`),
       origin: originOf('service.rbac.maintainers'),
     },
     {
       id: 'rbac-community',
-      name: '社区组织名称与三角色边界',
-      desc: 'Developer 仅可解释/设计，候补 Committer 仅非绑定陪审，不可写代码或合入。',
+      name: '社区组织名称与四角色边界（Admin > Maintainer > Committer > Contributor）',
+      desc: '统一四角色体系；观察期候补 Committer（candidate_committers）属于 Contributor 培养特征，仅非绑定陪审，不可独立写代码或合入。',
       lSys: <span className="dt-tag" data-tone="danger">候补 Committer 禁写/合入</span>,
       lOrg: <input type="text" value={orgForm.communityName} disabled={orgDisabled}
         onChange={e => setOrgForm(f => ({ ...f, communityName: e.target.value }))} style={{ width: '100%' }} />,

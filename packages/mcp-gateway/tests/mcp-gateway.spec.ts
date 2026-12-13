@@ -334,8 +334,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const overviewText = await overviewRes.text()
     assert.doesNotMatch(overviewText, /S1_machine_burst|trust_score|信用分/)
     const overview = JSON.parse(overviewText)
-    assert.equal(overview.items[0].number, 18312)
-    assert.match(overview.items[0].ciDiagnosis.gateRuleId, /GATE-CXX-109/)
+    assert.equal(overview.items[0].number, 10820, 'the more recently updated Issue is first')
+    assert.match(overview.items.find((i: any) => i.number === 18312).ciDiagnosis.gateRuleId, /GATE-CXX-109/)
   })
 
   it('4. integrates live CANN plugins (v0.2.0 trust-gate & v0.6.1 maintainer-triage) and enforces Candidate Committer vs Maintainer Gate ①/③ boundaries', async () => {
@@ -749,7 +749,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(singleDiffRes.scopeDiffsFromCurrent.length, 1)
   })
 
-  it('10. aligns CANN profile projections with v0.2.1/v0.6.1, matches portable fallback snapshots, and isolates worker failures (R1-12, R1-13, R1-14)', async () => {
+  it('10. aligns CANN profile projections with v0.3.0/v0.6.1, matches portable fallback snapshots, and isolates worker failures (R1-12, R1-13, R1-14)', async () => {
     const liveEnhancer = new CannProfileEnhancer()
     const offlineEnhancer = new CannProfileEnhancer({
       trustGateDir: '/nonexistent/trust-gate',
@@ -768,7 +768,9 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
 
     const liveShi = await liveEnhancer.evaluateContributor(sampleWorkItem)
     const fallbackShi = await offlineEnhancer.evaluateContributor(sampleWorkItem)
-    assert.equal(liveShi?.pluginVersion, '0.2.1')
+    assert.equal(liveShi?.pluginVersion, '0.3.0')
+    assert.equal(liveShi?.redlineTriggered, true)
+    assert.equal(liveShi?.radarDimensions?.length, 4)
     assert.equal(liveShi?.coldStartProtected, false)
     assert.deepEqual(liveShi, fallbackShi)
 
@@ -776,6 +778,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const fallbackWang = await offlineEnhancer.evaluateContributor({ ...sampleWorkItem, kind: 'pr', author: 'wangpengbo26' })
     assert.equal(liveWang?.contributorArchetype, 'regular_contributor')
     assert.equal(liveWang?.compileGateRecommendation, 'standard_queue')
+    assert.equal(liveWang?.talentCultivation?.eligibleForCandidateCommitter, true)
     assert.equal(liveWang?.coldStartProtected, false)
     assert.deepEqual(liveWang, fallbackWang)
 
@@ -3204,6 +3207,12 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       decision: 'approve',
     })
     assert.equal(reviewed.receipt.repository, demoHost.repository)
+    assert.equal(reviewed.receipt.platform, demoHost.platform)
+    assert.equal(reviewed.receipt.targetNumber, draft.targetNumber)
+    assert.equal(reviewed.receipt.targetKind, draft.isPull ? 'pr' : 'issue')
+    assert.ok(reviewed.receipt.stepLabel && !reviewed.receipt.stepLabel.includes('治理评审'), 'receipt must retain the concrete step before the draft leaves the queue')
+    const feed = await svc.getRoleNotifications('demo-pat-east_yang')
+    assert.ok(feed.items.some(n => n.category === 'governance_decision_sync' && n.title.includes(reviewed.receipt.stepLabel!)))
     const inbox = await svc.getMaintainerInbox('demo-pat-east_yang')
     assert.ok(inbox.recentAuditReceipts.some(r => r.receiptId === reviewed.receipt.receiptId && r.repository === demoHost.repository))
   })

@@ -1,4 +1,4 @@
-"""System prompts for optional bounded LLM stages in dsh-contributor-trust-gate."""
+"""System prompts for optional bounded LLM stages in dsh-contributor-trust-gate (v0.3.0)."""
 
 from __future__ import annotations
 
@@ -20,12 +20,12 @@ SUBMISSION_CUE_SYSTEM_PROMPT = """你是开源社区准入风控辅助分类器�
 4. 只输出合法 JSON 对象，不加 Markdown 围栏或解释文字。"""
 
 GATE_ADVISORY_SYSTEM_PROMPT = """你是开源社区准入与评审队列协调助手。
-确定性引擎已经计算出不可更改的准入裁决（verdict、queue_priority、compile_gate_recommendation、trust_score 与 anti_abuse）。
+确定性引擎已基于四维三级可信画像（身份清晰度/参与态度/交付质量/社区认可度 × 红线项/建议项/优选项）计算出不可更改的准入裁决。
 请仅从允许的闭合枚举中选择与该确定性结论完全一致的动作与重点信号槽位，输出严格 JSON 对象：
 {
   "recommended_gate_action": "intercept_and_notify_sig_quota" | "hold_compile_queue_for_maintainer_spot_check" | "expedite_review_and_compile" | "proceed_standard_admission_pipeline",
   "focus_signals": [
-    "S1_machine_burst" | "S2_quota_throttled" | "S3_low_yield_graveyard" | "S4_compile_command_abuse" | "S5_template_cloning" | "S6_cross_repo_farming" | "T1_core_identity" | "T2_strong_delivery" | "T3_low_followup" | "T4_compliance_redline" | "static_check_credit" | "cold_start_fairness"
+    "S1_machine_burst" | "S2_quota_throttled" | "S3_low_yield_graveyard" | "S4_compile_command_abuse" | "S5_template_cloning" | "S6_cross_repo_farming" | "D1_identity_redline" | "D2_malicious_redline" | "D2_low_followup" | "D3_strong_delivery" | "D4_community_seat" | "static_check_credit" | "cold_start_fairness" | "talent_cultivation_ready"
   ]
 }
 约束：

@@ -3,6 +3,7 @@
  */
 import { matchesAnyGlob, matchesTargetBranch } from '../compiler/glob.ts'
 import { validatePluginManifest } from '../schema/plugin-manifest.ts'
+import { resolveWorkflowPluginSlot } from '../schema/workflow-topology.ts'
 import { resolveEffectiveEgressMode } from '../runtime/circuit-breaker.ts'
 import type {
   CompiledPolicy,
@@ -11,6 +12,7 @@ import type {
   MountedSemanticAsset,
   PluginManifest,
   ResolveExecutionPlanFn,
+  WorkflowPluginSlotId,
 } from '../types/index.ts'
 
 function uniqueStrings(items: readonly string[]): readonly string[] {
@@ -32,6 +34,7 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
   const runnablePlugins: {
     readonly pluginId: string
     readonly version: string
+    readonly slotId?: WorkflowPluginSlotId
     readonly config: Readonly<Record<string, unknown>>
     readonly effectiveEgressMode: 'off' | 'shadow' | 'draft' | 'auto'
   }[] = []
@@ -59,10 +62,16 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
     // Skip non-floor plugins whose effective egress mode is `off` to avoid wasted LLM/CI work
     if (effectiveMode === 'off' && !isFloor) continue
 
+    const resolvedSlot = resolveWorkflowPluginSlot(manifest.pluginId, {
+      stage: input.stage,
+      explicitSlotId: manifest.slotId,
+    })
+
     runnablePlugins.push(
       Object.freeze({
         pluginId: manifest.pluginId,
         version: manifest.version,
+        ...(resolvedSlot ? { slotId: resolvedSlot.slotId } : {}),
         config: pluginPolicy?.config ?? Object.freeze({}),
         effectiveEgressMode: effectiveMode,
       }),

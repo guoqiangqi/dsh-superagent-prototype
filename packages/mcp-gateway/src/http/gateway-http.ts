@@ -1,3 +1,4 @@
+import { compareNotifications } from '../gateway/workflow-presentation.ts'
 /**
  * Loopback User MCP Collaboration HTTP Server (`createGatewayHttpServer`).
  *
@@ -445,7 +446,6 @@ export function createGatewayRequestHandler(
       })
       .slice(0, 60)
 
-    const sevRank: Record<RoleNotificationItem['severity'], number> = { action_needed: 0, success: 1, info: 1 }
     const seenNotif = new Set<string>()
     const notifications = perRepoResults
       .flatMap(r => r.notifications)
@@ -455,10 +455,7 @@ export function createGatewayRequestHandler(
         seenNotif.add(key)
         return true
       })
-      .sort((a, b) => {
-        if (sevRank[a.severity] !== sevRank[b.severity]) return sevRank[a.severity] - sevRank[b.severity]
-        return b.timestamp.localeCompare(a.timestamp)
-      })
+      .sort(compareNotifications)
       .slice(0, 60)
 
     const acknowledgedByRepo: Record<string, readonly string[]> = {}

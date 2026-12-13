@@ -4,8 +4,8 @@
  * Role Determination Precedence (aligned with `packages/policy-engine` & `cann-robot`):
  * 1. Target repo `OWNERS` / `MAINTAINERS` root or path owners -> `maintainer` / `committer`;
  * 2. Cross-repo `cann/community` `CANN/sigs` `ResolvedRepoSigRoster` (respecting `strictCaseGitcodeId`) -> `maintainer` / `committer`;
- * 3. Active observation-period `candidate_committers` (`started_at <= now <= expires_at`) -> `candidate_committer` (read-only co-review, zero write/merge authority);
- * 4. Default authenticated user -> `contributor`.
+ * 3. Active observation-period `candidate_committers` (`started_at <= now <= expires_at`) -> `contributor` with `candidateCommitter` observation trait (read-only co-review, zero write/merge authority);
+ * 4. Default authenticated user -> `contributor` (unified 4-role model: `admin > maintainer > committer > contributor`).
  *
  * Physical Isolation Invariant (`architecture.md` §3.1 L2):
  * `canAccessAdminConsole` is hardcoded to literal `false`. Even a repository `maintainer` cannot invoke

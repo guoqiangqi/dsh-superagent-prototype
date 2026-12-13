@@ -2,7 +2,7 @@ import * as visualizer from '../media/decision-visualizer.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createRequire, registerHooks } from 'node:module'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { Readable } from 'node:stream'
 import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications, evaluateAlerts, createRenderGate, isEditing, mergeAlertState } from '../media/alert-engine.mjs'
@@ -260,8 +260,11 @@ test('real app clears failed new-repo loads, rejects stale thread detail and onl
   assert.doesNotMatch(JSON.stringify(clean), /draft_ev_|PolicyEngineBridge|approve_draft/)
 })
 
-// Reuse SuperAgent's existing dev dependency; exercise actual parsed elements/events.
-const { JSDOM } = createRequire(new URL('../../../superagent/package.json', import.meta.url))('jsdom')
+// Reuse SuperAgent's existing dev dependency (works in both monorepo and standalone prototype layouts).
+const superagentPkgUrl = existsSync(new URL('../../../superagent/package.json', import.meta.url))
+  ? new URL('../../../superagent/package.json', import.meta.url)
+  : new URL('../../package.json', import.meta.url)
+const { JSDOM } = createRequire(superagentPkgUrl)('jsdom')
 function domHarness({ hostState, savedState } = {}) {
   const dom = new JSDOM(readFileSync(new URL('../media/index.html', import.meta.url), 'utf8'), {
     url: `${context.gatewayUrl}/?repo=org/repo`, runScripts: 'outside-only', pretendToBeVisual: true,
@@ -804,13 +807,18 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
 })
 
 function decisionFixture(number = 7) {
-  const axes = ['身份归属', '交付表现', '协作跟进', '诚信守规', '社区活动', '社区互助'].map((label, i) => ({ key: `T${i + 1}`, label, score: i === 0 ? null : 60 + i, isNa: i === 0, evidence: `真实维度依据 ${i}` }))
+  const axes = [
+    ['D1_identity_clarity', '身份清晰度'],
+    ['D2_participation_attitude', '参与态度'],
+    ['D3_delivery_quality', '交付质量'],
+    ['D4_community_recognition', '社区认可度'],
+  ].map(([key, label], i) => ({ key, label, score: i === 0 ? null : 60 + i, isNa: i === 0, evidence: `真实维度依据 ${i}` }))
   return { repository: context.repository, kind: 'pr', number, title: '实际事项', stage: 'P3', visibility: 'maintainer_full', truncated: false,
     swimlanes: Array.from({ length: 5 }, (_, i) => ({ id: `lane-${i}`, title: `阶段 ${i}`, subtitle: '仓库协作', cards: [{ id: `card-${i}`, title: '检查插件', status: i === 0 ? 'pending_approval' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', level: 'plugin', summary: '真实执行记录', evidence: [] }] })),
     evaluations: [{ id: 'trust', title: '贡献者可信画像', axes }, { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: [
       { handle: 'alice', tier: 'A', totalScore: 80, scoreBreakdown: { moduleFit: 90, loadHeadroom: 80, roleFit: 70, dutyBalance: 60 }, workloadSnapshot: { openIssuesAssigned: null }, matchedPaths: ['src/a'], rationale: '候选一' },
       { handle: 'bob', tier: 'B', totalScore: 70, scoreBreakdown: { moduleFit: 40, loadHeadroom: 50, roleFit: 60, dutyBalance: 70 }, workloadSnapshot: { openIssuesAssigned: 2 }, matchedPaths: ['src/b'], rationale: '候选二' },
-    ], coReviewers: [{ handle: 'candidate', mentor: 'alice', expiresAt: '2027-01-01' }], avoidedOverloaded: ['overloaded'] }, { id: 'process', title: '事项过程质量评估', axes: axes.slice(0, 4) }], nextActions: [{ label: '交给 Coding Agent 处理', prompt: '请检查 PR #7 并运行本地检查' }] }
+    ], coReviewers: [{ handle: 'candidate', mentor: 'alice', expiresAt: '2027-01-01' }], avoidedOverloaded: ['overloaded'] }, { id: 'process', title: '事项过程质量评估', axes }], nextActions: [{ label: '交给 Coding Agent 处理', prompt: '请检查 PR #7 并运行本地检查' }] }
 }
 test('shared native renderer: five lanes, mixed N/A radar, evidence linkage and candidate switch with nullable load', () => {
   const dom = new JSDOM('<main></main>'); const container = dom.window.document.querySelector('main')
@@ -822,8 +830,8 @@ test('shared native renderer: five lanes, mixed N/A radar, evidence linkage and 
   assert.equal(container.querySelectorAll('svg .radar-na').length, 1)
   assert.equal(container.querySelector('svg .radar-area'), null)
   assert.match(container.textContent, /冷启动保护.*N\/A.*不按低分/)
-  container.querySelector('[data-evidence-key="T1"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-  assert.equal(container.querySelector('[data-axis-evidence="T1"]').open, true)
+  container.querySelector('[data-evidence-key="D1_identity_clarity"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+  assert.equal(container.querySelector('[data-axis-evidence="D1_identity_clarity"]').open, true)
   container.querySelector('[data-evaluation="triage"]').click()
   assert.equal(container.querySelector('.decision-workload dd').textContent, '—')
   container.querySelector('[data-candidate="bob"]').click()
@@ -992,4 +1000,115 @@ test('platform badges render in repo selector, cross-repo alerts, and decision d
     assert.match(h.document.querySelector('#decisionStage').textContent, /GitCode/)
     assert.match(h.document.querySelector('#decisionStage').textContent, /sunmao666\/ops-math/)
   } finally { h.dom.window.close() }
+})
+
+test('walkthrough: contributor and multi-target navigation use top-row capsules, receipt links keep repository identity', async () => {
+  const h = domHarness()
+  try {
+    setWork(h, [workItem(7)])
+    h.app.renderActiveTab()
+    const contributor = h.document.querySelector('[data-open-decision="pr:7"]')
+    assert.ok(contributor.closest('.card-meta-row'))
+    assert.ok(contributor.classList.contains('decision-pill'))
+    setInbox(h, [decisionCard('multi', { targetNumbers: [18305, 18301] })])
+    h.app.state.maintainerInbox.recentAuditReceipts = [{ receiptId: 'r', action: 'approve_draft', stepLabel: 'PR 代码评审', targetRef: 'PR#12', targetKind: 'pr', targetNumber: 12, targetState: 'merged', targetUrl: 'https://github.com/other/repo/pull/12', repository: 'other/repo', platform: 'github', operatorLogin: 'alice', platformNote: '已发布' }]
+    h.app.renderActiveTab()
+    for (const number of [18305, 18301]) {
+      const button = h.document.querySelector(`[data-open-decision="pr:${number}"]`)
+      assert.equal(button.textContent, `决策轨迹 #${number}`)
+      assert.ok(button.classList.contains('decision-pill'))
+    }
+    const receipt = h.document.querySelector('.receipt-item')
+    assert.match(receipt.textContent, /PR 代码评审.*已合入/)
+    assert.equal(receipt.querySelector('a').href, 'https://github.com/other/repo/pull/12')
+    const requests = []
+    h.window.fetch = async (url, init) => { requests.push({ url, init }); return { ok: true, json: async () => ({ ...decisionFixture(12), repository: 'other/repo', platform: 'github' }) } }
+    const button = receipt.querySelector('[data-open-decision]')
+    assert.equal(button.dataset.openDecisionPlatform, 'github')
+    button.click(); await tick()
+    assert.equal(requests[0].init.headers['x-community-repo'], 'other/repo')
+    assert.match(h.document.querySelector('#decisionStage').textContent, /GitHub/)
+  } finally { h.dom.window.close() }
+})
+test('walkthrough: radar explanations distinguish trust/process/triage and tolerate null axes', () => {
+  const axes = ['a', 'b', 'c'].map(key => ({ key, label: key, score: null, isNa: true }))
+  for (const [evaluationType, expected] of [['trust', /冷启动保护/], ['process', /暂未采集到该维度公开验证结果/], ['triage', /部分评分维度缺少实时数据/]]) {
+    const html = visualizer.renderRadarSvg(axes, { evaluationType })
+    assert.match(html, expected)
+    if (evaluationType !== 'trust') assert.doesNotMatch(html, /冷启动保护/)
+  }
+  assert.match(visualizer.renderRadarSvg(null), /暂无可绘制/)
+  assert.match(visualizer.renderRadarSvg([null, ...axes], { evaluationType: 'process' }), /暂未采集/)
+})
+test('walkthrough: Chinese conclusions, readable local timestamps, workload wording, and narrow-layout rules', () => {
+  const view = decisionFixture(7)
+  const when = '2026-12-11T02:30:16Z'
+  const html = visualizer.renderSwimlanesHtml([{ title: '提交与初筛', cards: [{ id: 'a', title: 'Issue 规范检查', summary: 'ok', status: 'done', updatedAt: when }] }])
+  assert.match(html, /decision-node-summary.*检查已完成，结果通过/)
+  assert.doesNotMatch(html, /2026-12-11T/)
+  const date = new Date(when)
+  assert.ok(html.includes(`12-11 ${String(date.getHours()).padStart(2, '0')}:30:16`))
+  const triage = { ...view, evaluations: [{ id: 'triage', title: '维护者分诊推荐', candidates: [{ handle: 'alice', burnoutRisk: 'critical', rationale: 'recent_2d_handled=1 recent_7d_handled=2 recent_30d_handled=3 median_response_hours=4' }] }] }
+  const rendered = visualizer.renderDecisionViewHtml(triage, { tab: 'evaluation' })
+  assert.match(rendered, /过载风险：严重/)
+  for (const word of ['近 2 日处理量', '近 7 日处理量', '近 30 日处理量', '响应中位数']) assert.ok(rendered.includes(word))
+  assert.doesNotMatch(rendered, /recent_2d_handled|median_response_hours/)
+  const css = readFileSync(new URL('../media/styles.css', import.meta.url), 'utf8')
+  assert.match(css, /\.decision-repo-meta\s*\{\s*display:flex;[^}]*margin-bottom:/)
+  assert.match(css, /#btnTogglePatInput\s*\{[^}]*white-space:nowrap;[^}]*flex-shrink:0;/)
+  assert.match(css, /\.urgent-alert\s*\{\s*position:fixed;/)
+  assert.match(css, /grid-template-columns:repeat\(auto-fit,minmax\(78px,1fr\)\)/)
+})
+
+test('H3: complete evaluation renderer shares null-safe axes with radar and evidence list', () => {
+  const view = { ...decisionFixture(7), evaluations: [{ id: 'process', title: '过程评估', axes: [null, { key: 'b', label: 'b', score: null }, { key: 'c', label: 'c', score: null }] }] }
+  const html = visualizer.renderDecisionViewHtml(view, { tab: 'evaluation' })
+  assert.match(html, /data-axis-evidence="b"/)
+  assert.match(html, /data-axis-evidence="c"/)
+  assert.doesNotMatch(html, /data-axis-evidence="undefined"/)
+  assert.match(html, /N\/A/)
+})
+
+test('4D trust profile & 10-slot topology render slotDisplayName and maintainer-only talentCultivation banner', () => {
+  const view = {
+    ...decisionFixture(42),
+    swimlanes: [{
+      id: 'lane-0',
+      title: 'PR 准入查重',
+      subtitle: '社区准入',
+      cards: [{
+        id: 'card-1',
+        title: 'PR 规范检查',
+        slotId: 'pr.intake-dedup',
+        slotDisplayName: 'PR 准入查重插件',
+        level: 'plugin',
+        status: 'done',
+        authority: 'System',
+        summary: '检查已通过',
+        evidence: [],
+      }],
+    }],
+    evaluations: [{
+      id: 'trust',
+      title: '贡献者可信画像',
+      redlineTriggered: false,
+      reviewDepthPolicy: 'lightweight_spot_check',
+      talentCultivation: {
+        eligibleForCandidateCommitter: true,
+        reason: '外部贡献者已稳定合入 28 项 PR，交付质量优秀，建议评估纳入观察期候补 Committer。',
+      },
+      axes: [
+        { key: 'D1_identity_clarity', label: '身份清晰度', score: 95, isNa: false, evidence: '历史清晰' },
+        { key: 'D2_participation_attitude', label: '参与态度', score: 92, isNa: false, evidence: '响应积极' },
+        { key: 'D3_delivery_quality', label: '交付质量', score: 98, isNa: false, evidence: '高合入率' },
+        { key: 'D4_community_recognition', label: '社区认可度', score: 90, isNa: false, evidence: '多次认可' },
+      ],
+    }],
+  }
+  const laneHtml = visualizer.renderDecisionViewHtml(view, { tab: 'lanes' })
+  assert.match(laneHtml, /PR 准入查重插件/)
+  assert.match(laneHtml, /pr\.intake-dedup/)
+  const evalHtml = visualizer.renderDecisionViewHtml(view, { tab: 'evaluation' })
+  assert.match(evalHtml, /高潜 Committer 培养推荐/)
+  assert.match(evalHtml, /lightweight_spot_check/)
 })

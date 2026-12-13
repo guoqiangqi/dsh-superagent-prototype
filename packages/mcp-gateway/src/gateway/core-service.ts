@@ -1,3 +1,4 @@
+import { compareNotifications, compareWorkItems, effectiveItemStage } from './workflow-presentation.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
 import type { ItemDecisionView, TargetDecisionTrace } from '../types.ts'
@@ -179,6 +180,7 @@ export class CommunityMcpGatewayService {
         author: status?.author ?? '', state: status?.state ?? 'open', stage: status?.stage ?? card?.stage ?? (kind === 'pr' ? 'P0' : 'I0'), labels: [], assignees: [], changedPaths: [], updatedAt: '' }
     }
     if (!item) throw new GatewayDomainError(404, 'TARGET_NOT_FOUND', '目标事项不存在')
+    item = { ...item, stage: effectiveItemStage(item) }
     const compiled = this.host.hub.currentPolicy()
     let full = viewer.role === 'maintainer' || (viewer.role === 'committer' && (viewer.committerScope === 'repo_wide' || this.isRepoWideCommitter(viewer.login, compiled)))
     if (!full && viewer.role === 'committer') {
@@ -190,7 +192,7 @@ export class CommunityMcpGatewayService {
         return nearest.matchedDir !== undefined && nearest.owners.some(o => matchesLogin(o, viewer.login, compiled.admission.sigRoster?.strictCaseGitcodeId ?? true))
       })
     }
-    const trace: TargetDecisionTrace = await this.host.getTargetDecisionTrace?.(kind, number)
+    const trace: TargetDecisionTrace = await this.host.getTargetDecisionTrace?.(kind, number, full ? 'full' : 'public')
       ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
     if (!full) return buildPublicItemDecisionView(item, this.host.repository, trace, this.host.platform)
     const seed: MaintainerInboxCard = card ?? { cardId: `trace-${kind}-${number}`, category: 'held_draft', priority: 'P2', stage: item.stage,
@@ -531,6 +533,7 @@ export class CommunityMcpGatewayService {
       .map(asset => ({ id: asset.id, path: asset.repoRelativePath, enforcement: asset.enforcement }))
 
     const collisions = detectSubmissionCollisions({
+      repository: this.host.repository,
       kind: input.kind,
       title,
       body,
@@ -579,7 +582,7 @@ export class CommunityMcpGatewayService {
       ? all.filter(i => i.number === filterNumber)
       : all
     // Enforce contributor-facing CI diagnostic redaction across all host implementations
-    const items = filtered.map(item => (
+    const items = [...filtered].sort(compareWorkItems).map(item => (
       item.ciDiagnosis
         ? {
           ...item,
@@ -927,7 +930,7 @@ export class CommunityMcpGatewayService {
     entry: DraftHeldEntry,
     siblings: readonly DraftHeldEntry[],
     compiled: CompiledPolicy,
-    indexedItem?: { readonly title?: string; readonly author?: string; readonly labels?: readonly string[] },
+    indexedItem?: IndexedCommunityItem,
   ): StructuredDraftReview {
     const num = entry.targetNumber ?? 0
     const isPull = Boolean(entry.isPull)
@@ -1216,7 +1219,7 @@ export class CommunityMcpGatewayService {
         ...(indexedItem?.title ? { title: indexedItem.title } : {}),
         ...(indexedItem?.author ? { author: indexedItem.author } : {}),
         ...(indexedItem?.labels ? { labels: indexedItem.labels } : {}),
-        stage: isPull ? 'P3' : 'I0',
+        stage: indexedItem ? effectiveItemStage(indexedItem) : isPull ? 'P0' : 'I0',
       },
       analysis: {
         stepId,
@@ -1295,7 +1298,7 @@ export class CommunityMcpGatewayService {
       cardId: `DRAFT-${entry.actionId}`,
       category: 'held_draft',
       priority: entry.scenarioId === 'pr_ci_diagnosis' ? 'P1' : 'P2',
-      stage: isPull ? 'P3' : 'I0',
+      stage: indexedItem ? effectiveItemStage(indexedItem) : isPull ? 'P0' : 'I0',
       title: `${structuredReview.analysis.stepLabel} → ${isPull ? 'PR' : 'Issue'} #${num}${indexedItem?.title ? `：${indexedItem.title}` : ''}`,
       rawEventsCondensed: 1 + siblings.length,
       savedDownstreamRuns: 1 + siblings.length,
@@ -2084,7 +2087,7 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `${label} 前置检查已通过，正在推进中`,
-          summary: `当前处于阶段 ${st.stage}，${st.waitingReason}`,
+          summary: `前置规范检查已通过并放行，当前处于阶段 ${st.stage}，后续流程将自动同步`,
           timestamp: ts,
           repository: repo,
         })
@@ -2572,7 +2575,7 @@ export class CommunityMcpGatewayService {
             audienceReason: isSelf ? '我的操作留痕' : '同仓维护协同',
             targetKind,
             ...(targetNumber ? { targetNumber } : {}),
-            title: `@${rcpt.operatorLogin} 已完成「${formatGovernanceActionChinese(rcpt.action)}」（${cleanTargetRef}）`,
+            title: `@${rcpt.operatorLogin} 已完成「${rcpt.stepLabel ?? formatGovernanceActionChinese(rcpt.action)}」（${cleanTargetRef}）`,
             summary: cleanUserFacingNote(rcpt.platformNote),
             timestamp: rcpt.timestamp,
             repository: repo,
@@ -2581,18 +2584,8 @@ export class CommunityMcpGatewayService {
       }
     }
 
-    const severityRank: Record<RoleNotificationItem['severity'], number> = {
-      action_needed: 0,
-      success: 1,
-      info: 1,
-    }
     return [...byId.values()]
-      .sort((a, b) => {
-        if (severityRank[a.severity] !== severityRank[b.severity]) {
-          return severityRank[a.severity] - severityRank[b.severity]
-        }
-        return b.timestamp.localeCompare(a.timestamp)
-      })
+      .sort(compareNotifications)
       .slice(0, 50)
   }
 
@@ -2663,6 +2656,7 @@ export class CommunityMcpGatewayService {
       ? this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`, targetCtx.changedPaths)
       : preAuthMandate
 
+    const stepLabel = this.buildStructuredDraftReview(entry, [], this.host.hub.currentPolicy(), this.host.listIndexedItems().find(i => i.number === targetNum && (i.kind === 'pr') === isPull)).analysis.stepLabel
     const canonicalActionId = typeof entry.payload.__draftId === 'string' ? entry.payload.__draftId : entry.actionId
     const lockKey = `${this.host.gatedForge.source}:${this.host.repository}:${canonicalActionId}`
     const busy = inFlightDraftActions.get(lockKey)
@@ -2743,6 +2737,7 @@ export class CommunityMcpGatewayService {
         const receipt = this.recordReceipt({
           viewer,
           actionId: canonicalActionId,
+          stepLabel,
           action: 'discard_draft',
           targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
           gateVerdict: 'discarded_by_maintainer',
@@ -2781,6 +2776,7 @@ export class CommunityMcpGatewayService {
         const receipt = this.recordReceipt({
           viewer,
           actionId: canonicalActionId,
+          stepLabel,
           action: `review_decision:${override?.finalOutcome ?? 'skip_publish'}`,
           targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
           gateVerdict: 'reviewed_no_public_write',
@@ -2838,6 +2834,7 @@ export class CommunityMcpGatewayService {
         const receipt = this.recordReceipt({
           viewer,
           actionId: canonicalActionId,
+          stepLabel,
           action: override?.finalOutcome ? `review_decision:${override.finalOutcome}` : `approve_draft:${entry.kind}`,
           targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum || '?'} (${entry.actionId})`,
           gateVerdict: 'send_auto',
@@ -2906,6 +2903,7 @@ export class CommunityMcpGatewayService {
         const receipt = this.recordReceipt({
           viewer,
           actionId: canonicalActionId,
+          stepLabel,
           action: override?.finalOutcome ? `review_decision:${override.finalOutcome}` : 'approve_draft',
           targetRef: `${targetPrefix}${isPull ? 'PR' : 'Issue'}#${targetNum} (${entry.actionId})`,
           gateVerdict: 'send_auto',
@@ -2988,6 +2986,7 @@ export class CommunityMcpGatewayService {
       const receipt = this.recordReceipt({
         viewer,
         actionId: canonicalActionId,
+        stepLabel,
         action: 'approve_draft',
         targetRef: `${isPull ? 'PR' : 'Issue'}#${targetNum} (${entry.actionId})`,
         gateVerdict: capturedDecision?.verdict ?? 'send_auto',
@@ -3728,6 +3727,7 @@ export class CommunityMcpGatewayService {
   }
 
   private recordReceipt(params: {
+    readonly stepLabel?: string
     readonly actionId?: string
     readonly viewer: ResolvedCommunityIdentity
     readonly action: string
@@ -3736,10 +3736,14 @@ export class CommunityMcpGatewayService {
     readonly trace: PolicyTraceMeta
     readonly platformNote: string
   }): OutboundGovernanceReceipt {
+    const target = /^(PR|Issue)#(\d+)/i.exec(params.targetRef)
     const receipt: OutboundGovernanceReceipt = Object.freeze({
       receiptId: `rcpt_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
       repository: this.host.repository,
+      platform: this.host.platform,
+      ...(params.stepLabel ? { stepLabel: params.stepLabel } : {}),
+      ...(target ? { targetKind: target[1]!.toLowerCase() === 'pr' ? 'pr' as const : 'issue' as const, targetNumber: Number(target[2]) } : {}),
       operatorLogin: params.viewer.login,
       operatorRole: params.viewer.role,
       ...(params.actionId ? { actionId: params.actionId } : {}),

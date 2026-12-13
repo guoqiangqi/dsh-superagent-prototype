@@ -774,6 +774,7 @@ export async function createThursdayDemoHost(options?: {
         return [
           {
             number: 18312,
+            updatedAt: '2026-12-08T05:50:00Z',
             kind: 'pr',
             title: 'fix(foreach): 补充 ForeachAdd bf16 非对齐尾块边界保护与冒烟测试',
             author: 'zhangyujia77',
@@ -807,6 +808,7 @@ export async function createThursdayDemoHost(options?: {
           },
           {
             number: 10820,
+            updatedAt: '2026-12-08T05:55:00Z',
             kind: 'issue',
             title: '[Bug-Report]: MatMulV3 动态 shape 在某些输入下报错',
             author: 'zhangyujia77',
@@ -827,6 +829,7 @@ export async function createThursdayDemoHost(options?: {
       return [
         {
           number: 18305,
+          updatedAt: '2026-12-08T05:10:00Z',
           kind: 'pr',
           title: 'fix(cmake): install_ops.sh 子步骤失败时透传原始非零退出码 (Fixes #10213)',
           author: login,

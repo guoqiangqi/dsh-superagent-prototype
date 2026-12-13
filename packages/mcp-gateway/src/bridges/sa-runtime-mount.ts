@@ -1,3 +1,5 @@
+import { reviewConclusion } from '../gateway/review-verdict.ts'
+import { compareWorkItems, effectiveItemStage, isDocumentOnlyExempt, parseTimestampMs } from '../gateway/workflow-presentation.ts'
 /**
  * Thin `superagent/src/app/runtime.ts` Mount Adapter (`mountSaRuntimeMcpGateway`) for `oss-compass/community-agentic-workflows` (`3fd4ec4+`).
  *
@@ -627,7 +629,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
 
   const extractPublishedPrReviewFeedback = (
     prNumber: number,
-    comments: readonly { readonly id?: string | number; readonly actor: string; readonly text: string; readonly at?: string }[],
+    comments: readonly { readonly id?: string | number; readonly actor: string; readonly text: string; readonly at?: string; readonly reviewState?: string; readonly state?: string }[],
     authorLogin: string,
   ): ContributorWorkItemStatus['prReviewFeedback'] | undefined => {
     const boilerplateRx = /###\s*(?:维护者分诊与指派|PR\s*评审指派确认|负责人指派确认|维护者确认跟踪|同根问题归并确认)/
@@ -637,10 +639,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
     let verdict: 'changes_requested' | 'commented' | 'approved' = 'commented'
 
     // Forge providers may concatenate review and comment endpoints; order by review time.
-    const ordered = [...comments].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''))
+    const ordered = [...comments].sort((a, b) => parseTimestampMs(a.at) - parseTimestampMs(b.at))
     for (const c of ordered) {
+      if ((c.reviewState ?? c.state)?.trim().toLowerCase() === 'pending') continue
       const text = (c.text ?? '').replace(/^\s*>[^\n]*(?:\n|$)/gm, '').trim()
-      if (!text || boilerplateRx.test(text)) continue
+      if ((!text && !c.reviewState && !c.state) || boilerplateRx.test(text)) continue
       const isAiReview = aiReviewRx.test(text)
       const isOtherHuman = c.actor.toLowerCase() !== authorLogin.toLowerCase()
       // Ignore non-review bot comments (e.g. issue-check / pr-check / guard / dedup / auto-responder / delegation acks)
@@ -648,8 +651,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (isNonReviewPlugin && !isAiReview) continue
       if (!isAiReview && !isOtherHuman) continue
 
-      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*/i.exec(text)
-      const category = catMatch?.[1]
+      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*|^\s*\[?(Correctness|Security|Maintainability|Performance|Architecture|Style)\]?(?:[:：]|\s)/i.exec(text)
+      const rawCategory = catMatch?.[1] ?? catMatch?.[2]
+      const category = rawCategory ? rawCategory[0]!.toUpperCase() + rawCategory.slice(1).toLowerCase() : undefined
       const cleaned = text
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/>\s*This is by an automated agent,\s*not a human\./gi, ' ')
@@ -659,29 +663,17 @@ export function createSaPolicyEngineBridgeGatewayHost(
         .replace(/\*\*/g, '')
         .replace(/\s+/g, ' ')
         .trim()
-      if (!cleaned) continue
+      if (!cleaned && !c.reviewState && !c.state) continue
 
-      // Negation only applies to its own clause, never to a later defect.
-      const clauses = text.replace(/<!--[\s\S]*?-->/g, ' ').split(/[。！？!?；;，,\n]+|\bbut\b|但是|不过|然而|但/iu)
-      // A resolved substring cannot clear partial, unresolved or pending findings elsewhere.
-      const hasUnresolved = clauses.some(clause =>
-        /部分.*(?:解决|修复)|(?:并非|并未).*(?:解决|修复)|(?:尚未|未完全|未全部|未)(?:被)?(?:解决|修复)|待处理/.test(clause)
-        || (/(?:仍有|剩余)/.test(clause) && !/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/.test(clause)))
-      const hasDefect = clauses.some(clause => {
-        const remaining = clause
-          .replace(/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/g, '')
-          .replace(/(?:未发现|未见|没有发现|没有|并无|暂无|无)(?:实质性问题|明显问题|明显缺陷|运行时或边界行为影响|安全漏洞|安全风险|漏洞|问题|缺陷|隐患|风险|错误)/g, '')
-        return /REQUEST_CHANGES|要求修改|需要修改|缺陷|不一致|假陈述|漏|风险|建议修改|建议同时|请修改|需修复/i.test(remaining)
-      })
-      if (hasDefect || hasUnresolved) verdict = 'changes_requested'
-      else if (/\bAPPROVE\b|\bLGTM\b|评审通过|同意合入|looks good|(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/i.test(text)) verdict = 'approved'
-      // A neutral follow-up doesn't clear an outstanding change request.
+      const conclusion = reviewConclusion(text, c.reviewState ?? c.state)
+      if (conclusion !== 'commented' || verdict === 'approved' || c.reviewState || c.state) verdict = conclusion
+      // Discussion cannot imply continued approval; outstanding change requests remain until explicitly resolved.
 
       revisionSource.push([c.id ?? null, c.at ?? null, c.actor, c.text])
       reviewFindings.push({
         reviewer: isAiReview && !isOtherHuman ? 'AI 评审专家' : c.actor,
         ...(category ? { category } : {}),
-        excerpt: redactDiagnosticText(cleaned, 220),
+        excerpt: redactDiagnosticText(category ? cleaned.replace(/^(?:\[?(?:Correctness|Security|Maintainability|Performance|Architecture|Style)\]?\s*[:：]?\s*)+/i, '') : cleaned, 220),
         ...(c.at ? { updatedAt: c.at } : {}),
       })
     }
@@ -756,7 +748,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     let latestReviewOrRemediationAt: string | undefined
     let latestReviewedHeadSha: string | undefined
 
-    const ordered = [...comments].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''))
+    const ordered = [...comments].sort((a, b) => parseTimestampMs(a.at) - parseTimestampMs(b.at))
     for (const c of ordered) {
       const actor = (c.actor ?? '').trim()
       const actorLower = actor.toLowerCase()
@@ -1578,9 +1570,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
     },
     async getIndexedItem(kind: 'issue' | 'pr', number: number): Promise<IndexedCommunityItem | undefined> {
       const fromOption = await options.getIndexedItem?.(kind, number)
-      if (fromOption) return fromOption
-      const fromCache = listIndexedItemsSync().find(i => i.kind === kind && i.number === number)
-      if (fromCache) return fromCache
+      const indexed = fromOption ?? listIndexedItemsSync().find(i => i.kind === kind && i.number === number)
+      if (indexed) {
+        await refreshLiveItemState(kind, number, { authorLogin: indexed.author, includeComments: true })
+        return applyLiveOverlay(indexed)
+      }
       const forge = options.getForge()
       if (forge && typeof forge.load === 'function') {
         try {
@@ -1636,7 +1630,17 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
       return undefined
     },
-    getTargetDecisionTrace: options.getTargetDecisionTrace,
+    async getTargetDecisionTrace(kind, number, visibility = 'full') {
+      const trace = await options.getTargetDecisionTrace?.(kind, number, visibility) ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
+      const item = listIndexedItemsSync().find(i => i.kind === kind && i.number === number)
+      const refreshed = kind === 'pr' ? await refreshLiveItemState(kind, number, { authorLogin: item?.author ?? '', includeComments: true }) : undefined
+      const feedback = refreshed?.prReviewFeedback ?? trace.prReviewFeedback
+      if (visibility === 'public') return {
+        pipelineEvents: trace.pipelineEvents, prReviewFeedback: feedback,
+        pluginCaches: [], drafts: [], decisions: [],
+      }
+      return { ...trace, ...(feedback ? { prReviewFeedback: feedback } : {}) }
+    },
     listIndexedItems: listIndexedItemsSync,
     listConfirmedDecisions: () => {
       const persisted = options.policyEngine.listConfirmedDecisions?.(200)
@@ -1723,7 +1727,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const allItems = await loadCorpusItemsAsync()
       const authored = allItems.filter(item => item.author.toLowerCase() === login.toLowerCase())
       // Prioritize open items first, then at most 5 recently closed/merged items so terminal state sync is visible without flooding.
-      const openAuthored = authored.filter(i => i.state === 'open').sort((a, b) => b.number - a.number)
+      const openAuthored = authored.filter(i => i.state === 'open').sort(compareWorkItems)
       const closedAuthored = authored.filter(i => isTerminalState(i.state)).sort((a, b) => b.number - a.number).slice(0, 5)
       const items = [...openAuthored, ...closedAuthored]
       const results: ContributorWorkItemStatus[] = []
@@ -1761,6 +1765,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             number: item.number,
             kind: item.kind,
             state: effectiveState,
+            updatedAt: liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.updatedAt ?? item.updatedAt,
             title: effectiveTitle,
             author: item.author,
             stage: item.kind === 'pr' ? 'P4' : 'I3',
@@ -1790,9 +1795,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const issueVerifyVerdict = issueVerifyRaw?.verdict?.trim().toLowerCase()
         const isOutOfScope = issueVerifyVerdict === 'out_of_scope'
         const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
-        const effectiveStage = (isQuarantined || checkFailed)
-          ? (item.kind === 'pr' ? 'P0' : 'I0')
-          : item.stage
+        const effectiveStage = effectiveItemStage({ ...item, state: effectiveState, labels: effectiveLabels })
         const checkStatus = item.kind === 'pr' && forge?.checkStatus
           ? await forge.checkStatus(item.number).catch(() => undefined)
           : undefined
@@ -1823,6 +1826,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           number: item.number,
           kind: item.kind,
           state: 'open',
+          updatedAt: liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.updatedAt ?? item.updatedAt,
           title: effectiveTitle,
           author: item.author,
           stage: effectiveStage,
@@ -1868,6 +1872,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
           missingVerificationReceipts: item.kind === 'pr' && checkStatus?.state !== 'success'
+            && !isDocumentOnlyExempt(item.changedPaths, options.policyEngine.getCompiled(), options.policyEngine.getCompiled().snapshot.targetBranch || fallbackTargetBranch)
             ? ['目标分支最新 SHA 门禁回执']
             : [],
           nextContributorAction: checkFailed
@@ -2194,11 +2199,18 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (receipts.length > 500) receipts.length = 500
     },
     listAuditReceipts: () => {
-      const persisted = options.policyEngine.listAuditReceipts?.(200)
-      if (!persisted) return receipts
-      if (receipts.length === 0) return persisted
+      const persisted = options.policyEngine.listAuditReceipts?.(200) ?? []
       const seen = new Set(persisted.map(r => r.receiptId))
-      return [...persisted, ...receipts.filter(r => !seen.has(r.receiptId))]
+      const indexed = listIndexedItemsSync()
+      return [...persisted, ...receipts.filter(r => !seen.has(r.receiptId))].map(receipt => {
+        if (receipt.repository && receipt.repository !== options.getRepository()) return receipt
+        const ref = /^(PR|Issue)#(\d+)/i.exec(receipt.targetRef)
+        const targetKind = receipt.targetKind ?? (ref ? ref[1]!.toLowerCase() === 'pr' ? 'pr' : 'issue' : undefined)
+        const targetNumber = receipt.targetNumber ?? (ref ? Number(ref[2]) : undefined)
+        const item = indexed.find(i => i.kind === targetKind && i.number === targetNumber)
+        const repository = receipt.repository ?? options.getRepository()
+        return { ...receipt, repository, platform: receipt.platform ?? platform, ...(targetKind && targetNumber ? { targetKind, targetNumber } : {}), ...(item ? { targetState: item.state, targetUrl: `https://${receipt.platform ?? platform}.com/${repository}/${item.kind === 'pr' ? 'pull' : 'issues'}/${item.number}` } : {}) }
+      })
     },
     saveAppeal(appeal: ContributorAppealRecord) {
       appeals.set(appeal.appealId, appeal)

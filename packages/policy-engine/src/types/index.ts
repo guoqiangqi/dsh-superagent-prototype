@@ -475,6 +475,117 @@ export type EvaluateIngressFn = (
 ) => IngressDecision
 
 // ============================================================================
+// Shared Asset Base ("三库一画像") & Canonical Workflow Plugin Slots
+// ============================================================================
+
+/**
+ * Four orthogonal shared asset bases ("三库一画像" — Shared Knowledge, Evidence & Profile Base).
+ * Strictly separated from `策略引擎` (Policy Engine) and `评估引擎` (Evaluation Engine).
+ */
+export const SHARED_ASSET_BASES = [
+  'repo_spec_skill_store',
+  'engineering_criterion_store',
+  'verification_evidence_store',
+  'developer_profile_store',
+] as const
+export type SharedAssetBaseId = (typeof SHARED_ASSET_BASES)[number]
+
+/** Concrete sub-stores ("细化小方格") inside the 4 shared asset bases. */
+export const SHARED_ASSET_SUB_STORES = [
+  // 1. 仓库规范与 Skill 库 (protected branch read-only at runtime)
+  'spec_skill.issue_precheck_skill',
+  'spec_skill.pr_precheck_skill',
+  'spec_skill.coding_design_spec',
+  'spec_skill.high_risk_verification_rule',
+  // 2. 工程判据库 (requires Maintainer / Committer confirmation before cross-ticket reuse)
+  'criterion.issue_root_cause',
+  'criterion.pr_same_topic',
+  'criterion.low_value_pattern',
+  'criterion.code_review_rule',
+  'criterion.ci_fault_boundary',
+  // 3. 验证证据库 (append-only tamper-proof machine facts)
+  'evidence.sandbox_reproduction',
+  'evidence.ci_build_log',
+  'evidence.npu_hardware_receipt',
+  'evidence.review_closure_record',
+  // 4. 开发者画像库 (derived actor profiles; public threads never expose internal scores)
+  'profile.contributor',
+  'profile.maintainer',
+] as const
+export type SharedAssetSubStoreId = (typeof SHARED_ASSET_SUB_STORES)[number]
+
+export type AssetWriteAuthorityMode =
+  | 'protected_branch_readonly'
+  | 'maintainer_confirmed_decision'
+  | 'append_only_machine_fact'
+  | 'derived_actor_profile'
+
+export interface SharedAssetBaseDescriptor {
+  readonly baseId: SharedAssetBaseId
+  readonly displayName: string
+  readonly writeAuthority: AssetWriteAuthorityMode
+  readonly subStoreIds: readonly SharedAssetSubStoreId[]
+  readonly summary: string
+}
+
+export interface SharedAssetSubStoreDescriptor {
+  readonly subStoreId: SharedAssetSubStoreId
+  readonly baseId: SharedAssetBaseId
+  readonly displayName: string
+  readonly writeAuthority: AssetWriteAuthorityMode
+  /** Applicable RBAC roles when `baseId === 'developer_profile_store'`. */
+  readonly targetRoles?: readonly CommunityRole[]
+  readonly summary: string
+}
+
+/**
+ * Canonical workflow plugin slots across Client Precheck + ISSUE Workflow (4) + PR Workflow (6).
+ * Decouples standard workflow orchestration & evaluation slots from underlying self-built or 3rd-party `pluginId` packages.
+ */
+export const WORKFLOW_PLUGIN_SLOT_IDS = [
+  'client.precheck-skill',
+  'issue.intake-dedup',
+  'issue.sandbox-repro',
+  'issue.triage-assign',
+  'issue.assisted-fix',
+  'pr.intake-dedup',
+  'pr.eval-dispatch',
+  'pr.code-review',
+  'pr.ci-orchestrator',
+  'pr.merge-acceptance',
+  'pr.delivery-closure',
+] as const
+export type WorkflowPluginSlotId = (typeof WORKFLOW_PLUGIN_SLOT_IDS)[number]
+
+export type SlotAssetWriteMode =
+  | 'auto_append_fact'
+  | 'propose_candidate_criterion'
+  | 'commit_confirmed_criterion'
+  | 'record_profile_feedback'
+
+export interface SlotAssetWriteContract {
+  readonly subStoreId: SharedAssetSubStoreId
+  readonly writeMode: SlotAssetWriteMode
+}
+
+export interface WorkflowPluginSlotDescriptor {
+  readonly slotId: WorkflowPluginSlotId
+  readonly displayName: string
+  readonly shortName: string
+  readonly workflow: 'client' | 'issue' | 'pr'
+  readonly sequence: number
+  readonly stages: readonly WorkflowStage[]
+  readonly readsFrom: readonly SharedAssetSubStoreId[]
+  readonly writesTo: readonly SlotAssetWriteContract[]
+  /** Built-in atomic plugins / packages mapped to this canonical slot by default. */
+  readonly defaultPluginIds: readonly string[]
+  /** Whether external / sibling-team plugins commonly plug into this slot and are benchmarked by 评估引擎. */
+  readonly openEcosystemSlot: boolean
+  readonly publicSurfacePolicy: 'objective_facts_only' | 'client_local_only'
+  readonly summary: string
+}
+
+// ============================================================================
 // Gate ②: Plugin Manifest Validation & Stage Orchestration (L4 Plugins & DSH)
 // ============================================================================
 
@@ -483,6 +594,8 @@ export type ReadOnlyDataSource = 'platform_api' | 'corpus_sqlite' | 'ci_logs' | 
 export interface PluginManifest {
   readonly pluginId: string
   readonly version: string
+  /** Optional canonical workflow slot binding (enables 3rd-party plugin drop-in & side-by-side Eval-L1 benchmarking). */
+  readonly slotId?: WorkflowPluginSlotId
   readonly triggersOnStages: readonly WorkflowStage[]
   readonly scenarioId?: ScenarioId
   readonly readOnlyDataSources: readonly ReadOnlyDataSource[]
@@ -515,6 +628,7 @@ export interface ExecutionPlan {
   readonly runnablePlugins: readonly {
     readonly pluginId: string
     readonly version: string
+    readonly slotId?: WorkflowPluginSlotId
     readonly config: Readonly<Record<string, unknown>>
     readonly effectiveEgressMode: EgressMode
   }[]

@@ -5,6 +5,10 @@
   "version": "0.6.1",
   "layer": "L4_stateless_domain_plugin",
   "tool_name": "community_recommend_triage_assignees",
+  "canonical_slots": [
+    "issue.triage-assign",
+    "pr.merge-acceptance"
+  ],
   "workflow_stages": [
     "I1_issue_triage",
     "P5_pr_review_assignment"

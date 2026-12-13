@@ -196,7 +196,7 @@ export interface HostPrecheckRules {
 
 export interface McpGatewayHost {
   getIndexedItem?(kind: 'issue' | 'pr', number: number): IndexedCommunityItem | undefined | Promise<IndexedCommunityItem | undefined>
-  getTargetDecisionTrace?(kind: 'issue' | 'pr', number: number): TargetDecisionTrace | Promise<TargetDecisionTrace>
+  getTargetDecisionTrace?(kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full'): TargetDecisionTrace | Promise<TargetDecisionTrace>
   getDraftResolution?(actionId: string): { status: 'approved' | 'discarded'; operatorLogin?: string; resolvedAt?: string; targetNumber?: number; isPull?: boolean } | undefined
   readonly platform: 'gitcode' | 'github' | 'atomgit'
   readonly repository: string
@@ -1076,6 +1076,7 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
 
 /** Helper used by pre-submit collision search across indexed items and confirmed decisions. */
 export function detectSubmissionCollisions(params: {
+  readonly repository?: string
   readonly kind: 'issue' | 'pr'
   readonly title: string
   readonly body: string
@@ -1087,12 +1088,19 @@ export function detectSubmissionCollisions(params: {
   const out: CollisionCandidate[] = []
   const queryText = `${params.title} ${params.body}`.toLowerCase()
   const stopwords = new Set('and the for with from that this run check com https http gitcode github blob main master issue issues pull pulls documentation document mandatory section link fixes closes resolves fix close resolve 文档反馈 必填 文档链接 问题文档片段 修改建议 问题描述 重现步骤 复现步骤 预期结果 环境信息 运行环境 关联 修复'.split(' '))
+  for (const token of 'docs doc markdown readme git related summary version update add file section prerequisites prototype'.split(' ')) stopwords.add(token)
+  for (const token of (params.repository ?? '').toLowerCase().split(/[^a-z0-9]+/)) stopwords.add(token)
+  const distinctive = new Set((`${params.title} ${params.body}`.match(/\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b/g) ?? []).map(t => t.toLowerCase()))
   const tokens = [...new Set(
     queryText
       .split(/[^a-z0-9_\u4e00-\u9fa5]+/i)
       .map(t => t.trim())
-      .filter(t => t.length >= 3 && !stopwords.has(t)),
+      .filter(t => (t.length >= 3 || /^[\u4e00-\u9fa5]{2,}$/.test(t)) && !stopwords.has(t)),
   )]
+
+  const chineseTitle = params.title.trim()
+  const exactChineseTitle = /^[\u4e00-\u9fa5]{3,}$/.test(chineseTitle) && !stopwords.has(chineseTitle)
+  const matchesChineseTitle = (text: string) => exactChineseTitle && text.trim() === chineseTitle
 
   const changedSet = new Set(params.changedPaths.map(p => p.trim()).filter(Boolean))
   // Remove qualified references first, including repos named "fix" or "resolve".
@@ -1103,7 +1111,7 @@ export function detectSubmissionCollisions(params: {
 
   for (const dec of params.decisions) {
     const decLower = dec.summary.toLowerCase()
-    if (tokens.some(tok => tok.length >= 4 && decLower.includes(tok))) {
+    if (matchesChineseTitle(dec.summary) || tokens.filter(tok => decLower.includes(tok)).length >= 2 || tokens.some(tok => distinctive.has(tok) && decLower.includes(tok))) {
       const ticket = params.openTickets.find(t => t.ticketId === dec.goalTicketId) ?? {
         ticketId: `${dec.kind === 'competing_pr_selection' ? 'pr' : 'issue'}#${dec.primaryNumber}`,
         title: dec.summary.slice(0, 80), neededContribution: '参考已确认工程决定协同推进，避免重复工作',
@@ -1161,7 +1169,7 @@ export function detectSubmissionCollisions(params: {
       continue
     }
 
-    if (overlapRatio >= 0.35 || matchedTokens.some(t => t.length >= 6 && /^[a-z]/i.test(t))) {
+    if (matchesChineseTitle(item.title) || (matchedTokens.length >= 2 && overlapRatio >= 0.35) || matchedTokens.some(t => distinctive.has(t))) {
       const ticket = params.openTickets.find(t => t.ticketId === item.goalTicketId) ?? {
         ticketId: `${item.kind}#${item.number}`, title: item.title,
         neededContribution: item.kind === 'pr' ? '协助评审改动边界或补充回归用例' : '补充最小复现或提交关联修复 PR',

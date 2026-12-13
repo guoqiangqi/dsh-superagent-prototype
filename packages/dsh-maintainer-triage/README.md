@@ -1,6 +1,6 @@
 # Harness 维护者画像分诊推荐插件（`dsh-community-maintainer-triage`，v0.6.1）
 
-面向开源社区 **Issue 分诊（`I1`）** 与 **PR 派审（`P5`）** 的无状态 DeepSeek Harness 插件。对齐 `oss-compass/community-agentic-workflows` 策略引擎跨仓 SIG 名册与候补观察期陪审规约（`37b7ca39`），根据维护者权威名册、可验证负荷余量/过载状态（burnout）、模块履历与候补观察期导师配对规则，输出带优先级（`A / B / C`）的主推荐清单（`recommended_list`）及非放行计票的观察期陪审清单（`co_reviewers`）。
+面向开源社区 **Issue 分诊派单（`I1` · 标准插槽 `issue.triage-assign` / `③ Issue 分诊派单插件`）** 与 **PR 合入验收派审（`P5` · 标准插槽 `pr.merge-acceptance` / `⑤ PR 合入验收插件`）** 的无状态 DeepSeek Harness 插件。作为“三库一画像”中 **`开发者画像库 · 维护者画像`** 的核心消费与推荐引擎，**统一涵盖 `Maintainer`（SIG 跨仓维护者）与 `Committer`（单仓或指定目录审核人）双角色**，对齐 `oss-compass/community-agentic-workflows` 策略引擎统一四角色 RBAC、跨仓 SIG 名册与候补观察期陪审规约（`37b7ca39`），根据权威名册、可验证负荷余量/防过载状态（burnout）、模块履历与候补观察期导师配对规则，输出带优先级（`A / B / C`）的主推荐清单（`recommended_list`）及非放行计票的观察期陪审清单（`co_reviewers`）。
 
 配套指标体系与升保/国强对齐清单见：[维护者画像指标体系与数据对齐清单_v0.1.md](docs/维护者画像指标体系与数据对齐清单_v0.1.md)。
 

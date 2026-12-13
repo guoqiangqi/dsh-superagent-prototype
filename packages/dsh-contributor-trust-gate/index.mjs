@@ -384,9 +384,9 @@ export function apply(ctx, config = {}) {
 
   const tool = defineTool({
     name: 'community_evaluate_contributor_trust_gate',
-    description: 'Evaluate an open-source Issue or PR contributor trust profile (VIT-T1..T6) and 6-dimensional anti-abuse '
-      + 'signals (machine bursts, quota throttling, low-yield graveyards, /compile cron hammering, template cloning, cross-repo '
-      + 'farming) to recommend intercept / defer / admit, review queue priority, and Compile gating. Strictly read-only (Hypothesis / shadow).',
+    description: 'Evaluate an open-source Issue or PR contributor trust profile across 4 dimensions (身份清晰度 T1-T2, 参与态度 T3-T5, '
+      + '交付质量 T6, 社区认可度 T7-T8) × 3 tiers (红线项 redline, 建议项 advisory, 优选项 preferred) plus S1-S6 anti-abuse signals '
+      + 'to recommend intercept / defer / admit, review & Compile queue priority, and candidate committer cultivation. Strictly read-only (Hypothesis / shadow).',
     parameters,
     output,
     async execute(args, exec) {

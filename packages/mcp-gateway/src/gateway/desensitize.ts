@@ -24,13 +24,13 @@ export const SECRET_RULE_DEFS: readonly { readonly code: string; readonly regex:
 ]
 
 const INTERNAL_METRIC_PATTERNS: readonly RegExp[] = [
-  /['"]?\b(?:trust_score|trust_tier|trustTier|raw_weighted_score|rawWeightedScore|overall_score|overallScore|vit_score|vitScore|anti_abuse|anti_gaming|hold_manual_review|block_compile|rejected_at_gate|suspected_points_farmer|T[1-6]_[a-z0-9_]+|S[1-6]_[a-z0-9_]+)\b['"]?(?:\s*(?:[:=]|\bis\b)\s*(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|-?\d+(?:\.\d+)?|[A-Za-z0-9._/-]+))?/gi,
-  /['"]?\bT[1-6]?\b['"]?\s*[:=]\s*['"]?(?:\d{1,3}(?:\.\d+)?|null|N\/A)['"]?/g,
+  /['"]?\b(?:trust_score|trust_tier|trustTier|raw_weighted_score|rawWeightedScore|advisory_score|advisoryScore|preferred_bonus|preferredBonus|redline_triggered|redlineTriggered|talent_cultivation|talentCultivation|eligible_for_candidate_committer|eligibleForCandidateCommitter|review_depth_policy|reviewDepthPolicy|overall_score|overallScore|vit_score|vitScore|anti_abuse|anti_gaming|hold_manual_review|block_compile|rejected_at_gate|suspected_points_farmer|redline_restricted_account|D[1-4]_[a-z0-9_]+|T[1-8](?:\.[0-9]+[a-z]?)?_[a-z0-9_]+|S[1-6]_[a-z0-9_]+)\b['"]?(?:\s*(?:[:=]|\bis\b)\s*(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|-?\d+(?:\.\d+)?|[A-Za-z0-9._/-]+))?/gi,
+  /['"]?\b(?:T[1-8]?|D[1-4])\b['"]?\s*[:=]\s*['"]?(?:\d{1,3}(?:\.\d+)?|null|N\/A)['"]?/g,
   /(?:信用分|信任分层|可信得分|内部评分|反刷(?:单)?阈值)(?:\s*[:=为是]?\s*\d+(?:\.\d+)?)?/gi,
 ]
 
 const INTERNAL_SUBTREE_KEY_REGEX =
-  /['"]?\b(?:dimensions\b['"]?\s*:\s*\{(?=\s*['"]?T[1-6]_[a-z0-9_]+)|(?:T[1-6]_[a-z0-9_]+|S[1-6]_[a-z0-9_]+)\b['"]?\s*:\s*\{)/gi
+  /['"]?\b(?:dimensions\b['"]?\s*:\s*\{(?=\s*['"]?(?:D[1-4]|T[1-8])_[a-z0-9_]+)|(?:D[1-4]_[a-z0-9_]+|T[1-8](?:\.[0-9]+[a-z]?)?_[a-z0-9_]+|S[1-6]_[a-z0-9_]+)\b['"]?\s*:\s*\{)/gi
 
 const SAFE_MARKER_ID_REGEX = /^(?!.*--)[A-Za-z0-9._:-]{1,80}$/
 const CANONICAL_AGENT_DISCLOSURE = '> This is by an automated agent, not a human.'

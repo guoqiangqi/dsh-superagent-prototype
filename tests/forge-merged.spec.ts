@@ -35,3 +35,14 @@ describe('P1-4: Forge merge metadata preserves two-state workflow semantics', ()
   }
   it('gitcodeState(merged) remains closed', () => { expect(gitcodeState('merged')).toBe('closed') })
 })
+
+it('F2: platform adapters preserve structured review state, including empty-body approvals', async () => {
+  const payload = [{ id: 1, state: 'APPROVED', body: '', user: { login: 'reviewer' } }]
+  const github = new GithubForge(() => ({ pages: async (schema: { parse(value: unknown): unknown }, path: string) => path.includes('/reviews?') ? payload.map(p => schema.parse(p)) : [] }) as unknown as Commands)
+  const gitcode = new GitcodeForge(new GitcodeClient({ owner: 'org', repo: 'repo', token: 'fake', fetch: (async () => new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } })) as typeof fetch }), 'bot')
+  for (const forge of [github, gitcode]) {
+    const comments = await forge.comments(7, true)
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toMatchObject({ text: '', reviewState: 'APPROVED' })
+  }
+})

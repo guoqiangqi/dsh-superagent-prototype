@@ -54,6 +54,7 @@ export interface ForgeCheckStatus {
 
 /** One human or agent comment, with an id so a reply or update can target it. */
 export interface ForgeComment {
+  reviewState?: string
   id: number
   rawId?: number | string
   actor: string

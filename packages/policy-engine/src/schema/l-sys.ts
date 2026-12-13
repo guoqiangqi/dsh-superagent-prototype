@@ -42,6 +42,10 @@ export const L_SYS_INVARIANTS = Object.freeze({
   circuitBreakerOneWayOnly: true,
   /** P8 engineering acceptance requires 4-element evidence alignment against the merged commit tree SHA. */
   requireShaFourElementVerificationAtP8: true,
+  /** Engineering Criterion Store NEVER accepts unconfirmed auto-writes from external contributor chats (anti-poisoning). */
+  requireMaintainerConfirmationForCriterionWrite: true,
+  /** Internal profile scores and burnout signals surface ONLY in authenticated Maintainer/Committer views, never on public threads. */
+  redactProfileScoresOnPublicThreads: true,
 } as const)
 
 /** Checks whether a path is a safe in-repository relative path (no leading slash, no `..`, no external URL scheme). */

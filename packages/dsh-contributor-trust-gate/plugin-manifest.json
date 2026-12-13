@@ -1,10 +1,15 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "plugin_id": "dsh-community-contributor-trust-gate",
   "cordis_id": "community-contributor-trust-gate",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "layer": "L4_stateless_domain_plugin",
   "tool_name": "community_evaluate_contributor_trust_gate",
+  "canonical_slots": [
+    "issue.intake-dedup",
+    "pr.intake-dedup",
+    "pr.eval-dispatch"
+  ],
   "workflow_stages": [
     "I0_issue_admission_gate",
     "P0_pr_admission_gate",
@@ -37,8 +42,9 @@
   },
   "safety_invariants": [
     "Zero remote repository write credentials or network writes.",
-    "Deterministic Python code exclusively computes T1-T6 trust scores, S1-S6 anti-abuse risk signals, three-tier admission verdicts (intercept / defer / admit), Compile queue priority, and primary executive summaries.",
-    "Cold-start newcomers without sufficient closed history receive N/A (not penalized as low trust) and are never falsely intercepted unless exhibiting extreme machine-burst flooding or verified rule violations.",
+    "Deterministic Python code exclusively computes the 4-Dimension (D1 身份清晰度 / D2 参与态度 / D3 交付质量 / D4 社区认可度) × T1-T8 × 3-Tier (redline / advisory / preferred) trust model, S1-S6 anti-abuse risk signals, three-tier admission verdicts (intercept / defer / admit), Compile queue priority, and talent cultivation nomination.",
+    "Direct intercept is strictly restricted to the 4 confirmed redlines (T1.3 个人禁令, T1.4 身份造假, T2.3 单位禁令, T4.4 恶意行为); positive delivery or recognition scores NEVER offset redlines, and delivery quality / recognition flaws NEVER trigger redlines (only de-prioritize via advisory items).",
+    "Preferred items only grant positive priority bonus; missing preferred items or cold-start newcomer N/A status NEVER incur score penalties, and high trust NEVER relaxes code review depth (`determined_by_change_impact_only`).",
     "Optional Stage 1 LLM submission signal classification requires case-sensitive single-field verbatim quote span verification and cannot downgrade a deterministic intercept redline.",
     "Optional Stage 3 LLM outputs ONLY closed action/signal enum codes (zero free-form prose accepted); deterministic templates render all handles, metrics, and reasons with independent stage timeout fallback.",
     "Trusted host configs can lock disableLlm, profileStorePath, governance/clock inputs, and policy via allowCallerStoreOverride and allowCallerPolicyOverride."

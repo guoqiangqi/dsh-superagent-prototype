@@ -40,6 +40,7 @@ const PullDetailSchema = z.object({
 const FileSchema = z.object({ filename: z.string(), status: z.string(), patch: z.string().optional() })
 const ReviewSchema = z.object({ id: z.number().int().optional(), body: z.string().nullish(), commit_id: z.string().optional() })
 const CommentSchema = z.object({
+  state: z.string().nullish(),
   id: z.number(),
   body: z.string().nullish(),
   user: Person.nullish(),
@@ -93,10 +94,11 @@ export class GithubForge implements Forge {
     const paths = [`issues/${number}/comments?per_page=100`, ...pull ? [`pulls/${number}/comments?per_page=100`, `pulls/${number}/reviews?per_page=100`] : []]
     const listed = (await Promise.all(paths.map(path => commands.pages(CommentSchema, path)))).flat()
     return listed.flatMap(comment => {
-      if (!comment.user || !comment.body) return []
+      if (!comment.user || (!comment.body && !comment.state)) return []
       const where = comment.path ? `${comment.path}${comment.line != null ? `:${comment.line}` : ''}\n` : ''
       const at = comment.submitted_at ?? comment.created_at ?? undefined
-      return [{ id: comment.id, rawId: comment.id, actor: comment.user.login, text: `${where}${comment.body}`,
+      return [{ id: comment.id, rawId: comment.id, actor: comment.user.login, text: `${where}${comment.body ?? ''}`,
+        ...(comment.state ? { reviewState: comment.state } : {}),
         ...comment.in_reply_to_id ? { replyTo: comment.in_reply_to_id } : {}, ...at ? { at } : {} }]
     })
   }
@@ -271,9 +273,10 @@ export class GithubForge implements Forge {
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
-      const cacheKey = `github:ext:${parsed.repository}:${parsed.path}@${parsed.ref ?? ''}`
+      const effectiveRef = parsed.ref ?? ref
+      const cacheKey = `github:ext:${parsed.repository}:${parsed.path}@${effectiveRef ?? ''}`
       return this.externalCache.getOrFetch(cacheKey, async () => {
-        try { return await this.call(signal).readRepoFile(parsed.repository, parsed.path, parsed.ref) }
+        try { return await this.call(signal).readRepoFile(parsed.repository, parsed.path, effectiveRef) }
         catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
       })
     }
@@ -330,6 +333,15 @@ export class GithubForge implements Forge {
     return items.slice(0, limit)
   }
   async listDirectory(path: string, ref?: string, signal?: AbortSignal): Promise<ForgeEntry[]> {
+    const parsed = parseRosterPath(path)
+    if (parsed?.external) {
+      const effectiveRef = parsed.ref ?? ref
+      let listed: z.infer<typeof EntrySchema>[] | Record<string, unknown>
+      try { listed = await this.call(signal).listRepoDirectory(z.union([z.array(EntrySchema), z.looseObject({})]), parsed.repository, parsed.path, effectiveRef) }
+      catch (error) { if (error instanceof CliError && error.code === 404) return []; throw error }
+      if (!Array.isArray(listed)) throw new Error(`${path} is not a directory`)
+      return listed.map(item => ({ name: item.name, path: item.path, type: item.type === 'dir' ? 'dir' : 'file' }))
+    }
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     let listed: z.infer<typeof EntrySchema>[] | Record<string, unknown>

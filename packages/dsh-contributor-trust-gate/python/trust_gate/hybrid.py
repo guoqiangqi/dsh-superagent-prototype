@@ -1,10 +1,10 @@
-"""Hybrid contributor trust & anti-abuse admission orchestrator (v0.2.1: slice-locked cues, fixed diagnostic codes, hard byte budget)."""
+"""Hybrid contributor trust & anti-abuse admission orchestrator (v0.3.0: 4-Dimension T1..T8 × 3-Tier redline/advisory/preferred)."""
 
 from __future__ import annotations
 
 import json
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Dict
 
 from .adapter import parse_iso_utc, resolve_contributor_context
 from .errors import TrustGateError
@@ -18,12 +18,12 @@ from .scoring import (
 )
 
 PLUGIN_ID = "dsh-community-contributor-trust-gate"
-PLUGIN_VERSION = "0.2.1"
+PLUGIN_VERSION = "0.3.0"
 MAX_OUTPUT_UTF8_BYTES = 1_390_000
 STAGE1_TITLE_MAX_CHARS = 2000
 STAGE1_BODY_MAX_CHARS = 8000
 
-ModelCallback = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+ModelCallback = Callable[[str, str, Dict[str, Any]], Dict[str, Any]]
 
 VALID_SUBMISSION_CUES = frozenset(
     {
@@ -51,12 +51,14 @@ VALID_FOCUS_SIGNALS = frozenset(
         "S4_compile_command_abuse",
         "S5_template_cloning",
         "S6_cross_repo_farming",
-        "T1_core_identity",
-        "T2_strong_delivery",
-        "T3_low_followup",
-        "T4_compliance_redline",
+        "D1_identity_redline",
+        "D2_malicious_redline",
+        "D2_low_followup",
+        "D3_strong_delivery",
+        "D4_community_seat",
         "static_check_credit",
         "cold_start_fairness",
+        "talent_cultivation_ready",
     }
 )
 
@@ -188,18 +190,18 @@ def _render_validated_advisory(
     if action != expected_action:
         return None, ["llm_advisory_action_mismatch"]
 
-    if "focus_signals" not in raw_reply:
-        raw_signals: Any = []
-    else:
-        raw_signals = raw_reply["focus_signals"]
+    raw_signals: Any = raw_reply.get("focus_signals", [])
     if not isinstance(raw_signals, list):
         return None, ["llm_advisory_signals_not_list"]
 
     triggered_set = set(anti_abuse["triggered_codes"])
-    t1_s = trust_out["dimensions"]["T1_identity"]["score"]
-    t2_s = trust_out["dimensions"]["T2_delivery"]["score"]
-    t3_s = trust_out["dimensions"]["T3_collaboration"]["score"]
-    t4_s = trust_out["dimensions"]["T4_integrity"]["score"]
+    dims = trust_out["dimensions"]
+    d1_rl = dims["D1_identity_clarity"]["redline_triggered"]
+    d2_rl = dims["D2_participation_attitude"]["redline_triggered"]
+    d2_adv = dims["D2_participation_attitude"]["advisory_score"]
+    d3_adv = dims["D3_delivery_quality"]["advisory_score"]
+    d4_pref = dims["D4_community_recognition"]["preferred_score"]
+    cultiv_ok = trust_out["talent_cultivation"]["eligible_for_candidate_committer"]
 
     signal_clauses: list[str] = []
     warnings: list[str] = []
@@ -209,35 +211,39 @@ def _render_validated_advisory(
             continue
         if sig.startswith("S") and sig in triggered_set:
             signal_clauses.append(f"命中反刷单特征 {sig}")
-        elif sig == "T1_core_identity" and t1_s == 100:
-            signal_clauses.append("具备本仓权威有效身份（T1=100）")
-        elif sig == "T2_strong_delivery" and t2_s is not None and t2_s >= 80:
-            signal_clauses.append(f"历史交付达成表现优秀（T2={t2_s:.0f}）")
-        elif sig == "T3_low_followup" and t3_s is not None and t3_s < 50:
-            signal_clauses.append(f"历史评审/补证响应偏弱（T3={t3_s:.0f}）")
-        elif sig == "T4_compliance_redline" and t4_s is not None and t4_s <= 20:
-            signal_clauses.append("触发诚信或守规限制记录（T4=20）")
+        elif sig == "D1_identity_redline" and d1_rl:
+            signal_clauses.append("触及身份清晰度禁令/造假红线")
+        elif sig == "D2_malicious_redline" and d2_rl:
+            signal_clauses.append("触及参与态度恶意行为红线")
+        elif sig == "D2_low_followup" and d2_adv is not None and d2_adv < 50:
+            signal_clauses.append(f"历史响应跟进或守规表现偏弱（D2={d2_adv:.0f}）")
+        elif sig == "D3_strong_delivery" and d3_adv is not None and d3_adv >= 80:
+            signal_clauses.append(f"历史交付质量优秀（D3={d3_adv:.0f}）")
+        elif sig == "D4_community_seat" and d4_pref is not None and d4_pref >= 80:
+            signal_clauses.append("持有社区正式授予席位或专家认证")
         elif sig == "static_check_credit" and gate_out["static_check_credit_applied"]:
             signal_clauses.append("本次主动完成静态检查修复获得履约加分")
         elif sig == "cold_start_fairness" and gate_out["contributor_archetype"] == "cold_start_newcomer":
             signal_clauses.append("冷启动新账号按 N/A 公平对待不扣分")
+        elif sig == "talent_cultivation_ready" and cultiv_ok:
+            signal_clauses.append("具备候补 Committer 长期培养提名潜力")
         else:
             warnings.append(f"llm_advisory_unverified_signal:{sig}")
 
     action_templates = {
         "intercept_and_notify_sig_quota": (
-            f"建议外层编排器对 @{work_item.author} 的本次提交执行准入拦截（shadow 模式下记入拦截对照日志），"
-            "不分配评审人与 Compile 资源，并按 SIG 在途配额章程提示先闭环存量单。"
+            f"建议外层编排器对 @{work_item.author} 的本次提交执行准入红线拦截（shadow 模式下记入拦截对照日志），"
+            "不分配评审人与 Compile 资源。"
         ),
         "hold_compile_queue_for_maintainer_spot_check": (
-            f"建议将 @{work_item.author} 的提交放入 Maintainer 评审队列最末尾并暂缓自动触发 Compile，"
+            f"建议将 @{work_item.author} 的提交放入评审队列末尾并暂缓自动触发 Compile，"
             "待人工抽检改动有效或完成静态检查修复后再放行。"
         ),
         "expedite_review_and_compile": (
-            f"建议对 @{work_item.author} 的提交给予优先队列排期与 Compile 门禁放行支持，加快端到端合入闭环。"
+            f"建议对 @{work_item.author} 的提交给予优先队列排期与 Compile 门禁放行支持（审核深度仍严格按改动影响面执行）。"
         ),
         "proceed_standard_admission_pipeline": (
-            f"建议将 @{work_item.author} 的提交正常转入下游内容规范检查（Slop / 静态扫描）与常规分诊队列。"
+            f"建议将 @{work_item.author} 的提交正常转入下游规范检查、检视与标准分诊队列。"
         ),
     }
     prefix = f"核实焦点（{'、'.join(signal_clauses)}）：" if signal_clauses else ""
@@ -249,7 +255,6 @@ def _enforce_output_byte_budget(result: dict[str, Any], work_item: WorkItem) -> 
     if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= MAX_OUTPUT_UTF8_BYTES:
         return result
 
-    # Pass 1: Trim coverage, evidence samples, and shorten verbatim cue quotes preserving exact spans
     result["data_freshness"]["coverage"] = {}
     if isinstance(result.get("anti_abuse", {}).get("evidence_samples"), list):
         result["anti_abuse"]["evidence_samples"] = result["anti_abuse"]["evidence_samples"][:2]
@@ -276,7 +281,6 @@ def _enforce_output_byte_budget(result: dict[str, Any], work_item: WorkItem) -> 
     if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= MAX_OUTPUT_UTF8_BYTES:
         return result
 
-    # Pass 2: Hard emergency ceiling — drop optional cues/samples, normalize oversized synced_at, and cap text so verdict is NEVER lost (R2-15)
     result["submission_cues"] = []
     result["anti_abuse"]["evidence_samples"] = []
     result["decision_reasons"] = [str(r)[:200] for r in (result.get("decision_reasons") or [])[:3]]
@@ -330,8 +334,8 @@ def evaluate_contributor_trust_gate(
         policy=policy,
     )
 
-    trust_out = compute_trust_dimensions(ctx.profile, policy)
     anti_abuse = evaluate_anti_abuse_signals(ctx.profile, policy)
+    trust_out = compute_trust_dimensions(ctx.profile, policy, anti_abuse=anti_abuse)
     prelim_gate = evaluate_admission_verdict(
         work_item=work_item,
         profile=ctx.profile,
@@ -371,8 +375,6 @@ def evaluate_contributor_trust_gate(
             )
             cues, w1 = _parse_validated_cues(s1_reply, visible_title, visible_body)
             llm_warnings.extend(w1)
-            # Empty `{"cues": []}` with zero schema/quote errors is a valid no-cue classification;
-            # non-empty raw cues that ALL failed grounding count as rejected (#27).
             raw_cues_list = s1_reply.get("cues") if isinstance(s1_reply, dict) else None
             if isinstance(raw_cues_list, list) and (len(cues) > 0 or len(raw_cues_list) == 0):
                 stage1_accepted = True
@@ -408,6 +410,7 @@ def evaluate_contributor_trust_gate(
                     "compile_gate_recommendation": final_gate["compile_gate_recommendation"],
                     "contributor_archetype": final_gate["contributor_archetype"],
                     "static_check_credit_applied": final_gate["static_check_credit_applied"],
+                    "redline_triggered": trust_out["redline_triggered"],
                     "trust_score": trust_out["trust_score"],
                     "triggered_anti_abuse_codes": anti_abuse["triggered_codes"],
                     "dimensions_summary": {
@@ -456,11 +459,18 @@ def evaluate_contributor_trust_gate(
             "handle": work_item.author,
             "profile_found": ctx.profile is not None,
             "profile_source": ctx.profile_source,
+            "model_version": trust_out["model_version"],
+            "redline_triggered": trust_out["redline_triggered"],
+            "triggered_redlines": trust_out["triggered_redlines"],
+            "advisory_score": trust_out["advisory_score"],
+            "preferred_bonus": trust_out["preferred_bonus"],
             "trust_score": trust_out["trust_score"],
             "raw_weighted_score": trust_out["raw_weighted_score"],
             "trust_tier": trust_out["trust_tier"],
             "behavioral_evidence_sufficient": trust_out["behavioral_evidence_sufficient"],
             "applicable_weight_sum": trust_out["applicable_weight_sum"],
+            "review_depth_policy": trust_out["review_depth_policy"],
+            "talent_cultivation": trust_out["talent_cultivation"],
             "dimensions": trust_out["dimensions"],
         },
         "anti_abuse": anti_abuse,

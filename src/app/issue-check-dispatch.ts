@@ -1,3 +1,4 @@
+import type { PipelineEventInput } from '../analysis/corpus.ts'
 import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** Runs the issue-check plugin for one GitHub or GitCode issue and writes the comment and labels via ForgeRegistry. */
 import type { Context } from '@deepseek-ai/cordis'
@@ -28,7 +29,8 @@ export class IssueCheckDispatch {
     private readonly store: Pick<Store, 'get' | 'set' | 'keys'>, private readonly settings: () => Settings,
     private readonly signal: AbortSignal, private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry,
-    private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string }) {
+    private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
+    private readonly recordEvent?: (event: PipelineEventInput) => void) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
   }
   /** Re-checks stored results from older revisions across all configured code hosts. */
@@ -120,6 +122,9 @@ export class IssueCheckDispatch {
     const activeTemplate = analysis?.templateName ? templates.find(item => item.name === analysis.templateName) : undefined
     const snapshot = buildSnapshot(activeTemplate, body, analysis)
     this.store.set(resultKey, { fingerprint, passed: decision.passed, status: decision.status, ...(snapshot ? { snapshot } : {}) })
+    // Record the completed check once; replay and failed publication never create a success event.
+    try { this.recordEvent?.({ source: forge.source, repo: forge.repository, plugin: 'issue-check', kind: 'issue', number, outcome: decision.passed ? 'passed' : 'blocked', blocked: !decision.passed, savedWork: false, detail: decision.text || decision.status }) }
+    catch (error) { this.log(`issue check event write failed: ${String(error)}`) }
     this.report(number, decision.status, decision.passed, decision.text, undefined, false, forge.source, analysis?.maintainer ?? undefined)
   }
   private async templates(forge: Forge): Promise<IssueTemplate[]> {

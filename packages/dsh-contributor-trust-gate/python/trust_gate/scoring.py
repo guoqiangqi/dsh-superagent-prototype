@@ -1,4 +1,18 @@
-"""Deterministic VIT-T (T1..T6) contributor trust calculator, S1..S6 anti-abuse engine, and 3-tier admission gate (v0.2.0)."""
+"""Deterministic 4-Dimension (T1..T8) × 3-Tier (redline / advisory / preferred) contributor trust calculator,
+S1..S6 anti-abuse engine, talent cultivation evaluator, and 3-tier admission gate (v0.3.0).
+
+Strictly aligned with `可信画像设计(4).md`:
+1. Four top-level dimensions:
+   - D1_identity_clarity (身份清晰度): T1 个人身份 (T1.1-T1.4), T2 所属单位 (T2.1-T2.3)
+   - D2_participation_attitude (参与态度): T3 响应跟进 (T3.1-T3.2), T4 诚信守规 (T4.1-T4.4), T5 社区投入 (T5.1-T5.4)
+   - D3_delivery_quality (交付质量 · 不设红线): T6 交付可靠性 (T6.1-T6.4, PR + Issue dual-track)
+   - D4_community_recognition (社区认可度 · 不设红线): T7 正式评价 (T7.1-T7.3), T8 成员反馈 (T8.1-T8.2)
+2. Three-tier evaluation:
+   - 红线项 (redline): T1.3 个人禁令, T1.4 身份造假, T2.3 单位禁令, T4.4 恶意行为 — positive scores NEVER offset redlines.
+   - 建议项 (advisory): adjusts CI & review queue priority; flaws never trigger direct intercept.
+   - 优选项 (preferred): positive bonus when present; zero penalty when absent (protects cold-start newcomers).
+3. Review depth invariant: high trust NEVER relaxes review depth (`determined_by_change_impact_only`).
+"""
 
 from __future__ import annotations
 
@@ -24,7 +38,9 @@ def exponential_time_decay_weight(age_days: float, half_life_days: float | None)
     return math.exp(-math.log(2.0) * clamped / float(half_life_days))
 
 
-def _tier_label(score: float | None) -> str:
+def _tier_label(score: float | None, *, redline: bool = False) -> str:
+    if redline:
+        return "redline"
     if score is None:
         return "N/A"
     if score >= 80.0:
@@ -37,15 +53,21 @@ def _tier_label(score: float | None) -> str:
 @dataclass(frozen=True)
 class SubMetricScore:
     name: str
-    score: int | None  # 100 | 60 | 20 | None (N/A)
-    tier: str  # high | medium | low | N/A
+    indicator: str  # T1 .. T8
+    level: str  # redline | advisory | preferred
+    score: int | None  # 100 | 80 | 60 | 20 | 0 (redline) | None (N/A)
+    tier: str  # redline | high | medium | low | N/A
     evidence: str
+    triggered_redline: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "indicator": self.indicator,
+            "level": self.level,
             "score": self.score,
             "tier": self.tier,
+            "triggered_redline": self.triggered_redline,
             "evidence": self.evidence,
         }
 
@@ -53,19 +75,63 @@ class SubMetricScore:
 @dataclass(frozen=True)
 class DimensionScore:
     dimension: str
+    label: str
     weight: float
     score: float | None
+    advisory_score: float | None
+    preferred_score: float | None
+    redline_triggered: bool
     tier: str
     sub_metrics: tuple[SubMetricScore, ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "dimension": self.dimension,
+            "label": self.label,
             "weight": self.weight,
             "score": round(self.score, 2) if self.score is not None else None,
+            "advisory_score": round(self.advisory_score, 2) if self.advisory_score is not None else None,
+            "preferred_score": round(self.preferred_score, 2) if self.preferred_score is not None else None,
+            "redline_triggered": self.redline_triggered,
             "tier": self.tier,
             "sub_metrics": [m.to_dict() for m in self.sub_metrics],
         }
+
+
+def _build_dimension(
+    dimension: str,
+    label: str,
+    weight: float,
+    subs: tuple[SubMetricScore, ...],
+) -> DimensionScore:
+    redline_hit = any(s.triggered_redline for s in subs)
+    adv_vals = [float(s.score) for s in subs if s.level == "advisory" and s.score is not None]
+    pref_vals = [float(s.score) for s in subs if s.level == "preferred" and s.score is not None]
+    adv_mean = (sum(adv_vals) / len(adv_vals)) if adv_vals else None
+    pref_mean = (sum(pref_vals) / len(pref_vals)) if pref_vals else None
+
+    if redline_hit:
+        dim_score: float | None = 0.0
+    elif adv_mean is not None and pref_mean is not None:
+        dim_score = min(100.0, adv_mean * 0.8 + pref_mean * 0.2) if adv_mean >= 40.0 else adv_mean
+    elif adv_mean is not None:
+        dim_score = adv_mean
+    elif pref_mean is not None:
+        dim_score = pref_mean
+    else:
+        dim_score = None
+
+    return DimensionScore(
+        dimension=dimension,
+        label=label,
+        weight=weight,
+        score=dim_score,
+        advisory_score=adv_mean,
+        preferred_score=pref_mean,
+        redline_triggered=redline_hit,
+        tier=_tier_label(dim_score, redline=redline_hit),
+        sub_metrics=subs,
+    )
 
 
 def _select_rate(
@@ -88,7 +154,6 @@ def _select_rate(
             code="input_error",
         )
 
-    # Non-null policy half-life requested (R2-10: explicit equal-weight snapshot `profile_half_life=None` cannot masquerade as decayed!)
     if profile_half_life is None:
         raise TrustGateError(
             f"{metric_label} 画像为等权聚合快照（decay_half_life_days_used=null），不能在数值半衰期策略（{policy_half_life:g}d）下冒充时间衰减结果；请传 time_decay_half_life_days=null 或按对应半衰期重跑同步。",
@@ -107,332 +172,11 @@ def _select_rate(
     return None, "无可用分子"
 
 
-def compute_trust_dimensions(
-    profile: ContributorProfile | None,
-    policy: TrustGatePolicy,
-) -> dict[str, Any]:
-    """Compute VIT-T1..T6 strictly following Hongyun & Shengbao's 100/60/20/N/A design + Issue dual-track."""
-    if profile is None:
-        empty_dims = [
-            DimensionScore("T1_identity", policy.weight_t1_identity, None, "N/A", ()),
-            DimensionScore("T2_delivery", policy.weight_t2_delivery, None, "N/A", ()),
-            DimensionScore("T3_collaboration", policy.weight_t3_collaboration, None, "N/A", ()),
-            DimensionScore("T4_integrity", policy.weight_t4_integrity, None, "N/A", ()),
-            DimensionScore("T5_activity", policy.weight_t5_activity, None, "N/A", ()),
-            DimensionScore("T6_peer_help", policy.weight_t6_peer_help, None, "N/A", ()),
-        ]
-        return {
-            "trust_score": None,
-            "raw_weighted_score": None,
-            "trust_tier": "N/A",
-            "behavioral_evidence_sufficient": False,
-            "applicable_weight_sum": 0.0,
-            "dimensions": {d.dimension: d.to_dict() for d in empty_dims},
-        }
-
-    min_n = policy.min_sample_size
-
-    # --- T1 Identity & Affiliation (0.15): evaluate all active/inactive identities and take MAX (#21) ---
-    t1_candidates: list[tuple[int, str]] = []
-    if profile.community_role != "external":
-        if not profile.role_active:
-            t1_candidates.append((20, f"历史社区角色（{profile.community_role}）已失效"))
-        elif profile.community_role in ("maintainer", "committer", "sig_member", "org_member"):
-            t1_candidates.append((100, f"本仓有效社区角色：{profile.community_role}"))
-        elif profile.community_role == "other_repo_role":
-            t1_candidates.append((60, "同组织其他仓库有效社区角色"))
-
-    if profile.affiliation_tier == "lead_org":
-        t1_candidates.append((100, "主导单位已核实有效成员"))
-    elif profile.affiliation_tier == "partner_org":
-        t1_candidates.append((60, f"合作单位已核实有效成员（{profile.affiliation_type or 'partner'}）"))
-    elif profile.affiliation_tier == "unrelated_or_expired":
-        t1_candidates.append((20, "身份与当前仓库无关或已过期"))
-
-    if profile.verified_external_expert:
-        t1_candidates.append((60, "经核实的外部知名技术专家"))
-
-    if not t1_candidates:
-        t1_score: int | None = None
-        t1_ev = "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
-    else:
-        t1_score = max(sc for sc, _ in t1_candidates)
-        top_reasons = [desc for sc, desc in t1_candidates if sc == t1_score]
-        other_notes = [desc for sc, desc in t1_candidates if sc < t1_score]
-        t1_ev = "；".join(top_reasons) + (f"（另有低档项未拉低最高档：{'; '.join(other_notes)}）" if other_notes else "") + "。"
-
-    t1_sub = SubMetricScore("identity_affiliation", t1_score, _tier_label(t1_score), t1_ev)
-    d_t1 = DimensionScore(
-        "T1_identity",
-        policy.weight_t1_identity,
-        float(t1_score) if t1_score is not None else None,
-        _tier_label(t1_score),
-        (t1_sub,),
-    )
-
-    # --- T2 Delivery Performance (0.25): pr_completion + regression_residue + issue_validity ---
-    pr_comp_score: int | None = None
-    closed_prs = profile.closed_prs_total or 0
-    merged_prs = profile.merged_prs_count
-    if closed_prs < min_n or (merged_prs is None and profile.pr_completion_rate_decayed is None):
-        pr_comp_ev = f"历史已结项且有合入统计的 PR 不足 {min_n} 个（当前已结项={closed_prs}），记 N/A。"
-    else:
-        rate, rate_mode = _select_rate(
-            decayed_rate=profile.pr_completion_rate_decayed,
-            profile_half_life=profile.decay_half_life_days_used,
-            policy_half_life=policy.time_decay_half_life_days,
-            numerator=merged_prs,
-            denominator=closed_prs,
-            metric_label="T2.pr_completion",
-        )
-        if rate is None:
-            pr_comp_ev = "缺少合入分子计数，记 N/A。"
-        else:
-            if rate >= 0.80:
-                pr_comp_score = 100
-            elif rate >= 0.50:
-                pr_comp_score = 60
-            else:
-                pr_comp_score = 20
-            m_disp = str(merged_prs) if merged_prs is not None else "预聚合"
-            pr_comp_ev = f"历史已结项 PR {closed_prs} 个（合入 {m_disp} 个），{rate_mode}达成率 {rate * 100:.1f}%。"
-
-    reg_score: int | None = None
-    merged_for_reg = merged_prs or 0
-    if merged_for_reg < min_n or (
-        profile.attributed_regressions_resolved == 0 and profile.attributed_regressions_unresolved == 0
-    ):
-        reg_ev = "已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。"
-    elif profile.attributed_regressions_unresolved > 0:
-        reg_score = 20
-        reg_ev = f"存在 {profile.attributed_regressions_unresolved} 项归因于历史合入且仍未解决的缺陷/回归。"
-    else:
-        reg_score = 60
-        reg_ev = f"历史曾有 {profile.attributed_regressions_resolved} 项归因问题，均已修复或回滚。"
-
-    iss_val_score: int | None = None
-    decided_iss = profile.decided_issues_count or 0
-    valid_iss = profile.valid_issues_count
-    rej_iss = profile.rejected_or_throttled_issues_count
-    if decided_iss < min_n or (valid_iss is None and profile.issue_validity_rate_decayed is None):
-        iss_val_ev = f"已有明确有效/驳回结论的历史关闭 Issue 不足 {min_n} 个（当前={decided_iss}），记 N/A。"
-    else:
-        irate, irate_mode = _select_rate(
-            decayed_rate=profile.issue_validity_rate_decayed,
-            profile_half_life=profile.decay_half_life_days_used,
-            policy_half_life=policy.time_decay_half_life_days,
-            numerator=valid_iss,
-            denominator=decided_iss,
-            metric_label="T2.issue_validity",
-        )
-        if irate is None:
-            iss_val_ev = "缺少有效 Issue 计数，记 N/A。"
-        else:
-            if irate >= 0.80:
-                iss_val_score = 100
-            elif irate >= 0.50:
-                iss_val_score = 60
-            else:
-                iss_val_score = 20
-            iss_val_ev = (
-                f"已有明确结论的关闭 Issue {decided_iss} 个（有效 {valid_iss if valid_iss is not None else '-'} 个，"
-                f"驳回/冗余占CI/限流 {rej_iss if rej_iss is not None else '-'} 个），{irate_mode}有效率 {irate * 100:.1f}%。"
-            )
-
-    t2_subs = (
-        SubMetricScore("pr_completion", pr_comp_score, _tier_label(pr_comp_score), pr_comp_ev),
-        SubMetricScore("regression_residue", reg_score, _tier_label(reg_score), reg_ev),
-        SubMetricScore("issue_validity", iss_val_score, _tier_label(iss_val_score), iss_val_ev),
-    )
-    t2_vals = [s.score for s in t2_subs if s.score is not None]
-    t2_dim_score = (sum(t2_vals) / len(t2_vals)) if t2_vals else None
-    d_t2 = DimensionScore("T2_delivery", policy.weight_t2_delivery, t2_dim_score, _tier_label(t2_dim_score), t2_subs)
-
-    # --- T3 Collaboration & Follow-up (0.20) ---
-    act_n = profile.actionable_review_items_count or 0
-    rt_score: int | None = None
-    re_score: int | None = None
-    if act_n < min_n:
-        rt_ev = f"需要作者回应的评审/补证评论为 {act_n} 条（少于 {min_n}），记 N/A。"
-        re_ev = rt_ev
-    else:
-        med_wd = profile.median_response_workdays
-        if med_wd is None:
-            rt_ev = "缺少工作日响应时长统计，记 N/A。"
-        else:
-            if med_wd <= 7.0:
-                rt_score = 100
-            elif med_wd <= 14.0:
-                rt_score = 60
-            else:
-                rt_score = 20
-            rt_ev = f"需回应事项 {act_n} 条，首次实质回应中位耗时 {med_wd:.1f} 个自然工作日。"
-
-        if profile.effective_responses_count is None:
-            re_ev = "缺少实质对题回应计数，记 N/A。"
-        else:
-            eff_rate = min(1.0, profile.effective_responses_count / act_n)
-            if eff_rate >= 0.80:
-                re_score = 100
-            elif eff_rate >= 0.50:
-                re_score = 60
-            else:
-                re_score = 20
-            re_ev = f"需回应评论 {act_n} 条中实质响应 {profile.effective_responses_count} 条（{eff_rate * 100:.1f}%，已排除纯收到/表情与 /compile）。"
-
-    foll_req = profile.followup_required_items_count or 0
-    fc_score: int | None = None
-    if foll_req < min_n or profile.followup_completed_items_count is None:
-        fc_ev = f"需持续修改/补证事项为 {foll_req} 个（少于 {min_n}），记 N/A。"
-    else:
-        fc_rate = min(1.0, profile.followup_completed_items_count / foll_req)
-        if fc_rate >= 0.80:
-            fc_score = 100
-        elif fc_rate >= 0.50:
-            fc_score = 60
-        else:
-            fc_score = 20
-        fc_ev = f"需持续跟进事项 {foll_req} 个，最终闭环 {profile.followup_completed_items_count} 个（{fc_rate * 100:.1f}%）。"
-
-    t3_subs = (
-        SubMetricScore("response_timeliness", rt_score, _tier_label(rt_score), rt_ev),
-        SubMetricScore("response_effectiveness", re_score, _tier_label(re_score), re_ev),
-        SubMetricScore("followup_completion", fc_score, _tier_label(fc_score), fc_ev),
-    )
-    t3_vals = [s.score for s in t3_subs if s.score is not None]
-    t3_dim_score = (sum(t3_vals) / len(t3_vals)) if t3_vals else None
-    d_t3 = DimensionScore("T3_collaboration", policy.weight_t3_collaboration, t3_dim_score, _tier_label(t3_dim_score), t3_subs)
-
-    # --- T4 Integrity & Compliance (0.20) ---
-    decl_n = profile.verifiable_declarations_count or 0
-    incons_n = profile.inconsistent_declarations_count or 0
-    decl_score: int | None = None
-    if decl_n == 0:
-        decl_ev = "无可核验的测试/签名/事实声明记录，记 N/A。"
-    elif incons_n > 0:
-        decl_score = 20
-        decl_ev = f"核验 {decl_n} 项声明，发现 {incons_n} 项与日志/签名/代码事实不符。"
-    else:
-        decl_score = 100
-        decl_ev = f"核验 {decl_n} 项声明，全部与事实一致。"
-
-    comp_score: int | None = None
-    if profile.compliance_status == "banned_or_revoked":
-        comp_score = 20
-        comp_ev = "存在严重违规记录（账号受限封禁或社区角色因违规撤销）。"
-    elif profile.compliance_status == "active_violation":
-        comp_score = 20
-        notes_str = "；".join(profile.violation_notes[:3]) if profile.violation_notes else "存在未纠正的项目规则/限流违规"
-        comp_ev = f"存在未纠正违规：{notes_str}。"
-    elif profile.compliance_status == "violation_resolved":
-        comp_score = 60
-        comp_ev = "历史曾有规则提醒或轻微违规，但均已纠正。"
-    else:
-        comp_ev = "未发现已确认违规记录，按规则记 N/A（不虚抬总分）。"
-
-    t4_subs = (
-        SubMetricScore("declaration_consistency", decl_score, _tier_label(decl_score), decl_ev),
-        SubMetricScore("compliance_record", comp_score, _tier_label(comp_score), comp_ev),
-    )
-    t4_vals = [s.score for s in t4_subs if s.score is not None]
-    t4_dim_score = (sum(t4_vals) / len(t4_vals)) if t4_vals else None
-    d_t4 = DimensionScore("T4_integrity", policy.weight_t4_integrity, t4_dim_score, _tier_label(t4_dim_score), t4_subs)
-
-    # --- T5 Off-repo Community Activity (0.10) ---
-    act_div_score: int | None = None
-    act_dep_score: int | None = None
-    if not profile.activity_types_count:
-        act_div_ev = "暂无已绑定的代码仓外社区活动记录，记 N/A。"
-        act_dep_ev = act_div_ev
-    else:
-        if profile.activity_types_count >= 3:
-            act_div_score = 100
-        elif profile.activity_types_count == 2:
-            act_div_score = 60
-        else:
-            act_div_score = 20
-        act_div_ev = f"已绑定参与 {profile.activity_types_count} 类社区活动。"
-        if profile.activity_highest_depth in ("produced_outcome", "organized_or_mentored"):
-            act_dep_score = 100
-            act_dep_ev = f"活动最高投入度为 {profile.activity_highest_depth}（产出成果或担任导师/讲师）。"
-        elif profile.activity_highest_depth == "participated":
-            act_dep_score = 60
-            act_dep_ev = "具备签到/结业等实际参与记录。"
-        else:
-            act_dep_ev = "未提供活动投入度档位，记 N/A。"
-
-    t5_subs = (
-        SubMetricScore("activity_diversity", act_div_score, _tier_label(act_div_score), act_div_ev),
-        SubMetricScore("activity_depth", act_dep_score, _tier_label(act_dep_score), act_dep_ev),
-    )
-    t5_vals = [s.score for s in t5_subs if s.score is not None]
-    t5_dim_score = (sum(t5_vals) / len(t5_vals)) if t5_vals else None
-    d_t5 = DimensionScore("T5_activity", policy.weight_t5_activity, t5_dim_score, _tier_label(t5_dim_score), t5_subs)
-
-    # --- T6 Peer Help (0.10) ---
-    help_n = profile.peer_help_comments_count or 0
-    help_acc = profile.peer_help_accepted_count or 0
-    he_score: int | None = None
-    hc_score: int | None = None
-    if help_n < min_n:
-        he_ev = f"他人事项中实质帮助评论为 {help_n} 条（少于 {min_n}），帮助有效性记 N/A。"
-    else:
-        hrate = min(1.0, help_acc / help_n)
-        if hrate >= 0.80:
-            he_score = 100
-        elif hrate >= 0.50:
-            he_score = 60
-        else:
-            he_score = 20
-        he_ev = f"提供帮助评论 {help_n} 条，被确认或采纳 {help_acc} 次（{hrate * 100:.1f}%）。"
-
-    if help_acc == 0:
-        hc_ev = "暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
-    elif help_acc == 1:
-        hc_score = 20
-        hc_ev = "仅有 1 次被采纳的有效互助。"
-    elif profile.peer_help_multi_thread_multi_week:
-        hc_score = 100
-        hc_ev = f"在多个不同线程且跨多周持续提供有效互助（共 {help_acc} 次）。"
-    else:
-        hc_score = 60
-        hc_ev = f"提供 {help_acc} 次有效互助，集中在少数线程或同一周内。"
-
-    t6_subs = (
-        SubMetricScore("help_effectiveness", he_score, _tier_label(he_score), he_ev),
-        SubMetricScore("help_continuity", hc_score, _tier_label(hc_score), hc_ev),
-    )
-    t6_vals = [s.score for s in t6_subs if s.score is not None]
-    t6_dim_score = (sum(t6_vals) / len(t6_vals)) if t6_vals else None
-    d_t6 = DimensionScore("T6_peer_help", policy.weight_t6_peer_help, t6_dim_score, _tier_label(t6_dim_score), t6_subs)
-
-    all_dims = (d_t1, d_t2, d_t3, d_t4, d_t5, d_t6)
-    evaluable = [d for d in all_dims if d.score is not None]
-    weight_sum = sum(d.weight for d in evaluable)
-    raw_weighted = (sum((d.score or 0.0) * d.weight for d in evaluable) / weight_sum) if weight_sum > 0 else None
-
-    # Positive declaration consistency alone requires >= min_n closed history so newcomers don't cut queue,
-    # whereas verified negative integrity (decl_score == 20 or comp_score is not None) ALWAYS takes effect immediately (#22)!
-    has_closed_history = ((profile.closed_prs_total or 0) + (profile.decided_issues_count or 0)) >= min_n
-    t4_qualifies_behavior = (comp_score is not None) or (decl_score == 20) or (decl_score is not None and has_closed_history)
-    behavioral_sufficient = any(d.score is not None for d in (d_t2, d_t3, d_t6)) or t4_qualifies_behavior
-    trust_score = round(raw_weighted, 2) if (raw_weighted is not None and behavioral_sufficient) else None
-
-    return {
-        "trust_score": trust_score,
-        "raw_weighted_score": round(raw_weighted, 2) if raw_weighted is not None else None,
-        "trust_tier": _tier_label(trust_score),
-        "behavioral_evidence_sufficient": behavioral_sufficient,
-        "applicable_weight_sum": round(weight_sum, 4),
-        "dimensions": {d.dimension: d.to_dict() for d in all_dims},
-    }
-
-
 def evaluate_anti_abuse_signals(
     profile: ContributorProfile | None,
     policy: TrustGatePolicy,
 ) -> dict[str, Any]:
-    """Run S1..S6 deterministic anti-abuse / community-thief detectors grounded in cann/ops-nn empirical patterns."""
+    """Run S1..S6 deterministic anti-abuse / machine points-farming detectors grounded in cann/ops-nn empirical patterns."""
     signals: list[dict[str, Any]] = []
     if profile is None:
         return {
@@ -506,7 +250,7 @@ def evaluate_anti_abuse_signals(
         }
     )
 
-    # S3: Mass low-yield / rejected graveyard (never treats missing numerator as 0 merged #20!)
+    # S3: Mass low-yield / rejected graveyard
     closed_prs = profile.closed_prs_total or 0
     has_pr_outcome_counts = (
         profile.closed_unmerged_prs_count is not None or profile.merged_prs_count is not None
@@ -658,15 +402,9 @@ def evaluate_anti_abuse_signals(
     crit_codes = [s["code"] for s in signals if s["severity"] == "critical"]
     warn_codes = [s["code"] for s in signals if s["severity"] == "warning"]
 
-    # Primary repo-level criticals (excluding corroborative S6)
     primary_crit_count = sum(1 for c in crit_codes if c != "S6_cross_repo_farming")
-    # Substantive quality/abuse criticals (S2, S3, S4, S5): even a single critical here demands manual hold (`elevated`),
-    # whereas S1 (CLI/Agent cadence) alone without quality/abuse problems remains `watch` (#02)!
     substantive_crit_codes = [c for c in crit_codes if c not in ("S1_machine_burst", "S6_cross_repo_farming")]
     non_cadence_warnings = [c for c in warn_codes if c not in ("S1_machine_burst", "S6_cross_repo_farming")]
-
-    # Note (#13): S1 + S6 alone (without any S2/S3/S4/S5 quality or abuse signal in the target repo) reaches at most `elevated`
-    # rather than `critical` auto-intercept, preventing unverified issue bursts + remote activity from auto-blocking without quality evidence.
     has_repo_quality_or_abuse_signal = bool(substantive_crit_codes or non_cadence_warnings)
 
     if len(crit_codes) >= 2 and primary_crit_count >= 1 and (primary_crit_count >= 2 or has_repo_quality_or_abuse_signal):
@@ -693,6 +431,556 @@ def evaluate_anti_abuse_signals(
     }
 
 
+def compute_trust_dimensions(
+    profile: ContributorProfile | None,
+    policy: TrustGatePolicy,
+    *,
+    anti_abuse: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute 4-Dimension (T1..T8) × 3-Tier (redline / advisory / preferred) contributor trust profile."""
+    if profile is None:
+        empty_dims = (
+            DimensionScore("D1_identity_clarity", "身份清晰度", policy.weight_d1_identity_clarity, None, None, None, False, "N/A", ()),
+            DimensionScore("D2_participation_attitude", "参与态度", policy.weight_d2_participation_attitude, None, None, None, False, "N/A", ()),
+            DimensionScore("D3_delivery_quality", "交付质量", policy.weight_d3_delivery_quality, None, None, None, False, "N/A", ()),
+            DimensionScore("D4_community_recognition", "社区认可度", policy.weight_d4_community_recognition, None, None, None, False, "N/A", ()),
+        )
+        return {
+            "model_version": "4d-t1-t8-3tier-v4",
+            "redline_triggered": False,
+            "triggered_redlines": [],
+            "advisory_score": None,
+            "preferred_bonus": 0.0,
+            "trust_score": None,
+            "raw_weighted_score": None,
+            "trust_tier": "N/A",
+            "behavioral_evidence_sufficient": False,
+            "applicable_weight_sum": 0.0,
+            "review_depth_policy": "determined_by_change_impact_only",
+            "talent_cultivation": {
+                "eligible_for_candidate_committer": False,
+                "reason": "冷启动待建档贡献者，尚无足够历史交付样本。",
+            },
+            "dimensions": {d.dimension: d.to_dict() for d in empty_dims},
+        }
+
+    if anti_abuse is None:
+        anti_abuse = evaluate_anti_abuse_signals(profile, policy)
+
+    min_n = policy.min_sample_size
+    is_authoritative_core = bool(
+        profile.role_active
+        and profile.community_role in ("maintainer", "committer")
+        and not profile.personal_banned
+        and not profile.identity_falsified
+        and not profile.org_banned
+        and not profile.confirmed_malicious_behavior
+        and profile.compliance_status not in ("active_violation", "banned_or_revoked")
+    )
+
+    # =========================================================================
+    # Dimension 1: 身份清晰度 (T1 个人身份 & T2 所属单位)
+    # =========================================================================
+    t1_1_score: int | None = None
+    if profile.real_name_verified is True or profile.verified_external_expert:
+        t1_1_score = 100
+        t1_1_ev = "具备已核实的个人实名认证或外部知名专家身份（优选项加分）。"
+    else:
+        t1_1_ev = "未登记平台实名认证记录，优选项记 N/A（不扣分）。"
+
+    t1_2_score: int | None = None
+    if profile.participation_nature == "duty_assigned" or (
+        profile.role_active and profile.community_role in ("maintainer", "committer", "sig_member", "org_member")
+    ):
+        t1_2_score = 100
+        t1_2_ev = "作为明确岗位职责或正式社区席位参与（优选项加分）。"
+    else:
+        t1_2_ev = "个人自发参与或未声明委派性质，优选项记 N/A（不扣分）。"
+
+    t1_3_hit = bool(profile.personal_banned or profile.compliance_status == "banned_or_revoked")
+    t1_3_ev = "命中个人禁令红线（账号受社区封禁或违规撤销资格）。" if t1_3_hit else "无个人禁令。"
+
+    t1_4_hit = bool(profile.identity_falsified)
+    t1_4_ev = "命中身份造假红线（已确认冒用身份、伪造信息或虚报单位）。" if t1_4_hit else "无身份造假记录。"
+
+    t2_org_score: int | None = None
+    if profile.affiliation_tier == "lead_org":
+        t2_org_score = 100
+        t2_org_ev = "已核实所属单位为当前项目主导单位（优选项加分）。"
+    elif profile.affiliation_tier == "partner_org":
+        t2_org_score = 80
+        t2_org_ev = f"已核实所属单位为项目合作单位（{profile.affiliation_type or 'partner'}，优选项加分）。"
+    else:
+        t2_org_ev = "未绑定主导/合作单位身份，优选项记 N/A（不扣分）。"
+
+    t2_3_hit = bool(profile.org_banned)
+    t2_3_ev = "命中单位禁令红线（所属单位被社区明确禁止参与）。" if t2_3_hit else "无单位禁令。"
+
+    d1_subs = (
+        SubMetricScore("T1.1_personal_real_name", "T1", "preferred", t1_1_score, _tier_label(t1_1_score), t1_1_ev),
+        SubMetricScore("T1.2_participation_nature", "T1", "preferred", t1_2_score, _tier_label(t1_2_score), t1_2_ev),
+        SubMetricScore(
+            "T1.3_personal_ban",
+            "T1",
+            "redline",
+            0 if t1_3_hit else None,
+            _tier_label(0 if t1_3_hit else None, redline=t1_3_hit),
+            t1_3_ev,
+            triggered_redline=t1_3_hit,
+        ),
+        SubMetricScore(
+            "T1.4_identity_fraud",
+            "T1",
+            "redline",
+            0 if t1_4_hit else None,
+            _tier_label(0 if t1_4_hit else None, redline=t1_4_hit),
+            t1_4_ev,
+            triggered_redline=t1_4_hit,
+        ),
+        SubMetricScore("T2.1_org_identity", "T2", "preferred", t2_org_score, _tier_label(t2_org_score), t2_org_ev),
+        SubMetricScore("T2.2_org_relationship", "T2", "preferred", t2_org_score, _tier_label(t2_org_score), t2_org_ev),
+        SubMetricScore(
+            "T2.3_org_ban",
+            "T2",
+            "redline",
+            0 if t2_3_hit else None,
+            _tier_label(0 if t2_3_hit else None, redline=t2_3_hit),
+            t2_3_ev,
+            triggered_redline=t2_3_hit,
+        ),
+    )
+    d1 = _build_dimension("D1_identity_clarity", "身份清晰度", policy.weight_d1_identity_clarity, d1_subs)
+
+    # =========================================================================
+    # Dimension 3: 交付质量 (T6 交付可靠性 — PR + Issue 双轨，不设红线)
+    # Computed before T5.1 so valid delivery rate guards T5.1 preferred volume bonus.
+    # =========================================================================
+    pr_comp_score: int | None = None
+    pr_rate_val: float | None = None
+    closed_prs = profile.closed_prs_total or 0
+    merged_prs = profile.merged_prs_count
+    if closed_prs < min_n or (merged_prs is None and profile.pr_completion_rate_decayed is None):
+        pr_comp_ev = f"历史已结项且有合入统计的 PR 不足 {min_n} 个（当前已结项={closed_prs}），记 N/A。"
+    else:
+        pr_rate_val, rate_mode = _select_rate(
+            decayed_rate=profile.pr_completion_rate_decayed,
+            profile_half_life=profile.decay_half_life_days_used,
+            policy_half_life=policy.time_decay_half_life_days,
+            numerator=merged_prs,
+            denominator=closed_prs,
+            metric_label="T6.1.pr_completion",
+        )
+        if pr_rate_val is None:
+            pr_comp_ev = "缺少合入分子计数，记 N/A。"
+        else:
+            if pr_rate_val >= 0.80:
+                pr_comp_score = 100
+            elif pr_rate_val >= 0.50:
+                pr_comp_score = 60
+            else:
+                pr_comp_score = 20
+            m_disp = str(merged_prs) if merged_prs is not None else "预聚合"
+            pr_comp_ev = f"历史已结项 PR {closed_prs} 个（合入 {m_disp} 个），{rate_mode}达成率 {pr_rate_val * 100:.1f}%。"
+
+    iss_val_score: int | None = None
+    iss_rate_val: float | None = None
+    decided_iss = profile.decided_issues_count or 0
+    valid_iss = profile.valid_issues_count
+    rej_iss = profile.rejected_or_throttled_issues_count
+    if decided_iss < min_n or (valid_iss is None and profile.issue_validity_rate_decayed is None):
+        iss_val_ev = f"已有明确有效/驳回结论的历史关闭 Issue 不足 {min_n} 个（当前={decided_iss}），记 N/A。"
+    else:
+        iss_rate_val, irate_mode = _select_rate(
+            decayed_rate=profile.issue_validity_rate_decayed,
+            profile_half_life=profile.decay_half_life_days_used,
+            policy_half_life=policy.time_decay_half_life_days,
+            numerator=valid_iss,
+            denominator=decided_iss,
+            metric_label="T6.1.issue_validity",
+        )
+        if iss_rate_val is None:
+            iss_val_ev = "缺少有效 Issue 计数，记 N/A。"
+        else:
+            if iss_rate_val >= 0.80:
+                iss_val_score = 100
+            elif iss_rate_val >= 0.50:
+                iss_val_score = 60
+            else:
+                iss_val_score = 20
+            iss_val_ev = (
+                f"已有明确结论的关闭 Issue {decided_iss} 个（有效 {valid_iss if valid_iss is not None else '-'} 个，"
+                f"驳回/冗余占CI/限流 {rej_iss if rej_iss is not None else '-'} 个），{irate_mode}有效率 {iss_rate_val * 100:.1f}%。"
+            )
+
+    t6_1_parts = [sc for sc in (pr_comp_score, iss_val_score) if sc is not None]
+    t6_1_score: int | None = round(sum(t6_1_parts) / len(t6_1_parts)) if t6_1_parts else None
+    t6_1_ev = f"{pr_comp_ev} {iss_val_ev}".strip()
+
+    t6_2_score: int | None = None
+    if profile.first_pass_ci_rate is None:
+        t6_2_ev = "暂无历史首次测试通过率统计，记 N/A。"
+    else:
+        if profile.first_pass_ci_rate >= 0.80:
+            t6_2_score = 100
+        elif profile.first_pass_ci_rate >= 0.50:
+            t6_2_score = 60
+        else:
+            t6_2_score = 20
+        t6_2_ev = f"历史 PR 首次测试通过率 {profile.first_pass_ci_rate * 100:.1f}%。"
+
+    t6_3_score: int | None = None
+    if profile.review_rework_rate is None:
+        t6_3_ev = "暂无评审缺陷返工统计，记 N/A。"
+    else:
+        if profile.review_rework_rate <= 0.20:
+            t6_3_score = 100
+        elif profile.review_rework_rate <= 0.50:
+            t6_3_score = 60
+        else:
+            t6_3_score = 20
+        t6_3_ev = f"历史评审因缺陷返工比例 {profile.review_rework_rate * 100:.1f}%。"
+
+    t6_4_score: int | None = None
+    merged_for_reg = merged_prs or 0
+    if merged_for_reg < min_n or (
+        profile.attributed_regressions_resolved == 0 and profile.attributed_regressions_unresolved == 0
+    ):
+        t6_4_ev = "已合入 PR 不足或无已确认归因的交付后缺陷记录，记 N/A。"
+    elif profile.attributed_regressions_unresolved > 0:
+        t6_4_score = 20
+        t6_4_ev = f"存在 {profile.attributed_regressions_unresolved} 项归因于历史交付且仍未解决的缺陷/回归。"
+    else:
+        t6_4_score = 60
+        t6_4_ev = f"历史曾有 {profile.attributed_regressions_resolved} 项交付后归因问题，均已修复或回滚。"
+
+    d3_subs = (
+        SubMetricScore("T6.1_delivery_achievement", "T6", "advisory", t6_1_score, _tier_label(t6_1_score), t6_1_ev),
+        SubMetricScore("T6.1a_pr_completion", "T6", "advisory", pr_comp_score, _tier_label(pr_comp_score), pr_comp_ev),
+        SubMetricScore("T6.1b_issue_validity", "T6", "advisory", iss_val_score, _tier_label(iss_val_score), iss_val_ev),
+        SubMetricScore("T6.2_first_pass_test", "T6", "advisory", t6_2_score, _tier_label(t6_2_score), t6_2_ev),
+        SubMetricScore("T6.3_review_rework", "T6", "advisory", t6_3_score, _tier_label(t6_3_score), t6_3_ev),
+        SubMetricScore("T6.4_post_delivery_defects", "T6", "advisory", t6_4_score, _tier_label(t6_4_score), t6_4_ev),
+    )
+    # Exclude T6.1 rollup duplicate when averaging D3 so T6.1a/T6.1b/T6.2/T6.3/T6.4 weight evenly
+    d3_calc_subs = (d3_subs[1], d3_subs[2], d3_subs[3], d3_subs[4], d3_subs[5])
+    d3_core = _build_dimension("D3_delivery_quality", "交付质量", policy.weight_d3_delivery_quality, d3_calc_subs)
+    d3 = DimensionScore(
+        dimension=d3_core.dimension,
+        label=d3_core.label,
+        weight=d3_core.weight,
+        score=d3_core.score,
+        advisory_score=d3_core.advisory_score,
+        preferred_score=d3_core.preferred_score,
+        redline_triggered=False,
+        tier=d3_core.tier,
+        sub_metrics=d3_subs,
+    )
+
+    # =========================================================================
+    # Dimension 2: 参与态度 (T3 响应跟进, T4 诚信守规, T5 社区投入)
+    # =========================================================================
+    act_n = profile.actionable_review_items_count or 0
+    t3_1_score: int | None = None
+    re_score: int | None = None
+    if act_n < min_n:
+        t3_1_ev = f"需要回应的评审/补证评论为 {act_n} 条（少于 {min_n}），记 N/A。"
+        re_ev = t3_1_ev
+    else:
+        med_wd = profile.median_response_workdays
+        if med_wd is None:
+            t3_1_ev = "缺少工作日响应时长统计，记 N/A。"
+        else:
+            if med_wd <= 7.0:
+                t3_1_score = 100
+            elif med_wd <= 14.0:
+                t3_1_score = 60
+            else:
+                t3_1_score = 20
+            t3_1_ev = f"需回应事项 {act_n} 条，首次实质回应中位耗时 {med_wd:.1f} 个自然工作日。"
+
+        if profile.effective_responses_count is None:
+            re_ev = "缺少实质对题回应计数，记 N/A。"
+        else:
+            eff_rate = min(1.0, profile.effective_responses_count / act_n)
+            re_score = 100 if eff_rate >= 0.80 else (60 if eff_rate >= 0.50 else 20)
+            re_ev = f"需回应评论 {act_n} 条中实质响应 {profile.effective_responses_count} 条（{eff_rate * 100:.1f}%）。"
+
+    foll_req = profile.followup_required_items_count or 0
+    fc_score: int | None = None
+    if foll_req < min_n or profile.followup_completed_items_count is None:
+        fc_ev = f"需持续跟进落实事项为 {foll_req} 个（少于 {min_n}），记 N/A。"
+    else:
+        fc_rate = min(1.0, profile.followup_completed_items_count / foll_req)
+        fc_score = 100 if fc_rate >= 0.80 else (60 if fc_rate >= 0.50 else 20)
+        fc_ev = f"需持续跟进事项 {foll_req} 个，交代并闭环落实 {profile.followup_completed_items_count} 个（{fc_rate * 100:.1f}%）。"
+
+    t3_2_parts = [sc for sc in (re_score, fc_score) if sc is not None]
+    t3_2_score: int | None = round(sum(t3_2_parts) / len(t3_2_parts)) if t3_2_parts else None
+    t3_2_ev = f"{re_ev} {fc_ev}".strip()
+
+    # T4 诚信守规
+    decl_n = profile.verifiable_declarations_count or 0
+    incons_n = profile.inconsistent_declarations_count or 0
+    t4_1_score: int | None = None
+    if decl_n == 0:
+        t4_1_ev = "无可核验的验证/披露声明记录，记 N/A。"
+    elif incons_n > 0:
+        t4_1_score = 20
+        t4_1_ev = f"核验 {decl_n} 项陈述声明，发现 {incons_n} 项与日志/代码事实不符。"
+    else:
+        t4_1_score = 100
+        t4_1_ev = f"核验 {decl_n} 项陈述声明，全部与事实一致。"
+
+    t4_2_score: int | None = None
+    if profile.compliance_status == "violation_resolved":
+        t4_2_score = 60
+        t4_2_ev = "历史曾有开发规范或配额提醒，均已纠正。"
+    else:
+        t4_2_ev = "未发现一般开发规范违纪记录，记 N/A（不虚抬总分）。"
+
+    t4_3_score: int | None = 100 if profile.cla_dco_signed is True else None
+    t4_3_ev = "已签署 CLA/DCO 并遵守社区协作文化（优选项加分）。" if t4_3_score == 100 else "未传入独立文化遵守加分标记，记 N/A（不扣分）。"
+
+    compound_machine_abuse = bool(not is_authoritative_core and anti_abuse["risk_level"] == "critical")
+    t4_4_hit = bool(
+        profile.confirmed_malicious_behavior
+        or profile.compliance_status == "active_violation"
+        or compound_machine_abuse
+    )
+    if t4_4_hit:
+        mal_reasons: list[str] = []
+        if profile.confirmed_malicious_behavior:
+            mal_reasons.append("已确认存在编造报告/验证结果或恶意破坏行为")
+        if profile.compliance_status == "active_violation":
+            notes_str = "；".join(profile.violation_notes[:3]) if profile.violation_notes else "存在未纠正恶意/限流违规"
+            mal_reasons.append(notes_str)
+        if compound_machine_abuse:
+            mal_reasons.append(f"命中复合型机器刷单/滥用门禁特征（{', '.join(anti_abuse['critical_codes'])}）")
+        t4_4_ev = "命中恶意行为红线：" + "；".join(mal_reasons) + "。"
+    else:
+        t4_4_ev = "无已确认恶意行为。"
+
+    # T5 社区投入 (优选项 — 具备加分，不具备记 N/A 绝不扣分)
+    valid_deliveries = (merged_prs or 0) + (valid_iss or 0)
+    quality_ok_for_volume = (d3.advisory_score is None) or (d3.advisory_score >= 60.0)
+    t5_1_score: int | None = None
+    if quality_ok_for_volume and valid_deliveries >= 15:
+        t5_1_score = 100
+        t5_1_ev = f"累计有效交付 {valid_deliveries} 项，规模突出（优选项加分）。"
+    elif quality_ok_for_volume and valid_deliveries >= 5:
+        t5_1_score = 80
+        t5_1_ev = f"累计有效交付 {valid_deliveries} 项（优选项加分）。"
+    else:
+        t5_1_ev = "有效交付数量未达优选加分线或交付率偏低，优选项记 N/A（不扣分）。"
+
+    t5_2_score: int | None = None
+    if (profile.active_months_count or 0) >= 6:
+        t5_2_score = 100
+        t5_2_ev = f"跨 {profile.active_months_count} 个月长期持续参与社区贡献（优选项加分）。"
+    elif (profile.active_months_count or 0) >= 3:
+        t5_2_score = 80
+        t5_2_ev = f"跨 {profile.active_months_count} 个月稳定参与（优选项加分）。"
+    else:
+        t5_2_ev = "暂无多周期持续活跃统计，优选项记 N/A（不扣分）。"
+
+    help_acc = profile.peer_help_accepted_count or 0
+    t5_3_score: int | None = None
+    if help_acc >= 2 and profile.peer_help_multi_thread_multi_week:
+        t5_3_score = 100
+        t5_3_ev = f"跨多线程跨多周主动提供实质互助 {help_acc} 次（优选项加分）。"
+    elif help_acc >= 1:
+        t5_3_score = 80
+        t5_3_ev = f"主动在他人事项中提供实质互助 {help_acc} 次（优选项加分）。"
+    else:
+        t5_3_ev = "暂无被确认的社区互助记录，优选项记 N/A（不扣分）。"
+
+    t5_4_score: int | None = None
+    if profile.activity_highest_depth in ("produced_outcome", "organized_or_mentored") or (profile.activity_types_count or 0) >= 3:
+        t5_4_score = 100
+        t5_4_ev = f"深度参与社区活动（类型数={profile.activity_types_count or 1}，最高投入={profile.activity_highest_depth or 'multi'}，优选项加分）。"
+    elif profile.activity_highest_depth == "participated" or (profile.activity_types_count or 0) >= 1:
+        t5_4_score = 80
+        t5_4_ev = f"参与 {profile.activity_types_count or 1} 类社区活动（优选项加分）。"
+    else:
+        t5_4_ev = "暂无已绑定的代码仓外社区活动记录，优选项记 N/A（不扣分）。"
+
+    d2_subs = (
+        SubMetricScore("T3.1_response_timeliness", "T3", "advisory", t3_1_score, _tier_label(t3_1_score), t3_1_ev),
+        SubMetricScore("T3.2_followup_execution", "T3", "advisory", t3_2_score, _tier_label(t3_2_score), t3_2_ev),
+        SubMetricScore("T4.1_statement_truthfulness", "T4", "advisory", t4_1_score, _tier_label(t4_1_score), t4_1_ev),
+        SubMetricScore("T4.2_dev_norm_compliance", "T4", "advisory", t4_2_score, _tier_label(t4_2_score), t4_2_ev),
+        SubMetricScore("T4.3_culture_compliance", "T4", "preferred", t4_3_score, _tier_label(t4_3_score), t4_3_ev),
+        SubMetricScore(
+            "T4.4_malicious_behavior",
+            "T4",
+            "redline",
+            0 if t4_4_hit else None,
+            _tier_label(0 if t4_4_hit else None, redline=t4_4_hit),
+            t4_4_ev,
+            triggered_redline=t4_4_hit,
+        ),
+        SubMetricScore("T5.1_delivery_volume", "T5", "preferred", t5_1_score, _tier_label(t5_1_score), t5_1_ev),
+        SubMetricScore("T5.2_participation_continuity", "T5", "preferred", t5_2_score, _tier_label(t5_2_score), t5_2_ev),
+        SubMetricScore("T5.3_peer_help", "T5", "preferred", t5_3_score, _tier_label(t5_3_score), t5_3_ev),
+        SubMetricScore("T5.4_activity_engagement", "T5", "preferred", t5_4_score, _tier_label(t5_4_score), t5_4_ev),
+    )
+    d2 = _build_dimension("D2_participation_attitude", "参与态度", policy.weight_d2_participation_attitude, d2_subs)
+
+    # =========================================================================
+    # Dimension 4: 社区认可度 (T7 正式评价 & T8 成员反馈 — 不设红线)
+    # =========================================================================
+    t7_1_score: int | None = None
+    if profile.role_active and profile.community_role in ("maintainer", "committer"):
+        t7_1_score = 100
+        t7_1_ev = f"持有本仓正式授予的核心社区席位：{profile.community_role}（优选项加分）。"
+    elif (profile.role_active and profile.community_role in ("sig_member", "org_member", "other_repo_role")) or profile.verified_external_expert:
+        t7_1_score = 80
+        seat_desc = "外部知名技术专家" if profile.verified_external_expert else profile.community_role
+        t7_1_ev = f"持有社区授予席位或专家认证：{seat_desc}（优选项加分）。"
+    else:
+        t7_1_ev = "无社区正式授予席位，优选项记 N/A（不扣分）。"
+
+    t7_2_score: int | None = 100 if (profile.community_honors_count or 0) > 0 else None
+    t7_2_ev = f"获得 {profile.community_honors_count} 项社区荣誉/奖项（优选项加分）。" if t7_2_score == 100 else "暂无社区荣誉记录，优选项记 N/A（不扣分）。"
+
+    t7_3_score: int | None = None
+    if profile.formal_sanctions_count > 0:
+        t7_3_score = 20
+        t7_3_ev = f"存在 {profile.formal_sanctions_count} 次社区正式处分记录（通过建议项调低优先级）。"
+    else:
+        t7_3_ev = "无社区正式处分记录，记 N/A。"
+
+    pos_fb = profile.positive_delivery_feedback_count or 0
+    neg_fb = profile.negative_delivery_feedback_count or 0
+    t8_1_score: int | None = None
+    if (pos_fb + neg_fb) < min_n:
+        t8_1_ev = f"明确成员交付评价反馈不足 {min_n} 条，记 N/A。"
+    else:
+        fb_rate = pos_fb / (pos_fb + neg_fb)
+        t8_1_score = 100 if fb_rate >= 0.80 else (60 if fb_rate >= 0.50 else 20)
+        t8_1_ev = f"收到成员交付评价 {pos_fb + neg_fb} 条（正向肯定 {pos_fb} 条，占比 {fb_rate * 100:.1f}%）。"
+
+    help_n = profile.peer_help_comments_count or 0
+    t8_2_score: int | None = None
+    if help_n < min_n:
+        t8_2_ev = f"他人事项互助反馈样本为 {help_n} 条（少于 {min_n}），记 N/A。"
+    else:
+        hrate = min(1.0, help_acc / help_n)
+        t8_2_score = 100 if hrate >= 0.80 else (60 if hrate >= 0.50 else 20)
+        t8_2_ev = f"提供互助 {help_n} 条，获正向采纳/致谢 {help_acc} 次（{hrate * 100:.1f}%）。"
+
+    d4_subs = (
+        SubMetricScore("T7.1_community_seat", "T7", "preferred", t7_1_score, _tier_label(t7_1_score), t7_1_ev),
+        SubMetricScore("T7.2_community_honor", "T7", "preferred", t7_2_score, _tier_label(t7_2_score), t7_2_ev),
+        SubMetricScore("T7.3_formal_sanction", "T7", "advisory", t7_3_score, _tier_label(t7_3_score), t7_3_ev),
+        SubMetricScore("T8.1_delivery_feedback", "T8", "advisory", t8_1_score, _tier_label(t8_1_score), t8_1_ev),
+        SubMetricScore("T8.2_help_feedback", "T8", "advisory", t8_2_score, _tier_label(t8_2_score), t8_2_ev),
+    )
+    d4 = _build_dimension("D4_community_recognition", "社区认可度", policy.weight_d4_community_recognition, d4_subs)
+
+    # =========================================================================
+    # 3-Tier Synthesis (红线拦截 -> 建议项基础分 -> 优选项加分) + 高潜长期培养评估
+    # =========================================================================
+    all_dims = (d1, d2, d3, d4)
+    triggered_redlines = [
+        {"dimension": d.dimension, "dimension_label": d.label, "code": s.name, "indicator": s.indicator, "evidence": s.evidence}
+        for d in all_dims
+        for s in d.sub_metrics
+        if s.triggered_redline
+    ]
+    redline_triggered = len(triggered_redlines) > 0
+
+    evaluable_adv_dims = [d for d in all_dims if d.advisory_score is not None]
+    adv_weight_sum = sum(d.weight for d in evaluable_adv_dims)
+    advisory_score = (
+        sum((d.advisory_score or 0.0) * d.weight for d in evaluable_adv_dims) / adv_weight_sum
+        if adv_weight_sum > 0
+        else None
+    )
+
+    # Anti-shell-queueing invariant: positive declaration consistency alone without >= min_n closed history
+    # does not fabricate behavioral score, whereas verified negative integrity (T4.1==20, T4.2, T7.3) ALWAYS takes effect immediately!
+    has_closed_history = ((profile.closed_prs_total or 0) + (profile.decided_issues_count or 0)) >= min_n
+    t4_qualifies_behavior = (t4_2_score is not None) or (t4_1_score == 20) or (t4_1_score is not None and has_closed_history)
+    other_advisory_present = any(
+        sc is not None for sc in (t3_1_score, t3_2_score, t6_1_score, t6_2_score, t6_3_score, t6_4_score, t7_3_score, t8_1_score, t8_2_score)
+    )
+    behavioral_sufficient = other_advisory_present or t4_qualifies_behavior
+
+    observed_pref_scores = [
+        float(s.score)
+        for d in all_dims
+        for s in d.sub_metrics
+        if s.level == "preferred" and s.score is not None
+    ]
+    if observed_pref_scores and not redline_triggered and advisory_score is not None and advisory_score >= policy.trust_defer_threshold:
+        pref_ratio = sum(observed_pref_scores) / (len(observed_pref_scores) * 100.0)
+        preferred_bonus = round(min(policy.max_preferred_bonus, pref_ratio * min(policy.max_preferred_bonus, len(observed_pref_scores) * 2.5)), 2)
+    else:
+        preferred_bonus = 0.0
+
+    if redline_triggered:
+        # Positive表现不能抵消红线! Keep diagnostic advisory_score separate, lock effective trust_tier to redline.
+        trust_score: float | None = round(advisory_score, 2) if (advisory_score is not None and behavioral_sufficient) else 0.0
+        trust_tier = "redline"
+    elif advisory_score is not None and behavioral_sufficient:
+        trust_score = round(min(100.0, advisory_score + preferred_bonus), 2)
+        trust_tier = _tier_label(trust_score)
+    else:
+        trust_score = None
+        trust_tier = "N/A"
+
+    evaluable_all = [d for d in all_dims if d.score is not None]
+    all_weight_sum = sum(d.weight for d in evaluable_all)
+    raw_weighted = (
+        sum((d.score or 0.0) * d.weight for d in evaluable_all) / all_weight_sum
+        if all_weight_sum > 0
+        else None
+    )
+
+    # Use Case 5: High-potential contributor talent cultivation evaluation (Contributor -> Candidate Committer)
+    is_external_candidate = profile.community_role not in ("maintainer", "committer")
+    t3_ok = (d2.advisory_score is None) or (d2.advisory_score >= 60.0)
+    t6_strong = (d3.advisory_score is not None) and (d3.advisory_score >= 80.0)
+    sustained_volume = (merged_prs or 0) >= policy.cultivation_min_merged_prs
+    eligible_cultivation = bool(
+        is_external_candidate
+        and not redline_triggered
+        and anti_abuse["risk_level"] == "none"
+        and t6_strong
+        and t3_ok
+        and sustained_volume
+    )
+    if eligible_cultivation:
+        cultivation_reason = (
+            f"外部贡献者已稳定合入 {merged_prs} 项 PR，交付质量优秀（D3={d3.advisory_score:.1f}）且零刷单/违规信号，"
+            "建议 SIG Maintainer 重点关注并评估纳入观察期候补 Committer（candidate_committers）长期培养。"
+        )
+    elif not is_external_candidate:
+        cultivation_reason = f"当前已担任社区核心席位（{profile.community_role}），无需重复提名候补培养。"
+    else:
+        cultivation_reason = "暂未达到候补 Committer 提名阈值（需零红线/零异常信号、合入 PR >= 10 且交付质量 >= 80）。"
+
+    return {
+        "model_version": "4d-t1-t8-3tier-v4",
+        "redline_triggered": redline_triggered,
+        "triggered_redlines": triggered_redlines,
+        "advisory_score": round(advisory_score, 2) if advisory_score is not None else None,
+        "preferred_bonus": preferred_bonus,
+        "trust_score": trust_score,
+        "raw_weighted_score": round(raw_weighted, 2) if raw_weighted is not None else None,
+        "trust_tier": trust_tier,
+        "behavioral_evidence_sufficient": behavioral_sufficient,
+        "applicable_weight_sum": round(adv_weight_sum, 4),
+        "review_depth_policy": "determined_by_change_impact_only",
+        "talent_cultivation": {
+            "eligible_for_candidate_committer": eligible_cultivation,
+            "reason": cultivation_reason,
+        },
+        "dimensions": {d.dimension: d.to_dict() for d in all_dims},
+    }
+
+
 def evaluate_admission_verdict(
     *,
     work_item: WorkItem,
@@ -705,24 +993,30 @@ def evaluate_admission_verdict(
     llm_cues: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Produce deterministic 3-tier verdict (`intercept` | `defer` | `admit`), Compile gate recommendation,
-    static-check remediation flywheel credit, and Maintainer queue digest."""
+    static-check remediation flywheel credit, talent cultivation hint, and Maintainer queue digest."""
     trust_score: float | None = trust_result["trust_score"]
+    advisory_score: float | None = trust_result["advisory_score"]
     beh_sufficient: bool = trust_result["behavioral_evidence_sufficient"]
-    t1_score = trust_result["dimensions"]["T1_identity"]["score"]
-    t3_score = trust_result["dimensions"]["T3_collaboration"]["score"]
+    redline_triggered: bool = trust_result["redline_triggered"]
+    triggered_redlines: list[dict[str, Any]] = trust_result["triggered_redlines"]
+
+    d1_pref = trust_result["dimensions"]["D1_identity_clarity"]["preferred_score"]
+    d4_pref = trust_result["dimensions"]["D4_community_recognition"]["preferred_score"]
+    d2_subs = {m["name"]: m["score"] for m in trust_result["dimensions"]["D2_participation_attitude"]["sub_metrics"]}
+    t3_scores = [sc for sc in (d2_subs.get("T3.1_response_timeliness"), d2_subs.get("T3.2_followup_execution")) if sc is not None]
+    t3_score: float | None = (sum(t3_scores) / len(t3_scores)) if t3_scores else None
     sc: StaticCheckContext = work_item.static_check
 
-    # Exemption strictly limited to active repository maintainer / committer (#02)
     is_authoritative_core = bool(
         profile is not None
         and profile.role_active
         and profile.community_role in ("maintainer", "committer")
-        and profile.compliance_status not in ("active_violation", "banned_or_revoked")
+        and not redline_triggered
     )
     is_verified_expert = bool(
         profile is not None
         and profile.verified_external_expert
-        and profile.compliance_status not in ("active_violation", "banned_or_revoked")
+        and not redline_triggered
     )
 
     verified_remediation = sc.is_verified_remediation()
@@ -731,32 +1025,24 @@ def evaluate_admission_verdict(
     reasons: list[str] = []
     static_check_credit_applied = False
 
-    # 1. Hard INTERCEPT redlines: external compound critical risk is NEVER waived by high historical T (#02)!
-    hard_compliance_block = bool(
-        profile is not None and profile.compliance_status in ("banned_or_revoked", "active_violation")
-    )
-    compound_thief_block = bool(
-        not is_authoritative_core and anti_abuse["risk_level"] == "critical"
-    )
-
-    if hard_compliance_block or compound_thief_block:
+    # 1. Hard INTERCEPT: strictly and exclusively governed by the 4 Redlines (T1.3, T1.4, T2.3, T4.4).
+    #    Positive delivery/recognition scores NEVER offset a triggered redline!
+    compound_thief_block = bool(not is_authoritative_core and anti_abuse["risk_level"] == "critical")
+    if redline_triggered or compound_thief_block:
         verdict = "intercept"
         queue_priority = "rejected_at_gate"
         compile_gate = "block_compile"
-        archetype = "suspected_points_farmer" if compound_thief_block else "compliance_restricted_account"
-        if hard_compliance_block and profile is not None:
-            note_txt = "；".join(profile.violation_notes[:2]) if profile.violation_notes else profile.compliance_status
-            reasons.append(f"命中 T4 守规红线（{note_txt}）")
-        if compound_thief_block:
+        archetype = "suspected_points_farmer" if compound_thief_block else "redline_restricted_account"
+        for rl in triggered_redlines:
+            reasons.append(f"触及可信画像红线 {rl['code']}（{rl['evidence']}）")
+        if compound_thief_block and not any(rl["code"] == "T4.4_malicious_behavior" for rl in triggered_redlines):
             reasons.append(
-                f"命中复合型低可信刷单特征（危急信号：{', '.join(anti_abuse['critical_codes'])}"
-                + (f"；预警：{', '.join(anti_abuse['warning_codes'])}" if anti_abuse["warning_codes"] else "")
-                + "）"
+                f"命中复合型机器刷单红线特征（危急信号：{', '.join(anti_abuse['critical_codes'])}）"
             )
     else:
-        # 2. Check DEFER conditions (#02 & R2-12: substantive elevated/S4 abuse ALWAYS holds for manual review, even for core members;
-        #    normal S1 high-output batch PRs by maintainers stay `watch` and are never deferred!)
-        low_trust_flag = beh_sufficient and trust_score is not None and trust_score < policy.trust_defer_threshold
+        # 2. DEFER: governed by advisory items (T3/T4/T6/T7.3/T8) & elevated abuse warnings — never blocks outright, adjusts queue order!
+        eval_score = advisory_score if advisory_score is not None else trust_score
+        low_trust_flag = beh_sufficient and eval_score is not None and eval_score < policy.trust_defer_threshold
         elevated_abuse_flag = (
             anti_abuse["risk_level"] == "elevated"
             or (
@@ -786,7 +1072,7 @@ def evaluate_admission_verdict(
             archetype = "remediated_low_trust_contributor"
             static_check_credit_applied = True
             reasons.append(
-                f"历史信誉偏低（T={trust_score}），但本次已真实修复全部 {sc.findings_resolved}/{sc.findings_total} 项静态检查问题（0 忽略），触发履约加分飞轮恢复常规待审队列"
+                f"日常建议项表现偏低（T={trust_score}），但未触及红线且本次真实修复全部 {sc.findings_resolved}/{sc.findings_total} 项静态检查问题（0 忽略），触发履约加分飞轮恢复常规待审队列"
             )
         elif needs_defer:
             verdict = "defer"
@@ -794,22 +1080,22 @@ def evaluate_admission_verdict(
             compile_gate = "hold_manual_review"
             archetype = "low_trust_deferred_contributor"
             if low_trust_flag:
-                reasons.append(f"历史行为可信分偏低（T={trust_score} < {policy.trust_defer_threshold:.0f}）")
+                reasons.append(f"未触及红线，但建议项历史表现偏低（建议项得分={eval_score:.1f} < {policy.trust_defer_threshold:.0f}），按分级机制调低资源优先级")
             if elevated_abuse_flag:
                 reasons.append(f"存在显著异常提交/门禁风险信号（{', '.join(anti_abuse['triggered_codes'])}），需人工把关")
             if unremediated_static_low_collab:
-                reasons.append(f"本次静态检查仍未修复且历史协作响应分偏低（T3={t3_score}）")
+                reasons.append(f"本次静态检查仍未修复且历史响应跟进偏弱（T3={t3_score:.1f}）")
             if contradictory_remediation_claim:
                 reasons.append("静态检查声明 remediated_pass 但缺乏完整修复计数证据（零发现/部分修复/含忽略），不予豁免人工把关")
-            reasons.append("建议排至评审队列末尾并暂缓自动触发 Compile，交由 Maintainer 查看履约画像后决定")
+            reasons.append("建议排至评审队列末尾并暂缓自动触发 Compile，交由 Maintainer/Committer 查看画像后决定")
         else:
-            # 3. ADMIT: subdivide into expedite vs normal, guarded by freshness & completeness (#01, #02, #03)
+            # 3. ADMIT: subdivide into expedite vs normal, guarded by freshness & completeness
             verdict = "admit"
             if is_authoritative_core:
                 queue_priority = "expedite"
                 compile_gate = "prioritize_compile"
                 archetype = "core_maintainer_or_committer"
-                reasons.append(f"本仓权威在任社区成员（{profile.community_role if profile else 'core'}，T1=100）")
+                reasons.append(f"本仓权威在任社区席位（{profile.community_role if profile else 'core'}，T7.1=100），注：高可信仅提队列优先级、不放宽改动本身所需的审核深度")
             elif is_verified_expert and anti_abuse["critical_count"] == 0 and author_evidence_complete:
                 queue_priority = "expedite"
                 compile_gate = "prioritize_compile"
@@ -825,7 +1111,9 @@ def evaluate_admission_verdict(
                 queue_priority = "expedite"
                 compile_gate = "prioritize_compile"
                 archetype = "high_trust_contributor"
-                reasons.append(f"历史交付与协作记录优秀（T={trust_score} >= {policy.trust_expedite_threshold:.0f}），快照新鲜完整且零危急刷单信号")
+                reasons.append(
+                    f"历史交付质量与参与态度优秀（综合优先级分={trust_score} >= {policy.trust_expedite_threshold:.0f}，含优选项加成 +{trust_result['preferred_bonus']}），快照新鲜完整（注：高可信不放宽审核深度）"
+                )
             elif (
                 policy.enable_static_check_credit_flywheel
                 and verified_remediation
@@ -839,13 +1127,13 @@ def evaluate_admission_verdict(
                 archetype = "trusted_contributor_with_static_credit"
                 static_check_credit_applied = True
                 reasons.append(
-                    f"历史信誉良好（T={trust_score}）且本次真实修复全部 {sc.findings_resolved}/{sc.findings_total} 项静态检查问题，提升评审与 Compile 触发优先级"
+                    f"历史表现良好（T={trust_score}）且本次真实修复全部 {sc.findings_resolved}/{sc.findings_total} 项静态检查问题，提升评审与 Compile 排队优先级"
                 )
-            elif not beh_sufficient and t1_score is None:
+            elif not beh_sufficient and d1_pref is None and d4_pref is None:
                 queue_priority = "normal"
                 compile_gate = "standard_queue"
                 archetype = "cold_start_newcomer"
-                reasons.append("历史已结项样本不足（T=N/A 冷启动新人），未见异常高频刷单信号，按常规准入公平进入后续内容与静态检查")
+                reasons.append("历史已结项样本不足（冷启动待建档 N/A，缺省优选项不扣分），未触及任何红线，按常规队列公平进入后续内容检查")
             else:
                 queue_priority = "normal"
                 compile_gate = "standard_queue"
@@ -857,11 +1145,11 @@ def evaluate_admission_verdict(
                     and not author_evidence_complete
                 ):
                     reasons.append(
-                        f"历史可信分较高（T={trust_score}），但画像快照失鲜（fresh={snapshot_fresh}）或该账号历史/评论详情仅抽样未全量覆盖，稳健取消自动优先放行并按常规队列处理"
+                        f"历史可信表现较高（T={trust_score}），但画像快照失鲜（fresh={snapshot_fresh}）或历史详情仅抽样未全量覆盖，稳健按常规队列处理"
                     )
                 else:
                     reasons.append(
-                        f"常规信誉贡献者（T={trust_score if trust_score is not None else 'N/A'}），未命中拦截或延后红线，正常进入待审队列"
+                        f"常规贡献者（T={trust_score if trust_score is not None else 'N/A'}），未触及红线或置后阈值，正常进入待审队列"
                     )
                 if contradictory_remediation_claim:
                     reasons.append("静态检查声明 remediated_pass 但修复计数不完整，未授予额外优先级加成")
@@ -881,42 +1169,42 @@ def evaluate_admission_verdict(
 
     kind_cn = "PR" if work_item.kind == "pr" else "Issue"
     verdict_cn = {
-        "intercept": "建议拦截（INTERCEPT）",
-        "defer": "建议置后评审并暂缓 Compile（DEFER）",
-        "admit": "建议准入（ADMIT · 优先）" if queue_priority == "expedite" else "建议准入（ADMIT · 常规）",
+        "intercept": "建议拦截（INTERCEPT · 触及红线）",
+        "defer": "建议置后评审并暂缓 Compile（DEFER · 调低优先级）",
+        "admit": "建议准入（ADMIT · 优先队列）" if queue_priority == "expedite" else "建议准入（ADMIT · 常规队列）",
     }[verdict]
-    t_disp = f"{trust_score:.1f}" if trust_score is not None else "N/A（冷启动/不扣分）"
+    t_disp = (
+        f"红线拦截({', '.join(rl['code'] for rl in triggered_redlines)})"
+        if redline_triggered
+        else (f"{trust_score:.1f}" if trust_score is not None else "N/A（待建档/不扣分）")
+    )
 
     executive_summary = (
         f"[{verdict_cn}] {work_item.repository} {kind_cn} #{work_item.number}（提交者 @{work_item.author}）："
-        f"可信画像 T={t_disp}，反刷单风险={anti_abuse['risk_level']}，"
+        f"四维可信画像={t_disp}，反刷单风险={anti_abuse['risk_level']}，"
         f"队列优先级={queue_priority}，门禁建议={compile_gate}。"
         f"核心依据：{'；'.join(reasons)}。"
     )
 
+    d3_subs_map = {m["name"]: m["evidence"] for m in trust_result["dimensions"]["D3_delivery_quality"]["sub_metrics"]}
     maintainer_queue_digest = {
         "contributor_handle": work_item.author,
         "contributor_archetype": archetype,
         "trust_score_display": t_disp,
+        "redline_triggered": redline_triggered,
+        "review_depth_policy": "高可信不放宽审核深度，看多深仅由改动本身的风险与高危目录决定",
+        "talent_cultivation": trust_result["talent_cultivation"],
         "static_check_fulfillment": sc.status,
         "static_check_credit_applied": static_check_credit_applied,
-        "historical_delivery_brief": (
-            trust_result["dimensions"]["T2_delivery"]["sub_metrics"][0]["evidence"]
-            if trust_result["dimensions"]["T2_delivery"]["sub_metrics"]
-            else "暂无历史 PR 交付记录。"
-        ),
-        "historical_issue_brief": (
-            trust_result["dimensions"]["T2_delivery"]["sub_metrics"][2]["evidence"]
-            if len(trust_result["dimensions"]["T2_delivery"]["sub_metrics"]) >= 3
-            else "暂无历史 Issue 结论记录。"
-        ),
+        "historical_delivery_brief": d3_subs_map.get("T6.1a_pr_completion", "暂无历史 PR 交付记录。"),
+        "historical_issue_brief": d3_subs_map.get("T6.1b_issue_validity", "暂无历史 Issue 结论记录。"),
         "recommended_maintainer_action": {
-            "intercept": "建议在准入口拦截退回或按 SIG 在途配额规范提示先闭环存量单，不分配评审人与 Compile 算力。",
-            "defer": "建议置入评审队列末尾，暂不自动触发 Compile；待维护者快速抽检本次静态检查与改动价值后再决定。",
+            "intercept": "触及可信画像红线，建议在准入口直接拦截退回（不分配评审人与 Compile 算力）。",
+            "defer": "未触红线但日常建议项偏低或存异常预警，建议置入评审队列末尾并暂缓自动触发 Compile。",
             "admit": (
-                "高信誉/已履约提交，建议在评审队列中优先排期并放行/代触发 Compile。"
+                "高可信/已履约提交，建议优先分配 CI 与评审队列排期（审核严格度仍按改动影响面执行，不因高可信减免）。"
                 if queue_priority == "expedite"
-                else "建议按常规流程进入后续内容检查（Slop/静态检查）与标准评审队列。"
+                else "建议按常规流程进入后续规范检查、检视与标准评审队列。"
             ),
         }[verdict],
     }

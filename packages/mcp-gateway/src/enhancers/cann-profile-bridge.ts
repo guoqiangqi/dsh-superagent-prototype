@@ -2,9 +2,10 @@
  * Read-Only CANN Domain Profile Enhancer Bridge (`CannProfileEnhancer`).
  *
  * Connects the two frozen L4 stateless Harness plugins into `packages/mcp-gateway`:
- * 1. `dsh-contributor-trust-gate` (v0.2.1): VIT-T (`T1~T6`) + `S1~S6` anti-spam detectors
+ * 1. `dsh-contributor-trust-gate` (v0.3.0): 4-Dimension (`身份清晰度 T1-T2 / 参与态度 T3-T5 / 交付质量 T6 / 社区认可度 T7-T8`)
+ *    × 3-Tier (`红线项 / 建议项 / 优选项`) + `S1~S6` anti-spam detectors + high-potential talent cultivation,
  *    backed by real `cann/ops-nn` snapshot (`shiguangke`, `KaranocaVe`, `wangpengbo26`, `zhangyujia77` newcomer `N/A`);
- * 2. `dsh-maintainer-triage` (v0.6.1): Cross-repo `cann/community` SIG roster + burnout avoidance +
+ * 2. `dsh-maintainer-triage` (v0.6.1): Cross-repo `cann/community` SIG roster (`Maintainer` + `Committer`) + burnout avoidance +
  *    observation-period `candidate_committers` mentor co-review pairing (`co_reviewers`).
  *
  * Security & Policy Invariants:
@@ -19,7 +20,12 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { CannTriageAdvisorySummary, CannTrustAdvisorySummary } from '../types.ts'
 
-const RADAR_LABELS: Record<string, string> = { T1_identity: '身份归属', T2_delivery: '交付表现', T3_collaboration: '协作跟进', T4_integrity: '诚信守规', T5_activity: '社区活动', T6_peer_help: '社区互助' }
+const RADAR_LABELS: Record<string, string> = {
+  D1_identity_clarity: '身份清晰度',
+  D2_participation_attitude: '参与态度',
+  D3_delivery_quality: '交付质量',
+  D4_community_recognition: '社区认可度',
+}
 export function mapTrustDimensions(dimensions: Record<string, any> = {}) {
   return Object.entries(RADAR_LABELS).map(([key, label]) => {
     const d = dimensions[key] ?? {}
@@ -85,77 +91,67 @@ function canonicalizeValue(value: unknown): string {
 }
 
 /**
- * Exact recorded projections from `dsh-contributor-trust-gate` v0.2.1 against `cann/ops-nn`
+ * Exact recorded projections from `dsh-contributor-trust-gate` v0.3.0 against `cann/ops-nn`
  * (`evaluated_at: 2026-12-08T06:00:00Z`). Returned ONLY when repository matches `cann/ops-nn`
  * and author matches a recorded sample; unknown repos/authors return `undefined` (explicitly unavailable).
  */
 // Calibrated by deterministic local plugin execution against bundled cann/ops-nn samples,
-// evaluated_at 2026-12-08T06:00:00Z (trust 0.2.1 / triage 0.6.1).
+// evaluated_at 2026-12-08T06:00:00Z (trust 0.3.0 / triage 0.6.1).
 const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySummary>> = {
   "shiguangke": {
     "pluginId": "dsh-community-contributor-trust-gate",
-    "pluginVersion": "0.2.1",
+    "pluginVersion": "0.3.0",
     "authority": "Hypothesis",
     "egressMode": "shadow",
     "verdict": "intercept",
     "queuePriority": "rejected_at_gate",
     "compileGateRecommendation": "block_compile",
     "contributorArchetype": "suspected_points_farmer",
+    "redlineTriggered": true,
+    "advisoryScore": 20,
+    "preferredBonus": 0,
+    "reviewDepthPolicy": "determined_by_change_impact_only",
+    "talentCultivation": {
+      "eligibleForCandidateCommitter": false,
+      "reason": "暂未达到候补 Committer 提名阈值（需零红线/零异常信号、合入 PR >= 10 且交付质量 >= 80）。"
+    },
     "trustScore": 20,
     "radarDimensions": [
       {
-        "key": "T1_identity",
-        "label": "身份归属",
+        "key": "D1_identity_clarity",
+        "label": "身份清晰度",
         "weight": 0.15,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+        "evidence": "未登记平台实名认证记录，优选项记 N/A（不扣分）。；个人自发参与或未声明委派性质，优选项记 N/A（不扣分）。；无个人禁令。；无身份造假记录。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；无单位禁令。"
       },
       {
-        "key": "T2_delivery",
-        "label": "交付表现",
-        "weight": 0.25,
+        "key": "D2_participation_attitude",
+        "label": "参与态度",
+        "weight": 0.35,
+        "score": 0,
+        "isNa": false,
+        "status": "redline",
+        "evidence": "需要回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要回应的评审/补证评论为 0 条（少于 3），记 N/A。 需持续跟进落实事项为 0 个（少于 3），记 N/A。；无可核验的验证/披露声明记录，记 N/A。；未发现一般开发规范违纪记录，记 N/A（不虚抬总分）。；未传入独立文化遵守加分标记，记 N/A（不扣分）。；命中恶意行为红线：Issue#10758 触发 SIG 在途 15 单上限被清理；Issue#10757 触发 SIG 在途 15 单上限被清理；Issue#10756 触发 SIG 在途 15 单上限被清理；命中复合型机器刷单/滥用门禁特征（S1_machine_burst, S2_quota_throttled, S3_low_yield_graveyard）。；有效交付数量未达优选加分线或交付率偏低，优选项记 N/A（不扣分）。；暂无多周期持续活跃统计，优选项记 N/A（不扣分）。；暂无被确认的社区互助记录，优选项记 N/A（不扣分）。；暂无已绑定的代码仓外社区活动记录，优选项记 N/A（不扣分）。"
+      },
+      {
+        "key": "D3_delivery_quality",
+        "label": "交付质量",
+        "weight": 0.3,
         "score": 20,
         "isNa": false,
         "status": "low",
-        "evidence": "历史已结项 PR 190 个（合入 70 个），半衰期 180d 加权达成率 36.7%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确结论的关闭 Issue 24 个（有效 0 个，驳回/冗余占CI/限流 24 个），半衰期 180d 加权有效率 0.0%。"
+        "evidence": "历史已结项 PR 190 个（合入 70 个），半衰期 180d 加权达成率 36.7%。 已有明确结论的关闭 Issue 24 个（有效 0 个，驳回/冗余占CI/限流 24 个），半衰期 180d 加权有效率 0.0%。；历史已结项 PR 190 个（合入 70 个），半衰期 180d 加权达成率 36.7%。；已有明确结论的关闭 Issue 24 个（有效 0 个，驳回/冗余占CI/限流 24 个），半衰期 180d 加权有效率 0.0%。；暂无历史首次测试通过率统计，记 N/A。；暂无评审缺陷返工统计，记 N/A。；已合入 PR 不足或无已确认归因的交付后缺陷记录，记 N/A。"
       },
       {
-        "key": "T3_collaboration",
-        "label": "协作跟进",
+        "key": "D4_community_recognition",
+        "label": "社区认可度",
         "weight": 0.2,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需持续修改/补证事项为 0 个（少于 3），记 N/A。"
-      },
-      {
-        "key": "T4_integrity",
-        "label": "诚信守规",
-        "weight": 0.2,
-        "score": 20,
-        "isNa": false,
-        "status": "low",
-        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；存在未纠正违规：Issue#10758 触发 SIG 在途 15 单上限被清理；Issue#10757 触发 SIG 在途 15 单上限被清理；Issue#10756 触发 SIG 在途 15 单上限被清理。"
-      },
-      {
-        "key": "T5_activity",
-        "label": "社区活动",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
-      },
-      {
-        "key": "T6_peer_help",
-        "label": "社区互助",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+        "evidence": "无社区正式授予席位，优选项记 N/A（不扣分）。；暂无社区荣誉记录，优选项记 N/A（不扣分）。；无社区正式处分记录，记 N/A。；明确成员交付评价反馈不足 3 条，记 N/A。；他人事项互助反馈样本为 0 条（少于 3），记 N/A。"
       }
     ],
     "triggeredSignals": [
@@ -189,68 +185,58 @@ const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySu
   },
   "karanocave": {
     "pluginId": "dsh-community-contributor-trust-gate",
-    "pluginVersion": "0.2.1",
+    "pluginVersion": "0.3.0",
     "authority": "Hypothesis",
     "egressMode": "shadow",
     "verdict": "intercept",
     "queuePriority": "rejected_at_gate",
     "compileGateRecommendation": "block_compile",
     "contributorArchetype": "suspected_points_farmer",
+    "redlineTriggered": true,
+    "advisoryScore": 48.72,
+    "preferredBonus": 0,
+    "reviewDepthPolicy": "determined_by_change_impact_only",
+    "talentCultivation": {
+      "eligibleForCandidateCommitter": false,
+      "reason": "暂未达到候补 Committer 提名阈值（需零红线/零异常信号、合入 PR >= 10 且交付质量 >= 80）。"
+    },
     "trustScore": 48.72,
     "radarDimensions": [
       {
-        "key": "T1_identity",
-        "label": "身份归属",
+        "key": "D1_identity_clarity",
+        "label": "身份清晰度",
         "weight": 0.15,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+        "evidence": "未登记平台实名认证记录，优选项记 N/A（不扣分）。；个人自发参与或未声明委派性质，优选项记 N/A（不扣分）。；无个人禁令。；无身份造假记录。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；无单位禁令。"
       },
       {
-        "key": "T2_delivery",
-        "label": "交付表现",
-        "weight": 0.25,
+        "key": "D2_participation_attitude",
+        "label": "参与态度",
+        "weight": 0.35,
+        "score": 0,
+        "isNa": false,
+        "status": "redline",
+        "evidence": "需回应事项 11 条，首次实质回应中位耗时 2.0 个自然工作日。；需回应评论 11 条中实质响应 7 条（63.6%）。 需持续跟进事项 11 个，交代并闭环落实 7 个（63.6%）。；无可核验的验证/披露声明记录，记 N/A。；历史曾有开发规范或配额提醒，均已纠正。；未传入独立文化遵守加分标记，记 N/A（不扣分）。；命中恶意行为红线：命中复合型机器刷单/滥用门禁特征（S1_machine_burst, S2_quota_throttled, S3_low_yield_graveyard, S4_compile_command_abuse, S5_template_cloning）。；有效交付数量未达优选加分线或交付率偏低，优选项记 N/A（不扣分）。；暂无多周期持续活跃统计，优选项记 N/A（不扣分）。；暂无被确认的社区互助记录，优选项记 N/A（不扣分）。；暂无已绑定的代码仓外社区活动记录，优选项记 N/A（不扣分）。"
+      },
+      {
+        "key": "D3_delivery_quality",
+        "label": "交付质量",
+        "weight": 0.3,
         "score": 20,
         "isNa": false,
         "status": "low",
-        "evidence": "历史已结项 PR 190 个（合入 0 个），半衰期 180d 加权达成率 0.0%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=1），记 N/A。"
+        "evidence": "历史已结项 PR 190 个（合入 0 个），半衰期 180d 加权达成率 0.0%。 已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=1），记 N/A。；历史已结项 PR 190 个（合入 0 个），半衰期 180d 加权达成率 0.0%。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=1），记 N/A。；暂无历史首次测试通过率统计，记 N/A。；暂无评审缺陷返工统计，记 N/A。；已合入 PR 不足或无已确认归因的交付后缺陷记录，记 N/A。"
       },
       {
-        "key": "T3_collaboration",
-        "label": "协作跟进",
+        "key": "D4_community_recognition",
+        "label": "社区认可度",
         "weight": 0.2,
-        "score": 73.33,
-        "isNa": false,
-        "status": "medium",
-        "evidence": "需回应事项 11 条，首次实质回应中位耗时 2.0 个自然工作日。；需回应评论 11 条中实质响应 7 条（63.6%，已排除纯收到/表情与 /compile）。；需持续跟进事项 11 个，最终闭环 7 个（63.6%）。"
-      },
-      {
-        "key": "T4_integrity",
-        "label": "诚信守规",
-        "weight": 0.2,
-        "score": 60,
-        "isNa": false,
-        "status": "medium",
-        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；历史曾有规则提醒或轻微违规，但均已纠正。"
-      },
-      {
-        "key": "T5_activity",
-        "label": "社区活动",
-        "weight": 0.1,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
-      },
-      {
-        "key": "T6_peer_help",
-        "label": "社区互助",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+        "evidence": "无社区正式授予席位，优选项记 N/A（不扣分）。；暂无社区荣誉记录，优选项记 N/A（不扣分）。；无社区正式处分记录，记 N/A。；明确成员交付评价反馈不足 3 条，记 N/A。；他人事项互助反馈样本为 0 条（少于 3），记 N/A。"
       }
     ],
     "triggeredSignals": [
@@ -284,68 +270,58 @@ const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySu
   },
   "wangpengbo26": {
     "pluginId": "dsh-community-contributor-trust-gate",
-    "pluginVersion": "0.2.1",
+    "pluginVersion": "0.3.0",
     "authority": "Hypothesis",
     "egressMode": "shadow",
     "verdict": "admit",
     "queuePriority": "normal",
     "compileGateRecommendation": "standard_queue",
     "contributorArchetype": "regular_contributor",
+    "redlineTriggered": false,
+    "advisoryScore": 100,
+    "preferredBonus": 2.5,
+    "reviewDepthPolicy": "determined_by_change_impact_only",
+    "talentCultivation": {
+      "eligibleForCandidateCommitter": true,
+      "reason": "外部贡献者已稳定合入 28 项 PR，交付质量优秀（D3=100.0）且零刷单/违规信号，建议 SIG Maintainer 重点关注并评估纳入观察期候补 Committer（candidate_committers）长期培养。"
+    },
     "trustScore": 100,
     "radarDimensions": [
       {
-        "key": "T1_identity",
-        "label": "身份归属",
+        "key": "D1_identity_clarity",
+        "label": "身份清晰度",
         "weight": 0.15,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+        "evidence": "未登记平台实名认证记录，优选项记 N/A（不扣分）。；个人自发参与或未声明委派性质，优选项记 N/A（不扣分）。；无个人禁令。；无身份造假记录。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；无单位禁令。"
       },
       {
-        "key": "T2_delivery",
-        "label": "交付表现",
-        "weight": 0.25,
+        "key": "D2_participation_attitude",
+        "label": "参与态度",
+        "weight": 0.35,
         "score": 100,
         "isNa": false,
         "status": "high",
-        "evidence": "历史已结项 PR 29 个（合入 28 个），半衰期 180d 加权达成率 96.5%。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。"
+        "evidence": "需回应事项 6 条，首次实质回应中位耗时 0.0 个自然工作日。；需回应评论 6 条中实质响应 6 条（100.0%）。 需持续跟进事项 6 个，交代并闭环落实 6 个（100.0%）。；无可核验的验证/披露声明记录，记 N/A。；未发现一般开发规范违纪记录，记 N/A（不虚抬总分）。；未传入独立文化遵守加分标记，记 N/A（不扣分）。；无已确认恶意行为。；累计有效交付 28 项，规模突出（优选项加分）。；暂无多周期持续活跃统计，优选项记 N/A（不扣分）。；暂无被确认的社区互助记录，优选项记 N/A（不扣分）。；暂无已绑定的代码仓外社区活动记录，优选项记 N/A（不扣分）。"
       },
       {
-        "key": "T3_collaboration",
-        "label": "协作跟进",
-        "weight": 0.2,
+        "key": "D3_delivery_quality",
+        "label": "交付质量",
+        "weight": 0.3,
         "score": 100,
         "isNa": false,
         "status": "high",
-        "evidence": "需回应事项 6 条，首次实质回应中位耗时 0.0 个自然工作日。；需回应评论 6 条中实质响应 6 条（100.0%，已排除纯收到/表情与 /compile）。；需持续跟进事项 6 个，最终闭环 6 个（100.0%）。"
+        "evidence": "历史已结项 PR 29 个（合入 28 个），半衰期 180d 加权达成率 96.5%。 已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。；历史已结项 PR 29 个（合入 28 个），半衰期 180d 加权达成率 96.5%。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。；暂无历史首次测试通过率统计，记 N/A。；暂无评审缺陷返工统计，记 N/A。；已合入 PR 不足或无已确认归因的交付后缺陷记录，记 N/A。"
       },
       {
-        "key": "T4_integrity",
-        "label": "诚信守规",
+        "key": "D4_community_recognition",
+        "label": "社区认可度",
         "weight": 0.2,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；未发现已确认违规记录，按规则记 N/A（不虚抬总分）。"
-      },
-      {
-        "key": "T5_activity",
-        "label": "社区活动",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
-      },
-      {
-        "key": "T6_peer_help",
-        "label": "社区互助",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+        "evidence": "无社区正式授予席位，优选项记 N/A（不扣分）。；暂无社区荣誉记录，优选项记 N/A（不扣分）。；无社区正式处分记录，记 N/A。；明确成员交付评价反馈不足 3 条，记 N/A。；他人事项互助反馈样本为 0 条（少于 3），记 N/A。"
       }
     ],
     "triggeredSignals": [],
@@ -353,68 +329,58 @@ const PINNED_OPS_NN_TRUST_SNAPSHOTS: Readonly<Record<string, CannTrustAdvisorySu
   },
   "zhangyujia77": {
     "pluginId": "dsh-community-contributor-trust-gate",
-    "pluginVersion": "0.2.1",
+    "pluginVersion": "0.3.0",
     "authority": "Hypothesis",
     "egressMode": "shadow",
     "verdict": "admit",
     "queuePriority": "normal",
     "compileGateRecommendation": "standard_queue",
     "contributorArchetype": "cold_start_newcomer",
+    "redlineTriggered": false,
+    "advisoryScore": null,
+    "preferredBonus": 0,
+    "reviewDepthPolicy": "determined_by_change_impact_only",
+    "talentCultivation": {
+      "eligibleForCandidateCommitter": false,
+      "reason": "暂未达到候补 Committer 提名阈值（需零红线/零异常信号、合入 PR >= 10 且交付质量 >= 80）。"
+    },
     "trustScore": null,
     "radarDimensions": [
       {
-        "key": "T1_identity",
-        "label": "身份归属",
+        "key": "D1_identity_clarity",
+        "label": "身份清晰度",
         "weight": 0.15,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "无可核实单位身份或社区正式角色，按 N/A 处理（不扣分）。"
+        "evidence": "未登记平台实名认证记录，优选项记 N/A（不扣分）。；个人自发参与或未声明委派性质，优选项记 N/A（不扣分）。；无个人禁令。；无身份造假记录。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；未绑定主导/合作单位身份，优选项记 N/A（不扣分）。；无单位禁令。"
       },
       {
-        "key": "T2_delivery",
-        "label": "交付表现",
-        "weight": 0.25,
+        "key": "D2_participation_attitude",
+        "label": "参与态度",
+        "weight": 0.35,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "历史已结项且有合入统计的 PR 不足 3 个（当前已结项=0），记 N/A。；已合入 PR 不足或无已确认归因的回归缺陷记录，记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。"
+        "evidence": "需要回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要回应的评审/补证评论为 0 条（少于 3），记 N/A。 需持续跟进落实事项为 0 个（少于 3），记 N/A。；无可核验的验证/披露声明记录，记 N/A。；未发现一般开发规范违纪记录，记 N/A（不虚抬总分）。；未传入独立文化遵守加分标记，记 N/A（不扣分）。；无已确认恶意行为。；有效交付数量未达优选加分线或交付率偏低，优选项记 N/A（不扣分）。；暂无多周期持续活跃统计，优选项记 N/A（不扣分）。；暂无被确认的社区互助记录，优选项记 N/A（不扣分）。；暂无已绑定的代码仓外社区活动记录，优选项记 N/A（不扣分）。"
       },
       {
-        "key": "T3_collaboration",
-        "label": "协作跟进",
+        "key": "D3_delivery_quality",
+        "label": "交付质量",
+        "weight": 0.3,
+        "score": null,
+        "isNa": true,
+        "status": "N/A",
+        "evidence": "历史已结项且有合入统计的 PR 不足 3 个（当前已结项=0），记 N/A。 已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。；历史已结项且有合入统计的 PR 不足 3 个（当前已结项=0），记 N/A。；已有明确有效/驳回结论的历史关闭 Issue 不足 3 个（当前=0），记 N/A。；暂无历史首次测试通过率统计，记 N/A。；暂无评审缺陷返工统计，记 N/A。；已合入 PR 不足或无已确认归因的交付后缺陷记录，记 N/A。"
+      },
+      {
+        "key": "D4_community_recognition",
+        "label": "社区认可度",
         "weight": 0.2,
         "score": null,
         "isNa": true,
         "status": "N/A",
-        "evidence": "需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需要作者回应的评审/补证评论为 0 条（少于 3），记 N/A。；需持续修改/补证事项为 0 个（少于 3），记 N/A。"
-      },
-      {
-        "key": "T4_integrity",
-        "label": "诚信守规",
-        "weight": 0.2,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "无可核验的测试/签名/事实声明记录，记 N/A。；未发现已确认违规记录，按规则记 N/A（不虚抬总分）。"
-      },
-      {
-        "key": "T5_activity",
-        "label": "社区活动",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "暂无已绑定的代码仓外社区活动记录，记 N/A。；暂无已绑定的代码仓外社区活动记录，记 N/A。"
-      },
-      {
-        "key": "T6_peer_help",
-        "label": "社区互助",
-        "weight": 0.1,
-        "score": null,
-        "isNa": true,
-        "status": "N/A",
-        "evidence": "他人事项中实质帮助评论为 0 条（少于 3），帮助有效性记 N/A。；暂无被确认或采纳的互助记录，帮助持续性记 N/A。"
+        "evidence": "无社区正式授予席位，优选项记 N/A（不扣分）。；暂无社区荣誉记录，优选项记 N/A（不扣分）。；无社区正式处分记录，记 N/A。；明确成员交付评价反馈不足 3 条，记 N/A。；他人事项互助反馈样本为 0 条（少于 3），记 N/A。"
       }
     ],
     "triggeredSignals": [],
@@ -931,6 +897,27 @@ export class CannProfileEnhancer {
       const trustScore = hasTrustProfile && 'trust_score' in raw.trust_profile
         ? (typeof raw.trust_profile.trust_score === 'number' ? raw.trust_profile.trust_score : null)
         : undefined
+      const redlineTriggered = hasTrustProfile && typeof raw.trust_profile.redline_triggered === 'boolean'
+        ? raw.trust_profile.redline_triggered
+        : undefined
+      const advisoryScore = hasTrustProfile && 'advisory_score' in raw.trust_profile
+        ? (typeof raw.trust_profile.advisory_score === 'number' ? raw.trust_profile.advisory_score : null)
+        : undefined
+      const preferredBonus = hasTrustProfile && typeof raw.trust_profile.preferred_bonus === 'number'
+        ? raw.trust_profile.preferred_bonus
+        : undefined
+      const reviewDepthPolicy = hasTrustProfile && typeof raw.trust_profile.review_depth_policy === 'string'
+        ? raw.trust_profile.review_depth_policy
+        : undefined
+      const rawCultiv = hasTrustProfile && raw.trust_profile.talent_cultivation && typeof raw.trust_profile.talent_cultivation === 'object'
+        ? raw.trust_profile.talent_cultivation as Record<string, unknown>
+        : undefined
+      const talentCultivation = rawCultiv && typeof rawCultiv.eligible_for_candidate_committer === 'boolean'
+        ? Object.freeze({
+            eligibleForCandidateCommitter: rawCultiv.eligible_for_candidate_committer,
+            reason: String(rawCultiv.reason ?? ''),
+          })
+        : undefined
       const evidenceSufficient = hasTrustProfile && typeof raw.trust_profile.behavioral_evidence_sufficient === 'boolean'
         ? raw.trust_profile.behavioral_evidence_sufficient
         : undefined
@@ -942,7 +929,9 @@ export class CannProfileEnhancer {
       if (rawDims) {
         for (const [dimKey, dimVal] of Object.entries(rawDims)) {
           if (dimVal && typeof dimVal === 'object' && typeof dimVal.score === 'number') {
-            const label = typeof dimVal.name === 'string' && dimVal.name.trim() ? dimVal.name.trim() : dimKey
+            const label = typeof dimVal.label === 'string' && dimVal.label.trim()
+              ? dimVal.label.trim()
+              : (typeof dimVal.name === 'string' && dimVal.name.trim() ? dimVal.name.trim() : dimKey)
             dimensionHighlights.push(`${label} ${Math.round(dimVal.score)}`)
           }
         }
@@ -953,16 +942,21 @@ export class CannProfileEnhancer {
 
       return Object.freeze({
         pluginId: 'dsh-community-contributor-trust-gate',
-        pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.2.1'),
+        pluginVersion: String(raw.trace?.plugin_version ?? raw.plugin_version ?? '0.3.0'),
         authority: 'Hypothesis',
         egressMode: 'shadow',
         verdict,
         queuePriority: String(raw.queue_priority ?? 'normal'),
         compileGateRecommendation: String(raw.compile_gate_recommendation ?? 'standard_queue'),
         contributorArchetype: archetype,
+        ...(redlineTriggered !== undefined ? { redlineTriggered } : {}),
+        ...(advisoryScore !== undefined ? { advisoryScore } : {}),
+        ...(preferredBonus !== undefined ? { preferredBonus } : {}),
+        ...(reviewDepthPolicy !== undefined ? { reviewDepthPolicy } : {}),
+        ...(talentCultivation !== undefined ? { talentCultivation } : {}),
         ...(trustScore !== undefined ? { trustScore } : {}),
         radarDimensions: mapTrustDimensions(rawDims),
-        ...(this.liveMode && dimensionHighlights.length > 0 ? { dimensionHighlights: Object.freeze(dimensionHighlights.slice(0, 6)) } : {}),
+        ...(this.liveMode && dimensionHighlights.length > 0 ? { dimensionHighlights: Object.freeze(dimensionHighlights.slice(0, 4)) } : {}),
         triggeredSignals: Object.freeze(signals),
         coldStartProtected,
       })

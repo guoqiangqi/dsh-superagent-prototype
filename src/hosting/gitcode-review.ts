@@ -91,7 +91,8 @@ export async function gitcodeFile(client: GitcodeClient, path: string, ref?: str
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
       const encoded = parsed.path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
-      const query = parsed.ref ? `?ref=${encodeURIComponent(parsed.ref)}` : ''
+      const effectiveRef = parsed.ref ?? ref
+      const query = effectiveRef ? `?ref=${encodeURIComponent(effectiveRef)}` : ''
       const raw = await client.getRepo<string | { content?: string; encoding?: string }>(parsed.owner, parsed.repo, `contents/${encoded}${query}`, signal)
       if (typeof raw === 'string') return raw
       if (raw.encoding === 'base64' && raw.content) return Buffer.from(raw.content, 'base64').toString('utf8')

@@ -114,6 +114,26 @@ export class Commands {
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
     return this.run(this.githubCli, ['api', `repos/${encodeURIComponent(parts[0]!)}/${encodeURIComponent(parts[1]!)}/contents/${encoded}${query}`, '-H', 'Accept: application/vnd.github.raw'])
   }
+  /**
+   * Strictly read-only directory listing from a same-host repository (e.g. centralized community `CANN/sigs` roster).
+   * Applies the same repository, path, and ref traversal validation as `readRepoFile`.
+   */
+  async listRepoDirectory<T>(schema: z.ZodType<T>, repository: string, dirPath: string, ref?: string): Promise<T> {
+    const parts = repository.split('/')
+    if (parts.length !== 2 || parts.some(part => !/^[A-Za-z0-9_.-]+$/.test(part) || part === '.' || part === '..')) {
+      throw new Error('Invalid external GitHub repository name')
+    }
+    const segs = dirPath.split('/').filter(Boolean)
+    if (!segs.length || segs.some(seg => seg === '.' || seg === '..')) {
+      throw new Error('Invalid external GitHub directory path')
+    }
+    if (ref !== undefined && (ref.startsWith('/') || ref.endsWith('/') || ref.split('/').some(seg => !seg || seg === '.' || seg === '..'))) {
+      throw new Error('Invalid external GitHub ref')
+    }
+    const encoded = segs.map(encodeURIComponent).join('/')
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''
+    return schema.parse(await this.gh(['api', `repos/${encodeURIComponent(parts[0]!)}/${encodeURIComponent(parts[1]!)}/contents/${encoded}${query}`]))
+  }
   /** POSTs a JSON body to a GitHub API path in the configured repository. */
   async post(path: string, body: unknown): Promise<string> { return this.send('POST', path, body) }
   /** PUTs a JSON body to a GitHub API path in the configured repository. */
