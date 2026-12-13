@@ -1154,3 +1154,28 @@ test('renderDecisionViewHtml renders structured PR reviewFeedback findings, avoi
   assert.match(html, /可维护性/)
   assert.match(html, /请补充 token 边界校验/)
 })
+
+test('cross-platform repo switch renders actionable platform auth card instead of blank body and preserves per-platform PATs', async () => {
+  const h = browserHarness()
+  h.app.state.multiRepo = true
+  h.app.state.repositories = [
+    { id: 'default:github', repository: 'SunMao666/dsh-superagent-prototype', platform: 'github' },
+    { id: 'default:gitcode', repository: 'sunmao666/dsh-deepseek-prototype', platform: 'gitcode' },
+  ]
+  h.app.state.repo = 'SunMao666/dsh-superagent-prototype'
+  h.app.state.token = 'gitcode-pat-only'
+  h.sandbox.fetch = async () => ({
+    ok: false,
+    status: 401,
+    json: async () => ({
+      code: 'INVALID_GITHUB_PAT',
+      error: '当前仓库托管在 GitHub，请使用有效的 GitHub 个人访问令牌（PAT）登录。',
+    }),
+  })
+  await h.app.refreshAll()
+  const bodyHtml = h.element('sidebarBody').innerHTML
+  assert.match(bodyHtml, /data-platform-auth-required="github"/)
+  assert.match(bodyHtml, /输入 GitHub PAT/)
+  assert.match(bodyHtml, /返回全部仓库/)
+  assert.equal(h.app.state.token, 'gitcode-pat-only', 'switching to unauthenticated other-platform repo must NOT erase existing GitCode PAT')
+})

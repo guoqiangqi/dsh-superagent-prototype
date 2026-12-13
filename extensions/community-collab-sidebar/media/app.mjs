@@ -72,10 +72,49 @@ const urlParams = new URLSearchParams(globalThis.location.search)
 
 const ALL_REPOS_VALUE = '__all__'
 
+function loadSavedPlatformTokens() {
+  if (vscodeApi) return {}
+  try {
+    const raw = sessionStorage.getItem('communityCollabTokensByPlatform')
+    const parsed = raw ? JSON.parse(raw) : null
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function savePlatformToken(platform, tok) {
+  const key = String(platform || '').trim().toLowerCase()
+  if ((key !== 'github' && key !== 'gitcode') || !tok) return
+  state.tokensByPlatform[key] = tok
+  if (!vscodeApi) {
+    try { sessionStorage.setItem('communityCollabTokensByPlatform', JSON.stringify(state.tokensByPlatform)) } catch {}
+  }
+}
+
+function resolveRepoPlatformKey(repoName) {
+  const raw = String(repoName || '').trim()
+  if (!raw || raw === ALL_REPOS_VALUE) return ''
+  const pref = /^(github|gitcode):/i.exec(raw)
+  if (pref) return pref[1].toLowerCase()
+  const hit = state.repositories.find(
+    r => String(r.repository || '').toLowerCase() === raw.toLowerCase()
+      || String(r.id || '').toLowerCase() === raw.toLowerCase(),
+  )
+  return String(hit?.platform || '').trim().toLowerCase()
+}
+
+function resolveTokenForRepo(repoName) {
+  const plat = resolveRepoPlatformKey(repoName)
+  if (plat && state.tokensByPlatform[plat]) return state.tokensByPlatform[plat]
+  return state.token
+}
+
 const state = {
   gatewayUrl: (bootstrap.gatewayUrl || urlParams.get('gateway') || globalThis.location.origin).replace(/\/+$/, ''),
   sidebarOnly: bootstrap.embedMode === 'sidebar' || urlParams.get('embed') === 'sidebar' || Boolean(vscodeApi),
   token: bootstrap.initialToken || (!vscodeApi ? sessionStorage.getItem('communityCollabToken') : '') || '',
+  tokensByPlatform: loadSavedPlatformTokens(),
   repo: urlParams.get('repo') || (!vscodeApi ? sessionStorage.getItem('communityCollabRepo') : '') || '',
   repositories: [],
   multiRepo: false,
@@ -608,8 +647,10 @@ async function switchToRepo(repoName, preferredTab = '') {
   if (preferredTab) state.activeTab = preferredTab
   if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', repoName)
   await syncLiveGatewayBanner()
-  if (state.token) {
-    await refreshAll()
+  const nextTok = resolveTokenForRepo(repoName)
+  if (nextTok) {
+    state.token = nextTok
+    await refreshAll({ tokenOverride: nextTok })
   }
 }
 
@@ -759,7 +800,37 @@ async function refreshAll(options = {}) {
     if (background) {
       const reconnect = document.getElementById('reconnectStatus')
       if (reconnect) reconnect.hidden = false
-    } else showToast(`加载失败：${err.message}`, true)
+    } else {
+      showToast(`加载失败：${err.message}`, true)
+      if (err?.status === 401) {
+        const body = document.getElementById('sidebarBody')
+        const targetPlat = resolveRepoPlatformKey(candidateRepo)
+        const platLabel = platformDisplayLabel(targetPlat) || (err?.code === 'INVALID_GITHUB_PAT' ? 'GitHub' : 'GitCode')
+        if (body) {
+          body.innerHTML = `
+            <div class="notice-box amber" data-platform-auth-required="${esc(targetPlat || platLabel.toLowerCase())}">
+              <div style="font-weight:600;margin-bottom:4px;">需要 ${esc(platLabel)} 个人访问令牌（PAT）</div>
+              <div style="margin-bottom:8px;">${esc(err.message)}</div>
+              <div class="btn-row">
+                <button class="btn primary" type="button" data-open-platform-pat>输入 ${esc(platLabel)} PAT</button>
+                ${state.multiRepo ? '<button class="btn" type="button" data-back-all-repos>返回全部仓库</button>' : ''}
+              </div>
+            </div>
+          `
+          body.querySelector('[data-open-platform-pat]')?.addEventListener('click', () => {
+            const row = document.getElementById('patInputRow')
+            if (row) row.style.display = 'flex'
+            const inp = document.getElementById('patPasswordInput')
+            if (inp) { inp.value = ''; inp.focus() }
+          })
+          body.querySelector('[data-back-all-repos]')?.addEventListener('click', () => {
+            const sel = document.getElementById('repoSelect')
+            if (sel) sel.value = ALL_REPOS_VALUE
+            void switchToRepo(ALL_REPOS_VALUE)
+          })
+        }
+      }
+    }
     if (rethrowOnError) throw err
     return { committed: false, superseded: false }
   }
@@ -1276,7 +1347,7 @@ function renderMaintainerInbox(container) {
         </div>
       </div>
       <div style="font-size:11px;color:var(--text-muted);">
-        满额顺延替补：@${esc(q.fallbackMaintainers.join(', @') || 'Nice_try')} · 新贡献者冷启动默认 N/A 正常放行（0 误拦）
+        满额顺延替补：${q.fallbackMaintainers?.length ? q.fallbackMaintainers.map(m => `@${esc(m)}`).join(', ') : '暂未配置'} · 新贡献者冷启动默认 N/A 正常放行（0 误拦）
       </div>
     </div>
   `
@@ -1306,7 +1377,7 @@ function renderMaintainerInbox(container) {
     html += `
       <div class="notice-box amber">
         <div style="font-weight:600;margin-bottom:4px;">观察期候补 Committer 陪审视图（只读权限）</div>
-        <div>带教导师：<strong>@${esc(obs?.mentor ?? 'east_yang')}</strong> · 考察目录：<code>${esc((obs?.paths ?? []).join(', '))}</code> · 截止：${esc(obs?.expiresAt ?? '')}</div>
+        <div>带教导师：<strong>${obs?.mentor ? `@${esc(obs.mentor)}` : '待指定'}</strong> · 考察目录：<code>${esc((obs?.paths ?? []).join(', '))}</code> · 截止：${esc(obs?.expiresAt ?? '')}</div>
         <div class="btn-row" style="margin-top:6px;">
           <button class="btn danger" type="button" id="btnCandidateProbeGuard">验证策略闸门 ① 拦截候补越权审发</button>
         </div>
@@ -2501,11 +2572,11 @@ function renderContributorWorkTab(container) {
   container.querySelectorAll('[data-send-agent-prompt]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const prompt = btn.dataset.sendAgentPrompt
-      const prNum = Number(btn.dataset.prNum || 18312)
+      const prNum = Number(btn.dataset.prNum || 0)
       const isPrReview = btn.dataset.sendMode === 'pr-review'
       if (vscodeApi) {
         vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
-      } else if (isPrReview) {
+      } else if (isPrReview || !Number.isInteger(prNum) || prNum <= 0) {
         await executeMcpAndEchoChat(prompt, 'community_my_work_status', {})
       } else {
         await executeMcpAndEchoChat(prompt, 'community_diagnose_my_pr_ci', { prNumber: prNum })
@@ -2828,7 +2899,10 @@ function bindGlobalChrome() {
         if (!who) throw (lastErr || new Error('PAT 校验失败'))
         const verifiedViewer = who?.viewer ?? null
         state.token = val
-        if (verifiedViewer) state.viewer = verifiedViewer
+        if (verifiedViewer) {
+          state.viewer = verifiedViewer
+          savePlatformToken(verifiedViewer.platform || (looksGithubPat ? 'github' : 'gitcode'), val)
+        }
         if (vscodeApi) {
           vscodeApi.postMessage({ type: 'savePat', token: state.token })
         } else {
@@ -2837,6 +2911,10 @@ function bindGlobalChrome() {
         document.getElementById('patInputRow').style.display = 'none'
         const patPlatform = platformDisplayLabel(verifiedViewer?.platform) || '平台'
         showToast(`${patPlatform} PAT 校验成功：@${verifiedViewer?.login || ''}`)
+        const bodyEl = document.getElementById('sidebarBody')
+        if (bodyEl && (!state.maintainerInbox && !state.contributorOverview && !state.workspaceSummary)) {
+          bodyEl.innerHTML = `<div class="notice-box">已完成 @${esc(verifiedViewer?.login || '')} 身份校验，正在同步工作区数据…</div>`
+        }
         void refreshAll()
         return
       }
@@ -2999,8 +3077,10 @@ function bindGlobalChrome() {
     state.repo = selected
     if (!selected) return
     if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', selected)
-    if (state.token) {
-      await refreshAll()
+    const nextTok = resolveTokenForRepo(selected)
+    if (nextTok) {
+      state.token = nextTok
+      await refreshAll({ tokenOverride: nextTok })
     }
   })
 
@@ -3127,8 +3207,8 @@ async function bootstrapInitialAuth() {
   if (body) {
     body.innerHTML = `
       <div class="notice-box amber">
-        <div style="font-weight:600;margin-bottom:4px;">请输入个人 GitCode Personal Access Token 登录</div>
-        <div>当前网关运行在生产鉴权模式（未开启演示身份）。点击上方输入框填入个人 GitCode PAT 后，网关将通过 <code>/api/v5/user</code> 实时校验身份，并按本仓 <code>OWNERS</code> / <code>PolicyV2 RBAC</code> 自动开放对应角色能力（PAT 仅保存在本地浏览器会话或 IDE SecretStorage）。</div>
+        <div style="font-weight:600;margin-bottom:4px;">请输入个人 GitCode / GitHub Personal Access Token 登录</div>
+        <div>当前网关运行在生产鉴权模式（未开启演示身份）。点击上方输入框填入对应托管平台的个人 PAT 后，网关将通过官方身份接口实时校验，并按本仓 <code>OWNERS</code> / <code>PolicyV2 RBAC</code> 自动开放对应角色能力（PAT 仅保存在本地浏览器会话或 IDE SecretStorage）。</div>
       </div>
     `
   }

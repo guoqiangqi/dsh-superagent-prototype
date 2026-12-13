@@ -240,3 +240,36 @@ test('Guardrail 4: global MCP prompts & decision-view content contract (100% reg
     }
   }
 })
+
+test('Guardrail 5: workspace/summary isolates upstream 500/timeout failure on one peer repo without blanking healthy peer repos', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const healthySvc = new CommunityMcpGatewayService({ host, auth })
+  const healthyDisp = new McpProtocolDispatcher(healthySvc)
+  const failingSvc = new CommunityMcpGatewayService({ host, auth })
+  failingSvc.getMyWorkStatus = async () => { throw new Error('Upstream GitCode 502 Bad Gateway') }
+  const failingDisp = new McpProtocolDispatcher(failingSvc)
+
+  const peerList = [
+    { id: 'repo-ok', repository: host.repository, platform: 'gitcode' as const },
+    { id: 'repo-502', repository: 'org/flaky-repo', platform: 'gitcode' as const },
+  ]
+  const handler = createGatewayRequestHandler({
+    service: healthySvc,
+    dispatcher: healthyDisp,
+    listAvailableProjects: () => peerList,
+    resolveRepoService: (sel) => sel.includes('flaky-repo') || sel === 'repo-502'
+      ? { service: failingSvc, dispatcher: failingDisp }
+      : { service: healthySvc, dispatcher: healthyDisp },
+  })
+  const ws = await invokeHttp(handler, 'GET', '/gateway/api/workspace/summary', 'demo-pat-zhangyujia77')
+  assert.equal(ws.status, 200)
+  const okBucket = (ws.json?.repositories ?? []).find((r: any) => r.id === 'repo-ok')
+  const badBucket = (ws.json?.repositories ?? []).find((r: any) => r.id === 'repo-502')
+  assert.ok(okBucket && !okBucket.error, 'healthy peer repo must remain unaffected when sibling throws 502')
+  assert.match(String(badBucket?.error ?? ''), /502 Bad Gateway/)
+})
