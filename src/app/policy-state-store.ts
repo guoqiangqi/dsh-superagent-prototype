@@ -187,18 +187,20 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
 
       CREATE TABLE IF NOT EXISTS policy_confirmed_decisions (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        decision_id TEXT UNIQUE NOT NULL,
+        decision_id TEXT NOT NULL,
         repo_key TEXT NOT NULL,
         confirmed_at TEXT NOT NULL,
-        payload TEXT NOT NULL
+        payload TEXT NOT NULL,
+        UNIQUE (repo_key, decision_id)
       );
       CREATE INDEX IF NOT EXISTS idx_policy_confirmed_decisions_repo ON policy_confirmed_decisions(repo_key, seq DESC);
 
       CREATE TABLE IF NOT EXISTS policy_card_states (
-        card_id TEXT PRIMARY KEY,
         repo_key TEXT NOT NULL,
+        card_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_key, card_id)
       );
       CREATE INDEX IF NOT EXISTS idx_policy_card_states_repo ON policy_card_states(repo_key, updated_at DESC);
 
@@ -212,9 +214,11 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       CREATE INDEX IF NOT EXISTS idx_policy_audit_receipts_repo ON policy_audit_receipts(repo_key, seq DESC);
 
       CREATE TABLE IF NOT EXISTS policy_takeover_generations (
-        ticket_id TEXT PRIMARY KEY,
+        repo_key TEXT NOT NULL,
+        ticket_id TEXT NOT NULL,
         generation INTEGER NOT NULL DEFAULT 1,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_key, ticket_id)
       );
 
       CREATE TABLE IF NOT EXISTS policy_appeals (
@@ -236,6 +240,90 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       );
       CREATE INDEX IF NOT EXISTS idx_policy_notification_acks_lookup ON policy_notification_acks(repo_key, actor_login, acked_at DESC);
     `)
+    this.migrateCompositeRepoKeys()
+  }
+
+  /**
+   * Losslessly upgrades legacy single-column primary/unique keys on dual-host shared tables
+   * (`policy_card_states`, `policy_confirmed_decisions`, `policy_takeover_generations`)
+   * to composite `(repo_key, ...)` keys so concurrent dual-repo items with the same number
+   * never overwrite each other.
+   */
+  private migrateCompositeRepoKeys(): void {
+    // 1. policy_card_states: legacy `card_id TEXT PRIMARY KEY` -> `PRIMARY KEY (repo_key, card_id)`
+    const cardCols = this.db.prepare('PRAGMA table_info(policy_card_states)').all() as Array<{ name: string; pk: number }>
+    if (cardCols.filter(c => c.pk > 0).length < 2) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE policy_card_states_v2 (
+          repo_key TEXT NOT NULL,
+          card_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (repo_key, card_id)
+        );
+        INSERT OR REPLACE INTO policy_card_states_v2 (repo_key, card_id, status, updated_at)
+        SELECT LOWER(TRIM(COALESCE(NULLIF(repo_key, ''), 'default/repo'))), card_id, status, updated_at
+        FROM policy_card_states
+        ORDER BY updated_at ASC;
+        DROP TABLE policy_card_states;
+        ALTER TABLE policy_card_states_v2 RENAME TO policy_card_states;
+        CREATE INDEX IF NOT EXISTS idx_policy_card_states_repo ON policy_card_states(repo_key, updated_at DESC);
+        COMMIT;
+      `)
+    }
+
+    // 2. policy_confirmed_decisions: legacy `decision_id TEXT UNIQUE` -> `UNIQUE (repo_key, decision_id)`
+    const decSchema = this.db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'policy_confirmed_decisions'",
+    ).get() as { sql?: string } | undefined
+    if (decSchema?.sql && /decision_id\s+TEXT\s+UNIQUE/i.test(decSchema.sql)) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE policy_confirmed_decisions_v2 (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          decision_id TEXT NOT NULL,
+          repo_key TEXT NOT NULL,
+          confirmed_at TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          UNIQUE (repo_key, decision_id)
+        );
+        INSERT OR REPLACE INTO policy_confirmed_decisions_v2 (seq, decision_id, repo_key, confirmed_at, payload)
+        SELECT seq, decision_id, LOWER(TRIM(COALESCE(NULLIF(repo_key, ''), 'default/repo'))), confirmed_at, payload
+        FROM policy_confirmed_decisions
+        ORDER BY seq ASC;
+        DROP TABLE policy_confirmed_decisions;
+        ALTER TABLE policy_confirmed_decisions_v2 RENAME TO policy_confirmed_decisions;
+        CREATE INDEX IF NOT EXISTS idx_policy_confirmed_decisions_repo ON policy_confirmed_decisions(repo_key, seq DESC);
+        COMMIT;
+      `)
+    }
+
+    // 3. policy_takeover_generations: legacy `ticket_id TEXT PRIMARY KEY` -> `PRIMARY KEY (repo_key, ticket_id)`
+    const genCols = this.db.prepare('PRAGMA table_info(policy_takeover_generations)').all() as Array<{ name: string; pk: number }>
+    if (!genCols.some(c => c.name === 'repo_key')) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE policy_takeover_generations_v2 (
+          repo_key TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          generation INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (repo_key, ticket_id)
+        );
+        INSERT OR REPLACE INTO policy_takeover_generations_v2 (repo_key, ticket_id, generation, updated_at)
+        SELECT 'default/repo', ticket_id, generation, updated_at
+        FROM policy_takeover_generations;
+        DROP TABLE policy_takeover_generations;
+        ALTER TABLE policy_takeover_generations_v2 RENAME TO policy_takeover_generations;
+        COMMIT;
+      `)
+    }
+  }
+
+  private normalizeRepoKey(repoKey?: string): string {
+    const trimmed = repoKey?.trim().toLowerCase()
+    return trimmed || 'default/repo'
   }
 
   private trimTable(table: string, maxRows: number): void {
@@ -246,11 +334,14 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
 
   private repoWhere(repoKey?: string | readonly string[]): { clause: string; params: string[] } {
     if (!repoKey) return { clause: '', params: [] }
-    if (typeof repoKey === 'string') return { clause: 'repo_key = ?', params: [repoKey] }
-    const keys = [...new Set(repoKey.filter(Boolean))]
+    if (typeof repoKey === 'string') {
+      const norm = repoKey.trim().toLowerCase()
+      return norm ? { clause: 'LOWER(repo_key) = ?', params: [norm] } : { clause: '', params: [] }
+    }
+    const keys = [...new Set(repoKey.map(k => k.trim().toLowerCase()).filter(Boolean))]
     if (keys.length === 0) return { clause: '', params: [] }
-    if (keys.length === 1) return { clause: 'repo_key = ?', params: [keys[0]!] }
-    return { clause: `repo_key IN (${keys.map(() => '?').join(', ')})`, params: keys }
+    if (keys.length === 1) return { clause: 'LOWER(repo_key) = ?', params: [keys[0]!] }
+    return { clause: `LOWER(repo_key) IN (${keys.map(() => '?').join(', ')})`, params: keys }
   }
 
   // ==========================================================================
@@ -565,14 +656,14 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }
 
   saveConfirmedDecision(repoKey: string, record: PersistedConfirmedDecisionRecord): void {
+    const normRepo = this.normalizeRepoKey(repoKey)
     this.db.prepare(`
       INSERT INTO policy_confirmed_decisions (decision_id, repo_key, confirmed_at, payload)
       VALUES (?, ?, ?, ?)
-      ON CONFLICT(decision_id) DO UPDATE SET
-        repo_key = excluded.repo_key,
+      ON CONFLICT(repo_key, decision_id) DO UPDATE SET
         confirmed_at = excluded.confirmed_at,
         payload = excluded.payload
-    `).run(record.decisionId, repoKey, record.confirmedAt, JSON.stringify(record))
+    `).run(record.decisionId, normRepo, record.confirmedAt, JSON.stringify(record))
     this.trimTable('policy_confirmed_decisions', 500)
   }
 
@@ -588,16 +679,16 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }
 
   saveCardState(cardId: string, repoKey: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human', updatedAt: string = new Date().toISOString()): void {
+    const normRepo = this.normalizeRepoKey(repoKey)
     this.db.prepare(`
-      INSERT INTO policy_card_states (card_id, repo_key, status, updated_at)
+      INSERT INTO policy_card_states (repo_key, card_id, status, updated_at)
       VALUES (?, ?, ?, ?)
-      ON CONFLICT(card_id) DO UPDATE SET
-        repo_key = excluded.repo_key,
+      ON CONFLICT(repo_key, card_id) DO UPDATE SET
         status = excluded.status,
         updated_at = excluded.updated_at
-    `).run(cardId, repoKey, status, updatedAt)
+    `).run(normRepo, cardId, status, updatedAt)
     this.db.prepare(
-      'DELETE FROM policy_card_states WHERE card_id NOT IN (SELECT card_id FROM policy_card_states ORDER BY updated_at DESC LIMIT 1000)',
+      'DELETE FROM policy_card_states WHERE rowid NOT IN (SELECT rowid FROM policy_card_states ORDER BY updated_at DESC LIMIT 1000)',
     ).run()
   }
 
@@ -641,20 +732,31 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as T))
   }
 
-  getTakeoverGeneration(ticketId: string): number {
-    const row = this.db.prepare('SELECT generation FROM policy_takeover_generations WHERE ticket_id = ?').get(ticketId) as { generation?: number } | undefined
-    return typeof row?.generation === 'number' && row.generation >= 1 ? row.generation : 1
+  getTakeoverGeneration(ticketId: string, repoKey?: string): number {
+    const normRepo = this.normalizeRepoKey(repoKey)
+    const row = this.db.prepare(
+      'SELECT generation FROM policy_takeover_generations WHERE LOWER(repo_key) = ? AND ticket_id = ?',
+    ).get(normRepo, ticketId) as { generation?: number } | undefined
+    if (typeof row?.generation === 'number' && row.generation >= 1) return row.generation
+    if (normRepo !== 'default/repo') {
+      const legacy = this.db.prepare(
+        "SELECT generation FROM policy_takeover_generations WHERE repo_key = 'default/repo' AND ticket_id = ?",
+      ).get(ticketId) as { generation?: number } | undefined
+      if (typeof legacy?.generation === 'number' && legacy.generation >= 1) return legacy.generation
+    }
+    return 1
   }
 
-  incrementTakeoverGeneration(ticketId: string): number {
-    const next = this.getTakeoverGeneration(ticketId) + 1
+  incrementTakeoverGeneration(ticketId: string, repoKey?: string): number {
+    const normRepo = this.normalizeRepoKey(repoKey)
+    const next = this.getTakeoverGeneration(ticketId, normRepo) + 1
     this.db.prepare(`
-      INSERT INTO policy_takeover_generations (ticket_id, generation, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(ticket_id) DO UPDATE SET
+      INSERT INTO policy_takeover_generations (repo_key, ticket_id, generation, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(repo_key, ticket_id) DO UPDATE SET
         generation = excluded.generation,
         updated_at = excluded.updated_at
-    `).run(ticketId, next, new Date().toISOString())
+    `).run(normRepo, ticketId, next, new Date().toISOString())
     return next
   }
 
@@ -693,6 +795,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }
 
   ackNotifications(repoKey: string, actorLogin: string, notificationIds: readonly string[], ackedAt: string = new Date().toISOString()): void {
+    const normRepo = this.normalizeRepoKey(repoKey)
     const normActor = actorLogin.trim().toLowerCase()
     if (!normActor || notificationIds.length === 0) return
     const stmt = this.db.prepare(`
@@ -702,16 +805,16 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     `)
     for (const rawId of notificationIds) {
       const id = rawId.trim()
-      if (id) stmt.run(repoKey, normActor, id, ackedAt)
+      if (id) stmt.run(normRepo, normActor, id, ackedAt)
     }
     this.db.prepare(`
       DELETE FROM policy_notification_acks
-      WHERE repo_key = ? AND actor_login = ? AND notification_id NOT IN (
+      WHERE LOWER(repo_key) = ? AND actor_login = ? AND notification_id NOT IN (
         SELECT notification_id FROM policy_notification_acks
-        WHERE repo_key = ? AND actor_login = ?
+        WHERE LOWER(repo_key) = ? AND actor_login = ?
         ORDER BY acked_at DESC LIMIT 400
       )
-    `).run(repoKey, normActor, repoKey, normActor)
+    `).run(normRepo, normActor, normRepo, normActor)
   }
 
   listAckedNotificationIds(repoKey: string | readonly string[], actorLogin: string): readonly string[] {

@@ -3007,13 +3007,13 @@ export class PolicyEngineBridge {
     })
     this.stateStore.saveTakeoverSession(record)
     this.activeTakeoverTickets.delete(ticketId)
-    this.stateStore.incrementTakeoverGeneration(ticketId)
+    this.stateStore.incrementTakeoverGeneration(ticketId, resolvedRepoKey)
     this.notifyTakeover(ticketId, record)
     return record
   }
 
-  getTakeoverGeneration(ticketId: string): number {
-    return this.stateStore.getTakeoverGeneration(ticketId)
+  getTakeoverGeneration(ticketId: string, repoKey?: string): number {
+    return this.stateStore.getTakeoverGeneration(ticketId, repoKey?.trim() || this.currentRepoKey())
   }
 
   isTicketTakenOver(ticketId: string): boolean {

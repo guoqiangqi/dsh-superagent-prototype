@@ -121,7 +121,7 @@ export interface SaPolicyEngineBridgeLike {
   listAppeals?(status?: string, limit?: number, repoKey?: string): readonly ContributorAppealRecord[]
   ackNotifications?(actorLogin: string, notificationIds: readonly string[], repoKey?: string): void
   listAckedNotificationIds?(actorLogin: string, repoKey?: string): readonly string[]
-  getTakeoverGeneration?(ticketId: string): number
+  getTakeoverGeneration?(ticketId: string, repoKey?: string): number
   listActiveTakeoverTicketIds?(): readonly string[]
   reconcileClosedTarget?(input: {
     readonly source?: 'gitcode' | 'github'
@@ -1000,7 +1000,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             revokedLeaseIds: [],
             pendingInFlightActions: [],
             timedOutWithChecklist: false,
-            generation: options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+            generation: options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, options.getRepository().trim() || undefined)
               ?? ticketGenerations.get(parsed.storeKey)
               ?? 1,
           }
@@ -1018,7 +1018,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           revokedLeaseIds: [],
           pendingInFlightActions: [],
           timedOutWithChecklist: false,
-          generation: options.policyEngine.getTakeoverGeneration?.(ticketId) ?? ticketGenerations.get(ticketId) ?? 1,
+          generation: options.policyEngine.getTakeoverGeneration?.(ticketId, options.getRepository().trim() || undefined) ?? ticketGenerations.get(ticketId) ?? 1,
         }
       },
       initiateTakeover: (input: {
@@ -1040,7 +1040,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           for (const saTicket of boundSaTickets) {
             options.policyEngine.startTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
           }
-          const gen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+          const gen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, repoScope)
             ?? ticketGenerations.get(parsed.storeKey)
             ?? 1
           return {
@@ -1059,7 +1059,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           .filter(l => l.ticketId === input.ticketId && !l.revoked)
           .map(l => l.leaseId)
         const rec = options.policyEngine.startTakeover(input.ticketId, input.operatorLogin, undefined, options.getRepository().trim() || undefined)
-        const gen = options.policyEngine.getTakeoverGeneration?.(input.ticketId) ?? ticketGenerations.get(input.ticketId) ?? 1
+        const gen = options.policyEngine.getTakeoverGeneration?.(input.ticketId, options.getRepository().trim() || undefined) ?? ticketGenerations.get(input.ticketId) ?? 1
         return {
           ticketId: rec.ticketId,
           state: rec.phase === 'taking_over' ? 'taking_over' : 'handed_over',
@@ -1086,7 +1086,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
               options.policyEngine.resumeTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
             }
           }
-          const persistedGen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
+          const persistedGen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, repoScope)
           const nextGen = persistedGen ?? ((ticketGenerations.get(parsed.storeKey) ?? 1) + 1)
           ticketGenerations.set(parsed.storeKey, nextGen)
           if (ticketGenerations.size > 1_000) {
@@ -1096,7 +1096,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           return { generation: nextGen }
         }
         options.policyEngine.resumeTakeover(input.ticketId, input.operatorLogin, undefined, options.getRepository().trim() || undefined)
-        const persistedGen = options.policyEngine.getTakeoverGeneration?.(input.ticketId)
+        const persistedGen = options.policyEngine.getTakeoverGeneration?.(input.ticketId, options.getRepository().trim() || undefined)
         const nextGen = persistedGen ?? ((ticketGenerations.get(input.ticketId) ?? 1) + 1)
         ticketGenerations.set(input.ticketId, nextGen)
         if (ticketGenerations.size > 1_000) {

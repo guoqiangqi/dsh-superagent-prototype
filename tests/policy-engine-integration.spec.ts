@@ -3636,3 +3636,84 @@ it('detects remote default branch (master), auto-closes drafts on closed remote 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('losslessly migrates legacy single-column PKs to composite (repo_key, ...) keys and normalizes repo_key casing across dual-host tables', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { SqlitePolicyStateStore } = await import('../src/app/policy-state-store.ts')
+  const db = new DatabaseSync(':memory:')
+  try {
+    // Seed legacy single-column schemas with existing mixed-case production rows
+    db.exec(`
+      CREATE TABLE policy_card_states (
+        card_id TEXT PRIMARY KEY,
+        repo_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO policy_card_states (card_id, repo_key, status, updated_at)
+      VALUES ('CARD-PR-9', 'SunMao666/dsh-superagent-prototype', 'Confirmed_Decision', '2026-12-09T10:00:00Z');
+
+      CREATE TABLE policy_confirmed_decisions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        decision_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      INSERT INTO policy_confirmed_decisions (decision_id, repo_key, confirmed_at, payload)
+      VALUES ('DEC-CARD-PR-9', 'SunMao666/dsh-superagent-prototype', '2026-12-09T10:00:00Z', '{"decisionId":"DEC-CARD-PR-9","revision":1,"kind":"competing_pr_selection","summary":"GH PR 9","primaryNumber":9,"relatedNumbers":[],"confirmedBy":"maint","confirmedAt":"2026-12-09T10:00:00Z"}');
+
+      CREATE TABLE policy_takeover_generations (
+        ticket_id TEXT PRIMARY KEY,
+        generation INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO policy_takeover_generations (ticket_id, generation, updated_at)
+      VALUES ('community:pr:9', 3, '2026-12-09T10:00:00Z');
+    `)
+
+    // Opening SqlitePolicyStateStore triggers lossless migration to composite (repo_key, ...) keys
+    const stateStore = new SqlitePolicyStateStore(db)
+
+    // 1. Existing legacy rows survive AND are queryable case-insensitively
+    expect(stateStore.listCardStates('sunmao666/dsh-superagent-prototype')).toEqual({ 'CARD-PR-9': 'Confirmed_Decision' })
+    expect(stateStore.listCardStates('SunMao666/dsh-superagent-prototype')).toEqual({ 'CARD-PR-9': 'Confirmed_Decision' })
+    expect(stateStore.listConfirmedDecisions('sunmao666/dsh-superagent-prototype')).toHaveLength(1)
+    expect(stateStore.getTakeoverGeneration('community:pr:9')).toBe(3)
+
+    // 2. Writing the SAME CARD-PR-9 / DEC-CARD-PR-9 / community:pr:9 for the peer repo does NOT overwrite the first repo!
+    stateStore.saveCardState('CARD-PR-9', 'sunmao666/dsh-deepseek-prototype', 'Taken_Over_By_Human')
+    expect(stateStore.listCardStates('SunMao666/dsh-superagent-prototype')).toEqual({ 'CARD-PR-9': 'Confirmed_Decision' })
+    expect(stateStore.listCardStates('sunmao666/dsh-deepseek-prototype')).toEqual({ 'CARD-PR-9': 'Taken_Over_By_Human' })
+
+    stateStore.saveConfirmedDecision('sunmao666/dsh-deepseek-prototype', {
+      decisionId: 'DEC-CARD-PR-9',
+      revision: 1,
+      kind: 'competing_pr_selection',
+      summary: 'GC PR 9',
+      primaryNumber: 9,
+      relatedNumbers: [],
+      confirmedBy: 'maint-gc',
+      confirmedAt: '2026-12-14T00:00:00Z',
+    })
+    expect(stateStore.listConfirmedDecisions('SunMao666/dsh-superagent-prototype')[0]?.summary).toBe('GH PR 9')
+    expect(stateStore.listConfirmedDecisions('sunmao666/dsh-deepseek-prototype')[0]?.summary).toBe('GC PR 9')
+
+    // 3. Per-repo takeover generations are isolated
+    const gcGen = stateStore.incrementTakeoverGeneration('community:pr:9', 'sunmao666/dsh-deepseek-prototype')
+    expect(gcGen).toBe(4) // inherited legacy 3 + 1
+    expect(stateStore.getTakeoverGeneration('community:pr:9', 'sunmao666/dsh-deepseek-prototype')).toBe(4)
+    expect(stateStore.getTakeoverGeneration('community:pr:9', 'SunMao666/dsh-superagent-prototype')).toBe(3)
+
+    // 4. Case-insensitive repo_key on notification acks
+    stateStore.ackNotifications('SunMao666/dsh-superagent-prototype', 'Alice', ['notif-1'])
+    expect(stateStore.listAckedNotificationIds('sunmao666/dsh-superagent-prototype', 'alice')).toEqual(['notif-1'])
+
+    // 5. Re-opening SqlitePolicyStateStore is idempotent (no duplicate migration error)
+    const reopened = new SqlitePolicyStateStore(db)
+    expect(reopened.listCardStates('sunmao666/dsh-deepseek-prototype')).toEqual({ 'CARD-PR-9': 'Taken_Over_By_Human' })
+    expect(reopened.listConfirmedDecisions('SunMao666/dsh-superagent-prototype')[0]?.summary).toBe('GH PR 9')
+  } finally {
+    db.close()
+  }
+})
