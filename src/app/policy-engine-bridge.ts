@@ -1007,17 +1007,49 @@ export class PolicyEngineBridge {
           || shaOrSynthetic.startsWith('sig-roster:')
         return isSynthetic ? branch : shaOrSynthetic
       }
+      // Bound concurrent Forge reads during multi-SIG roster loading (e.g. 36 CANN SIG directories)
+      // to avoid triggering GitCode/GitHub API 429 burst throttling under `Promise.all`.
+      let activeReads = 0
+      const readQueue: Array<() => void> = []
+      const runBoundedRead = <T>(fn: () => Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
+        const execute = async () => {
+          activeReads += 1
+          try {
+            let lastErr: unknown
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                resolve(await fn())
+                return
+              } catch (err) {
+                lastErr = err
+                const msg = err instanceof Error ? err.message : String(err)
+                const isRateLimit = /\b429\b|rate.?limit|too many requests/i.test(msg)
+                if (!isRateLimit || attempt === 2) throw err
+                await new Promise(w => setTimeout(w, 600 * (attempt + 1)))
+              }
+            }
+            reject(lastErr)
+          } catch (err) {
+            reject(err)
+          } finally {
+            activeReads -= 1
+            readQueue.shift()?.()
+          }
+        }
+        if (activeReads < 4) void execute()
+        else readQueue.push(() => { void execute() })
+      })
       const communityPort: ForgeDirectoryReadPort = {
         repository: sourceRepo,
         readFile: async (path, ref, signal) => {
           const gitRef = toGitRef(ref ?? '')
           const targetPath = sameRepo ? path : `${sourceRepo}:${path}@${gitRef}`
-          return forge.readFile(targetPath, sameRepo ? gitRef : undefined, signal)
+          return runBoundedRead(() => forge.readFile(targetPath, sameRepo ? gitRef : undefined, signal))
         },
         listDirectory: async (path, ref, signal) => {
           const gitRef = toGitRef(ref ?? '')
           const targetPath = sameRepo ? path : `${sourceRepo}:${path}@${gitRef}`
-          return forge.listDirectory(targetPath, sameRepo ? gitRef : undefined, signal)
+          return runBoundedRead(() => forge.listDirectory(targetPath, sameRepo ? gitRef : undefined, signal))
         },
       }
       loader = new ForgeCommunityRosterLoader(communityPort, {
