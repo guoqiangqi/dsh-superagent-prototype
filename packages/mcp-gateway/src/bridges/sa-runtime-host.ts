@@ -30,6 +30,7 @@ import {
   type WorkflowStage,
 } from '../../../policy-engine/src/index.ts'
 import { redactDiagnosticText } from '../gateway/desensitize.ts'
+import { resolveWorkflowStage } from '../gateway/workflow-presentation.ts'
 import type {
   AuthorProfileSummary,
   TargetDecisionTrace,
@@ -861,12 +862,12 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
     return tickets.map(t => {
       const extracted = extractSaTicketThreadTargets(t)
       const isPull = extracted.kind === 'pr'
-      const inferredFallback: WorkflowStage = t.delivery
-        ? (isPull ? 'P8' : 'I3')
-        : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-          ? (isPull ? 'P6' : 'I2')
-          : (isPull ? 'P0' : 'I0')
-      const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+      const stage = resolveWorkflowStage({
+        kind: isPull ? 'pr' : 'issue',
+        rawStage: t.stage,
+        ticketDelivery: Boolean(t.delivery),
+        ticketActive: Boolean(t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0)),
+      })
       const firstIssue = extracted.allBindings.find(b => b.kind === 'issue')
       return {
         ticketId: t.id,
@@ -1009,12 +1010,12 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
         const hasBoundTarget = Boolean(extracted.kind && extracted.numbers.length > 0)
         const isPull = extracted.kind === 'pr'
         const frozen = resolveBridge().hub.writeLeases.isTicketFrozen(t.id)
-        const inferredFallback: WorkflowStage = t.delivery
-          ? (isPull ? 'P8' : 'I3')
-          : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-            ? (isPull ? 'P6' : 'I2')
-            : (isPull ? 'P0' : 'I0')
-        const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+        const stage = resolveWorkflowStage({
+          kind: isPull ? 'pr' : 'issue',
+          rawStage: t.stage,
+          ticketDelivery: Boolean(t.delivery),
+          ticketActive: Boolean(t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0)),
+        })
         return {
           cardId,
           category: isPull ? 'competing_pr_selection' : 'root_cause_dedup',

@@ -571,6 +571,7 @@ export class McpProtocolDispatcher {
         const args = (params.arguments && typeof params.arguments === 'object')
           ? params.arguments as Record<string, string>
           : {}
+        const targetCtx = `目标 platform=${viewer.platform ?? 'gitcode'}，repository=${viewer.repository}。`
         if (name === 'precheck-before-pr') {
           return {
             description: '提交前原位仓规预检与查重避撞',
@@ -578,7 +579,7 @@ export class McpProtocolDispatcher {
               role: 'user',
               content: {
                 type: 'text',
-                text: `请先调用 community_get_precheck_contract 与 community_precheck_submission 工具，对拟提交 PR「${args.title ?? '待填标题'}」（改动文件：${args.changedPaths ?? '自动检测本地 git status'}）做仓规、密钥扫描与在途撞车检查，若有阻塞项或关联开放社区 Issue/PR 请先在本地告诉我并协助修正。`,
+                text: `${targetCtx}请先调用 community_get_precheck_contract 与 community_precheck_submission 工具，对拟提交 PR「${args.title ?? '待填标题'}」（改动文件：${args.changedPaths ?? '自动检测本地 git status'}）做仓规、密钥扫描与在途撞车检查，若有阻塞项或关联开放社区 Issue/PR 请先在本地告诉我并协助修正。`,
               },
             }],
           }
@@ -590,7 +591,7 @@ export class McpProtocolDispatcher {
               role: 'user',
               content: {
                 type: 'text',
-                text: `请调用 community_diagnose_my_pr_ci（prNumber=${args.prNumber ?? '18312'}）和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`,
+                text: `${targetCtx}请调用 community_diagnose_my_pr_ci（prNumber=${args.prNumber ?? '18312'}）和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`,
               },
             }],
           }
@@ -609,7 +610,7 @@ export class McpProtocolDispatcher {
               role: 'user',
               content: {
                 type: 'text',
-                text: '请调用 community_maintainer_inbox 拉取我名下配额内的浓缩待决卡片与待审 Draft 草稿，按优先级列出每项的核心证据、反例风险与建议动作；未经我明确确认前不要调用写确认工具。',
+                text: `${targetCtx}请调用 community_maintainer_inbox 拉取我名下配额内的浓缩待决卡片与待审 Draft 草稿，按优先级列出每项的核心证据、反例风险与建议动作；未经我明确确认前不要调用写确认工具。`,
               },
             }],
           }

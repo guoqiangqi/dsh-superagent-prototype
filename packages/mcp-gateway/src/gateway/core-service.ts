@@ -564,8 +564,8 @@ export class CommunityMcpGatewayService {
       },
       collisions,
       codingAgentPromptHint: hasBlocking
-        ? `@community-collab 请按仓规预检发现的 ${findings.filter(f => f.severity === 'blocking').length} 项阻塞项补齐内容或移除敏感凭据后再提交。${redirectHint}`
-        : `@community-collab 本地仓规预检已通过（快照 ${compiled.snapshot.snapshotId}）。${redirectHint}`,
+        ? `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${this.host.repository}：请按仓规预检发现的 ${findings.filter(f => f.severity === 'blocking').length} 项阻塞项补齐内容或移除敏感凭据后再提交。${redirectHint}`
+        : `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${this.host.repository}：本地仓规预检已通过（快照 ${compiled.snapshot.snapshotId}）。${redirectHint}`,
     }
   }
 

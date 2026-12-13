@@ -184,7 +184,7 @@ export class CommunityDispatch {
       }
 
       const login = item.user.login
-      const resolvedActor = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+      const resolvedActor = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
         || Boolean(resolvedActor?.isMaintainer || resolvedActor?.isCommitter)
       const inTrusted = config.trustedLogins.some(t => sameName(t, login))
@@ -278,7 +278,7 @@ export class CommunityDispatch {
     const forge = this.forges.get(input.source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     try {
-      const resolvedCommentActor = this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true })
+      const resolvedCommentActor = this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true }, forge.repository)
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
         || Boolean(resolvedCommentActor?.isMaintainer || resolvedCommentActor?.isCommitter)
       const inTrusted = config.trustedLogins.some(t => sameName(t, input.login))

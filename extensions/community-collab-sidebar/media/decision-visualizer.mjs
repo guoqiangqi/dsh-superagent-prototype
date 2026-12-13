@@ -70,10 +70,24 @@ function renderEvaluation(view, ui) {
     ${evaluation.id === 'triage' ? `<p>观察期陪审（非独立放行）：${(evaluation.coReviewers ?? []).map(c => `@${esc(c.handle)} / 导师 @${esc(c.mentor)} · ${esc(c.expiresAt)}`).join('；') || '—'}</p><p>过载避让：${esc(evaluation.avoidedOverloaded?.join('、') || '—')}</p>` : ''}
     ${(evaluation.signals ?? []).map(s => `<details><summary>${esc(s.code)} · ${esc(s.severity)}</summary><p>${esc(s.evidence)}</p></details>`).join('')}`
 }
+function renderReviewFeedback(feedback) {
+  if (!feedback || typeof feedback !== 'object') return ''
+  const findings = Array.isArray(feedback.findings) ? feedback.findings.filter(Boolean) : []
+  const reviewers = Array.isArray(feedback.reviewers) && feedback.reviewers.length
+    ? feedback.reviewers.map(r => `@${esc(r)}`).join('、')
+    : '—'
+  const count = Number.isFinite(feedback.findingCount) ? feedback.findingCount : findings.length
+  return `<section class="decision-inspection" data-review-feedback="true"><h3>检视结论 · ${esc(feedback.verdictLabel || feedback.verdict || '已评审')}</h3><p>评审人：${reviewers} · 检视条目：${esc(count)} 条</p>${findings.length ? findings.map(f => {
+    const loc = f.path ? `<code>${esc(f.path)}${f.line ? `:${esc(f.line)}` : ''}</code> ` : ''
+    const cat = f.category ? `<span class="tag">${esc(f.category)}</span> ` : ''
+    const who = f.reviewer ? `@${esc(f.reviewer)} · ` : ''
+    return `<p>${cat}${loc}${who}${esc(f.excerpt || '')}</p>`
+  }).join('') : ''}</section>`
+}
 export function renderDecisionViewHtml(view, ui = {}) {
   if (!view) return '<div class="decision-empty">选择具体事项，查看决策轨迹与依据</div>'
   const repoMeta = view.repository ? `<div class="decision-repo-meta">${renderPlatformTag(view.platform)}<span>${esc(view.repository)}</span></div>` : ''
-  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
+  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : `${renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}${renderReviewFeedback(view.reviewFeedback)}`}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
 }
 export function mountDecisionVisualizer(container, callbacks = {}) {
   let view = null; let ui = {}

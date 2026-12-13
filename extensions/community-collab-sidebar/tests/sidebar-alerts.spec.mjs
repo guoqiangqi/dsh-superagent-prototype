@@ -1112,3 +1112,32 @@ test('4D trust profile & 10-slot topology render slotDisplayName and maintainer-
   assert.match(evalHtml, /高潜 Committer 培养推荐/)
   assert.match(evalHtml, /lightweight_spot_check/)
 })
+
+test('renderDecisionViewHtml renders structured PR reviewFeedback findings with file:line and category', () => {
+  const view = {
+    ...decisionFixture(9),
+    kind: 'pr',
+    reviewFeedback: {
+      verdict: 'changes_requested',
+      verdictLabel: '待修改后复审',
+      findingCount: 2,
+      reviewers: ['guoqiangqi'],
+      findings: [
+        {
+          reviewer: 'guoqiangqi',
+          category: '安全',
+          path: 'src/auth.ts',
+          line: 42,
+          excerpt: '请补充 token 边界校验，避免空值透传。',
+        },
+      ],
+    },
+  }
+  const html = visualizer.renderDecisionViewHtml(view, { tab: 'lanes' })
+  assert.match(html, /data-review-feedback="true"/)
+  assert.match(html, /检视结论 · 待修改后复审/)
+  assert.match(html, /@guoqiangqi/)
+  assert.match(html, /<code>src\/auth\.ts:42<\/code>/)
+  assert.match(html, /安全/)
+  assert.match(html, /请补充 token 边界校验/)
+})

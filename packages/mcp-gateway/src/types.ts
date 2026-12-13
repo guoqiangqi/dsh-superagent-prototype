@@ -187,6 +187,8 @@ export interface ContributorWorkItemStatus {
     readonly findings: readonly {
       readonly reviewer: string
       readonly category?: string
+      readonly path?: string
+      readonly line?: number
       readonly excerpt: string
       readonly updatedAt?: string
     }[]
@@ -673,4 +675,19 @@ export interface ItemDecisionView {
   readonly nextActions: readonly DecisionNextAction[]
   readonly truncated: boolean
   readonly takeover?: TargetDecisionTrace['takeover']
+  /** Sanitized structured PR code-review findings (path/line/category/excerpt) for Coding Agent precision fixes. */
+  readonly reviewFeedback?: {
+    readonly verdict: 'changes_requested' | 'commented' | 'approved'
+    readonly verdictLabel: string
+    readonly findingCount: number
+    readonly reviewers: readonly string[]
+    readonly findings: readonly {
+      readonly reviewer: string
+      readonly category?: string
+      readonly path?: string
+      readonly line?: number
+      readonly excerpt: string
+      readonly updatedAt?: string
+    }[]
+  }
 }

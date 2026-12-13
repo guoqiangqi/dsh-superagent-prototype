@@ -282,7 +282,8 @@ test('public decision view preserves issue-triage-label and issue-verify outcome
   const full = buildFullItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, {}, undefined, 'gitcode')
   assert.equal(full.nextActions.length, 1)
   assert.match(full.nextActions[0]!.label, /辅助审发/)
-  assert.match(full.nextActions[0]!.prompt, /platform=gitcode.*repository=sunmao666\/dsh-deepseek-prototype.*community_get_maintainer_inbox/)
+  assert.match(full.nextActions[0]!.prompt, /platform=gitcode.*repository=sunmao666\/dsh-deepseek-prototype.*community_maintainer_inbox/)
+  assert.doesNotMatch(full.nextActions[0]!.prompt, /community_get_maintainer_inbox/)
 })
 
 test('public PR decision view synthesizes pr-check card and process score from pr-check-passed/failed labels', () => {
@@ -294,4 +295,41 @@ test('public PR decision view synthesizes pr-check card and process score from p
   assert.equal(pub.swimlanes[0]!.cards[0]!.title, 'PR 规范检查')
   assert.equal(pub.swimlanes[0]!.cards[0]!.status, 'done')
   assert.equal(pub.evaluations[0]!.axes[0]!.score, 100)
+})
+
+test('MCP prompt tool-name contract & structured PR reviewFeedback (path/line/excerpt) stay 100% aligned with registered MCP_TOOLS', async () => {
+  const { listMcpToolsForRank } = await import('../src/mcp/protocol.ts')
+  const registered = new Set(listMcpToolsForRank(99, { includeRepoArg: true, includeListReposTool: true }).map(t => t.name))
+  const openPr: IndexedCommunityItem = {
+    kind: 'pr', number: 9, title: 'docs: add scope note', body: '', state: 'open',
+    author: 'ext-dev', labels: ['pr-check-passed'], assignees: [], changedPaths: ['docs/guide.md'], stage: 'P6', updatedAt: '2026-12-13T00:00:00Z',
+  }
+  const trace = {
+    pipelineEvents: { events: [], truncated: false },
+    pluginCaches: [],
+    drafts: [{ draftId: 'd9', actionId: 'a9', kind: 'post_comment', status: 'pending', routedMaintainers: ['alice'], createdAt: '2026-12-13T00:01:00Z' }],
+    decisions: [],
+    prReviewFeedback: {
+      verdict: 'changes_requested' as const,
+      verdictLabel: '需修改',
+      reviewers: ['guoqiangqi'],
+      findingCount: 1,
+      summary: '第 3 行范围表述不一致',
+      findings: [{ reviewer: 'guoqiangqi', category: 'Maintainability', path: 'docs/guide.md', line: 3, excerpt: '文档开头第 3 行范围表述需对齐', updatedAt: '2026-12-13T00:02:00Z' }],
+      localCodingAgentCommand: '@community-collab 目标 platform=gitcode repository=sunmao666/dsh-deepseek-prototype PR #9',
+    },
+  }
+  const pub = buildPublicItemDecisionView(openPr, 'sunmao666/dsh-deepseek-prototype', trace, 'gitcode')
+  const full = buildFullItemDecisionView(openPr, 'sunmao666/dsh-deepseek-prototype', trace, {}, undefined, 'gitcode')
+  assert.equal(pub.reviewFeedback?.verdict, 'changes_requested')
+  assert.equal(pub.reviewFeedback?.findings[0]?.path, 'docs/guide.md')
+  assert.equal(pub.reviewFeedback?.findings[0]?.line, 3)
+  assert.match(pub.nextActions[0]!.label, /修复评审意见/)
+  for (const action of [...pub.nextActions, ...full.nextActions]) {
+    const refs = action.prompt.match(/\bcommunity_[a-z0-9_]+\b/g) ?? []
+    assert.ok(refs.length > 0, `expected MCP tool reference in prompt: ${action.prompt}`)
+    for (const toolName of refs) {
+      assert.ok(registered.has(toolName), `prompt references unregistered MCP tool "${toolName}"`)
+    }
+  }
 })

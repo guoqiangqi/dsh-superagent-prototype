@@ -190,7 +190,26 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
   const plugins = item.kind === 'pr' ? ['pr-check', 'security-check', 'ci-doctor', 'review'] : ['issue-check', 'reproduction', 'issue-verify', 'stale-lifecycle']
   const eventsList = publicTrace.pipelineEvents.events ?? []
   const platformPrefix = platform ? `platform=${platform}，` : ''
-  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes,
+  const reviewFeedback = item.kind === 'pr' && publicTrace.prReviewFeedback
+    ? {
+        verdict: publicTrace.prReviewFeedback.verdict,
+        verdictLabel: publicTrace.prReviewFeedback.verdictLabel,
+        findingCount: publicTrace.prReviewFeedback.findingCount,
+        reviewers: publicTrace.prReviewFeedback.reviewers,
+        findings: publicTrace.prReviewFeedback.findings.map(f => ({
+          reviewer: f.reviewer,
+          ...(f.category ? { category: f.category } : {}),
+          ...(f.path ? { path: f.path } : {}),
+          ...(f.line !== undefined ? { line: f.line } : {}),
+          excerpt: f.excerpt,
+          ...(f.updatedAt ? { updatedAt: f.updatedAt } : {}),
+        })),
+      }
+    : undefined
+  const contributorPrompt = item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested'
+    ? `目标 ${platformPrefix}repository=${repository}，kind=pr，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 获取结构化 reviewFeedback（共 ${reviewFeedback.findingCount} 条评审意见），逐项定位对应文件与行号修复并跑通本地检查后推送更新。`
+    : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`
+  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes, ...(reviewFeedback ? { reviewFeedback } : {}),
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
       const event = [...eventsList].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id).find(e => (e.plugin === plugins[i] || (plugins[i] === 'review' && e.plugin === 'reviewer')) && PUBLIC_PLUGINS.has(e.plugin))
       const labelPassed = !event && (
@@ -205,7 +224,7 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
       const evidence = passed ? '已记录明确通过的检查结果' : review && verdict === 'changes_requested' ? '评审要求修改，尚未闭环' : review && verdict === 'commented' ? '已观测到评审评论，尚无明确批准记录' : review && item.state === 'merged' ? '已合入，尚无明确批准记录' : '缺少可量化的公开验证结果'
       return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence }
     }) }],
-    nextActions: item.state !== 'open' ? [] : [{ label: '交给 Coding Agent 处理', prompt: publicText(`目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
+    nextActions: item.state !== 'open' ? [] : [{ label: item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
   const safe = sanitizeStrings(view)
   if (process.env.NODE_ENV !== 'production' && detectPublicDesensitizationViolation(JSON.stringify(safe)).violated) throw new Error('Public decision view contains internal metrics')
   return safe
@@ -239,7 +258,7 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
     : [{
         label: pendingDraftCount > 0 ? '交给 Coding Agent 辅助审发' : '交给 Coding Agent 辅助评审',
         prompt: pendingDraftCount > 0
-          ? `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_get_maintainer_inbox 与 community_get_item_journey 审阅该事项的 ${pendingDraftCount} 条待审草稿与完整决策依据，协助确认或调整最终结论。`
+          ? `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_maintainer_inbox 与 community_get_item_journey 审阅该事项的 ${pendingDraftCount} 条待审草稿与完整决策依据，协助确认或调整最终结论。`
           : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_get_item_journey 复核变更内容、验证证据与历史评审闭环，协助给出下一步推进或评审结论。`,
       }]
   return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes: fillEmptyLanes(swimlanes), takeover: trace.takeover, nextActions: maintainerNextActions, evaluations: [

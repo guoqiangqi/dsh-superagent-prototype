@@ -8,6 +8,7 @@ import { compareNotifications } from '../gateway/workflow-presentation.ts'
  * 3. `/` — Standalone & embeddable Sidebar Webview UI static assets;
  * 4. Hard physical isolation guard: explicitly blocks any `/orchestrator/*` Admin Panel path (`403 ADMIN_PANEL_PHYSICALLY_ISOLATED`).
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync, type Stats } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
@@ -252,6 +253,17 @@ export function createGatewayRequestHandler(
   }
 
   const listPeerRepos = (): readonly PeerRepositorySummary[] => options.listAvailableProjects?.() ?? []
+  const WORKSPACE_SUMMARY_CACHE_TTL_MS = 8_000
+  const workspaceSummaryCache = new Map<string, { readonly expiresAt: number; readonly value: CrossRepoAggregatedWorkspaceView }>()
+  const workspaceSummaryInFlight = new Map<string, Promise<CrossRepoAggregatedWorkspaceView>>()
+  const invalidateWorkspaceSummaryCache = (): void => {
+    workspaceSummaryCache.clear()
+  }
+  const workspaceSummaryKey = (token: string | undefined, peerRepos: readonly PeerRepositorySummary[]): string => {
+    const tokenHash = createHash('sha256').update(token ?? '').digest('hex').slice(0, 16)
+    const repoKey = peerRepos.map(r => `${r.platform ?? ''}:${r.repository.toLowerCase()}`).join('|')
+    return `${tokenHash}::${repoKey}`
+  }
 
   const extractInlineRepoSelector = (rpcItem: unknown): { readonly repo?: string; readonly stripped: unknown } => {
     if (!rpcItem || typeof rpcItem !== 'object') return { stripped: rpcItem }
@@ -298,6 +310,13 @@ export function createGatewayRequestHandler(
     isMultiRepo: boolean,
     peerRepos: readonly PeerRepositorySummary[],
   ): Promise<CrossRepoAggregatedWorkspaceView> => {
+    const cacheKey = workspaceSummaryKey(token, peerRepos)
+    const cached = workspaceSummaryCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) return cached.value
+    const pending = workspaceSummaryInFlight.get(cacheKey)
+    if (pending) return pending
+
+    const task = (async (): Promise<CrossRepoAggregatedWorkspaceView> => {
     const targets: readonly PeerRepositorySummary[] = peerRepos.length > 0 && options.resolveRepoService
       ? peerRepos
       : [{ id: 'single', repository: fallbackService.getHealthSnapshot().repository }]
@@ -520,6 +539,21 @@ export function createGatewayRequestHandler(
       notifications,
       acknowledgedByRepo,
     }
+    })()
+    workspaceSummaryInFlight.set(cacheKey, task)
+    try {
+      const value = await task
+      workspaceSummaryCache.set(cacheKey, { expiresAt: Date.now() + WORKSPACE_SUMMARY_CACHE_TTL_MS, value })
+      if (workspaceSummaryCache.size > 64) {
+        const oldest = workspaceSummaryCache.keys().next().value
+        if (oldest !== undefined) workspaceSummaryCache.delete(oldest)
+      }
+      return value
+    } finally {
+      if (workspaceSummaryInFlight.get(cacheKey) === task) {
+        workspaceSummaryInFlight.delete(cacheKey)
+      }
+    }
   }
 
   const dispatchSingleRpc = async (
@@ -716,6 +750,9 @@ export function createGatewayRequestHandler(
         }
       }
       const dispatched = await matched.dispatcher.dispatch(stripped, token)
+      if (reqObj.method === 'tools/call' && typeof paramsObj.name === 'string' && /^community_(?:submit_appeal|review_draft|confirm_decision|preempt_takeover)$/.test(paramsObj.name)) {
+        invalidateWorkspaceSummaryCache()
+      }
       // In multi-repo mode, keep cross-repo discovery & aggregation tools visible even when a default X-Community-Repo header is pinned
       if (isMultiRepo && reqObj.method === 'tools/list' && dispatched && 'result' in dispatched) {
         const resultObj = dispatched.result as { tools?: Array<{ readonly name: string }> } | undefined
@@ -1008,6 +1045,7 @@ export function createGatewayRequestHandler(
               ? { counterExample: body.counterExample.trim() }
               : {}),
           })
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, outcome)
           return
         }
@@ -1022,6 +1060,7 @@ export function createGatewayRequestHandler(
           const body = await readJsonBody(req)
           const ids = Array.isArray(body.notificationIds) ? body.notificationIds.map(String) : []
           const outcome = await activeSvc.ackRoleNotifications(token, ids)
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, outcome)
           return
         }
@@ -1063,6 +1102,7 @@ export function createGatewayRequestHandler(
             ...(note !== undefined ? { note } : {}),
             ...(skipPublicWrite !== undefined ? { skipPublicWrite } : {}),
           })
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, outcome)
           return
         }
@@ -1076,6 +1116,7 @@ export function createGatewayRequestHandler(
             action: String(body.action ?? '') as CardDecisionAction,
             ...(typeof body.note === 'string' ? { note: body.note } : {}),
           })
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, outcome)
           return
         }
@@ -1094,6 +1135,7 @@ export function createGatewayRequestHandler(
             mode: body.mode === 'resume' ? 'resume' : 'initiate',
             ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
           })
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, outcome)
           return
         }
@@ -1120,6 +1162,7 @@ export function createGatewayRequestHandler(
         }
 
         if (pathname === '/gateway/api/demo/reset' && method === 'POST') {
+          invalidateWorkspaceSummaryCache()
           sendJson(res, 200, await activeSvc.resetDemo(token))
           return
         }

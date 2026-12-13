@@ -2784,10 +2784,62 @@ function bindGlobalChrome() {
   })
 
   document.getElementById('btnApplyPat')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnApplyPat')
     const input = document.getElementById('patPasswordInput')
     const val = input?.value?.trim()
     if (!val) return
+    const prevLabel = btn?.textContent || '核验'
+    if (btn) {
+      btn.disabled = true
+      btn.textContent = '核验中…'
+    }
     try {
+      // Fast single-repo PAT verification (~10ms) commits & persists the token immediately so
+      // switching repositories while multi-repo workspace/summary loads never drops the PAT.
+      const looksGithubPat = /^(?:gh[pousr]_|github_pat_)/i.test(val)
+      const formatVerifyTarget = (entry) => {
+        if (!entry) return ''
+        const ambiguous = state.repositories.filter(r => r.repository.toLowerCase() === entry.repository.toLowerCase()).length > 1
+        return (ambiguous && entry.platform) ? `${entry.platform}:${entry.repository}` : entry.repository
+      }
+      const verifyCandidates = []
+      if (state.repo && state.repo !== ALL_REPOS_VALUE) {
+        verifyCandidates.push(state.repo)
+      } else if (state.repositories.length > 0) {
+        const preferred = state.repositories.find(r => looksGithubPat
+          ? String(r.platform || '').toLowerCase() === 'github'
+          : String(r.platform || '').toLowerCase() !== 'github')
+        const fallback = state.repositories.find(r => r !== preferred)
+        if (preferred) verifyCandidates.push(formatVerifyTarget(preferred))
+        if (fallback) verifyCandidates.push(formatVerifyTarget(fallback))
+      }
+      if (verifyCandidates.length > 0 || !state.multiRepo) {
+        let who = null
+        let lastErr = null
+        for (const targetRepo of (verifyCandidates.length ? verifyCandidates : [''])) {
+          try {
+            who = await apiFetch('/gateway/api/whoami', { tokenOverride: val, repoOverride: targetRepo })
+            break
+          } catch (err) {
+            lastErr = err
+            if (err?.status !== 401) throw err
+          }
+        }
+        if (!who) throw (lastErr || new Error('PAT 校验失败'))
+        const verifiedViewer = who?.viewer ?? null
+        state.token = val
+        if (verifiedViewer) state.viewer = verifiedViewer
+        if (vscodeApi) {
+          vscodeApi.postMessage({ type: 'savePat', token: state.token })
+        } else {
+          sessionStorage.setItem('communityCollabToken', state.token)
+        }
+        document.getElementById('patInputRow').style.display = 'none'
+        const patPlatform = platformDisplayLabel(verifiedViewer?.platform) || '平台'
+        showToast(`${patPlatform} PAT 校验成功：@${verifiedViewer?.login || ''}`)
+        void refreshAll()
+        return
+      }
       const res = await refreshAll({ rethrowOnError: true, tokenOverride: val })
       if (!res?.committed) return
       if (vscodeApi) {
@@ -2800,6 +2852,11 @@ function bindGlobalChrome() {
       showToast(`${patPlatform} PAT 校验成功：@${state.viewer?.login}`)
     } catch (err) {
       showToast(`PAT 校验失败：${err.message}`, true)
+    } finally {
+      if (btn) {
+        btn.disabled = false
+        btn.textContent = prevLabel
+      }
     }
   })
 

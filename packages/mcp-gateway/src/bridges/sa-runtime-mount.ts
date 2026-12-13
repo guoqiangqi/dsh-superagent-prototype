@@ -1,5 +1,5 @@
 import { reviewConclusion } from '../gateway/review-verdict.ts'
-import { compareWorkItems, effectiveItemStage, isDocumentOnlyExempt, parseTimestampMs } from '../gateway/workflow-presentation.ts'
+import { compareWorkItems, effectiveItemStage, isDocumentOnlyExempt, parseTimestampMs, resolveWorkflowStage } from '../gateway/workflow-presentation.ts'
 /**
  * Thin `superagent/src/app/runtime.ts` Mount Adapter (`mountSaRuntimeMcpGateway`) for `oss-compass/community-agentic-workflows` (`3fd4ec4+`).
  *
@@ -635,7 +635,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const boilerplateRx = /###\s*(?:维护者分诊与指派|PR\s*评审指派确认|负责人指派确认|维护者确认跟踪|同根问题归并确认)/
     const aiReviewRx = /<!--\s*dsh-superagent-review:|^\s*\*\*(?:Correctness|Security|Maintainability|Performance|Style)\*\*\s*$|###\s*(?:PR\s*)?(?:增量)?代码评审|REVIEW\s+SUMMARY|REQUEST_CHANGES|评审结论/im
     const revisionSource: unknown[] = []
-    const reviewFindings: { readonly reviewer: string; readonly category?: string; readonly excerpt: string; readonly updatedAt?: string }[] = []
+    const reviewFindings: { readonly reviewer: string; readonly category?: string; readonly path?: string; readonly line?: number; readonly excerpt: string; readonly updatedAt?: string }[] = []
     let verdict: 'changes_requested' | 'commented' | 'approved' = 'commented'
 
     // Forge providers may concatenate review and comment endpoints; order by review time.
@@ -651,10 +651,16 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (isNonReviewPlugin && !isAiReview) continue
       if (!isAiReview && !isOtherHuman) continue
 
-      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*|^\s*\[?(Correctness|Security|Maintainability|Performance|Architecture|Style)\]?(?:[:：]|\s)/i.exec(text)
+      const leadingLoc = /^([A-Za-z0-9_.\-\/]+\.[A-Za-z0-9_+-]+)(?::(\d+))?\r?\n/.exec(text)
+      const inlineLoc = !leadingLoc ? /`([A-Za-z0-9_.\-\/]+\.[A-Za-z0-9_+-]+):(\d+)`/.exec(text) : undefined
+      const findingPath = (leadingLoc?.[1] ?? inlineLoc?.[1])?.trim()
+      const rawLine = leadingLoc?.[2] ?? inlineLoc?.[2]
+      const findingLine = rawLine && /^\d+$/.test(rawLine) ? Number(rawLine) : undefined
+      const bodyWithoutLeadingLoc = leadingLoc ? text.slice(leadingLoc[0].length) : text
+      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*|^\s*\[?(Correctness|Security|Maintainability|Performance|Architecture|Style)\]?(?:[:：]|\s)/i.exec(bodyWithoutLeadingLoc)
       const rawCategory = catMatch?.[1] ?? catMatch?.[2]
       const category = rawCategory ? rawCategory[0]!.toUpperCase() + rawCategory.slice(1).toLowerCase() : undefined
-      const cleaned = text
+      const cleaned = bodyWithoutLeadingLoc
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/>\s*This is by an automated agent,\s*not a human\./gi, ' ')
         .replace(/This is by an automated agent,\s*not a human\./gi, ' ')
@@ -675,6 +681,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
       reviewFindings.push({
         reviewer: isAiReview && !isOtherHuman ? 'AI 评审专家' : c.actor,
         ...(category ? { category } : {}),
+        ...(findingPath ? { path: findingPath } : {}),
+        ...(findingLine ? { line: findingLine } : {}),
         excerpt: redactDiagnosticText(plainExcerpt, 220),
         ...(c.at ? { updatedAt: c.at } : {}),
       })
@@ -1196,12 +1204,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (seen.has(targetRef)) continue
       seen.add(targetRef)
       const isPull = extracted.kind === 'pr'
-      const inferredFallback = t.delivery
-        ? (isPull ? 'P8' : 'I3')
-        : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-          ? (isPull ? 'P6' : 'I2')
-          : (isPull ? 'P0' : 'I0')
-      const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+      const stage = resolveWorkflowStage({
+        kind: isPull ? 'pr' : 'issue',
+        rawStage: t.stage,
+        ticketDelivery: Boolean(t.delivery),
+        ticketActive: Boolean(t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0)),
+      })
       const firstIssue = extracted.allBindings.find(b => b.kind === 'issue')
       out.push({
         ticketId: targetRef,
@@ -1991,12 +1999,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const displayRef = formatCommunityDisplayRef(isPull ? 'pr' : 'issue', primaryNum)
         const cardId = `CARD-${isPull ? 'PR' : 'ISSUE'}-${primaryNum}`
         const frozen = isAnyBoundTicketTakenOver(targetRef, primaryNum, isPull)
-        const inferredFallback = t.delivery
-          ? (isPull ? 'P8' : 'I3')
-          : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-            ? (isPull ? 'P6' : 'I2')
-            : (isPull ? 'P0' : 'I0')
-        const stage = normalizeWorkflowStage(t.stage, inferredFallback)
+        const stage = resolveWorkflowStage({
+          kind: isPull ? 'pr' : 'issue',
+          rawStage: t.stage,
+          ticketDelivery: Boolean(t.delivery),
+          ticketActive: Boolean(t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0)),
+        })
         const routed = t.assignees && t.assignees.length > 0 ? t.assignees : defaultMaintainers.slice(0, 2)
         const boundPaths = matchingCorpus.flatMap(ci => ci.changedPaths)
         const extraNums = extracted.numbers.length > 1

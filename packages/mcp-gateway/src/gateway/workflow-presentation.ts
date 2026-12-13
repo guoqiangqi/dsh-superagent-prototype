@@ -1,6 +1,8 @@
-import { matchesAnyGlob, matchesTargetBranch, type CompiledPolicy } from '../../../policy-engine/src/index.ts'
+import { matchesAnyGlob, matchesTargetBranch, WORKFLOW_STAGES, type CompiledPolicy, type WorkflowStage } from '../../../policy-engine/src/index.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
 import type { ContributorWorkItemStatus, RoleNotificationItem } from '../types.ts'
+
+const VALID_STAGE_SET: ReadonlySet<string> = new Set<string>(WORKFLOW_STAGES)
 
 export function parseTimestampMs(value?: string): number {
   const ms = Date.parse(value ?? '')
@@ -13,10 +15,42 @@ export function compareWorkItems(a: Pick<ContributorWorkItemStatus, 'state' | 'u
   return Number(b.state === 'open' || !b.state) - Number(a.state === 'open' || !a.state)
     || parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt) || b.number - a.number
 }
+
+/**
+ * Unified single-source-of-truth workflow stage resolver (`I0-I3` for Issues, `P0-P8` for PRs).
+ * Guarantees consistent stage mapping across ticket bindings, contributor work items,
+ * maintainer inbox cards, and decision trajectory views.
+ */
+export function resolveWorkflowStage(input: {
+  readonly kind: 'issue' | 'pr'
+  readonly state?: 'open' | 'closed' | 'merged'
+  readonly labels?: readonly string[]
+  readonly rawStage?: string
+  readonly ticketDelivery?: boolean
+  readonly ticketActive?: boolean
+  readonly fallbackStage?: WorkflowStage
+}): WorkflowStage {
+  const isPull = input.kind === 'pr'
+  if (input.state && input.state !== 'open') return isPull ? 'P8' : 'I3'
+  if (input.labels?.some(l => /^(needs-human-review|issue-check-failed|pr-check-failed)$/i.test(l))) {
+    return isPull ? 'P0' : 'I0'
+  }
+  if (input.rawStage && VALID_STAGE_SET.has(input.rawStage)) {
+    return input.rawStage as WorkflowStage
+  }
+  if (input.ticketDelivery) return isPull ? 'P8' : 'I3'
+  if (input.ticketActive) return isPull ? 'P6' : 'I2'
+  return input.fallbackStage ?? (isPull ? 'P0' : 'I0')
+}
+
 export function effectiveItemStage(item: Pick<IndexedCommunityItem, 'kind' | 'state' | 'stage' | 'labels'>): IndexedCommunityItem['stage'] {
-  if (item.state !== 'open') return item.kind === 'pr' ? 'P8' : 'I3'
-  if (item.labels.some(l => /^(needs-human-review|issue-check-failed|pr-check-failed)$/i.test(l))) return item.kind === 'pr' ? 'P0' : 'I0'
-  return item.stage
+  return resolveWorkflowStage({
+    kind: item.kind,
+    state: item.state,
+    labels: item.labels,
+    rawStage: item.stage,
+    fallbackStage: item.stage,
+  })
 }
 /** Unknown file lists and target-wide mandatory verification must remain conservative. */
 export function isDocumentOnlyExempt(paths: readonly string[], compiled: CompiledPolicy, targetBranch: string): boolean {
