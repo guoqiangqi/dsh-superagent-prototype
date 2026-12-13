@@ -3717,3 +3717,75 @@ it('losslessly migrates legacy single-column PKs to composite (repo_key, ...) ke
     db.close()
   }
 })
+
+it('preserves active human takeover, pending drafts, confirmed decisions, card states, and notification acks across full daemon restart', async () => {
+  const dir = createTempDir()
+  const dbPath = join(dir, 'orchestrator.sqlite')
+  const makeBridgeForStore = (s: Store) => {
+    const gcForge = makeFakeForge({
+      source: 'gitcode',
+      repository: 'sunmao666/dsh-deepseek-prototype',
+      defaultBranch: async () => 'main',
+    })
+    const forges = new ForgeRegistry({ gitcode: () => gcForge })
+    const b = new PolicyEngineBridge({
+      store: s,
+      getRepository: () => 'sunmao666/dsh-deepseek-prototype',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+    return { bridge: b, gcForge }
+  }
+
+  // Phase 1: pre-restart state mutations
+  const store1 = new Store(dbPath)
+  store1.saveSettings(SettingsSchema.parse({
+    sources: { gitcode: { enabled: true, config: { repository: 'sunmao666/dsh-deepseek-prototype' } } },
+  }))
+  const { bridge: bridge1, gcForge: forge1 } = makeBridgeForStore(store1)
+  try {
+    bridge1.applyPatchAndSyncSettings({
+      service: { rbac: { admins: ['admin-1'] }, egress: { scenarios: { issue_missing_info: 'draft' } } },
+    }, 'admin-1')
+    bridge1.startTakeover('community:pr:9', 'maint-1', 'manual review freeze', 'sunmao666/dsh-deepseek-prototype')
+    const gated1 = bridge1.wrapForge(forge1)
+    await gated1.comment(8, '<!-- dsh-superagent-issue-check -->\n请补充复现步骤')
+    bridge1.setCardState('CARD-ISSUE-26', 'Confirmed_Decision', 'sunmao666/dsh-deepseek-prototype')
+    bridge1.saveConfirmedDecision({
+      decisionId: 'DEC-CARD-ISSUE-26',
+      revision: 1,
+      kind: 'root_cause_dedup',
+      summary: '归并确认',
+      primaryNumber: 26,
+      relatedNumbers: [],
+      confirmedBy: 'maint-1',
+      confirmedAt: '2026-12-14T00:00:00Z',
+    }, 'sunmao666/dsh-deepseek-prototype')
+    bridge1.ackNotifications('sunmao666', ['pr-review:9:changes_requested:abc'], 'sunmao666/dsh-deepseek-prototype')
+    expect(bridge1.listDrafts('pending')).toHaveLength(1)
+    expect(bridge1.isTicketTakenOver('community:pr:9')).toBe(true)
+  } finally {
+    bridge1.dispose()
+    store1.close()
+  }
+
+  // Phase 2: cold restart on the exact same disk SQLite file
+  const store2 = new Store(dbPath)
+  const { bridge: bridge2, gcForge: forge2 } = makeBridgeForStore(store2)
+  try {
+    expect(bridge2.isTicketTakenOver('community:pr:9')).toBe(true)
+    expect(bridge2.listDrafts('pending')).toHaveLength(1)
+    expect(bridge2.listCardStates('sunmao666/dsh-deepseek-prototype')).toEqual({ 'CARD-ISSUE-26': 'Confirmed_Decision' })
+    expect(bridge2.listConfirmedDecisions(50, 'sunmao666/dsh-deepseek-prototype')[0]?.decisionId).toBe('DEC-CARD-ISSUE-26')
+    expect(bridge2.listAckedNotificationIds('sunmao666', 'sunmao666/dsh-deepseek-prototype')).toContain('pr-review:9:changes_requested:abc')
+    // Taken-over PR #9 remains write-frozen after restart (0 remote comments leaked!)
+    const gated2 = bridge2.wrapForge(forge2)
+    await gated2.comment(9, 'should be blocked while frozen', true)
+    expect(forge2.postedComments).toHaveLength(0)
+  } finally {
+    bridge2.dispose()
+    store2.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

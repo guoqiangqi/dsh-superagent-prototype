@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Readable } from 'node:stream'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  createThursdayDemoHost,
+  CommunityMcpGatewayService,
+  GitcodeIdentityResolver,
+  McpProtocolDispatcher,
+  createGatewayRequestHandler,
+} from '../src/index.ts'
+import { listMcpToolsForRank } from '../src/mcp/protocol.ts'
+import type { ResolvedCommunityIdentity } from '../src/types.ts'
+
+async function invokeHttp(
+  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+  method: string,
+  url: string,
+  token: string,
+  body?: unknown,
+): Promise<{ readonly status: number; readonly json: any; readonly raw: string }> {
+  let status = 200
+  let raw = ''
+  const req = Readable.from(body !== undefined ? [JSON.stringify(body)] : []) as unknown as IncomingMessage
+  req.method = method
+  req.url = url
+  req.headers = {
+    host: '127.0.0.1:3088',
+    authorization: `Bearer ${token}`,
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+  }
+  const res = {
+    writeHead(code: number) { status = code; return this },
+    setHeader() { return this },
+    end(chunk?: string) { raw += chunk ?? '' },
+  } as unknown as ServerResponse
+  await handler(req, res)
+  let json: any = null
+  try { json = raw ? JSON.parse(raw) : null } catch {}
+  return { status, json, raw }
+}
+
+test('Guardrail 1: 4-role RBAC write-boundary matrix (maintainer, path-scoped committer, candidate, admin, contributor)', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  const identities: Record<string, ResolvedCommunityIdentity> = {
+    'tok-maintainer': {
+      login: 'qianzehong', displayName: 'Maintainer', platform: 'gitcode', repository: host.repository,
+      role: 'maintainer', authMode: 'demo_persona',
+      capabilities: { canPrecheckContract: true, canQueryOwnProgress: true, canViewMaintainerInbox: true, canViewCandidateCoReview: true, canApproveDraftAndDecision: true, canInitiatePreemptTakeover: true, canValidateRepoPolicyDraft: true, canAccessAdminConsole: false },
+    },
+    'tok-committer-scoped': {
+      login: 'path-committer', displayName: 'Scoped Committer', platform: 'gitcode', repository: host.repository,
+      role: 'committer', committerScope: 'path_scoped', authMode: 'demo_persona',
+      capabilities: { canPrecheckContract: true, canQueryOwnProgress: true, canViewMaintainerInbox: true, canViewCandidateCoReview: true, canApproveDraftAndDecision: true, canInitiatePreemptTakeover: false, canValidateRepoPolicyDraft: true, canAccessAdminConsole: false },
+    },
+    'tok-candidate': {
+      login: 'wanghuan0324', displayName: 'Candidate', platform: 'gitcode', repository: host.repository,
+      role: 'contributor', authMode: 'demo_persona',
+      candidateObservation: { gitcodeId: 'wanghuan0324', mentor: 'qianzehong', paths: ['cmake/'], expiresAt: '2027-01-01T00:00:00Z', source: 'sig_roster' },
+      capabilities: { canPrecheckContract: true, canQueryOwnProgress: true, canViewMaintainerInbox: true, canViewCandidateCoReview: true, canApproveDraftAndDecision: false, canInitiatePreemptTakeover: false, canValidateRepoPolicyDraft: false, canAccessAdminConsole: false },
+    },
+    'tok-admin': {
+      login: 'ops-admin', displayName: 'Admin', platform: 'gitcode', repository: host.repository,
+      role: 'contributor', isAdmin: true, authMode: 'demo_persona',
+      capabilities: { canPrecheckContract: true, canQueryOwnProgress: true, canViewMaintainerInbox: false, canViewCandidateCoReview: false, canApproveDraftAndDecision: false, canInitiatePreemptTakeover: false, canValidateRepoPolicyDraft: false, canAccessAdminConsole: false },
+    },
+    'tok-contributor': {
+      login: 'ext-contrib', displayName: 'Contributor', platform: 'gitcode', repository: host.repository,
+      role: 'contributor', authMode: 'demo_persona',
+      capabilities: { canPrecheckContract: true, canQueryOwnProgress: true, canViewMaintainerInbox: false, canViewCandidateCoReview: false, canApproveDraftAndDecision: false, canInitiatePreemptTakeover: false, canValidateRepoPolicyDraft: false, canAccessAdminConsole: false },
+    },
+  }
+  service.authenticate = async (tok) => {
+    const hit = tok ? identities[tok] : undefined
+    if (!hit) return auth.resolveIdentity(tok, host.hub.currentPolicy())
+    return hit
+  }
+  const dispatcher = new McpProtocolDispatcher(service)
+  const handler = createGatewayRequestHandler({ service, dispatcher })
+
+  // 1. Maintainer sees inbox and can initiate + resume takeover
+  const maintInbox = await invokeHttp(handler, 'GET', '/gateway/api/maintainer/inbox', 'tok-maintainer')
+  assert.equal(maintInbox.status, 200)
+  assert.ok(Array.isArray(maintInbox.json?.cards) && maintInbox.json.cards.length > 0)
+  const maintTakeover = await invokeHttp(handler, 'POST', '/gateway/api/maintainer/takeover', 'tok-maintainer', {
+    targetKind: 'pr', targetNumber: 18312, mode: 'initiate', reason: 'guardrail-check',
+  })
+  assert.equal(maintTakeover.status, 200)
+  const maintResume = await invokeHttp(handler, 'POST', '/gateway/api/maintainer/takeover', 'tok-maintainer', {
+    targetKind: 'pr', targetNumber: 18312, mode: 'resume', reason: 'guardrail-resume',
+  })
+  assert.equal(maintResume.status, 200)
+
+  // 2. Candidate Committer can view inbox (co-review), MUST be denied independent draft approve & takeover (403)
+  const candInbox = await invokeHttp(handler, 'GET', '/gateway/api/maintainer/inbox', 'tok-candidate')
+  assert.equal(candInbox.status, 200)
+  const candDraft = await invokeHttp(handler, 'POST', '/gateway/api/maintainer/drafts/fake-1', 'tok-candidate', { decision: 'approve' })
+  assert.equal(candDraft.status, 403)
+  const candTakeover = await invokeHttp(handler, 'POST', '/gateway/api/maintainer/takeover', 'tok-candidate', {
+    targetKind: 'pr', targetNumber: 18312, mode: 'initiate',
+  })
+  assert.equal(candTakeover.status, 403)
+
+  // 3. Path-scoped Committer cannot initiate maintainer-only preempt takeover (403)
+  const commTakeover = await invokeHttp(handler, 'POST', '/gateway/api/maintainer/takeover', 'tok-committer-scoped', {
+    targetKind: 'pr', targetNumber: 18312, mode: 'initiate',
+  })
+  assert.equal(commTakeover.status, 403)
+
+  // 4. Contributor & read-only Admin are denied maintainer write routes (403)
+  for (const tok of ['tok-contributor', 'tok-admin']) {
+    for (const [method, url, body] of [
+      ['POST', '/gateway/api/maintainer/drafts/fake-1', { decision: 'approve' }],
+      ['POST', '/gateway/api/maintainer/decisions/CARD-1', { action: 'confirm_pr_selection' }],
+      ['POST', '/gateway/api/maintainer/takeover', { targetKind: 'pr', targetNumber: 18312, mode: 'initiate' }],
+      ['POST', '/gateway/api/policy/validate', { yamlText: 'version: 2\n' }],
+    ] as const) {
+      const r = await invokeHttp(handler, method, url, tok, body)
+      assert.equal(r.status, 403, `${tok} must be denied on ${method} ${url}, got ${r.status}`)
+    }
+  }
+})
+
+test('Guardrail 2: concurrent double-approve on the same pending draft delivers at most once', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  const dispatcher = new McpProtocolDispatcher(service)
+  const handler = createGatewayRequestHandler({ service, dispatcher })
+
+  const inbox = await invokeHttp(handler, 'GET', '/gateway/api/maintainer/inbox', 'demo-pat-east_yang')
+  assert.equal(inbox.status, 200)
+  const firstDraft = inbox.json?.drafts?.[0]
+    ?? (inbox.json?.cards ?? []).map((c: any) => c.heldDraft).find(Boolean)
+  assert.ok(firstDraft?.actionId, 'expected at least 1 pending draft in demo fixture')
+
+  const [r1, r2] = await Promise.all([
+    invokeHttp(handler, 'POST', `/gateway/api/maintainer/drafts/${encodeURIComponent(firstDraft.actionId)}`, 'demo-pat-east_yang', { decision: 'approve' }),
+    invokeHttp(handler, 'POST', `/gateway/api/maintainer/drafts/${encodeURIComponent(firstDraft.actionId)}`, 'demo-pat-east_yang', { decision: 'approve' }),
+  ])
+  const okCount = [r1, r2].filter(r => r.status === 200).length
+  const conflictCount = [r1, r2].filter(r => r.status === 404 || r.status === 409).length
+  assert.equal(okCount, 1, `expected exactly 1 approval to succeed, got statuses [${r1.status}, ${r2.status}]`)
+  assert.equal(conflictCount, 1, `expected second concurrent approval to be rejected cleanly, got statuses [${r1.status}, ${r2.status}]`)
+})
+
+test('Guardrail 3: workspace/summary 8s TTL cache serves warm hits and invalidates immediately after mutating ack POST', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  const dispatcher = new McpProtocolDispatcher(service)
+  const peerList = [{ id: 'demo-repo', repository: host.repository, platform: 'gitcode' as const }]
+
+  let notifCalls = 0
+  const origGetNotifs = service.getRoleNotifications.bind(service)
+  service.getRoleNotifications = async (tok) => {
+    notifCalls += 1
+    return origGetNotifs(tok)
+  }
+
+  const handler = createGatewayRequestHandler({
+    service,
+    dispatcher,
+    listAvailableProjects: () => peerList,
+    resolveRepoService: () => ({ service, dispatcher }),
+  })
+
+  // 1st call populates cache
+  const ws1 = await invokeHttp(handler, 'GET', '/gateway/api/workspace/summary', 'demo-pat-zhangyujia77')
+  assert.equal(ws1.status, 200)
+  const callsAfter1 = notifCalls
+  assert.ok(callsAfter1 >= 1)
+
+  // 2nd immediate call hits cache (0 additional backend fetches)
+  const ws2 = await invokeHttp(handler, 'GET', '/gateway/api/workspace/summary', 'demo-pat-zhangyujia77')
+  assert.equal(ws2.status, 200)
+  assert.equal(notifCalls, callsAfter1, '2nd workspace/summary call within 8s TTL must hit cache')
+
+  // Mutating POST /notifications/ack MUST invalidate cache immediately
+  const firstNotifId = ws1.json?.notifications?.[0]?.notificationId ?? 'probe-notif-1'
+  const ack = await invokeHttp(
+    handler,
+    'POST',
+    `/gateway/api/notifications/ack?repo=${encodeURIComponent(host.repository)}`,
+    'demo-pat-zhangyujia77',
+    { notificationIds: [firstNotifId] },
+  )
+  assert.equal(ack.status, 200)
+
+  const ws3 = await invokeHttp(handler, 'GET', '/gateway/api/workspace/summary', 'demo-pat-zhangyujia77')
+  assert.equal(ws3.status, 200)
+  assert.ok(notifCalls > callsAfter1, 'workspace/summary must re-fetch immediately after mutating ack POST')
+  const ackedIds = ws3.json?.acknowledgedByRepo?.[host.repository] ?? []
+  assert.ok(ackedIds.includes(firstNotifId), 'acknowledged notification must be visible immediately after invalidation')
+})
+
+test('Guardrail 4: global MCP prompts & decision-view content contract (100% registered tools, zero 18312 fallback, zero internal metric leaks)', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  const dispatcher = new McpProtocolDispatcher(service)
+  const registeredTools = new Set(listMcpToolsForRank(99, { includeListReposTool: true }).map(t => t.name))
+
+  for (const [name, args, token] of [
+    ['precheck-before-pr', { title: 'docs: update readme' }, 'demo-pat-zhangyujia77'],
+    ['fix-my-pr-ci', {}, 'demo-pat-zhangyujia77'],
+    ['fix-my-pr-ci', { prNumber: '42' }, 'demo-pat-zhangyujia77'],
+    ['triage-maintainer-inbox', {}, 'demo-pat-east_yang'],
+  ] as const) {
+    const res = await dispatcher.dispatch({
+      jsonrpc: '2.0', id: 1, method: 'prompts/get',
+      params: { name, arguments: args },
+    }, token) as { result?: { messages?: Array<{ content?: { text?: string } }> } }
+    const text = res?.result?.messages?.map(m => m.content?.text ?? '').join('\n') ?? ''
+    assert.ok(text.length > 20, `prompt ${name} must return non-empty instructions`)
+    assert.doesNotMatch(text, /18312/, `prompt ${name} must NEVER fabricate hardcoded demo PR 18312`)
+    assert.doesNotMatch(text, /<!--|recent_2d_handled|median_response_hours/, `prompt ${name} must not leak raw markup or internal metric names`)
+    assert.match(text, /platform=/, `prompt ${name} must include explicit platform context`)
+    assert.match(text, /repository=/, `prompt ${name} must include explicit repository context`)
+    for (const cited of text.match(/\bcommunity_[a-z0-9_]+\b/g) ?? []) {
+      assert.ok(registeredTools.has(cited), `prompt ${name} cites unregistered MCP tool "${cited}"`)
+    }
+  }
+})
