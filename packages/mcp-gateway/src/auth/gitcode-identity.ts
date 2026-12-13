@@ -341,19 +341,23 @@ export class GitcodeIdentityResolver {
     compiled: CompiledPolicy,
     explicitLocalRootOwners?: readonly string[],
   ): Promise<ResolvedCommunityIdentity> {
+    const primarySrc = this.options.getPrimarySource?.()
+    const platform = this.options.platform ?? (primarySrc === 'github' || primarySrc === 'gitcode' ? primarySrc : 'atomgit')
+    const activeRepository = this.options.getRepository?.() || this.options.repository
+
     const token = (rawTokenOrPersona ?? '').trim()
     if (!token) {
+      const missingMsg = platform === 'github'
+        ? '缺少 GitHub 个人访问令牌（请通过 Authorization: Bearer <GITHUB_PAT> 传入，或在演示模式下选择预设测试身份）'
+        : '缺少 GitCode 个人访问令牌（请通过 Authorization: Bearer <GITCODE_PAT> 传入，或在演示模式下选择预设测试身份）'
       throw new GatewayAuthError(
         401,
         'MISSING_GITCODE_CREDENTIAL',
-        '缺少 GitCode 个人访问令牌（请通过 Authorization: Bearer <GITCODE_PAT> 传入，或在演示模式下选择预设测试身份）',
+        missingMsg,
       )
     }
 
     const nowIso = this.options.now?.() ?? new Date().toISOString()
-    const primarySrc = this.options.getPrimarySource?.()
-    const platform = this.options.platform ?? (primarySrc === 'github' || primarySrc === 'gitcode' ? primarySrc : 'atomgit')
-    const activeRepository = this.options.getRepository?.() || this.options.repository
 
     // 1. Demo persona fast-switch support (explicitly opt-in via `allowDemoPersonas: true`)
     if (this.options.allowDemoPersonas) {
@@ -413,6 +417,7 @@ export class GitcodeIdentityResolver {
 
       const isExplicitGithubToken = GITHUB_PAT_PREFIX_RE.test(token)
       const githubEnabled = Boolean(this.options.allowGithubAuth || this.options.verifyGithubPatWithApi)
+      const strictPlatform: 'github' | 'gitcode' | undefined = platform === 'github' || platform === 'gitcode' ? platform : undefined
       const preferGithub = githubEnabled && (isExplicitGithubToken || this.options.getPrimarySource?.() === 'github')
 
       const recordNegative = (err: unknown) => {
@@ -439,11 +444,37 @@ export class GitcodeIdentityResolver {
       }
 
       try {
-        if (preferGithub && !this.options.verifyPatWithApi) {
+        if (strictPlatform === 'github' && !this.options.verifyPatWithApi) {
+          // Strict platform binding: a GitHub-hosted repository MUST authenticate strictly against GitHub
+          // and NEVER accept a GitCode PAT (prevents cross-platform username spoofing).
           try {
             user = await verifyGithub(token, resolvedGithubApiBase)
           } catch (ghErr) {
-            // Non-prefixed PAT on a dual-host GitHub-primary SA may still be a valid GitCode PAT: fall back once on 401.
+            if (ghErr instanceof GatewayAuthError && ghErr.code === 'INVALID_GITHUB_PAT') {
+              throw new GatewayAuthError(
+                401,
+                'INVALID_GITHUB_PAT',
+                '当前仓库托管在 GitHub，请使用有效的 GitHub 个人访问令牌（PAT）登录。',
+              )
+            }
+            throw ghErr
+          }
+        } else if (strictPlatform === 'gitcode') {
+          // Strict platform binding: a GitCode-hosted repository MUST authenticate strictly against GitCode
+          // and NEVER accept a GitHub PAT (prevents cross-platform username spoofing).
+          if (isExplicitGithubToken && !this.options.verifyPatWithApi) {
+            throw new GatewayAuthError(
+              401,
+              'INVALID_GITCODE_PAT',
+              '当前仓库托管在 GitCode，请使用有效的 GitCode 个人访问令牌（PAT）登录。',
+            )
+          }
+          user = await verifyGitcode(token, resolvedGitcodeApiBase)
+        } else if (preferGithub && !this.options.verifyPatWithApi) {
+          try {
+            user = await verifyGithub(token, resolvedGithubApiBase)
+          } catch (ghErr) {
+            // Unspecified/neutral platform fallback only when target platform is neither github nor gitcode.
             if (!isExplicitGithubToken && ghErr instanceof GatewayAuthError && ghErr.code === 'INVALID_GITHUB_PAT') {
               user = await verifyGitcode(token, resolvedGitcodeApiBase)
             } else {

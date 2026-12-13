@@ -1047,7 +1047,7 @@ function renderAllReposWorkspaceTab(container) {
             <span class="repo-item-role">${esc(r.role)}${r.isAdmin ? ' · admin' : ''}</span>
           </span>
           <span class="repo-item-right">
-            ${r.error ? '<span class="count-badge alert" title="同步异常">!</span>' : ''}
+            ${r.error ? `<span class="count-badge alert" title="${esc(r.error)}">!</span>` : ''}
             ${r.pendingDecisions > 0 ? `<span class="count-badge warn" title="待决审批">${esc(r.pendingDecisions)}</span>` : ''}
             ${r.openContributorItems > 0 ? `<span class="count-badge" title="我的在途投稿">${esc(r.openContributorItems)}</span>` : ''}
             ${r.unreadNotifications > 0 ? `<span class="count-badge ${r.urgentNotifications > 0 ? 'alert' : 'info'}" title="未读知会">${esc(r.unreadNotifications)}</span>` : ''}

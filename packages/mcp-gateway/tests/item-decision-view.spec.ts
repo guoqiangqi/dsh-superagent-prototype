@@ -394,3 +394,43 @@ test('MCP prompt fix-my-pr-ci accepts prNumber/pr_number and never fabricates de
   assert.match(omittedText, /community_my_work_status/)
   assert.match(omittedText, /community_diagnose_my_pr_ci/)
 })
+
+test('strict cross-platform PAT isolation prevents GitCode PAT on GitHub repo and GitHub PAT on GitCode repo', async () => {
+  const { GatewayAuthError } = await import('../src/auth/gitcode-identity.ts')
+  const compiled = base.hub.currentPolicy()
+
+  let gitcodeCalledOnGithub = 0
+  const ghResolver = new GitcodeIdentityResolver({
+    repository: 'SunMao666/dsh-superagent-prototype',
+    platform: 'github',
+    allowGithubAuth: true,
+    verifyGithubPatWithApi: async (pat) => {
+      if (pat === 'ghp_valid_github_token_123456') return { login: 'gh-maintainer', name: 'GH Maintainer' }
+      throw new GatewayAuthError(401, 'INVALID_GITHUB_PAT', 'bad github pat')
+    },
+  })
+  await assert.rejects(
+    () => ghResolver.resolveIdentity('valid-gitcode-pat-not-github', compiled),
+    (err: unknown) => err instanceof GatewayAuthError && err.code === 'INVALID_GITHUB_PAT' && err.statusCode === 401,
+  )
+  assert.equal(gitcodeCalledOnGithub, 0)
+  const ghOk = await ghResolver.resolveIdentity('ghp_valid_github_token_123456', compiled)
+  assert.equal(ghOk.login, 'gh-maintainer')
+  assert.equal(ghOk.platform, 'github')
+
+  let githubCalledOnGitcode = 0
+  const gcResolver = new GitcodeIdentityResolver({
+    repository: 'sunmao666/dsh-deepseek-prototype',
+    platform: 'gitcode',
+    allowGithubAuth: true,
+    verifyGithubPatWithApi: async () => {
+      githubCalledOnGitcode += 1
+      return { login: 'spoofed-maintainer', name: 'Spoofed' }
+    },
+  })
+  await assert.rejects(
+    () => gcResolver.resolveIdentity('ghp_valid_github_token_123456', compiled),
+    (err: unknown) => err instanceof GatewayAuthError && err.code === 'INVALID_GITCODE_PAT' && err.statusCode === 401,
+  )
+  assert.equal(githubCalledOnGitcode, 0, 'GitCode repo must NEVER call GitHub /user to verify a GitHub PAT')
+})

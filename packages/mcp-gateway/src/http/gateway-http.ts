@@ -437,9 +437,8 @@ export function createGatewayRequestHandler(
         const taggedNotifs = rawNotifs.map(n => (n.platform || !resolvedPlatform) ? n : { ...n, platform: resolvedPlatform })
         return { ok: true as const, viewer, bucket, pendingItems, notifications: taggedNotifs, ackIds }
       } catch (err) {
-        if (err instanceof GatewayAuthError) {
-          throw err
-        }
+        const isAuthErr = err instanceof GatewayAuthError
+        const platformLabel = item.platform === 'github' ? 'GitHub' : item.platform === 'gitcode' ? 'GitCode' : '对应平台'
         const bucket: CrossRepoRepoBucketSummary = {
           id: item.id,
           repository: item.repository,
@@ -452,14 +451,31 @@ export function createGatewayRequestHandler(
           unreadNotifications: 0,
           urgentNotifications: 0,
           activeTakeovers: 0,
-          error: err instanceof Error ? err.message : String(err),
+          error: isAuthErr
+            ? `该仓库托管在 ${platformLabel}，需使用 ${platformLabel} PAT 访问`
+            : (err instanceof Error ? err.message : String(err)),
         }
-        return { ok: false as const, bucket, pendingItems: [] as CrossRepoPendingItemSummary[], notifications: [] as RoleNotificationItem[], ackIds: [] as string[] }
+        return {
+          ok: false as const,
+          ...(isAuthErr ? { authError: err } : {}),
+          bucket,
+          pendingItems: [] as CrossRepoPendingItemSummary[],
+          notifications: [] as RoleNotificationItem[],
+          ackIds: [] as string[],
+        }
       }
     }))
 
     const firstViewer = perRepoResults.find(r => r.ok)?.viewer
     if (!firstViewer) {
+      let firstAuthErr: GatewayAuthError | undefined
+      for (const r of perRepoResults) {
+        if (!r.ok && 'authError' in r && r.authError) {
+          firstAuthErr = r.authError
+          break
+        }
+      }
+      if (firstAuthErr) throw firstAuthErr
       const authFallback = await fallbackService.authenticate(token)
       return {
         mode: isMultiRepo ? 'multi-repo' : 'single-repo',
@@ -596,6 +612,7 @@ export function createGatewayRequestHandler(
           : [{ id: 'single', repository: fallbackService.getHealthSnapshot().repository }]
         let verifiedLogin: string | undefined
         let verifiedAuthMode: string | undefined
+        let firstAuthErr: GatewayAuthError | undefined
         const slugCounts = new Map<string, number>()
         for (const t of targets) {
           const k = t.repository.toLowerCase()
@@ -615,16 +632,36 @@ export function createGatewayRequestHandler(
                 ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined)
                 ?? fallbackService))
             : fallbackService
-          const viewer = await svc.authenticate(token)
-          verifiedLogin = viewer.login
-          verifiedAuthMode = viewer.authMode
-          entries.push({
-            id: item.id,
-            repository: item.repository,
-            ...(item.platform ? { platform: item.platform } : {}),
-            role: viewer.role,
-            capabilities: viewer.capabilities,
-          })
+          try {
+            const viewer = await svc.authenticate(token)
+            verifiedLogin = viewer.login
+            verifiedAuthMode = viewer.authMode
+            entries.push({
+              id: item.id,
+              repository: item.repository,
+              ...(item.platform ? { platform: item.platform } : {}),
+              accessible: true,
+              role: viewer.role,
+              capabilities: viewer.capabilities,
+            })
+          } catch (repoErr) {
+            if (repoErr instanceof GatewayAuthError) {
+              firstAuthErr ??= repoErr
+              entries.push({
+                id: item.id,
+                repository: item.repository,
+                ...(item.platform ? { platform: item.platform } : {}),
+                accessible: false,
+                role: 'unauthenticated',
+                authHint: repoErr.message,
+              })
+              continue
+            }
+            throw repoErr
+          }
+        }
+        if (!verifiedLogin && firstAuthErr) {
+          throw firstAuthErr
         }
         const output = {
           mode: isMultiRepo ? 'multi-repo' : 'single-repo',
@@ -697,6 +734,7 @@ export function createGatewayRequestHandler(
     if (reqObj.method === 'tools/list' && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
       try {
         let maxRank = 0
+        let firstAuthErr: GatewayAuthError | undefined
         const slugCounts = new Map<string, number>()
         for (const p of peerRepos) {
           const k = p.repository.toLowerCase()
@@ -713,10 +751,19 @@ export function createGatewayRequestHandler(
               ?? options.resolveRepoService(item.id)?.service
               ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined))
           if (!svc) continue
-          const viewer = await svc.authenticate(token)
-          maxRank = Math.max(maxRank, roleRankOf(viewer))
+          try {
+            const viewer = await svc.authenticate(token)
+            maxRank = Math.max(maxRank, roleRankOf(viewer))
+          } catch (repoErr) {
+            if (repoErr instanceof GatewayAuthError) {
+              firstAuthErr ??= repoErr
+              continue
+            }
+            throw repoErr
+          }
         }
         if (maxRank === 0) {
+          if (firstAuthErr) throw firstAuthErr
           const viewer = await fallbackService.authenticate(token)
           maxRank = roleRankOf(viewer)
         }
