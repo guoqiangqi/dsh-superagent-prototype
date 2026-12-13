@@ -884,22 +884,37 @@ export function createSaPolicyEngineBridgeGatewayHost(
     )
   }
 
+  const takeoverMatchesActiveRepo = (rec: { readonly repoKey?: string } | undefined): boolean => {
+    const activeRepo = options.getRepository().trim().toLowerCase()
+    if (!activeRepo || activeRepo === 'default/repo') return true
+    const recRepo = rec?.repoKey?.trim().toLowerCase()
+    if (!recRepo || recRepo === 'default/repo') return true
+    return recRepo === activeRepo
+  }
+
+  const isStoreKeyTakenOverForActiveRepo = (storeKey: string): boolean => {
+    if (!options.policyEngine.isTicketTakenOver(storeKey)) return false
+    const rec = options.policyEngine.stateStore.getTakeoverSession(storeKey)
+    if (!rec) return true
+    return (rec.phase === 'taking_over' || rec.phase === 'handed_over') && takeoverMatchesActiveRepo(rec)
+  }
+
   const isAnyBoundTicketTakenOver = (ticketId?: string, targetNumber?: number, isPull?: boolean): boolean => {
     if (ticketId) {
       const parsed = parseCommunityTargetRef(ticketId)
       if (parsed) {
-        if (options.policyEngine.isTicketTakenOver(parsed.storeKey)) return true
-        if (findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr').some(t => options.policyEngine.isTicketTakenOver(t.id))) {
+        if (isStoreKeyTakenOverForActiveRepo(parsed.storeKey)) return true
+        if (findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr').some(t => isStoreKeyTakenOverForActiveRepo(t.id))) {
           return true
         }
-      } else if (options.policyEngine.isTicketTakenOver(ticketId)) {
+      } else if (isStoreKeyTakenOverForActiveRepo(ticketId)) {
         return true
       }
     }
     if (typeof targetNumber === 'number' && targetNumber > 0) {
       const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
-      if (options.policyEngine.isTicketTakenOver(targetKey)) return true
-      if (findBoundOpenSaTickets(targetNumber, Boolean(isPull)).some(t => options.policyEngine.isTicketTakenOver(t.id))) {
+      if (isStoreKeyTakenOverForActiveRepo(targetKey)) return true
+      if (findBoundOpenSaTickets(targetNumber, Boolean(isPull)).some(t => isStoreKeyTakenOverForActiveRepo(t.id))) {
         return true
       }
     }
@@ -963,10 +978,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const parsed = parseCommunityTargetRef(ticketId)
         if (parsed) {
           let rec = options.policyEngine.stateStore.getTakeoverSession(parsed.storeKey)
-          if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over')) {
+          if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over') || !takeoverMatchesActiveRepo(rec)) {
+            rec = undefined
             for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
               const candidate = options.policyEngine.stateStore.getTakeoverSession(saTicket.id)
-              if (candidate && (candidate.phase === 'taking_over' || candidate.phase === 'handed_over')) {
+              if (candidate && (candidate.phase === 'taking_over' || candidate.phase === 'handed_over') && takeoverMatchesActiveRepo(candidate)) {
                 rec = candidate
                 break
               }
@@ -990,7 +1006,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           }
         }
         const rec = options.policyEngine.stateStore.getTakeoverSession(ticketId)
-        if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over')) {
+        if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over') || !takeoverMatchesActiveRepo(rec)) {
           return undefined
         }
         return {
@@ -1620,9 +1636,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
           // Fall through to persisted draft/trace lookup below.
         }
       }
-      const repoKey = (options.getRepository() || 'default/repo').toLowerCase()
       const persistedDraft = options.policyEngine.listDrafts?.(undefined, 200).find(d => {
-        if (d.repoKey && d.repoKey.toLowerCase() !== repoKey) return false
+        if (!matchesActiveSource(d.payload?.source, d.repoKey)) return false
         const num = Number(d.payload?.targetNumber ?? d.payload?.number)
         const isPull = Boolean(d.payload?.isPull ?? d.payload?.pull)
         return num === number && isPull === (kind === 'pr')

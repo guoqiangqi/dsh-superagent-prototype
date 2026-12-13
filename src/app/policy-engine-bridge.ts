@@ -1390,7 +1390,13 @@ export class PolicyEngineBridge {
         }
       },
       isTicketFrozenOrTakenOver: (ticketId, targetNumber, isPull) =>
-        this.isTicketOrTargetTakenOver(ticketId, targetNumber, isPull),
+        this.isTicketOrTargetTakenOver(
+          ticketId,
+          targetNumber,
+          isPull,
+          repoKey,
+          forge.source === 'github' || forge.source === 'gitcode' ? forge.source : undefined,
+        ),
       isWriteLeaseValid: (leaseId) => {
         const lease = this.stateStore.getWriteLease(leaseId)
         if (!lease || lease.revoked) return false
@@ -2737,14 +2743,17 @@ export class PolicyEngineBridge {
     const reason = `目标 ${input.isPull ? 'PR' : 'Issue'} #${input.targetNumber} 已${input.state === 'merged' ? '合入' : '关闭'}，自动解除人工接管冻结`
     const targetKey = `community:${kind}:${input.targetNumber}`
     if (this.activeTakeoverTickets.has(targetKey) || this.stateStore.isTicketTakenOver(targetKey)) {
-      this.resumeTakeover(targetKey, actor, reason)
-      releasedTakeoverKeys.push(targetKey)
+      const targetRec = this.stateStore.getTakeoverSession(targetKey)
+      if (this.takeoverBelongsToRepo(targetRec, expectedRepo)) {
+        this.resumeTakeover(targetKey, actor, reason, expectedRepo || undefined)
+        releasedTakeoverKeys.push(targetKey)
+      }
     }
     for (const ticket of this.store.tickets.open()) {
       if (ticket.ended) continue
-      if (!this.ticketMatchesTarget(ticket, input.targetNumber, input.isPull)) continue
+      if (!this.ticketMatchesTarget(ticket, input.targetNumber, input.isPull, input.source)) continue
       if (this.activeTakeoverTickets.has(ticket.id) || this.stateStore.isTicketTakenOver(ticket.id)) {
-        this.resumeTakeover(ticket.id, actor, reason)
+        this.resumeTakeover(ticket.id, actor, reason, expectedRepo || undefined)
         releasedTakeoverKeys.push(ticket.id)
       }
     }
@@ -2853,30 +2862,57 @@ export class PolicyEngineBridge {
     }
   }
 
+  private takeoverBelongsToRepo(
+    rec: Pick<TakeoverSessionRecord, 'repoKey'> | undefined,
+    expectedRepo?: string,
+  ): boolean {
+    const exp = expectedRepo?.trim().toLowerCase()
+    if (!exp || exp === 'default/repo') return true
+    const actual = rec?.repoKey?.trim().toLowerCase()
+    if (!actual || actual === 'default/repo') return true
+    return actual === exp
+  }
+
   private ticketMatchesTarget(
     ticket: {
       readonly follows?: readonly { readonly thread: string; readonly closed?: unknown }[]
-      readonly channels?: readonly { readonly thread: string; readonly address: Readonly<Record<string, string>> }[]
+      readonly channels?: readonly { readonly source?: string; readonly thread: string; readonly address: Readonly<Record<string, string>> }[]
     },
     targetNumber: number,
     isPull: boolean,
+    expectedSource?: 'github' | 'gitcode',
   ): boolean {
     const expectedKind = isPull ? 'pr' : 'issue'
-    const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number } | undefined => {
-      const m = /(?:^|:)(pull|pr|issue)s?:(\d+)$/i.exec(thread.trim())
+    const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number; source?: 'github' | 'gitcode' } | undefined => {
+      const trimmed = thread.trim()
+      const lower = trimmed.toLowerCase()
+      const source: 'github' | 'gitcode' | undefined = lower.startsWith('github:')
+        ? 'github'
+        : lower.startsWith('gitcode:')
+          ? 'gitcode'
+          : undefined
+      const m = /(?:^|:)(pull|pr|issue)s?:(\d+)$/i.exec(trimmed)
       if (!m) return undefined
       const num = Number(m[2])
       if (!Number.isInteger(num) || num <= 0) return undefined
-      return { kind: m[1]!.toLowerCase().startsWith('issue') ? 'issue' : 'pr', num }
+      return { kind: m[1]!.toLowerCase().startsWith('issue') ? 'issue' : 'pr', num, ...(source ? { source } : {}) }
     }
     for (const f of ticket.follows ?? []) {
       if (f.closed) continue
       const parsed = parseThread(f.thread)
-      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) return true
+      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) {
+        if (expectedSource && parsed.source && parsed.source !== expectedSource) continue
+        return true
+      }
     }
     for (const ch of ticket.channels ?? []) {
+      const chSrc = ch.source === 'github' || ch.source === 'gitcode' ? ch.source : undefined
+      if (expectedSource && chSrc && chSrc !== expectedSource) continue
       const parsed = parseThread(ch.thread)
-      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) return true
+      if (parsed && parsed.kind === expectedKind && parsed.num === targetNumber) {
+        if (expectedSource && parsed.source && parsed.source !== expectedSource) continue
+        return true
+      }
       const addr = ch.address
       const rawNum = Number(addr.number ?? addr.pull ?? addr.issue)
       if (!Number.isInteger(rawNum) || rawNum !== targetNumber) continue
@@ -2887,22 +2923,30 @@ export class PolicyEngineBridge {
     return false
   }
 
-  private isTicketOrTargetTakenOver(ticketId?: string, targetNumber?: number, isPull?: boolean): boolean {
+  private isTicketOrTargetTakenOver(
+    ticketId?: string,
+    targetNumber?: number,
+    isPull?: boolean,
+    expectedRepo?: string,
+    expectedSource?: 'github' | 'gitcode',
+  ): boolean {
     if (this.activeTakeoverTickets.size === 0) return false
     if (ticketId && this.activeTakeoverTickets.has(ticketId) && this.stateStore.isTicketTakenOver(ticketId)) {
-      return true
+      const rec = this.stateStore.getTakeoverSession(ticketId)
+      if (this.takeoverBelongsToRepo(rec, expectedRepo)) return true
     }
     if (typeof targetNumber === 'number' && targetNumber > 0) {
       // Community-native target-keyed takeover (`community:issue:<N>` / `community:pr:<N>`)
       // freezes Gate ③ writes on that Issue/PR even when no internal SA worker ticket exists.
       const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
       if (this.activeTakeoverTickets.has(targetKey) && this.stateStore.isTicketTakenOver(targetKey)) {
-        return true
+        const rec = this.stateStore.getTakeoverSession(targetKey)
+        if (this.takeoverBelongsToRepo(rec, expectedRepo)) return true
       }
       for (const ticket of this.store.tickets.open()) {
         if (ticket.ended) continue
         if (!this.activeTakeoverTickets.has(ticket.id)) continue
-        if (!this.ticketMatchesTarget(ticket, targetNumber, Boolean(isPull))) continue
+        if (!this.ticketMatchesTarget(ticket, targetNumber, Boolean(isPull), expectedSource)) continue
         if (this.stateStore.isTicketTakenOver(ticket.id)) return true
       }
     }

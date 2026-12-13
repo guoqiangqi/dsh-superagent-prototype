@@ -784,6 +784,22 @@ export function createGatewayRequestHandler(
 
     // Resolve target peer repository cleanly (NO implicit default repo when multiple peer repos exist!)
     if (effectiveSelector && options.resolveRepoService) {
+      const effectiveBare = effectiveSelector.trim().toLowerCase()
+      const effectiveHasPlatform = /^(?:github|gitcode|atomgit):/i.test(effectiveBare)
+      const ambiguousPeerMatches = !effectiveHasPlatform
+        ? peerRepos.filter(p => p.repository.toLowerCase() === effectiveBare)
+        : []
+      if (ambiguousPeerMatches.length > 1) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32602,
+            message: `仓库 "${effectiveSelector}" 同时托管在多个平台（${ambiguousPeerMatches.map(m => `${m.platform ?? 'unknown'}:${m.repository}`).join('、')}），请通过 platform 参数或 platform:owner/repo 明确指定目标平台。`,
+            data: { code: 'AMBIGUOUS_COMMUNITY_REPO', repo: effectiveSelector, candidates: ambiguousPeerMatches },
+          },
+        }
+      }
       const matched = options.resolveRepoService(effectiveSelector)
       if (!matched) {
         return {
@@ -883,17 +899,34 @@ export function createGatewayRequestHandler(
     const hasAmbiguousRepoSlug = rawRepoSelector
       ? peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase()).length > 1
       : false
-    const repoSelector = (rawRepoSelector && platformSelector && hasAmbiguousRepoSlug && !/^(?:github|gitcode|atomgit):/i.test(rawRepoSelector))
+    const rawHasPlatformPrefix = /^(?:github|gitcode|atomgit):/i.test(rawRepoSelector)
+    if (rawRepoSelector && hasAmbiguousRepoSlug && !platformSelector && !rawHasPlatformPrefix) {
+      const candidates = peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase())
+      sendJson(res, 400, {
+        error: `仓库 "${rawRepoSelector}" 同时托管在多个平台（${candidates.map(c => `${c.platform ?? 'unknown'}:${c.repository}`).join('、')}），请通过 ?platform=、X-Community-Platform 请求头或 platform:owner/repo 明确指定目标平台。`,
+        code: 'AMBIGUOUS_COMMUNITY_REPO',
+        repo: rawRepoSelector,
+        candidates,
+        availableRepositories: peerRepos,
+      })
+      return
+    }
+    const repoSelector = (rawRepoSelector && platformSelector && !rawHasPlatformPrefix)
       ? `${platformSelector}:${rawRepoSelector}`
       : rawRepoSelector
 
     let service: CommunityMcpGatewayService | undefined
     if (repoSelector && options.resolveRepoService) {
+      const bareMatchesRequestedPlatform = Boolean(
+        platformSelector
+        && rawRepoSelector
+        && !hasAmbiguousRepoSlug
+        && peerRepos.some(p =>
+          (p.repository.toLowerCase() === rawRepoSelector.toLowerCase() || p.id.toLowerCase() === rawRepoSelector.toLowerCase())
+          && (!p.platform || p.platform.toLowerCase() === platformSelector)),
+      )
       const matched = options.resolveRepoService(repoSelector)
-        ?? (rawRepoSelector && platformSelector && !/^(?:github|gitcode|atomgit):/i.test(rawRepoSelector)
-          ? options.resolveRepoService(`${platformSelector}:${rawRepoSelector}`)
-          : undefined)
-        ?? (rawRepoSelector && repoSelector !== rawRepoSelector ? options.resolveRepoService(rawRepoSelector) : undefined)
+        ?? (bareMatchesRequestedPlatform ? options.resolveRepoService(rawRepoSelector) : undefined)
       if (!matched) {
         sendJson(res, 404, {
           error: `未找到匹配的多仓项目或仓库: ${repoSelector}`,

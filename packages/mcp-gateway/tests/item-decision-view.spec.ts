@@ -434,3 +434,116 @@ test('strict cross-platform PAT isolation prevents GitCode PAT on GitHub repo an
   )
   assert.equal(githubCalledOnGitcode, 0, 'GitCode repo must NEVER call GitHub /user to verify a GitHub PAT')
 })
+
+test('dual-host same-slug ambiguity (400/MCP -32602), wrong-platform rejection (404), and takeover repo isolation', async () => {
+  const { createSaPolicyEngineBridgeGatewayHost } = await import('../src/bridges/sa-runtime-mount.ts')
+  const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
+
+  // 1. Same-slug dual-host HTTP + MCP ambiguity & wrong-platform guard
+  const ghSvc = serviceFor('contributor').service
+  const gcSvc = serviceFor('contributor').service
+  const ghDisp = new McpProtocolDispatcher(ghSvc)
+  const gcDisp = new McpProtocolDispatcher(gcSvc)
+  const peerList = [
+    { id: 'proj:github', repository: 'org/shared', platform: 'github' as const },
+    { id: 'proj:gitcode', repository: 'org/shared', platform: 'gitcode' as const },
+    { id: 'only-gc', repository: 'org/only-gitcode', platform: 'gitcode' as const },
+  ]
+  const handler = createGatewayRequestHandler({
+    service: gcSvc,
+    dispatcher: gcDisp,
+    listAvailableProjects: () => peerList,
+    resolveRepoService: (sel) => {
+      const k = sel.trim().toLowerCase()
+      if (k === 'github:org/shared' || k === 'proj:github') return { service: ghSvc, dispatcher: ghDisp }
+      if (k === 'gitcode:org/shared' || k === 'proj:gitcode') return { service: gcSvc, dispatcher: gcDisp }
+      if (k === 'gitcode:org/only-gitcode' || k === 'org/only-gitcode' || k === 'only-gc') return { service: gcSvc, dispatcher: gcDisp }
+      return undefined
+    },
+  })
+  const invoke = async (method: string, url: string, body?: unknown) => {
+    let status = 200
+    let raw = ''
+    const req = Readable.from(body ? [JSON.stringify(body)] : []) as unknown as IncomingMessage
+    req.method = method
+    req.url = url
+    req.headers = { host: '127.0.0.1:3088', authorization: 'Bearer demo-token', ...(body ? { 'content-type': 'application/json' } : {}) }
+    const res = {
+      writeHead(code: number) { status = code; return this },
+      setHeader() { return this },
+      end(chunk?: string) { raw += chunk ?? '' },
+    } as unknown as ServerResponse
+    await handler(req, res)
+    return { status, json: raw ? JSON.parse(raw) : null }
+  }
+
+  const ambigHttp = await invoke('GET', '/gateway/api/whoami?repo=org/shared')
+  assert.equal(ambigHttp.status, 400)
+  assert.equal(ambigHttp.json?.code, 'AMBIGUOUS_COMMUNITY_REPO')
+
+  const wrongPlatHttp = await invoke('GET', '/gateway/api/whoami?platform=github&repo=org/only-gitcode')
+  assert.equal(wrongPlatHttp.status, 404)
+  assert.equal(wrongPlatHttp.json?.code, 'UNKNOWN_COMMUNITY_REPO')
+
+  const exactGhHttp = await invoke('GET', '/gateway/api/whoami?platform=github&repo=org/shared')
+  assert.equal(exactGhHttp.status, 200)
+
+  const ambigMcp = await invoke('POST', '/mcp', {
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'community_whoami', arguments: { repo: 'org/shared' } },
+  })
+  assert.equal(ambigMcp.json?.error?.code, -32602)
+  assert.equal(ambigMcp.json?.error?.data?.code, 'AMBIGUOUS_COMMUNITY_REPO')
+
+  // 2. Dual-host shared policyEngine takeover isolation (GitCode PR #9 freeze must NOT freeze GitHub PR #9)
+  const store = new InMemoryPolicyStateStore()
+  const core = new PolicyEngineCore({ defaultRepoKey: 'org/gc-repo', stateStore: store })
+  const sharedBridge = {
+    stateStore: store,
+    service: { core },
+    getCompiled: (repo?: string) => core.getCompiled(repo || 'org/gc-repo'),
+    effectiveView: (_op?: string, repo?: string) => ({
+      repoKey: repo || 'org/gc-repo',
+      effectiveYaml: 'version: 2\n',
+      repoPolicy: { found: false, branch: 'main', commitSha: 'none' },
+    }),
+    listDrafts: () => [],
+    isTicketTakenOver: (id: string) => store.isTicketTakenOver(id),
+    listActiveTakeoverTicketIds: () => {
+      const rec = store.getTakeoverSession('community:pr:9')
+      return rec && (rec.phase === 'taking_over' || rec.phase === 'handed_over') ? ['community:pr:9'] : []
+    },
+    startTakeover: (ticketId: string, operatorLogin: string, _reason?: string, repoKey?: string) => {
+      const now = new Date().toISOString()
+      const rec = { ticketId, repoKey: repoKey ?? 'org/gc-repo', operatorLogin, phase: 'handed_over' as const, startedAt: now, updatedAt: now }
+      store.saveTakeoverSession(rec)
+      return rec
+    },
+    resumeTakeover: (ticketId: string, operatorLogin: string, _reason?: string, repoKey?: string) => {
+      const now = new Date().toISOString()
+      const rec = { ticketId, repoKey: repoKey ?? 'org/gc-repo', operatorLogin, phase: 'resumed' as const, startedAt: now, updatedAt: now }
+      store.saveTakeoverSession(rec)
+      return rec
+    },
+  }
+  const gcHost = createSaPolicyEngineBridgeGatewayHost({
+    platform: 'gitcode',
+    getPrimarySource: () => 'gitcode',
+    getRepository: () => 'org/gc-repo',
+    policyEngine: sharedBridge as never,
+    getForge: () => undefined,
+  })
+  const ghHost = createSaPolicyEngineBridgeGatewayHost({
+    platform: 'github',
+    getPrimarySource: () => 'github',
+    getRepository: () => 'org/gh-repo',
+    policyEngine: sharedBridge as never,
+    getForge: () => undefined,
+  })
+  gcHost.hub.writeLeases.initiateTakeover({ ticketId: 'pr#9', operatorLogin: 'maint', operatorIsAuthorizedMaintainer: true })
+  assert.equal(gcHost.hub.writeLeases.isTicketFrozen('pr#9'), true)
+  assert.equal(gcHost.listActiveTakeovers?.().length, 1)
+  assert.equal(ghHost.hub.writeLeases.isTicketFrozen('pr#9'), false, 'GitCode PR #9 takeover must NOT freeze GitHub PR #9')
+  assert.equal(ghHost.hub.writeLeases.takeoverStatus('pr#9'), undefined)
+  assert.equal(ghHost.listActiveTakeovers?.().length, 0, 'GitCode takeover must NOT appear in GitHub active takeovers')
+})
