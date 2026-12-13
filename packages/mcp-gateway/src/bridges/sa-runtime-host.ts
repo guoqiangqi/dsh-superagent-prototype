@@ -862,9 +862,9 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
       const extracted = extractSaTicketThreadTargets(t)
       const isPull = extracted.kind === 'pr'
       const inferredFallback: WorkflowStage = t.delivery
-        ? (isPull ? 'P4' : 'I3')
+        ? (isPull ? 'P8' : 'I3')
         : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-          ? (isPull ? 'P3' : 'I2')
+          ? (isPull ? 'P6' : 'I2')
           : (isPull ? 'P0' : 'I0')
       const stage = normalizeWorkflowStage(t.stage, inferredFallback)
       const firstIssue = extracted.allBindings.find(b => b.kind === 'issue')
@@ -1010,9 +1010,9 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
         const isPull = extracted.kind === 'pr'
         const frozen = resolveBridge().hub.writeLeases.isTicketFrozen(t.id)
         const inferredFallback: WorkflowStage = t.delivery
-          ? (isPull ? 'P4' : 'I3')
+          ? (isPull ? 'P8' : 'I3')
           : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-            ? (isPull ? 'P3' : 'I2')
+            ? (isPull ? 'P6' : 'I2')
             : (isPull ? 'P0' : 'I0')
         const stage = normalizeWorkflowStage(t.stage, inferredFallback)
         return {

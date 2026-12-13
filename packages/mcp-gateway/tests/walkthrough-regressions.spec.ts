@@ -5,7 +5,7 @@ import { before, test } from 'node:test'
 import { createThursdayDemoHost, createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver, InMemoryAtomGitForge, createGatewayRequestHandler, McpProtocolDispatcher } from '../src/index.ts'
 import { InMemoryPolicyStateStore, type CompiledPolicy } from '../../policy-engine/src/index.ts'
 import { detectSubmissionCollisions, type IndexedCommunityItem, type McpGatewayHost } from '../src/bridges/sa-runtime-host.ts'
-import { compareNotifications, compareWorkItems, isDocumentOnlyExempt } from '../src/gateway/workflow-presentation.ts'
+import { compareNotifications, compareWorkItems, effectiveItemStage, isDocumentOnlyExempt } from '../src/gateway/workflow-presentation.ts'
 import type { OutboundGovernanceReceipt, ContributorWorkItemStatus } from '../src/types.ts'
 let demo: McpGatewayHost
 before(async () => { demo = await createThursdayDemoHost() })
@@ -194,7 +194,7 @@ test('H1: first cold-cache query observes remotely merged PR before calculating 
   const load = f.forge.load.bind(f.forge)
   f.forge.load = async (...args) => ({ ...await load(...args), state: 'closed', merged: true })
   const view = await f.service.getItemDecisionView('demo-pat-zhangyujia77', 'pr', 7)
-  assert.equal(view.stage, 'P4')
+  assert.equal(view.stage, 'P8')
   assert.deepEqual(view.nextActions, [])
   assert.ok(view.swimlanes[4]!.cards.some(c => c.title === '已合入'))
 })
@@ -250,4 +250,58 @@ test('F1/F5: platform pending reviews are unpublished and excluded from public f
   assert.equal((await f.host.getTargetDecisionTrace!('pr', 7, 'public')).prReviewFeedback, undefined)
   assert.doesNotMatch(JSON.stringify(view), /尚未发布的评审草稿|待维护者审发/)
   assert.equal(view.evaluations[0]!.axes[3]!.score, null)
+})
+
+test('P0-P8 canonical stage: both merged and closed PRs resolve to P8 and inline repository/platform MCP args override header', async () => {
+  const closedPr: IndexedCommunityItem = item(19, { state: 'closed', stage: 'P1' })
+  assert.equal(effectiveItemStage(closedPr), 'P8')
+  const mergedPr: IndexedCommunityItem = item(20, { state: 'merged', stage: 'P3' })
+  assert.equal(effectiveItemStage(mergedPr), 'P8')
+
+  const repoA = await fixture([item(7, { title: 'Repo A PR' })])
+  const repoB = await fixture([item(7, { title: 'Repo B PR' })])
+  const svcA = repoA.service
+  const svcB = repoB.service
+  const dispA = new (await import('../src/mcp/protocol.ts')).McpProtocolDispatcher(svcA)
+  const dispB = new (await import('../src/mcp/protocol.ts')).McpProtocolDispatcher(svcB)
+  const handler = createGatewayRequestHandler({
+    service: svcA,
+    dispatcher: dispA,
+    listAvailableProjects: () => [
+      { id: 'gh-a', repository: 'org/repo-a', platform: 'github' },
+      { id: 'gc-b', repository: 'org/repo-b', platform: 'gitcode' },
+    ],
+    resolveRepoService: (sel) => {
+      const k = sel.trim().toLowerCase()
+      if (k === 'github:org/repo-a' || k === 'org/repo-a' || k === 'gh-a') return { service: svcA, dispatcher: dispA }
+      if (k === 'gitcode:org/repo-b' || k === 'org/repo-b' || k === 'gc-b') return { service: svcB, dispatcher: dispB }
+      return undefined
+    },
+  })
+  const rpcBody = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 42,
+    method: 'tools/call',
+    params: {
+      name: 'community_get_item_journey',
+      arguments: { kind: 'pr', number: 7, repository: 'org/repo-b', platform: 'gitcode' },
+    },
+  })
+  const req = Object.assign(
+    (async function* () { yield Buffer.from(rpcBody) })(),
+    { method: 'POST', url: '/mcp', headers: { host: '127.0.0.1:3088', authorization: 'Bearer demo-pat-zhangyujia77', 'x-community-repo': 'github:org/repo-a', 'content-type': 'application/json' } },
+  ) as unknown as import('node:http').IncomingMessage
+  let status = 0
+  let out = ''
+  const res = {
+    setHeader() {},
+    writeHead(code: number) { status = code; return this },
+    end(chunk?: string) { if (chunk) out += chunk },
+  } as unknown as import('node:http').ServerResponse
+  await handler(req, res)
+  assert.equal(status, 200)
+  const parsed = JSON.parse(out)
+  assert.equal(parsed.error, undefined, `unexpected MCP error: ${out}`)
+  const payload = JSON.parse(parsed.result.content[0].text)
+  assert.equal(payload.title, 'Repo B PR')
 })

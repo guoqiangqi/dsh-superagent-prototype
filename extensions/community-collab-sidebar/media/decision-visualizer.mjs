@@ -3,16 +3,16 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;
 const statusLabels = { done: '已完成', running: '执行中', pending_approval: '待维护者审发', blocked: '门禁阻断', skipped: '已跳过', unknown: '未知或未观测', idle: '待进入' }
 const levelLabels = { community: '社区级', repository: '仓库级', plugin: '插件策略' }
 const stageLabels = {
-  I0: 'I0 · 入口初筛', I1: 'I1 · 规范与查重', I2: 'I2 · 核验与修复', I3: 'I3 · 已闭环',
-  P0: 'P0 · 准入预检', P1: 'P1 · 规范与评估', P2: 'P2 · 资源调度', P3: 'P3 · 评审与门禁',
-  P4: 'P4 · 交付收口', P5: 'P5 · 评审闭环', P6: 'P6 · 增量复审', P7: 'P7 · 合入终审', P8: 'P8 · 已合入闭环',
+  I0: 'I0 · 入口初筛', I1: 'I1 · 分诊与复现', I2: 'I2 · 核验与修复', I3: 'I3 · 已闭环',
+  P0: 'P0 · 准入预检', P1: 'P1 · 查重与评估', P2: 'P2 · 资源调度', P3: 'P3 · CI 编排',
+  P4: 'P4 · CI 门禁验证', P5: 'P5 · AI 代码检视', P6: 'P6 · 增量复审交互', P7: 'P7 · 人工终审待合', P8: 'P8 · 合入与交付闭环',
 }
 function renderStageLabel(stage, swimlanes) {
   const key = String(stage || '').trim().toUpperCase()
-  if (key === 'P4') {
+  if (key === 'P8' || key === 'I3') {
     const cards = (Array.isArray(swimlanes) ? swimlanes : []).flatMap(l => Array.isArray(l?.cards) ? l.cards : [])
     const terminal = cards.find(c => c?.id === 'terminal')
-    if (terminal) return `P4 · ${terminal.title || '已闭环'}`
+    if (terminal?.title) return `${key} · ${terminal.title}`
   }
   return stageLabels[key] || stage || '—'
 }

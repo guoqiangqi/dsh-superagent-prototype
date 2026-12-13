@@ -3853,7 +3853,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const pr70 = work.items.find(i => i.kind === 'pr' && i.number === 70)
     assert.ok(pr70, 'recently merged PR #70 must appear as terminal status')
     assert.equal(pr70!.state, 'merged')
-    assert.equal(pr70!.stage, 'P4')
+    assert.equal(pr70!.stage, 'P8')
     assert.deepEqual(pr70!.pendingApproverRoles, [])
     assert.deepEqual(pr70!.missingVerificationReceipts, [])
     assert.match(pr70!.statusSummary, /已合入/)

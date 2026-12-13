@@ -483,7 +483,7 @@ export class Runtime extends Service implements SourceHost {
         }
       }
       const openTicketBindingMap = (filterSource?: 'gitcode' | 'github') => {
-        const map = new Map<string, { readonly ticketId: string; readonly stage: 'I0' | 'I1' | 'I2' | 'I3' | 'P0' | 'P1' | 'P2' | 'P3' | 'P4' }>()
+        const map = new Map<string, { readonly ticketId: string; readonly stage: 'I0' | 'I1' | 'I2' | 'I3' | 'P0' | 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7' | 'P8' }>()
         const parseThread = (thread: string): { kind: 'issue' | 'pr'; num: number } | undefined => {
           const lower = thread.trim().toLowerCase()
           const src: 'gitcode' | 'github' | undefined = lower.startsWith('gitcode:') ? 'gitcode' : lower.startsWith('github:') ? 'github' : undefined
@@ -502,9 +502,9 @@ export class Runtime extends Service implements SourceHost {
             if (map.has(keyStr)) return
             const isPull = kind === 'pr'
             const stage = t.delivery
-              ? (isPull ? 'P4' : 'I3')
+              ? (isPull ? 'P8' : 'I3')
               : (t.attention || t.assignments.length > 0)
-                ? (isPull ? 'P3' : 'I2')
+                ? (isPull ? 'P6' : 'I2')
                 : (isPull ? 'P1' : 'I1')
             map.set(keyStr, { ticketId: t.id, stage })
           }
@@ -594,7 +594,7 @@ export class Runtime extends Service implements SourceHost {
           if (!item) return undefined
           const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
           return { ...item, kind, assignees: [], changedPaths: item.changedPaths ?? [],
-            stage: bound?.stage ?? (kind === 'pr' ? (item.state === 'merged' ? 'P4' : 'P1') : (item.state === 'closed' ? 'I3' : 'I1')),
+            stage: bound?.stage ?? (kind === 'pr' ? (item.state !== 'open' ? 'P8' : 'P1') : (item.state !== 'open' ? 'I3' : 'I1')),
             goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
         },
         getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full') => {

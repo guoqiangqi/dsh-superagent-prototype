@@ -1903,7 +1903,7 @@ export class CommunityMcpGatewayService {
         targetNumber: entry.number,
         ...(item?.title ? { targetTitle: item.title } : {}),
         title: `${label} 已指派给你跟进${item?.title ? `：${item.title}` : ''}`,
-        summary: `来源：${entry.sourceLabel}${bySuffix}。${item?.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item?.stage ?? (entry.kind === 'pr' ? 'P2' : 'I1')}。`,
+        summary: `来源：${entry.sourceLabel}${bySuffix}。${item?.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item?.stage ?? (entry.kind === 'pr' ? 'P5' : 'I1')}。`,
         recommendedAction: entry.kind === 'pr'
           ? '请跟进代码评审、门禁检查与合入结论。'
           : '请跟进问题定界、方案确认或关联修复 PR。',

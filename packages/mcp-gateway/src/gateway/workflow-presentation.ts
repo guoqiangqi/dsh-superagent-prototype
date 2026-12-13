@@ -14,7 +14,7 @@ export function compareWorkItems(a: Pick<ContributorWorkItemStatus, 'state' | 'u
     || parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt) || b.number - a.number
 }
 export function effectiveItemStage(item: Pick<IndexedCommunityItem, 'kind' | 'state' | 'stage' | 'labels'>): IndexedCommunityItem['stage'] {
-  if (item.state !== 'open') return item.kind === 'pr' ? 'P4' : 'I3'
+  if (item.state !== 'open') return item.kind === 'pr' ? 'P8' : 'I3'
   if (item.labels.some(l => /^(needs-human-review|issue-check-failed|pr-check-failed)$/i.test(l))) return item.kind === 'pr' ? 'P0' : 'I0'
   return item.stage
 }

@@ -2796,7 +2796,8 @@ function bindGlobalChrome() {
         sessionStorage.setItem('communityCollabToken', state.token)
       }
       document.getElementById('patInputRow').style.display = 'none'
-      showToast(`GitCode PAT 校验成功：@${state.viewer?.login}`)
+      const patPlatform = platformDisplayLabel(state.viewer?.platform) || '平台'
+      showToast(`${patPlatform} PAT 校验成功：@${state.viewer?.login}`)
     } catch (err) {
       showToast(`PAT 校验失败：${err.message}`, true)
     }

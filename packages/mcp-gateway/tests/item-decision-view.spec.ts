@@ -9,7 +9,7 @@ import { buildPublicItemDecisionView, buildFullItemDecisionView } from '../src/g
 import { mapTrustDimensions, mapTriageDetails } from '../src/enhancers/cann-profile-bridge.ts'
 let base: McpGatewayHost
 before(async () => { base = await createThursdayDemoHost() })
-const item: IndexedCommunityItem = { kind: 'pr', number: 1, title: 'closed PR', body: '', state: 'merged', author: 'zhangyujia77', labels: [], assignees: [], changedPaths: ['cmake/a.ts'], stage: 'P4', updatedAt: '2026-12-10T00:00:00Z' }
+const item: IndexedCommunityItem = { kind: 'pr', number: 1, title: 'closed PR', body: '', state: 'merged', author: 'zhangyujia77', labels: [], assignees: [], changedPaths: ['cmake/a.ts'], stage: 'P8', updatedAt: '2026-12-10T00:00:00Z' }
 const trace: TargetDecisionTrace = { pipelineEvents: { events: [{ id: 1, plugin: 'pr-check', outcome: 'passed', blocked: false, savedWork: false, detail: 'trust_score=12 S1_machine_burst active_wip_weighted=99', createdAt: '' }], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
 function serviceFor(role: ResolvedCommunityIdentity['role'], extra: Partial<ResolvedCommunityIdentity> = {}, paths: readonly string[] = item.changedPaths) {
   const host: McpGatewayHost = { ...base, getIndexedItem: (kind, number) => kind === 'pr' && number === 1 ? { ...item, changedPaths: paths } : undefined,
@@ -283,4 +283,15 @@ test('public decision view preserves issue-triage-label and issue-verify outcome
   assert.equal(full.nextActions.length, 1)
   assert.match(full.nextActions[0]!.label, /辅助审发/)
   assert.match(full.nextActions[0]!.prompt, /platform=gitcode.*repository=sunmao666\/dsh-deepseek-prototype.*community_get_maintainer_inbox/)
+})
+
+test('public PR decision view synthesizes pr-check card and process score from pr-check-passed/failed labels', () => {
+  const openPr: IndexedCommunityItem = {
+    kind: 'pr', number: 12, title: 'docs: update guide', body: '', state: 'open',
+    author: 'ext-dev', labels: ['pr-check-passed'], assignees: [], changedPaths: ['README.md'], stage: 'P1', updatedAt: '2026-12-13T00:00:00Z',
+  }
+  const pub = buildPublicItemDecisionView(openPr, 'sunmao666/dsh-deepseek-prototype', undefined, 'gitcode')
+  assert.equal(pub.swimlanes[0]!.cards[0]!.title, 'PR 规范检查')
+  assert.equal(pub.swimlanes[0]!.cards[0]!.status, 'done')
+  assert.equal(pub.evaluations[0]!.axes[0]!.score, 100)
 })

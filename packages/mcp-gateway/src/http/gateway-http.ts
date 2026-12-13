@@ -259,17 +259,34 @@ export function createGatewayRequestHandler(
     const params = reqObj.params
     if (!params || typeof params !== 'object') return { stripped: rpcItem }
     const paramsObj = params as Record<string, unknown>
-    if (typeof paramsObj.repo === 'string' && paramsObj.repo.trim()) {
-      const { repo: inlineRepo, ...restParams } = paramsObj
-      return { repo: inlineRepo.trim(), stripped: { ...reqObj, params: restParams } }
+    const qualify = (rawRepo: string, rawPlatform?: unknown): string => {
+      const repoTrimmed = rawRepo.trim()
+      if (!repoTrimmed || /^(?:github|gitcode|atomgit):/i.test(repoTrimmed)) return repoTrimmed
+      const plat = typeof rawPlatform === 'string' ? rawPlatform.trim().toLowerCase() : ''
+      return (plat === 'github' || plat === 'gitcode' || plat === 'atomgit') ? `${plat}:${repoTrimmed}` : repoTrimmed
+    }
+    const pickRepoField = (obj: Record<string, unknown>): { readonly selector?: string; readonly rest: Record<string, unknown> } => {
+      const rawRepo = typeof obj.repo === 'string' && obj.repo.trim()
+        ? obj.repo.trim()
+        : (typeof obj.repository === 'string' && obj.repository.trim() ? obj.repository.trim() : '')
+      if (!rawRepo && typeof obj.platform !== 'string') return { rest: obj }
+      const { repo: _r, repository: _rep, platform: rawPlatform, ...rest } = obj
+      return {
+        ...(rawRepo ? { selector: qualify(rawRepo, rawPlatform) } : {}),
+        rest,
+      }
+    }
+    const fromParams = pickRepoField(paramsObj)
+    if (fromParams.selector) {
+      return { repo: fromParams.selector, stripped: { ...reqObj, params: fromParams.rest } }
     }
     if (reqObj.method === 'tools/call' && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
       const argsObj = paramsObj.arguments as Record<string, unknown>
-      if (typeof argsObj.repo === 'string' && argsObj.repo.trim()) {
-        const { repo: argRepo, ...restArgs } = argsObj
+      const fromArgs = pickRepoField(argsObj)
+      if (fromArgs.selector || fromArgs.rest !== argsObj) {
         return {
-          repo: argRepo.trim(),
-          stripped: { ...reqObj, params: { ...paramsObj, arguments: restArgs } },
+          ...(fromArgs.selector ? { repo: fromArgs.selector } : {}),
+          stripped: { ...reqObj, params: { ...paramsObj, arguments: fromArgs.rest } },
         }
       }
     }
@@ -639,7 +656,8 @@ export function createGatewayRequestHandler(
     }
 
     const { repo: inlineRepo, stripped } = extractInlineRepoSelector(rpcItem)
-    const effectiveSelector = httpRepoSelector || inlineRepo || ''
+    // Explicit per-call inline `repo`/`repository` overrides connection-level `X-Community-Repo` default header.
+    const effectiveSelector = inlineRepo || httpRepoSelector || ''
 
     // Multi-repo `tools/list` without a repo selector returns union of tools across peer repos + `community_list_repositories`
     if (reqObj.method === 'tools/list' && isMultiRepo && !effectiveSelector && options.resolveRepoService) {

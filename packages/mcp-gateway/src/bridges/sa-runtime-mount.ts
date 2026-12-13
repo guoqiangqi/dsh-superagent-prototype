@@ -1197,9 +1197,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
       seen.add(targetRef)
       const isPull = extracted.kind === 'pr'
       const inferredFallback = t.delivery
-        ? (isPull ? 'P4' : 'I3')
+        ? (isPull ? 'P8' : 'I3')
         : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-          ? (isPull ? 'P3' : 'I2')
+          ? (isPull ? 'P6' : 'I2')
           : (isPull ? 'P0' : 'I0')
       const stage = normalizeWorkflowStage(t.stage, inferredFallback)
       const firstIssue = extracted.allBindings.find(b => b.kind === 'issue')
@@ -1604,7 +1604,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
               labels,
               assignees,
               changedPaths,
-              stage: kind === 'pr' ? (state === 'merged' ? 'P4' : 'P1') : (state === 'closed' ? 'I3' : 'I1'),
+              stage: kind === 'pr' ? (state !== 'open' ? 'P8' : 'P1') : (state !== 'open' ? 'I3' : 'I1'),
               updatedAt: loaded.updatedAt ?? '',
             }
           }
@@ -1774,7 +1774,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             updatedAt: liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.updatedAt ?? item.updatedAt,
             title: effectiveTitle,
             author: item.author,
-            stage: item.kind === 'pr' ? 'P4' : 'I3',
+            stage: item.kind === 'pr' ? 'P8' : 'I3',
             statusSummary: isMerged ? 'PR 已合入 (merged)' : `${item.kind === 'pr' ? 'PR' : 'Issue'} 已关闭 (closed)`,
             waitingReason: isMerged
               ? '该 PR 已合入目标分支，相关评审与门禁待办已同步结单。'
@@ -1992,9 +1992,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const cardId = `CARD-${isPull ? 'PR' : 'ISSUE'}-${primaryNum}`
         const frozen = isAnyBoundTicketTakenOver(targetRef, primaryNum, isPull)
         const inferredFallback = t.delivery
-          ? (isPull ? 'P4' : 'I3')
+          ? (isPull ? 'P8' : 'I3')
           : (t.attention || (Array.isArray(t.assignments) && t.assignments.length > 0))
-            ? (isPull ? 'P3' : 'I2')
+            ? (isPull ? 'P6' : 'I2')
             : (isPull ? 'P0' : 'I0')
         const stage = normalizeWorkflowStage(t.stage, inferredFallback)
         const routed = t.assignees && t.assignees.length > 0 ? t.assignees : defaultMaintainers.slice(0, 2)

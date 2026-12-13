@@ -126,6 +126,10 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     const failed = item.labels.includes('issue-check-failed')
     result[0]!.cards.push({ id: 'public-issue-check', title: pluginTitles['issue-check']!, level: 'plugin', authority: 'System', status: failed ? 'blocked' : 'done', summary: failed ? '公开标签显示规范检查未通过或存在冲突' : '公开标签显示规范检查已通过', evidence: [] })
   }
+  if (item.kind === 'pr' && !events.some(e => e.plugin === 'pr-check') && item.labels.some(l => /^(pr-check-passed|pr-check-failed)$/.test(l))) {
+    const failed = item.labels.includes('pr-check-failed')
+    result[0]!.cards.push({ id: 'public-pr-check', title: pluginTitles['pr-check']!, level: 'plugin', authority: 'System', status: failed ? 'blocked' : 'done', summary: failed ? '公开标签显示 PR 规范检查未通过或存在冲突' : '公开标签显示 PR 规范检查已通过', evidence: [] })
+  }
   const feedback = trace.prReviewFeedback
   if (item.kind === 'pr' && !events.some(e => /^(review|reviewer)$/.test(e.plugin)) && feedback) {
     result[3]!.cards.push({ id: 'public-review', title: pluginTitles.review!, level: 'plugin', authority: 'System', status: feedback.verdict === 'changes_requested' ? 'blocked' : 'done', summary: publicText(outcomeSummary(feedback.verdict)), evidence: [{ key: 'public-review', label: '公开评审结论', evidence: full ? feedback.summary : publicText(feedback.summary) }] })
@@ -189,7 +193,10 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
   const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: item.stage, visibility: 'contributor_public', swimlanes,
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
       const event = [...eventsList].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id).find(e => (e.plugin === plugins[i] || (plugins[i] === 'review' && e.plugin === 'reviewer')) && PUBLIC_PLUGINS.has(e.plugin))
-      const labelPassed = !event && plugins[i] === 'issue-check' && item.labels.includes('issue-check-passed') && !item.labels.includes('issue-check-failed')
+      const labelPassed = !event && (
+        (plugins[i] === 'issue-check' && item.labels.includes('issue-check-passed') && !item.labels.includes('issue-check-failed'))
+        || (plugins[i] === 'pr-check' && item.labels.includes('pr-check-passed') && !item.labels.includes('pr-check-failed'))
+      )
       const review = plugins[i] === 'review'
       const feedback = review ? trace.prReviewFeedback : undefined
       const feedbackNewer = feedback && !/^(failed|partial_failed)$/.test(event?.outcome ?? '') && Math.max(0, ...feedback.findings.map(f => epoch(f.updatedAt))) > epoch(event?.createdAt)
