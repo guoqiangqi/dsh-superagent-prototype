@@ -2009,8 +2009,12 @@ export class PolicyEngineBridge {
     if (explicitBranch?.trim()) return explicitBranch.trim()
     const cached = this.detectedBranchByRepo.get(repoKey)
     if (cached) return cached
-    const forge = this.resolveForgeForRepo(repoKey, false) ?? this.resolveForgeForRepo(repoKey)
-    const withBranch = forge as (Forge & { defaultBranch?: () => Promise<string | undefined> }) | undefined
+    const wrapped = this.resolveForgeForRepo(repoKey, false) ?? this.resolveForgeForRepo(repoKey)
+    const candidateRaw = wrapped ? this.rawForgeBySource.get(wrapped.source) : undefined
+    const rawForge = candidateRaw && wrapped && candidateRaw.repository.trim().toLowerCase() === wrapped.repository.trim().toLowerCase()
+      ? candidateRaw
+      : wrapped
+    const withBranch = rawForge as (Forge & { defaultBranch?: () => Promise<string | undefined> }) | undefined
     if (typeof withBranch?.defaultBranch === 'function') {
       const detected = await withBranch.defaultBranch().catch(() => undefined)
       if (detected?.trim()) {
