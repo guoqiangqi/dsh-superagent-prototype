@@ -318,7 +318,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET policy/effective': ({ query, operator }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      return runtime.policyEngine.effectiveView(operator ?? query.operator)
+      return runtime.policyEngine.effectiveView(operator ?? query.operator, query.repo)
     },
     'PUT policy/source-mode': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
@@ -343,8 +343,8 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST policy/validate': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      const req = z.object({ yaml: z.string().max(256 * 1024) }).parse(await body())
-      return runtime.policyEngine.validateCandidateYaml(req.yaml)
+      const req = z.object({ yaml: z.string().max(256 * 1024), repoKey: z.string().trim().min(1).max(200).optional() }).parse(await body())
+      return runtime.policyEngine.validateCandidateYaml(req.yaml, req.repoKey)
     },
     'POST policy/apply-yaml': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.repo', operator)
@@ -352,8 +352,9 @@ function routes(runtime: HttpHost): Routes {
         yaml: z.string().max(256 * 1024),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
         expectedRevision: z.number().int().positive().optional(),
+        repoKey: z.string().trim().min(1).max(200).optional(),
       }).parse(await body())
-      return runtime.policyEngine!.applyRepoYaml(req.yaml, operator ?? req.operatorLogin, req.expectedRevision)
+      return runtime.policyEngine!.applyRepoYaml(req.yaml, operator ?? req.operatorLogin, req.expectedRevision, req.repoKey)
     },
     'POST policy/apply-patch': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.repo', operator)
@@ -361,8 +362,9 @@ function routes(runtime: HttpHost): Routes {
         patch: z.record(z.string(), z.unknown()),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
         expectedRevision: z.number().int().positive().optional(),
+        repoKey: z.string().trim().min(1).max(200).optional(),
       }).parse(await body())
-      return runtime.policyEngine!.applyPatchAndSyncSettings(req.patch, operator ?? req.operatorLogin, req.expectedRevision)
+      return runtime.policyEngine!.applyPatchAndSyncSettings(req.patch, operator ?? req.operatorLogin, req.expectedRevision, req.repoKey)
     },
     'PUT policy/community': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
@@ -377,6 +379,7 @@ function routes(runtime: HttpHost): Routes {
       let raw: unknown = {}
       try { raw = await body() } catch { raw = {} }
       const req = z.object({
+        repoKey: z.string().trim().min(1).max(200).optional(),
         targetBranch: z.string().trim().min(1).max(120).optional(),
         baselineCommitSha: z.string().trim().min(1).max(120).optional(),
         force: z.boolean().optional(),
@@ -386,18 +389,36 @@ function routes(runtime: HttpHost): Routes {
         usedFallback: res.usedFallback,
         changed: res.changed,
         changedDomains: res.changedDomains,
-        effective: runtime.policyEngine!.effectiveView(operator),
+        effective: runtime.policyEngine!.effectiveView(operator, req.repoKey),
         ...(res.error ? { error: res.error.message } : {}),
       }
     },
     'POST policy/refresh-all': async ({ operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
+      const bindings = runtime.policyEngine!.boundRepoBindings()
+      if (bindings.length > 1) {
+        const items = await Promise.all(bindings.map(async b => {
+          const res = await runtime.policyEngine!.refreshBaseline({ repoKey: b.repoKey, force: true })
+          const eff = runtime.policyEngine!.effectiveView(operator, b.repoKey)
+          return {
+            id: `${b.platform}:${b.repoKey}`,
+            repoKey: eff.repoKey,
+            platform: b.platform,
+            found: eff.repoPolicy.found,
+            changed: res.changed,
+            usedFallback: res.usedFallback,
+            ...(res.error ? { error: res.error.message } : {}),
+          }
+        }))
+        return { items }
+      }
       const res = await runtime.policyEngine!.refreshBaseline({ force: true })
       const eff = runtime.policyEngine!.effectiveView(operator)
       return {
         items: [{
-          id: 'default',
+          id: eff.repoKey,
           repoKey: eff.repoKey,
+          ...(bindings[0]?.platform ? { platform: bindings[0].platform } : {}),
           found: eff.repoPolicy.found,
           changed: res.changed,
           usedFallback: res.usedFallback,
@@ -419,6 +440,7 @@ function routes(runtime: HttpHost): Routes {
       const req = z.object({
         login: z.string().trim().min(1).max(120),
         action: z.enum(POLICY_ACTIONS),
+        repoKey: z.string().trim().min(1).max(200).optional(),
         authorLogin: z.string().trim().max(120).optional(),
         changedPaths: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
         isQuarantined: z.boolean().optional(),
@@ -430,7 +452,7 @@ function routes(runtime: HttpHost): Routes {
         ...(req.authorLogin ? { authorLogin: req.authorLogin } : {}),
         ...(req.changedPaths ? { changedPaths: req.changedPaths } : {}),
         ...(req.isQuarantined !== undefined ? { isQuarantined: req.isQuarantined } : {}),
-      }, { source: 'simulation' })
+      }, { source: 'simulation', ...(req.repoKey ? { repoKey: req.repoKey } : {}) })
     },
     'POST policy/decide': async ({ body }) => {
       if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')

@@ -60,6 +60,14 @@ export interface CommunityProjectStatus {
     reviewMaxFiles?: number
     decisionCount?: number
     blockedDecisionCount?: number
+    boundRepos?: readonly {
+      repoKey: string
+      platform?: 'github' | 'gitcode'
+      found: boolean
+      branch: string
+      syncedAt?: string
+      error?: string
+    }[]
   }
 }
 
@@ -161,7 +169,7 @@ export class CommunityManager {
     }
     const initial: CommunityProject[] = [{
       id: DEFAULT_PROJECT_ID,
-      name: 'Default Project',
+      name: '主工作区',
       stateDir: this.rootMachine.stateDir,
       enabled: true,
       createdAt: new Date().toISOString(),
@@ -266,7 +274,7 @@ export class CommunityManager {
         const gc = s.sources.gitcode?.enabled !== false && typeof s.sources.gitcode?.config?.repository === 'string'
           ? s.sources.gitcode.config.repository.trim()
           : ''
-        if (gh && gc && gh.toLowerCase() !== gc.toLowerCase()) {
+        if (gh && gc) {
           out.push({ id: `${id}:github`, repository: gh, platform: 'github' })
           out.push({ id: `${id}:gitcode`, repository: gc, platform: 'gitcode' })
         } else if (gc) {
@@ -490,6 +498,7 @@ export class CommunityManager {
     readonly items: ReadonlyArray<{
       readonly id: string
       readonly repoKey: string
+      readonly platform?: 'github' | 'gitcode'
       readonly found: boolean
       readonly changed: boolean
       readonly usedFallback: boolean
@@ -497,23 +506,41 @@ export class CommunityManager {
     }>
   }> {
     const entries = [...this.runtimes.entries()]
-    const items = await Promise.all(entries.map(async ([id, rt]) => {
+    const nested = await Promise.all(entries.map(async ([id, rt]) => {
       const engine = rt.policyEngine ?? (typeof rt.httpHost === 'function' ? rt.httpHost()?.policyEngine : undefined)
       if (!engine) {
-        return { id, repoKey: id, found: false, changed: false, usedFallback: false }
+        return [{ id, repoKey: id, found: false, changed: false, usedFallback: false }]
+      }
+      const bindings = engine.boundRepoBindings()
+      if (bindings.length > 1) {
+        return Promise.all(bindings.map(async b => {
+          const res = await engine.refreshBaseline({ repoKey: b.repoKey, force: true })
+          const eff = engine.effectiveView(undefined, b.repoKey)
+          return {
+            id: `${id}:${b.platform}`,
+            repoKey: eff.repoKey,
+            platform: b.platform,
+            found: eff.repoPolicy.found,
+            changed: res.changed,
+            usedFallback: res.usedFallback,
+            ...(res.error ? { error: res.error.message } : {}),
+          }
+        }))
       }
       const res = await engine.refreshBaseline({ force: true })
       const eff = engine.effectiveView()
-      return {
+      const singlePlatform = bindings[0]?.platform
+      return [{
         id,
         repoKey: eff.repoKey,
+        ...(singlePlatform ? { platform: singlePlatform } : {}),
         found: eff.repoPolicy.found,
         changed: res.changed,
         usedFallback: res.usedFallback,
         ...(res.error ? { error: res.error.message } : {}),
-      }
+      }]
     }))
-    return { items }
+    return { items: nested.flat() }
   }
 
   /** Returns the primary (`default`) Runtime instance. */
@@ -544,9 +571,16 @@ export class CommunityManager {
       const insights = host?.community?.insights(7)
       const policyEff = host?.policyEngine?.effectiveView()
       const decisionStats = host?.policyEngine?.auditView(1)?.decisionStats
+      const boundRepos = policyEff?.boundRepos ?? []
+      const anyRepoPolicyFound = boundRepos.length > 0
+        ? boundRepos.some(r => r.found)
+        : Boolean(policyEff?.repoPolicy.found)
+      const normalizedName = (/^default project$/i.test(project.name.trim()) && (ghRepo || gcRepo))
+        ? [ghRepo ? `[GitHub] ${ghRepo}` : '', gcRepo ? `[GitCode] ${gcRepo}` : ''].filter(Boolean).join(' · ')
+        : project.name
       return {
         id: project.id,
-        name: project.name,
+        name: normalizedName,
         enabled: project.enabled,
         running: Boolean(rt),
         configured: Boolean(rt?.configured()),
@@ -565,9 +599,10 @@ export class CommunityManager {
             snapshotId: policyEff.snapshot.snapshotId,
             activeCircuits: policyEff.activeCircuits.length,
             pendingDrafts: policyEff.pendingDraftCount,
-            repoPolicyFound: policyEff.repoPolicy.found,
+            repoPolicyFound: anyRepoPolicyFound,
             ...(policyEff.repoPolicy.syncedAt ? { repoPolicySyncedAt: policyEff.repoPolicy.syncedAt } : {}),
-            usingOrgFallback: !policyEff.repoPolicy.found,
+            usingOrgFallback: !anyRepoPolicyFound,
+            ...(boundRepos.length > 0 ? { boundRepos } : {}),
             burstLimitPer10m: policyEff.service.ingress.guard.burstLimitPer10m,
             clampedCount: policyEff.fieldComparisons.filter(c => c.clamped).length,
             reviewMaxFiles: policyEff.business.review.maxFiles,

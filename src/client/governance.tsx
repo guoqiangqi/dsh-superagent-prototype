@@ -409,7 +409,7 @@ export function CommunityProjectsSection() {
       {overview.projects.map(p => <div key={p.id} className="dt-card dt-project-card" data-active={active === p.id ? 'true' : undefined}>
         <div className="dt-status-head">
           <div className="dt-mono">
-            <strong>{formatProjectDisplayName(p)}</strong>{p.id !== 'default' && ` (${p.id})`} {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
+            <strong>{formatProjectDisplayName(p)}</strong>{formatProjectDisplayName(p) !== p.id && ` (${p.id})`} {active === p.id && <span className="dt-tag" data-tone="info">{t('govProjectCurrent')}</span>}
           </div>
           <div className="dt-actions">
             <span className="dt-tag" data-tone={p.health === 'ready' ? 'success' : p.running ? 'warning' : 'neutral'}>{p.health}</span>

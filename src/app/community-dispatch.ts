@@ -91,7 +91,7 @@ export class CommunityDispatch {
     const config = this.settings().guard
     const existing = this.corpus.getDeveloperProfile(source, repo, login)
     const preserveRosterMaintainer = config.trustRoster !== 'none' && existing?.trustTier === 'maintainer'
-    const resolvedRole = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    const resolvedRole = this.policyEngine?.resolveActorRole({ login, isHuman: true }, repo)
     const engineMaintainer = Boolean(resolvedRole?.isMaintainer || resolvedRole?.isCommitter)
     recordDeveloperSignal(this.corpus, {
       source,
@@ -1060,7 +1060,7 @@ export class CommunityDispatch {
   /** True when `login` is an admin (`allowedSender` or `service.rbac`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
   async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
     if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
-    const resolvedTrust = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    const resolvedTrust = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
     if (resolvedTrust?.isMaintainer || resolvedTrust?.isCommitter) return true
     if (this.effectiveGuardConfig().trustedLogins.some(t => sameName(t, login))) return true
     return this.isRosterMaintainer(forge, login)
@@ -1081,7 +1081,7 @@ export class CommunityDispatch {
     const settings = this.settings()
     const choice = settings.guard.trustRoster
     if (choice === 'none') return false
-    const resolved = this.policyEngine?.resolveActorRole({ login, isHuman: true })
+    const resolved = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
     if (resolved?.isMaintainer || resolved?.isCommitter) return true
     const files = resolveSourceRosterFiles(settings, forge.source)
     const paths = selectRosterPaths(choice, files)

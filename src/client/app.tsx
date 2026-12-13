@@ -108,7 +108,7 @@ function ProjectSwitcher() {
     call('GET community/projects').then(res => { if (alive) setProjects(res.items) }, () => {})
     return () => { alive = false }
   }, [call])
-  if (projects.length <= 1 && active === 'default') return null
+  if (projects.length <= 1) return null
   const selectable = projects.filter(p => p.running || p.id === active)
   return <select
     aria-label={t('projectSwitcherLabel')}

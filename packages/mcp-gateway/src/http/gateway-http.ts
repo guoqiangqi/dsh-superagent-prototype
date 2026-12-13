@@ -285,10 +285,25 @@ export function createGatewayRequestHandler(
       ? peerRepos
       : [{ id: 'single', repository: fallbackService.getHealthSnapshot().repository }]
 
+    const slugCounts = new Map<string, number>()
+    for (const p of targets) {
+      const k = p.repository.toLowerCase()
+      slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
+    }
+
     const resolveTargetService = (item: PeerRepositorySummary): CommunityMcpGatewayService => {
       if (peerRepos.length > 0 && options.resolveRepoService) {
+        const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
+        const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
+        if (ambiguous) {
+          return (qualified ? options.resolveRepoService(qualified)?.service : undefined)
+            ?? options.resolveRepoService(item.id)?.service
+            ?? options.resolveRepoService(item.repository)?.service
+            ?? fallbackService
+        }
         return options.resolveRepoService(item.repository)?.service
           ?? options.resolveRepoService(item.id)?.service
+          ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined)
           ?? fallbackService
       }
       return fallbackService
@@ -450,7 +465,7 @@ export function createGatewayRequestHandler(
     const notifications = perRepoResults
       .flatMap(r => r.notifications)
       .filter(n => {
-        const key = `${n.repository.toLowerCase()}::${n.notificationId}`
+        const key = `${(n.platform ?? '').toLowerCase()}::${n.repository.toLowerCase()}::${n.notificationId}`
         if (seenNotif.has(key)) return false
         seenNotif.add(key)
         return true
@@ -460,7 +475,12 @@ export function createGatewayRequestHandler(
 
     const acknowledgedByRepo: Record<string, readonly string[]> = {}
     for (const r of perRepoResults) {
-      acknowledgedByRepo[r.bucket.repository] = r.ackIds
+      if (r.bucket.platform) {
+        acknowledgedByRepo[`${r.bucket.platform}:${r.bucket.repository}`] = r.ackIds
+      }
+      if (!acknowledgedByRepo[r.bucket.repository]) {
+        acknowledgedByRepo[r.bucket.repository] = r.ackIds
+      }
     }
 
     return {
@@ -525,9 +545,24 @@ export function createGatewayRequestHandler(
           : [{ id: 'single', repository: fallbackService.getHealthSnapshot().repository }]
         let verifiedLogin: string | undefined
         let verifiedAuthMode: string | undefined
+        const slugCounts = new Map<string, number>()
+        for (const t of targets) {
+          const k = t.repository.toLowerCase()
+          slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
+        }
         for (const item of targets) {
+          const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
+          const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
           const svc = (peerRepos.length > 0 && options.resolveRepoService)
-            ? (options.resolveRepoService(item.repository)?.service ?? options.resolveRepoService(item.id)?.service ?? fallbackService)
+            ? (ambiguous
+              ? ((qualified ? options.resolveRepoService(qualified)?.service : undefined)
+                ?? options.resolveRepoService(item.id)?.service
+                ?? options.resolveRepoService(item.repository)?.service
+                ?? fallbackService)
+              : (options.resolveRepoService(item.repository)?.service
+                ?? options.resolveRepoService(item.id)?.service
+                ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined)
+                ?? fallbackService))
             : fallbackService
           const viewer = await svc.authenticate(token)
           verifiedLogin = viewer.login
@@ -610,8 +645,21 @@ export function createGatewayRequestHandler(
     if (reqObj.method === 'tools/list' && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
       try {
         let maxRank = 0
+        const slugCounts = new Map<string, number>()
+        for (const p of peerRepos) {
+          const k = p.repository.toLowerCase()
+          slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
+        }
         for (const item of peerRepos) {
-          const svc = options.resolveRepoService(item.repository)?.service ?? options.resolveRepoService(item.id)?.service
+          const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
+          const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
+          const svc = ambiguous
+            ? ((qualified ? options.resolveRepoService(qualified)?.service : undefined)
+              ?? options.resolveRepoService(item.id)?.service
+              ?? options.resolveRepoService(item.repository)?.service)
+            : (options.resolveRepoService(item.repository)?.service
+              ?? options.resolveRepoService(item.id)?.service
+              ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined))
           if (!svc) continue
           const viewer = await svc.authenticate(token)
           maxRank = Math.max(maxRank, roleRankOf(viewer))
@@ -722,11 +770,28 @@ export function createGatewayRequestHandler(
     const isMultiRepo = Boolean(options.resolveRepoService) && peerRepos.length > 1
     const repoSelectorHeader = typeof req.headers['x-community-repo'] === 'string' ? req.headers['x-community-repo'].trim() : ''
     const repoSelectorQuery = url.searchParams.get('repo')?.trim() ?? ''
-    const repoSelector = repoSelectorHeader || repoSelectorQuery
+    const rawRepoSelector = repoSelectorHeader || repoSelectorQuery
+    const platformHeader = typeof req.headers['x-community-platform'] === 'string' ? req.headers['x-community-platform'].trim().toLowerCase() : ''
+    const platformQuery = (url.searchParams.get('platform')?.trim() ?? '').toLowerCase()
+    const platformSelector = (platformHeader === 'github' || platformHeader === 'gitcode' || platformHeader === 'atomgit')
+      ? platformHeader
+      : (platformQuery === 'github' || platformQuery === 'gitcode' || platformQuery === 'atomgit')
+        ? platformQuery
+        : ''
+    const hasAmbiguousRepoSlug = rawRepoSelector
+      ? peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase()).length > 1
+      : false
+    const repoSelector = (rawRepoSelector && platformSelector && hasAmbiguousRepoSlug && !/^(?:github|gitcode|atomgit):/i.test(rawRepoSelector))
+      ? `${platformSelector}:${rawRepoSelector}`
+      : rawRepoSelector
 
     let service: CommunityMcpGatewayService | undefined
     if (repoSelector && options.resolveRepoService) {
       const matched = options.resolveRepoService(repoSelector)
+        ?? (rawRepoSelector && platformSelector && !/^(?:github|gitcode|atomgit):/i.test(rawRepoSelector)
+          ? options.resolveRepoService(`${platformSelector}:${rawRepoSelector}`)
+          : undefined)
+        ?? (rawRepoSelector && repoSelector !== rawRepoSelector ? options.resolveRepoService(rawRepoSelector) : undefined)
       if (!matched) {
         sendJson(res, 404, {
           error: `未找到匹配的多仓项目或仓库: ${repoSelector}`,
@@ -740,8 +805,11 @@ export function createGatewayRequestHandler(
       service = matched.service
     } else if (!isMultiRepo) {
       if (peerRepos.length === 1 && options.resolveRepoService) {
-        service = options.resolveRepoService(peerRepos[0]!.repository)?.service
-          ?? options.resolveRepoService(peerRepos[0]!.id)?.service
+        const only = peerRepos[0]!
+        const qualified = only.platform ? `${only.platform}:${only.repository}` : undefined
+        service = (qualified ? options.resolveRepoService(qualified)?.service : undefined)
+          ?? options.resolveRepoService(only.id)?.service
+          ?? options.resolveRepoService(only.repository)?.service
           ?? fallbackService
       } else {
         service = fallbackService

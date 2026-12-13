@@ -31,16 +31,16 @@ const isUserError = (code: unknown): code is UserErrorCode => typeof code === 's
 
 const PROJECT_KEY = 'dsh-superagent:active-project'
 
-/** Returns the currently selected community project id (defaults to `'default'`). */
+/** Returns the currently selected community project id (falls back to the first workspace id when unset). */
 export function getActiveProject(): string {
   try { return sessionStorage.getItem(PROJECT_KEY)?.trim() || 'default' } catch { return 'default' }
 }
 
-/** Switches the active community project id persisted in sessionStorage. */
+/** Switches the active community project id persisted in sessionStorage (all projects treated equally). */
 export function setActiveProject(id: string): void {
   try {
-    const clean = id.trim() || 'default'
-    if (clean === 'default') sessionStorage.removeItem(PROJECT_KEY)
+    const clean = id.trim()
+    if (!clean) sessionStorage.removeItem(PROJECT_KEY)
     else sessionStorage.setItem(PROJECT_KEY, clean)
   } catch { /* ignore storage errors in restricted environments */ }
 }
@@ -89,23 +89,23 @@ export function formatProjectRepos(p: Pick<ProjectLabelLike, 'githubRepo' | 'git
 }
 
 /**
- * Formats a human-facing project title, avoiding the legacy `"Default Project"` label whenever
- * real GitHub/GitCode repositories are bound to the primary (`default`) runtime.
+ * Formats a human-facing project title, avoiding legacy `"Default Project"` labels whenever
+ * real GitHub/GitCode repositories are bound to any project workspace.
  */
 export function formatProjectDisplayName(p: ProjectLabelLike): string {
   const repos = formatProjectRepos(p)
   const rawName = p.name.trim()
-  if (p.id === 'default' && (!rawName || /^default project$/i.test(rawName)) && repos) {
+  if ((!rawName || /^default project$/i.test(rawName)) && repos) {
     return repos
   }
   return rawName || repos || p.id
 }
 
-/** Formats a `<select>` option label showing real repository names without exposing `(default)`. */
+/** Formats a `<select>` option label showing real repository names uniformly across all peer projects. */
 export function formatProjectOptionLabel(p: ProjectLabelLike): string {
   const display = formatProjectDisplayName(p)
   const repos = formatProjectRepos(p)
-  if (!repos) return p.id === 'default' ? display : `${display} (${p.id})`
+  if (!repos) return display === p.id ? display : `${display} (${p.id})`
   if (display === repos) return repos
   return `${display} · ${repos}`
 }
@@ -114,7 +114,7 @@ export function formatProjectOptionLabel(p: ProjectLabelLike): string {
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, projectOverride?: string): Promise<T> {
   let response: Response
   const project = (projectOverride?.trim() || getActiveProject())
-  const projectHeader: Record<string, string> = project !== 'default' ? { 'x-orchestrator-project': project } : {}
+  const projectHeader: Record<string, string> = project ? { 'x-orchestrator-project': project } : {}
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
   try {
     response = await fetch(`/orchestrator/api/${path}`, { method, ...json, headers: { 'x-orchestrator-request': '1', ...projectHeader, ...json.headers } })

@@ -58,16 +58,16 @@ export interface Api {
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
   'GET policy/access': { query?: { operator?: string }; response: PolicyAccessSnapshot }
-  'GET policy/effective': { query?: { operator?: string }; response: PolicyEffectiveView }
+  'GET policy/effective': { query?: { operator?: string; repo?: string }; response: PolicyEffectiveView }
   'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean; expectedRevision?: number }; response: PolicyEffectiveView }
-  'POST policy/validate': { body: { yaml: string }; response: PolicyValidationResult }
-  'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
-  'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string; expectedRevision?: number }; response: PanelPatchResult }
+  'POST policy/validate': { body: { yaml: string; repoKey?: string }; response: PolicyValidationResult }
+  'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string; expectedRevision?: number; repoKey?: string }; response: PanelPatchResult }
+  'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string; expectedRevision?: number; repoKey?: string }; response: PanelPatchResult }
   'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView; propagatedProjects?: readonly string[] } }
-  'POST policy/refresh': { body?: { targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
-  'POST policy/refresh-all': { response: { items: ReadonlyArray<{ id: string; repoKey: string; found: boolean; changed: boolean; usedFallback: boolean; error?: string }> } }
+  'POST policy/refresh': { body?: { repoKey?: string; targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
+  'POST policy/refresh-all': { response: { items: ReadonlyArray<{ id: string; repoKey: string; platform?: 'github' | 'gitcode'; found: boolean; changed: boolean; usedFallback: boolean; error?: string }> } }
   'POST policy/sync-settings': { response: { ok: boolean; effective: PolicyEffectiveView } }
-  'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
+  'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; repoKey?: string; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
   'POST policy/decide': { body: PolicyDecisionRequest; response: PolicyDecisionResult }
   'GET policy/circuits': { response: { items: readonly CircuitRecord[] } }
   'POST policy/circuits/trip': { body: { targetKey: CircuitTargetKey; targetMode: CircuitCappedMode; reason: string }; response: { circuit: CircuitRecord } }

@@ -567,7 +567,17 @@ function updateRepoSelectLabels() {
   const repoSelect = document.getElementById('repoSelect')
   if (!repoSelect || !state.multiRepo || !state.repositories.length) return
   const summary = state.workspaceSummary
-  const byRepo = new Map((summary?.repositories ?? []).map(r => [r.repository.toLowerCase(), r]))
+  const byScopedRepo = new Map()
+  const byRepo = new Map()
+  for (const r of (summary?.repositories ?? [])) {
+    if (r.platform) byScopedRepo.set(`${String(r.platform).toLowerCase()}:${r.repository.toLowerCase()}`, r)
+    if (!byRepo.has(r.repository.toLowerCase())) byRepo.set(r.repository.toLowerCase(), r)
+  }
+  const slugCounts = new Map()
+  for (const r of state.repositories) {
+    const k = r.repository.toLowerCase()
+    slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
+  }
   const totalPending = (summary?.totals?.pendingDecisions ?? 0) + (summary?.totals?.openContributorItems ?? 0)
   const totalUnread = summary?.totals?.unreadNotifications ?? 0
   const allSuffix = summary
@@ -576,12 +586,14 @@ function updateRepoSelectLabels() {
   repoSelect.innerHTML = [
     `<option value="${ALL_REPOS_VALUE}">全部仓库${esc(allSuffix)}</option>`,
     ...state.repositories.map(r => {
-      const bucket = byRepo.get(r.repository.toLowerCase())
+      const slugLower = r.repository.toLowerCase()
+      const bucket = (r.platform ? byScopedRepo.get(`${String(r.platform).toLowerCase()}:${slugLower}`) : undefined) ?? byRepo.get(slugLower)
       const badges = []
       if (bucket?.pendingDecisions) badges.push(`待决 ${bucket.pendingDecisions}`)
       if (bucket?.unreadNotifications) badges.push(`未读 ${bucket.unreadNotifications}`)
       const suffix = badges.length ? ` · ${badges.join(' · ')}` : ''
-      return `<option value="${esc(r.repository)}">${esc(formatRepoWithPlatformText(r.repository, r.platform))}${esc(suffix)}</option>`
+      const optionValue = (slugCounts.get(slugLower) > 1 && r.platform) ? `${r.platform}:${r.repository}` : r.repository
+      return `<option value="${esc(optionValue)}">${esc(formatRepoWithPlatformText(r.repository, r.platform))}${esc(suffix)}</option>`
     }),
   ].join('')
   repoSelect.value = state.repo || ALL_REPOS_VALUE

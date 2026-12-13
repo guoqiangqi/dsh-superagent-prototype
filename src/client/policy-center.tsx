@@ -245,8 +245,8 @@ export function PolicyInheritanceBar({ group }: { group: SettingsGroup }) {
         {effective && <span className="dt-tag" data-tone="outline">
           {t('policyCenterRevision')} #{effective.revision}
         </span>}
-        {activeProject !== 'default' && <span className="dt-tag" data-tone="info">
-          {t('policyCenterScopeRepo', { project: activeProject })}
+        {effective?.repoKey && <span className="dt-tag" data-tone="info">
+          {t('policyCenterScopeRepo', { project: effective.repoKey })}
         </span>}
         {clampedCount > 0 && <span className="dt-tag" data-tone="warning">
           {t('policyCenterFieldClamped')}: {clampedCount}
@@ -402,6 +402,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const [decisionFilter, setDecisionFilter] = useState<'all' | 'runtime' | 'blocked'>('all')
   const [auditLimit, setAuditLimit] = useState<30 | 100>(30)
   const [inspectedProject, setInspectedProject] = useState<string>(() => getActiveProject())
+  const [inspectedRepoKey, setInspectedRepoKey] = useState<string | undefined>(undefined)
 
   const [effective, setEffective] = useState<EffectiveData>()
   const [audit, setAudit] = useState<AuditData>()
@@ -583,13 +584,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     setStaleCloseDays(String(biz.stale?.daysBeforeClose ?? 14))
   }
 
-  const reload = useCallback(async (targetProject?: string, limitOverride?: 30 | 100) => {
+  const reload = useCallback(async (targetProject?: string, limitOverride?: 30 | 100, targetRepoKey?: string) => {
     const proj = targetProject ?? inspectedProject
     const lim = limitOverride ?? auditLimit
+    const repoArg = targetRepoKey !== undefined ? targetRepoKey : inspectedRepoKey
     setError('')
     try {
       const [eff, aud, list] = await Promise.all([
-        call('GET policy/effective', { project: proj }),
+        call('GET policy/effective', { project: proj, ...(repoArg ? { query: { repo: repoArg } } : {}) }),
         call('GET policy/audit', { query: { limit: lim }, project: proj }),
         call('GET community/projects').catch(() => ({ items: [] as ProjectRow[] })),
       ])
@@ -602,17 +604,18 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
-  }, [call, inspectedProject, auditLimit])
+  }, [call, inspectedProject, inspectedRepoKey, auditLimit])
 
-  useEffect(() => { void reload(inspectedProject) }, [reload, inspectedProject])
+  useEffect(() => { void reload(inspectedProject, undefined, inspectedRepoKey) }, [reload, inspectedProject, inspectedRepoKey])
 
   /** Zero-reload switch of the currently inspected repository inside Policy Center (with unsaved-edit protection). */
-  const inspectRepo = (projectId: string) => {
-    if (projectId === inspectedProject) return
+  const inspectRepo = (projectId: string, repoKey?: string) => {
+    if (projectId === inspectedProject && repoKey === inspectedRepoKey) return
     if (savedOrgSnapshot && JSON.stringify(orgForm) !== savedOrgSnapshot) {
       if (!window.confirm('当前社区策略表单有未保存修改，切换仓库将放弃这些修改，确认继续？')) return
     }
     setInspectedProject(projectId)
+    setInspectedRepoKey(repoKey)
     setValidation(undefined)
     setSimResult(undefined)
   }
@@ -668,11 +671,14 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const refreshBaseline = async () => {
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await call('POST policy/refresh', { project: inspectedProject, body: { force: true } })
+      const res = await call('POST policy/refresh', {
+        project: inspectedProject,
+        body: { force: true, ...(inspectedRepoKey ? { repoKey: inspectedRepoKey } : {}) },
+      })
       setEffective(res.effective)
       setCandidateYaml(res.effective.repoPolicy?.rawYaml || res.effective.effectiveYaml)
       setNotice(res.usedFallback ? `回退上次有效快照：${res.error ?? ''}` : `${t('policyCenterRefreshed')} (${res.changedDomains.join(', ') || '无变更'})`)
-      await reload(inspectedProject)
+      await reload(inspectedProject, undefined, inspectedRepoKey)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
@@ -904,7 +910,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     : effective
       ? [{
           id: inspectedProject,
-          name: inspectedProject === 'default' ? '默认仓库' : inspectedProject,
+          name: formatPolicyRepo(effective.repoKey) || inspectedProject,
           enabled: true,
           running: true,
           configured: true,
@@ -1617,6 +1623,19 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const renderControlPlaneBar = () => effective ? (
     <div className="dt-head">
       <div className="dt-actions">
+        {(effective.boundRepos?.length ?? 0) > 1 && <div className="dt-actions" role="group" aria-label="切换项目内仓库">
+          {effective.boundRepos!.map(b => {
+            const active = b.repoKey.toLowerCase() === effective.repoKey.toLowerCase()
+            return <button
+              key={`${b.platform ?? 'repo'}:${b.repoKey}`}
+              type="button"
+              className={`dt-pill${active ? ' dt-pill-active' : ''}`}
+              onClick={() => inspectRepo(inspectedProject, b.repoKey)}
+            >
+              {formatRepoWithPlatform(b.repoKey, b.platform)}
+            </button>
+          })}
+        </div>}
         <label>{t('policyCenterSourceMode')}：
           <select value={effective.sourceMode} disabled={busy || !canEditOrg}
             onChange={e => void changeMode({ sourceMode: e.target.value as 'sa-panel' | 'hybrid' | 'repo-strict' })}>

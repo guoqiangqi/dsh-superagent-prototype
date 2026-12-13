@@ -84,7 +84,8 @@ export class WorkflowDispatch {
     const pull = place === 'pull'
     const actor = trigger.actor.id
     const said = this.said(trigger.text)
-    const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true })
+    const activeRepoKey = this.forges.get(source)?.repository
+    const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true }, activeRepoKey)
     const admin = Boolean(allowedSender(this.settings(), { source, id: actor })) || rbacRole?.role === 'admin'
     // Route explicit PR re-review mentions (e.g. `@agent 再次review`, `@agent 重新评审`) straight to ReviewDispatch.request
     // so unchanged PR commits receive a clear explanation instead of opening an unrelated `explain` worker ticket.
@@ -150,7 +151,7 @@ export class WorkflowDispatch {
     const selfMergeBlocked = place === 'pull' && action === 'merge' && isAuthor && !admin
     let permitted: boolean
     if (this.policyEngine) {
-      const compiled = this.policyEngine.getCompiled()
+      const compiled = this.policyEngine.getCompiled(forge.repository)
       const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
       const nowIso = new Date().toISOString()
       const isObservationCandidate = !admin && !isMaintainer && compiled.admission.candidateCommitters.some(c =>

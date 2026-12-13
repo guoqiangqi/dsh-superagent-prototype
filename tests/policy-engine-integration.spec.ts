@@ -3507,3 +3507,71 @@ it('wires ForgeCommunityRosterLoader, dynamic OWNERS paths, and dual-host forge 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('treats dual-host GitHub + GitCode repos in one project as equal peers with independent compiled snapshots and repoPolicy', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  let bridge: PolicyEngineBridge | undefined
+  try {
+    const ghForge = makeFakeForge({
+      source: 'github',
+      hostLabel: 'GitHub',
+      repository: 'org/alpha-gh',
+      readFile: async (path: string) => {
+        if (path === '.community-workflow/policy.yaml') return 'version: 2\nbusiness:\n  review:\n    max_files: 12\n'
+        if (path === 'OWNERS') return 'approvers:\n  - gh-maint\n'
+        return undefined
+      },
+    })
+    const gcForge = makeFakeForge({
+      source: 'gitcode',
+      hostLabel: 'GitCode',
+      repository: 'org/alpha-gc',
+      readFile: async (path: string) => {
+        if (path === '.community-workflow/policy.yaml') return 'version: 2\nbusiness:\n  review:\n    max_files: 34\n'
+        if (path === 'OWNERS') return 'approvers:\n  - gc-maint\n'
+        return undefined
+      },
+    })
+    const forges = new ForgeRegistry({ github: () => ghForge, gitcode: () => gcForge })
+    store.saveSettings(SettingsSchema.parse({
+      sources: {
+        github: { enabled: true, config: { repository: 'org/alpha-gh' } },
+        gitcode: { enabled: true, config: { repository: 'org/alpha-gc' } },
+      },
+    }))
+    bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'org/alpha-gh',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+    })
+    await bridge.refreshBaseline({ force: true })
+
+    // Independent compiled snapshots & RBAC per bound repository (zero cross-contamination)
+    const ghCompiled = bridge.getCompiled('org/alpha-gh')
+    const gcCompiled = bridge.getCompiled('org/alpha-gc')
+    expect(ghCompiled.snapshot.repoKey).toBe('org/alpha-gh')
+    expect(gcCompiled.snapshot.repoKey).toBe('org/alpha-gc')
+    expect(ghCompiled.business.review.maxFiles).toBe(12)
+    expect(gcCompiled.business.review.maxFiles).toBe(34)
+    expect(bridge.resolveActorRole({ login: 'gh-maint', isHuman: true }, 'org/alpha-gh').role).toBe('maintainer')
+    expect(bridge.resolveActorRole({ login: 'gh-maint', isHuman: true }, 'org/alpha-gc').role).toBe('contributor')
+    expect(bridge.resolveActorRole({ login: 'gc-maint', isHuman: true }, 'org/alpha-gc').role).toBe('maintainer')
+    expect(bridge.resolveActorRole({ login: 'gc-maint', isHuman: true }, 'org/alpha-gh').role).toBe('contributor')
+
+    // effectiveView(operator, targetRepoKey) returns each repo's own snapshot & lists both in boundRepos
+    const gcEff = bridge.effectiveView(undefined, 'org/alpha-gc')
+    expect(gcEff.repoKey).toBe('org/alpha-gc')
+    expect(gcEff.snapshot.repoKey).toBe('org/alpha-gc')
+    expect(gcEff.repoPolicy.found).toBe(true)
+    expect(gcEff.boundRepos?.map(b => `${b.platform}:${b.repoKey}`)).toEqual([
+      'github:org/alpha-gh',
+      'gitcode:org/alpha-gc',
+    ])
+  } finally {
+    bridge?.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

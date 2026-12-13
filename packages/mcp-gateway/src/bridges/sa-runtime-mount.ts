@@ -74,8 +74,8 @@ export interface SaPolicyEngineBridgeLike {
       getStateStore(): PolicyStateStore
     }
   }
-  getCompiled(): CompiledPolicy
-  effectiveView(operatorLogin?: string): {
+  getCompiled(repoKey?: string): CompiledPolicy
+  effectiveView(operatorLogin?: string, targetRepoKey?: string): {
     readonly repoKey: string
     readonly effectiveYaml: string
     readonly activeCircuits?: readonly { readonly targetKey: string; readonly reason?: string; readonly trippedAt?: string }[]
@@ -105,22 +105,22 @@ export interface SaPolicyEngineBridgeLike {
     }
     readonly cascadeSiblings?: boolean
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
-  startTakeover(ticketId: string, operatorLogin: string, reason?: string): TakeoverSessionRecord
-  resumeTakeover(ticketId: string, operatorLogin: string, reason?: string): TakeoverSessionRecord
+  startTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
+  resumeTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
   isTicketTakenOver(ticketId: string): boolean
-  auditView?(limit?: number): {
+  auditView?(limit?: number, targetRepoKey?: string): {
     readonly activeLeases: readonly WriteLeaseRecord[]
   }
-  saveConfirmedDecision?(record: ConfirmedDecisionRecord): void
-  listConfirmedDecisions?(limit?: number): readonly ConfirmedDecisionRecord[]
-  setCardState?(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human'): void
-  listCardStates?(): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>>
-  saveAuditReceipt?(receipt: OutboundGovernanceReceipt): void
-  listAuditReceipts?(limit?: number): readonly OutboundGovernanceReceipt[]
-  saveAppeal?(appeal: ContributorAppealRecord): void
-  listAppeals?(status?: string, limit?: number): readonly ContributorAppealRecord[]
-  ackNotifications?(actorLogin: string, notificationIds: readonly string[]): void
-  listAckedNotificationIds?(actorLogin: string): readonly string[]
+  saveConfirmedDecision?(record: ConfirmedDecisionRecord, repoKey?: string): void
+  listConfirmedDecisions?(limit?: number, repoKey?: string): readonly ConfirmedDecisionRecord[]
+  setCardState?(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human', repoKey?: string): void
+  listCardStates?(repoKey?: string): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>>
+  saveAuditReceipt?(receipt: OutboundGovernanceReceipt, repoKey?: string): void
+  listAuditReceipts?(limit?: number, repoKey?: string): readonly OutboundGovernanceReceipt[]
+  saveAppeal?(appeal: ContributorAppealRecord, repoKey?: string): void
+  listAppeals?(status?: string, limit?: number, repoKey?: string): readonly ContributorAppealRecord[]
+  ackNotifications?(actorLogin: string, notificationIds: readonly string[], repoKey?: string): void
+  listAckedNotificationIds?(actorLogin: string, repoKey?: string): readonly string[]
   getTakeoverGeneration?(ticketId: string): number
   listActiveTakeoverTicketIds?(): readonly string[]
   reconcileClosedTarget?(input: {
@@ -425,7 +425,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const parts: string[] = []
     if (reconciled.closedDraftIds.length > 0) parts.push(`自动结单 ${reconciled.closedDraftIds.length} 条滞留待审草稿`)
     if (reconciled.releasedTakeoverKeys.length > 0) parts.push(`自动解除 ${reconciled.releasedTakeoverKeys.length} 项人工接管冻结`)
-    const compiled = options.policyEngine.getCompiled()
+    const compiled = options.policyEngine.getCompiled(options.getRepository().trim() || undefined)
     const receipt: OutboundGovernanceReceipt = {
       receiptId: `RCPT-SYNC-${kind.toUpperCase()}-${number}-${Date.now()}`,
       timestamp: new Date().toISOString(),
@@ -446,7 +446,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       },
       platformNote: `${displayRef} 已${state === 'merged' ? '合入' : '关闭'}，已同步刷新收件箱并${parts.join('、')}。`,
     }
-    options.policyEngine.saveAuditReceipt?.(receipt)
+    options.policyEngine.saveAuditReceipt?.(receipt, options.getRepository().trim() || undefined)
     receipts.unshift(receipt)
     if (receipts.length > 500) receipts.length = 500
   }
@@ -896,7 +896,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
 
   const wrapRawForgeForGateway = (rawForge: SaForgeLike): PolicyGatedForge => {
     return new PolicyGatedForge(rawForge, {
-      getCompiledPolicy: () => options.policyEngine.getCompiled(),
+      getCompiledPolicy: () => options.policyEngine.getCompiled(options.getRepository().trim() || undefined),
       circuitBreaker: options.policyEngine.service.core.getCircuitBreaker(),
       isTicketFrozenOrTakenOver: (ticketId, targetNumber, isPull) =>
         isAnyBoundTicketTakenOver(ticketId, targetNumber, isPull),
@@ -934,14 +934,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
       gated.draftQueue,
       persistedPending,
       persistedRecentAll,
-      options.policyEngine.getCompiled(),
+      options.policyEngine.getCompiled(options.getRepository().trim() || undefined),
     )
     return gated
   }
 
   // Structural `PolicyGovernanceHub` projection backed directly by `PolicyEngineBridge` + `SqlitePolicyStateStore`
   const hubProjection = {
-    currentPolicy: () => options.policyEngine.getCompiled(),
+    currentPolicy: () => options.policyEngine.getCompiled(options.getRepository().trim() || undefined),
     get circuitBreaker(): RuntimeCircuitBreaker {
       return options.policyEngine.service.core.getCircuitBreaker()
     },
@@ -999,7 +999,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         readonly operatorIsAuthorizedMaintainer: boolean
       }): TakeoverSession => {
         const parsed = parseCommunityTargetRef(input.ticketId)
-        const activeLeases = options.policyEngine.auditView?.().activeLeases ?? []
+        const activeLeases = options.policyEngine.auditView?.(undefined, options.getRepository().trim() || undefined).activeLeases ?? []
         if (parsed) {
           const boundSaTickets = findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')
           const matchIds = new Set<string>([parsed.storeKey, ...boundSaTickets.map(t => t.id)])
@@ -1007,9 +1007,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
             .filter(l => matchIds.has(l.ticketId) && !l.revoked)
             .map(l => l.leaseId)
           // Persist target-keyed community takeover AND silently freeze/cancel all bound internal SA worker tickets
-          const rec = options.policyEngine.startTakeover(parsed.storeKey, input.operatorLogin)
+          const repoScope = options.getRepository().trim() || undefined
+          const rec = options.policyEngine.startTakeover(parsed.storeKey, input.operatorLogin, undefined, repoScope)
           for (const saTicket of boundSaTickets) {
-            options.policyEngine.startTakeover(saTicket.id, input.operatorLogin)
+            options.policyEngine.startTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
           }
           const gen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
             ?? ticketGenerations.get(parsed.storeKey)
@@ -1029,7 +1030,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const revokedLeaseIds = activeLeases
           .filter(l => l.ticketId === input.ticketId && !l.revoked)
           .map(l => l.leaseId)
-        const rec = options.policyEngine.startTakeover(input.ticketId, input.operatorLogin)
+        const rec = options.policyEngine.startTakeover(input.ticketId, input.operatorLogin, undefined, options.getRepository().trim() || undefined)
         const gen = options.policyEngine.getTakeoverGeneration?.(input.ticketId) ?? ticketGenerations.get(input.ticketId) ?? 1
         return {
           ticketId: rec.ticketId,
@@ -1050,10 +1051,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }): { readonly generation: number } => {
         const parsed = parseCommunityTargetRef(input.ticketId)
         if (parsed) {
-          options.policyEngine.resumeTakeover(parsed.storeKey, input.operatorLogin)
+          const repoScope = options.getRepository().trim() || undefined
+          options.policyEngine.resumeTakeover(parsed.storeKey, input.operatorLogin, undefined, repoScope)
           for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
             if (options.policyEngine.stateStore.isTicketTakenOver(saTicket.id)) {
-              options.policyEngine.resumeTakeover(saTicket.id, input.operatorLogin)
+              options.policyEngine.resumeTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
             }
           }
           const persistedGen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey)
@@ -1065,7 +1067,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           }
           return { generation: nextGen }
         }
-        options.policyEngine.resumeTakeover(input.ticketId, input.operatorLogin)
+        options.policyEngine.resumeTakeover(input.ticketId, input.operatorLogin, undefined, options.getRepository().trim() || undefined)
         const persistedGen = options.policyEngine.getTakeoverGeneration?.(input.ticketId)
         const nextGen = persistedGen ?? ((ticketGenerations.get(input.ticketId) ?? 1) + 1)
         ticketGenerations.set(input.ticketId, nextGen)
@@ -1342,7 +1344,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       return options.getRepository() || 'default/repo'
     },
     get targetBranch(): string {
-      return options.policyEngine.getCompiled().snapshot.targetBranch || fallbackTargetBranch
+      return options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch
     },
     get hub(): PolicyGovernanceHub {
       return hubProjection
@@ -1352,14 +1354,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
     },
     getOrgBaseline: () => options.policyEngine.service.core.getOrgBaseline(),
     getRawPolicyYaml: () => {
-      const eff = options.policyEngine.effectiveView()
+      const eff = options.policyEngine.effectiveView(undefined, options.getRepository().trim() || undefined)
       if (eff.repoPolicy.found && eff.repoPolicy.rawYaml && eff.repoPolicy.rawYaml.trim()) {
         return eff.repoPolicy.rawYaml
       }
       return eff.effectiveYaml
     },
     getPolicyCompileContext: (): HostPolicyCompileContext => {
-      const eff = options.policyEngine.effectiveView()
+      const eff = options.policyEngine.effectiveView(undefined, options.getRepository().trim() || undefined)
       return {
         ...(eff.repoPolicy.commitSha ? { baselineCommitSha: eff.repoPolicy.commitSha } : {}),
       }
@@ -1643,7 +1645,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     },
     listIndexedItems: listIndexedItemsSync,
     listConfirmedDecisions: () => {
-      const persisted = options.policyEngine.listConfirmedDecisions?.(200)
+      const persisted = options.policyEngine.listConfirmedDecisions?.(200, options.getRepository().trim() || undefined)
       if (!persisted) return decisions
       if (decisions.length === 0) return persisted
       const seen = new Set(persisted.map(d => d.decisionId))
@@ -1872,7 +1874,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
           missingVerificationReceipts: item.kind === 'pr' && checkStatus?.state !== 'success'
-            && !isDocumentOnlyExempt(item.changedPaths, options.policyEngine.getCompiled(), options.policyEngine.getCompiled().snapshot.targetBranch || fallbackTargetBranch)
+            && !isDocumentOnlyExempt(item.changedPaths, options.policyEngine.getCompiled(options.getRepository().trim() || undefined), options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch)
             ? ['目标分支最新 SHA 门禁回执']
             : [],
           nextContributorAction: checkFailed
@@ -1924,7 +1926,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       return results
     },
     async getStaticMaintainerCards(): Promise<readonly MaintainerInboxCard[]> {
-      const persistedCardStates = options.policyEngine.listCardStates?.() ?? {}
+      const persistedCardStates = options.policyEngine.listCardStates?.(options.getRepository().trim() || undefined) ?? {}
       const resolveCardState = (cardId: string) => cardStates.get(cardId) ?? persistedCardStates[cardId]
       if (options.listMaintainerCards) {
         const custom = await options.listMaintainerCards()
@@ -1936,7 +1938,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         }))
       }
       const openTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
-      const compiled = options.policyEngine.getCompiled()
+      const compiled = options.policyEngine.getCompiled(options.getRepository().trim() || undefined)
       const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
       const firstNonEmpty = (...lists: ReadonlyArray<readonly string[] | undefined>): readonly string[] => {
         for (const list of lists) {
@@ -2124,7 +2126,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
 
       // 4. Contributor-submitted structured appeals (`CARD-APPEAL-...`)
-      const persistedAppeals = options.policyEngine.listAppeals?.('pending', 50) ?? []
+      const persistedAppeals = options.policyEngine.listAppeals?.('pending', 50, options.getRepository().trim() || undefined) ?? []
       const mergedAppeals = new Map<string, ContributorAppealRecord>()
       for (const a of persistedAppeals) mergedAppeals.set(a.appealId, a)
       for (const a of appeals.values()) {
@@ -2175,9 +2177,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
       cardStates.set(cardId, resolution.status)
       liveItemMetaCache.clear()
       cachedRecentItems = undefined
-      options.policyEngine.setCardState?.(cardId, resolution.status)
+      const repoScope = options.getRepository().trim() || undefined
+      options.policyEngine.setCardState?.(cardId, resolution.status, repoScope)
       if (resolution.decision) {
-        options.policyEngine.saveConfirmedDecision?.(resolution.decision)
+        options.policyEngine.saveConfirmedDecision?.(resolution.decision, repoScope)
         decisions.unshift(resolution.decision)
         if (decisions.length > 500) decisions.length = 500
       }
@@ -2194,12 +2197,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       })
     },
     recordAuditReceipt(receipt) {
-      options.policyEngine.saveAuditReceipt?.(receipt)
+      options.policyEngine.saveAuditReceipt?.(receipt, options.getRepository().trim() || undefined)
       receipts.unshift(receipt)
       if (receipts.length > 500) receipts.length = 500
     },
     listAuditReceipts: () => {
-      const persisted = options.policyEngine.listAuditReceipts?.(200) ?? []
+      const persisted = options.policyEngine.listAuditReceipts?.(200, options.getRepository().trim() || undefined) ?? []
       const seen = new Set(persisted.map(r => r.receiptId))
       const indexed = listIndexedItemsSync()
       return [...persisted, ...receipts.filter(r => !seen.has(r.receiptId))].map(receipt => {
@@ -2214,10 +2217,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
     },
     saveAppeal(appeal: ContributorAppealRecord) {
       appeals.set(appeal.appealId, appeal)
-      options.policyEngine.saveAppeal?.(appeal)
+      options.policyEngine.saveAppeal?.(appeal, options.getRepository().trim() || undefined)
     },
     listAppeals(status?: 'pending' | 'resolved') {
-      const persisted = options.policyEngine.listAppeals?.(status, 100) ?? []
+      const persisted = options.policyEngine.listAppeals?.(status, 100, options.getRepository().trim() || undefined) ?? []
       const byId = new Map<string, ContributorAppealRecord>()
       for (const a of persisted) byId.set(a.appealId, a)
       for (const a of appeals.values()) {
@@ -2237,12 +2240,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       for (const id of notificationIds) {
         if (id.trim()) set.add(id.trim())
       }
-      options.policyEngine.ackNotifications?.(actorLogin, notificationIds)
+      options.policyEngine.ackNotifications?.(actorLogin, notificationIds, options.getRepository().trim() || undefined)
     },
     listAckedNotificationIds(actorLogin: string) {
       const norm = actorLogin.trim().toLowerCase()
       if (!norm) return []
-      const persisted = options.policyEngine.listAckedNotificationIds?.(actorLogin) ?? []
+      const persisted = options.policyEngine.listAckedNotificationIds?.(actorLogin, options.getRepository().trim() || undefined) ?? []
       const local = ackedNoticesByActor.get(norm)
       if (!local || local.size === 0) return persisted
       return [...new Set([...persisted, ...local])]
@@ -2255,7 +2258,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         readonly summary: string
         readonly timestamp: string
       }[] = []
-      const eff = options.policyEngine.effectiveView()
+      const eff = options.policyEngine.effectiveView(undefined, options.getRepository().trim() || undefined)
       const nowIso = new Date().toISOString()
       for (const c of eff.activeCircuits ?? []) {
         alerts.push({
@@ -2284,7 +2287,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     async enrichDecisionCardProfiles(input) {
       const author = input.author?.trim()
       const repo = options.getRepository() || 'default/repo'
-      const compiled = options.policyEngine.getCompiled()
+      const compiled = options.policyEngine.getCompiled(options.getRepository().trim() || undefined)
       const indexedAll = listIndexedItemsSync()
 
       // 1. L1 real-time developer profile from SA `corpus.sqlite` (`developer_profile` + live corpus items)
