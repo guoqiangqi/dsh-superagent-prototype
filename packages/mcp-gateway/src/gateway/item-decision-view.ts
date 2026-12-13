@@ -6,6 +6,16 @@ import { detectPublicDesensitizationViolation, redactDiagnosticText } from './de
 const EMPTY_TRACE: TargetDecisionTrace = { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
 const PUBLIC_PLUGINS = new Set(['issue-check', 'issue-verify', 'issue-triage-label', 'pr-check', 'ci-doctor', 'review', 'reviewer', 'stale-lifecycle'])
 const PUBLIC_OUTCOMES = new Set(['passed', 'pass', 'success', 'valid', 'approved', 'changes_requested', 'commented', 'failed', 'partial_failed', 'blocked', 'ok', 'skipped'])
+const PUBLIC_VERIFY_OUTCOMES = new Set(['verified', 'confirmed', 'reproduced', 'out_of_scope', 'invalid', 'needs_info', 'unreproducible', 'not_reproducible', 'duplicate'])
+
+function isPublicPluginOutcome(plugin: string, outcome: string): boolean {
+  if (!PUBLIC_PLUGINS.has(plugin)) return false
+  const norm = outcome.trim().toLowerCase()
+  if (PUBLIC_OUTCOMES.has(norm)) return true
+  if (plugin === 'issue-verify' && PUBLIC_VERIFY_OUTCOMES.has(norm)) return true
+  if (plugin === 'issue-triage-label' && (/^(?:kind|area|priority|sig)\/[a-z0-9._-]+$/i.test(norm) || norm === 'labeled' || norm === 'triaged')) return true
+  return false
+}
 
 const DEFAULT_TRUST_AXES = [
   ['D1_identity_clarity', '身份清晰度'],
@@ -52,7 +62,19 @@ function decisionAction(d: TargetDecisionTrace['decisions'][number]): string | u
 }
 function outcomeSummary(outcome: string, detail?: string): string {
   if (detail?.trim() && !/^(ok|pass|passed|success)$/i.test(detail.trim())) return detail
-  return ({ passed: '检查已通过', pass: '检查已通过', success: '检查已通过', approved: '评审明确批准', changes_requested: '评审要求修改', commented: '已发布评审评论，尚无明确批准结论', held_draft: '结果已生成，待维护者审发', failed: '执行或发布失败', blocked: '检查未通过', ok: '检查已完成' } as Record<string, string>)[outcome] ?? '已记录执行结果'
+  const norm = outcome.trim().toLowerCase()
+  const known: Record<string, string> = {
+    passed: '检查已通过', pass: '检查已通过', success: '检查已通过', valid: '核验有效',
+    verified: '有效性核验通过', confirmed: '问题已确认复现', reproduced: '问题已在沙箱复现',
+    out_of_scope: '经核验超出本仓范围', invalid: '经核验为无效报告', needs_info: '需补充更多复现信息',
+    unreproducible: '暂未复现，待进一步确认', not_reproducible: '暂未复现，待进一步确认', duplicate: '命中历史重复问题',
+    approved: '评审明确批准', changes_requested: '评审要求修改', commented: '已发布评审评论，尚无明确批准结论',
+    held_draft: '结果已生成，待维护者审发', failed: '执行或发布失败', partial_failed: '部分检查执行失败',
+    blocked: '检查未通过', ok: '检查已完成', skipped: '已按规则跳过', labeled: '已完成自动分类打标', triaged: '已完成自动分诊打标',
+  }
+  if (known[norm]) return known[norm]!
+  if (/^(?:kind|area|priority|sig)\//i.test(outcome.trim())) return `已自动分类打标：${outcome.trim()}`
+  return '已记录执行结果'
 }
 function fillEmptyLanes(swimlanes: readonly DecisionSwimlane[]): DecisionSwimlane[] {
   return swimlanes.map(lane => ({ ...lane, cards: lane.cards.length ? lane.cards : [{ id: `${lane.id}-unknown`, title: '尚未观测', level: 'repository', authority: 'System', status: 'unknown', summary: '未找到该阶段的执行记录', evidence: [] }] }))
@@ -81,7 +103,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     ? ['PR 准入查重', 'PR 评估调度', 'CI 智能编排', 'AI 代码检视', 'PR 合入验收与交付闭环']
     : ['Issue 准入查重', 'Issue 分诊派单', 'Issue 沙箱复现', 'Issue 辅助修复', '验收与交付闭环']
   const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: ['社区准入', '分诊调度', '验证证据', '检视修复', '事项闭环'][i]!, cards: [] }))
-  const events = (trace.pipelineEvents?.events ?? []).filter(e => full || (PUBLIC_PLUGINS.has(e.plugin) && PUBLIC_OUTCOMES.has(e.outcome)))
+  const events = (trace.pipelineEvents?.events ?? []).filter(e => full || isPublicPluginOutcome(e.plugin, e.outcome))
   const latestEvents = [...events].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id)
     .filter((event, index, all) => all.findIndex(e => e.plugin === event.plugin) === index)
   for (const event of latestEvents) {
@@ -158,7 +180,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
 export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE, platform?: CommunityRepoPlatform): ItemDecisionView {
   const pipelineEvents = trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents
   const publicTrace = { ...EMPTY_TRACE, pipelineEvents: { ...pipelineEvents,
-    events: pipelineEvents.events.filter(e => PUBLIC_PLUGINS.has(e.plugin) && PUBLIC_OUTCOMES.has(e.outcome)) }, prReviewFeedback: trace.prReviewFeedback }
+    events: pipelineEvents.events.filter(e => isPublicPluginOutcome(e.plugin, e.outcome)) }, prReviewFeedback: trace.prReviewFeedback }
   const swimlanes = fillEmptyLanes(lanes(item, publicTrace, false))
   const labels = item.kind === 'pr' ? ['规范与关联合规', '安全与敏感文件', 'CI 构建与测试', '评审闭环'] : ['描述完整度', '复现证据', '有效性核验', '闭环进展']
   const plugins = item.kind === 'pr' ? ['pr-check', 'security-check', 'ci-doctor', 'review'] : ['issue-check', 'reproduction', 'issue-verify', 'stale-lifecycle']
@@ -203,7 +225,17 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
     ...((trace.pipelineEvents?.events ?? []).some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')]),
     advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
   swimlanes[1] = { ...swimlanes[1]!, cards: [...swimlanes[1]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
-  return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes: fillEmptyLanes(swimlanes), takeover: trace.takeover, evaluations: [
+  const platformPrefix = platform ? `platform=${platform}，` : ''
+  const pendingDraftCount = (trace.drafts ?? []).filter(d => d.status === 'pending').length
+  const maintainerNextActions = item.state !== 'open'
+    ? []
+    : [{
+        label: pendingDraftCount > 0 ? '交给 Coding Agent 辅助审发' : '交给 Coding Agent 辅助评审',
+        prompt: pendingDraftCount > 0
+          ? `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_get_maintainer_inbox 与 community_get_item_journey 审阅该事项的 ${pendingDraftCount} 条待审草稿与完整决策依据，协助确认或调整最终结论。`
+          : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_get_item_journey 复核变更内容、验证证据与历史评审闭环，协助给出下一步推进或评审结论。`,
+      }]
+  return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes: fillEmptyLanes(swimlanes), takeover: trace.takeover, nextActions: maintainerNextActions, evaluations: [
     { id: 'trust', title: '贡献者可信画像', authorProfile, trustScore: trust?.trustScore, ...(trust?.redlineTriggered !== undefined ? { redlineTriggered: trust.redlineTriggered } : {}), ...(trust?.reviewDepthPolicy ? { reviewDepthPolicy: trust.reviewDepthPolicy } : {}), ...(trust?.talentCultivation ? { talentCultivation: trust.talentCultivation } : {}), axes: (trust?.radarDimensions ?? DEFAULT_TRUST_AXES.map(([key, label]) => ({ key, label, score: null, isNa: true, evidence: '暂无样本' }))).map(d => ({ key: d.key, label: d.label, score: d.score, isNa: d.isNa, evidence: d.evidence })), signals: trust?.triggeredSignals ?? [] },
     { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: triage?.recommendedPrimary ?? [], coReviewers: triage?.coReviewers ?? [], avoidedOverloaded: triage?.avoidedOverloaded ?? [] },
     ...base.evaluations,

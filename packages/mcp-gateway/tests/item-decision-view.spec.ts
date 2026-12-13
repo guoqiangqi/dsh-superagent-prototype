@@ -255,3 +255,32 @@ test('F3: incomplete review events cannot become full approval through their suc
   assert.equal(view.evaluations[0]!.axes[3]!.score, null)
   assert.equal(view.swimlanes[3]!.cards[0]!.status, 'blocked')
 })
+
+test('public decision view preserves issue-triage-label and issue-verify outcomes, and maintainer view emits role-specific AI-Native nextActions', () => {
+  const openIssue: IndexedCommunityItem = {
+    kind: 'issue', number: 26, title: 'Ascend matmul NaN', body: '', state: 'open',
+    author: 'ext-dev', labels: ['issue-check-passed', 'kind/bug'], assignees: [], changedPaths: [], stage: 'I2', updatedAt: '2026-12-13T00:00:00Z',
+  }
+  const trace = {
+    pipelineEvents: {
+      events: [
+        { id: 1, plugin: 'issue-triage-label', outcome: 'kind/bug', blocked: false, savedWork: false, detail: 'kind/bug', createdAt: '2026-12-13T00:01:00Z' },
+        { id: 2, plugin: 'issue-verify', outcome: 'out_of_scope', blocked: true, savedWork: false, detail: '超出本仓范围', createdAt: '2026-12-13T00:02:00Z' },
+      ],
+      truncated: false,
+    },
+    pluginCaches: [],
+    drafts: [{ draftId: 'd1', actionId: 'a1', kind: 'post_comment', status: 'pending', routedMaintainers: ['alice'], createdAt: '2026-12-13T00:03:00Z' }],
+    decisions: [],
+  }
+  const pub = buildPublicItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, 'gitcode')
+  assert.equal(pub.swimlanes[1]!.cards[0]!.title, '自动分类打标')
+  assert.match(pub.swimlanes[1]!.cards[0]!.summary, /kind\/bug/)
+  assert.equal(pub.swimlanes[2]!.cards[0]!.title, '有效性核验')
+  assert.match(pub.swimlanes[2]!.cards[0]!.summary, /超出本仓范围/)
+
+  const full = buildFullItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, {}, undefined, 'gitcode')
+  assert.equal(full.nextActions.length, 1)
+  assert.match(full.nextActions[0]!.label, /辅助审发/)
+  assert.match(full.nextActions[0]!.prompt, /platform=gitcode.*repository=sunmao666\/dsh-deepseek-prototype.*community_get_maintainer_inbox/)
+})

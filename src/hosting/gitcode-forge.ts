@@ -143,6 +143,15 @@ export class GitcodeForge implements Forge {
     this.trustedMirrorBots = target?.trustedMirrorBots ?? []
     this.externalCache = externalCache ?? new ExternalFileCache()
   }
+  async defaultBranch(signal?: AbortSignal): Promise<string | undefined> {
+    try {
+      const raw = await this.client.get<{ default_branch?: string }>('', signal)
+      const branch = raw?.default_branch?.trim()
+      return branch || undefined
+    } catch {
+      return undefined
+    }
+  }
   async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
     const raw = await this.client.get<RawItem>(pull ? `pulls/${number}` : `issues/${number}`, signal)
     return itemOf(raw, number, pull, this.login, this.trustedMirrorBots)

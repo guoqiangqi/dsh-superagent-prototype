@@ -68,6 +68,16 @@ export class GithubForge implements Forge {
     return signal && typeof cmds.withSignal === 'function' ? cmds.withSignal(signal) : cmds
   }
 
+  async defaultBranch(signal?: AbortSignal): Promise<string | undefined> {
+    try {
+      const raw = await this.call(signal).api(z.object({ default_branch: z.string().optional() }), '')
+      const branch = raw.default_branch?.trim()
+      return branch || undefined
+    } catch {
+      return undefined
+    }
+  }
+
   async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
     const raw = await this.call(signal).api(ItemSchema, pull ? `pulls/${number}` : `issues/${number}`)
     return {

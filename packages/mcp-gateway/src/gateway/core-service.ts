@@ -1990,8 +1990,8 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: needFix
-            ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见（${fb.verdictLabel}）`
-            : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见（已评论）`,
+            ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见 · ${fb.verdictLabel}`
+            : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见 · 已评论`,
           summary: `评审方：${fb.reviewers.join('、')} — ${fb.summary}`,
           recommendedAction: st.nextContributorAction,
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
@@ -2044,7 +2044,7 @@ export class CommunityMcpGatewayService {
           title: `PR #${st.number} 与目标分支 ${targetBranch} 存在合并冲突`,
           summary: `目标分支近期有新提交合入，当前分支无法自动合并；建议尽快变基解决冲突后重推。`,
           recommendedAction: `请在本地同步 ${targetBranch} 分支、解决冲突并强制推送分支更新。`,
-          localCodingAgentCommand: `@community-collab 请对 PR #${st.number} 执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
+          localCodingAgentCommand: `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${repo} PR #${st.number}：请先核对目标仓库一致，执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
           timestamp: ts,
           repository: repo,
         })

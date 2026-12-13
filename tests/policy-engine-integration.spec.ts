@@ -3575,3 +3575,64 @@ it('treats dual-host GitHub + GitCode repos in one project as equal peers with i
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('detects remote default branch (master), auto-closes drafts on closed remote targets, and omits phantom pre-dispatch hold_draft logs', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  let bridge: PolicyEngineBridge | undefined
+  try {
+    let remoteClosed = false
+    const gcForge = Object.assign(makeFakeForge({
+      source: 'gitcode',
+      hostLabel: 'GitCode',
+      repository: 'cann/ops-math',
+      load: async (number: number, pull: boolean) => ({
+        number,
+        title: 'Test issue',
+        body: 'body',
+        state: remoteClosed ? 'closed' : 'open',
+        user: { login: 'dev' },
+        labels: [],
+        assignees: [],
+        ...(pull ? { pullRequest: true } : {}),
+      }),
+    }), {
+      defaultBranch: async () => 'master',
+    })
+    const forges = new ForgeRegistry({ gitcode: () => gcForge })
+    store.saveSettings(SettingsSchema.parse({
+      sources: { gitcode: { enabled: true, config: { repository: 'cann/ops-math' } } },
+    }))
+    bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-math',
+      getForges: () => forges,
+      initialSourceMode: 'hybrid',
+      initialGate3Enforced: true,
+    })
+    bridge.applyPatchAndSyncSettings({
+      service: { rbac: { admins: ['admin-alice'] }, egress: { scenarios: { issue_root_cause_dedup: 'draft', issue_missing_info: 'draft' } } },
+    }, 'admin-alice')
+
+    await bridge.refreshBaseline({ force: true })
+    expect(bridge.effectiveView().repoPolicy.branch).toBe('master')
+
+    // Pre-dispatch runtime `decide()` in draft mode must NOT pollute policy_decisions with phantom hold_draft
+    const pre = bridge.decide({ trigger: 'issue.opened', scenarioId: 'issue_root_cause_dedup', actorLogin: 'dev', isHuman: true }, { repoKey: 'cann/ops-math', targetSource: 'gitcode', targetRepo: 'cann/ops-math', targetKind: 'issue', targetNumber: 99 })
+    expect(pre.verdict).toBe('hold_draft')
+    expect(bridge.auditView(20).decisions.some(d => d.trigger === 'issue.opened' && d.verdict === 'hold_draft')).toBe(false)
+
+    // Real Gate ③ write DOES enqueue a pending draft, and proactive liveness sweep auto-closes it once remote closes
+    const gated = bridge.wrapForge(gcForge)
+    await gated.comment(99, '<!-- dsh-superagent-issue-check -->\n缺少复现信息')
+    expect(bridge.listDrafts('pending')).toHaveLength(1)
+    expect(await bridge.reconcilePendingDraftsWithForges({ force: true })).toBe(0)
+    remoteClosed = true
+    expect(await bridge.reconcilePendingDraftsWithForges({ force: true })).toBe(1)
+    expect(bridge.listDrafts('pending')).toHaveLength(0)
+  } finally {
+    bridge?.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -670,10 +670,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       // Discussion cannot imply continued approval; outstanding change requests remain until explicitly resolved.
 
       revisionSource.push([c.id ?? null, c.at ?? null, c.actor, c.text])
+      const plainExcerpt = (category ? cleaned.replace(/^(?:\[?(?:Correctness|Security|Maintainability|Performance|Architecture|Style)\]?\s*[:：]?\s*)+/i, '') : cleaned)
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
       reviewFindings.push({
         reviewer: isAiReview && !isOtherHuman ? 'AI 评审专家' : c.actor,
         ...(category ? { category } : {}),
-        excerpt: redactDiagnosticText(category ? cleaned.replace(/^(?:\[?(?:Correctness|Security|Maintainability|Performance|Architecture|Style)\]?\s*[:：]?\s*)+/i, '') : cleaned, 220),
+        excerpt: redactDiagnosticText(plainExcerpt, 220),
         ...(c.at ? { updatedAt: c.at } : {}),
       })
     }
@@ -682,14 +684,16 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const latestFindings = reviewFindings.slice(-5).reverse()
     const reviewers = [...new Set(latestFindings.map(f => f.reviewer))]
     const verdictLabel = verdict === 'changes_requested'
-      ? '待修改处理（Review Changes Requested）'
+      ? '需修改'
       : verdict === 'approved'
-        ? '评审通过（Approved）'
-        : '收到新评审意见（Commented）'
+        ? '已批准'
+        : '已评论'
     const summary = latestFindings
       .slice(0, 2)
       .map(f => `${f.category ? `[${f.category}] ` : ''}${f.excerpt}`)
       .join(' ； ')
+    const repoSlug = options.getRepository().trim()
+    const targetPrefix = repoSlug ? `目标 platform=${platform} repository=${repoSlug} ` : ''
 
     return {
       verdict,
@@ -699,7 +703,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       findingCount: reviewFindings.length,
       summary: redactDiagnosticText(summary, 280),
       findings: latestFindings,
-      localCodingAgentCommand: `@community-collab 请拉取 PR #${prNumber} 的最新代码评审意见并在本地逐项修复后推送更新`,
+      localCodingAgentCommand: `@community-collab ${targetPrefix}PR #${prNumber}：请先核对目标仓库一致，拉取最新代码评审意见并在本地逐项修复、验证后推送更新`,
     }
   }
 
@@ -1911,7 +1915,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
               summary: redactedLogSummary,
               affectedFiles: item.changedPaths.slice(0, 5),
               suggestedFix: redactedSuggestedFix,
-              localCodingAgentCommand: `@community-collab 请拉取 PR #${item.number} 的门禁诊断与仓规契约并在本地修复`,
+              localCodingAgentCommand: `@community-collab 目标 platform=${platform} repository=${options.getRepository()} PR #${item.number}：请先核对目标仓库一致，拉取门禁诊断与仓规契约并在本地修复`,
             },
           } : {}),
         })

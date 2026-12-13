@@ -2,6 +2,20 @@
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 const statusLabels = { done: '已完成', running: '执行中', pending_approval: '待维护者审发', blocked: '门禁阻断', skipped: '已跳过', unknown: '未知或未观测', idle: '待进入' }
 const levelLabels = { community: '社区级', repository: '仓库级', plugin: '插件策略' }
+const stageLabels = {
+  I0: 'I0 · 入口初筛', I1: 'I1 · 规范与查重', I2: 'I2 · 核验与修复', I3: 'I3 · 已闭环',
+  P0: 'P0 · 准入预检', P1: 'P1 · 规范与评估', P2: 'P2 · 资源调度', P3: 'P3 · 评审与门禁',
+  P4: 'P4 · 交付收口', P5: 'P5 · 评审闭环', P6: 'P6 · 增量复审', P7: 'P7 · 合入终审', P8: 'P8 · 已合入闭环',
+}
+function renderStageLabel(stage, swimlanes) {
+  const key = String(stage || '').trim().toUpperCase()
+  if (key === 'P4') {
+    const cards = (Array.isArray(swimlanes) ? swimlanes : []).flatMap(l => Array.isArray(l?.cards) ? l.cards : [])
+    const terminal = cards.find(c => c?.id === 'terminal')
+    if (terminal) return `P4 · ${terminal.title || '已闭环'}`
+  }
+  return stageLabels[key] || stage || '—'
+}
 const platformLabels = { github: 'GitHub', gitcode: 'GitCode', atomgit: 'AtomGit' }
 function renderPlatformTag(platform) {
   const key = String(platform || '').trim().toLowerCase()
@@ -59,7 +73,7 @@ function renderEvaluation(view, ui) {
 export function renderDecisionViewHtml(view, ui = {}) {
   if (!view) return '<div class="decision-empty">选择具体事项，查看决策轨迹与依据</div>'
   const repoMeta = view.repository ? `<div class="decision-repo-meta">${renderPlatformTag(view.platform)}<span>${esc(view.repository)}</span></div>` : ''
-  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(view.stage)}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
+  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
 }
 export function mountDecisionVisualizer(container, callbacks = {}) {
   let view = null; let ui = {}

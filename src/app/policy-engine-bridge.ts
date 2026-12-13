@@ -276,6 +276,8 @@ export interface DraftResolutionEvent {
 const EVAL_CIRCUIT_WINDOW = 10
 const EVAL_CIRCUIT_FAILURE_RATIO = 0.4
 const REPO_POLICY_SYNC_INTERVAL_MS = 5 * 60_000
+const PENDING_DRAFT_LIVENESS_INTERVAL_MS = 60_000
+const PENDING_DRAFT_TARGET_RECHECK_MS = 45_000
 
 function deepMergeOverlay(
   base: Record<string, unknown>,
@@ -331,6 +333,9 @@ export class PolicyEngineBridge {
   private lastRepoSyncError?: string
   private readonly lastRepoSyncAtByRepo = new Map<string, string>()
   private readonly lastRepoSyncErrorByRepo = new Map<string, string | undefined>()
+  private readonly lastFetchedYamlByRepo = new Map<string, string | undefined>()
+  private readonly detectedBranchByRepo = new Map<string, string>()
+  private readonly draftTargetCheckedAt = new Map<string, number>()
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
   /** O(1) fast-path cache of active takeover ticket IDs so non-takeover Gate ③ writes pay zero SQLite overhead. */
@@ -460,6 +465,14 @@ export class PolicyEngineBridge {
       }, REPO_POLICY_SYNC_INTERVAL_MS)
       syncTimer.unref?.()
       this.bridgeDisposers.push(() => clearInterval(syncTimer))
+
+      // Proactively check pending draft targets every 60s so closed/merged Issues or PRs
+      // never leave orphaned pending drafts in Maintainer Sidebar inboxes.
+      const livenessTimer = setInterval(() => {
+        void this.reconcilePendingDraftsWithForges().catch(() => { /* best-effort liveness sweep */ })
+      }, PENDING_DRAFT_LIVENESS_INTERVAL_MS)
+      livenessTimer.unref?.()
+      this.bridgeDisposers.push(() => clearInterval(livenessTimer))
     }
     this.updateHealth(`Ready (${this.sourceMode})`)
   }
@@ -730,8 +743,7 @@ export class PolicyEngineBridge {
     request: PolicyDecisionRequest,
     opts?: DecisionTargetBinding & { readonly source?: 'runtime' | 'simulation'; readonly repoKey?: string; readonly targetLabel?: string },
   ): PolicyDecisionResult {
-    const repoKey = this.currentRepoKey()
-    const recordRepoKey = opts?.repoKey?.trim() || repoKey
+    const repoKey = opts?.repoKey?.trim() || this.currentRepoKey()
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
     const rawResult = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
     const isRuntime = (opts?.source ?? 'runtime') === 'runtime'
@@ -769,27 +781,33 @@ export class PolicyEngineBridge {
         : (contextPrefix && !rawResult.summary.startsWith(contextPrefix)
             ? { ...rawResult, summary: `${contextPrefix}${rawResult.summary}` }
             : rawResult)
-    const failedGate = result.gateChain.find(g => !g.passed)?.gate
-    const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-    this.stateStore.appendDecision({
-      id,
-      repoKey: recordRepoKey,
-      source: opts?.source ?? 'runtime',
-      ...this.decisionBinding(opts),
-      trigger: request.trigger,
-      scenarioId: request.scenarioId,
-      actorLogin: request.actorLogin,
-      verdict: result.verdict,
-      allowed: result.allowed,
-      reasonCode: result.reasonCode,
-      summary: result.summary,
-      ...(result.effectiveRole ? { effectiveRole: result.effectiveRole } : {}),
-      ...(result.effectiveEgressMode ? { effectiveEgressMode: result.effectiveEgressMode } : {}),
-      ...(failedGate ? { blockingGate: failedGate } : {}),
-      gateChain: result.gateChain,
-      snapshotId: result.snapshotId,
-      recordedAt: result.evaluatedAt,
-    })
+    // Pre-dispatch runtime `hold_draft` is a scenario preview before the plugin knows whether it will emit a write
+    // (e.g. `intake-dedup` returning `accept` creates zero draft). Real Gate ③ holds are durably logged by
+    // `PolicyGatedForge.onDecision` with exact `draftId`, `actionKind`, and `plugin` when a draft is actually enqueued.
+    const skipPreDispatchDraftNoise = isRuntime && result.verdict === 'hold_draft' && request.trigger !== 'command.mention'
+    if (!skipPreDispatchDraftNoise) {
+      const failedGate = result.gateChain.find(g => !g.passed)?.gate
+      const id = `dec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      this.stateStore.appendDecision({
+        id,
+        repoKey,
+        source: opts?.source ?? 'runtime',
+        ...this.decisionBinding(opts),
+        trigger: request.trigger,
+        scenarioId: request.scenarioId,
+        actorLogin: request.actorLogin,
+        verdict: result.verdict,
+        allowed: result.allowed,
+        reasonCode: result.reasonCode,
+        summary: result.summary,
+        ...(result.effectiveRole ? { effectiveRole: result.effectiveRole } : {}),
+        ...(result.effectiveEgressMode ? { effectiveEgressMode: result.effectiveEgressMode } : {}),
+        ...(failedGate ? { blockingGate: failedGate } : {}),
+        gateChain: result.gateChain,
+        snapshotId: result.snapshotId,
+        recordedAt: result.evaluatedAt,
+      })
+    }
     return result
   }
 
@@ -1986,12 +2004,81 @@ export class PolicyEngineBridge {
     }
   }
 
+  /** Probes and caches a repository's real remote default branch (e.g. `master` vs `main`) without assuming `'main'`. */
+  private async resolveDefaultBranchForRepo(repoKey: string, explicitBranch?: string): Promise<string> {
+    if (explicitBranch?.trim()) return explicitBranch.trim()
+    const cached = this.detectedBranchByRepo.get(repoKey)
+    if (cached) return cached
+    const forge = this.resolveForgeForRepo(repoKey, false) ?? this.resolveForgeForRepo(repoKey)
+    const withBranch = forge as (Forge & { defaultBranch?: () => Promise<string | undefined> }) | undefined
+    if (typeof withBranch?.defaultBranch === 'function') {
+      const detected = await withBranch.defaultBranch().catch(() => undefined)
+      if (detected?.trim()) {
+        this.detectedBranchByRepo.set(repoKey, detected.trim())
+        return detected.trim()
+      }
+    }
+    return this.service.getSnapshot(repoKey).targetBranch || 'main'
+  }
+
+  /**
+   * Proactively checks targets with `pending` drafts against their remote Forge state (bounded to 10 targets per sweep)
+   * and auto-closes any drafts whose Issue/PR has already been closed or merged remotely.
+   */
+  async reconcilePendingDraftsWithForges(options?: { readonly force?: boolean }): Promise<number> {
+    const pending = this.stateStore.listDrafts({ repoKey: this.activeRepoKeys(), status: 'pending', limit: 200 })
+    if (pending.length === 0) return 0
+    const now = Date.now()
+    const seen = new Set<string>()
+    let closedCount = 0
+    let checked = 0
+    for (const draft of pending) {
+      if (checked >= 10) break
+      const rawNum = draft.payload?.targetNumber ?? draft.payload?.number
+      const num = typeof rawNum === 'number' ? rawNum : (typeof rawNum === 'string' && /^\d+$/.test(rawNum.trim()) ? Number(rawNum.trim()) : undefined)
+      if (!num || num <= 0) continue
+      const isPull = Boolean(draft.payload?.isPull ?? draft.payload?.pull)
+      const srcRaw = typeof draft.payload?.source === 'string' ? draft.payload.source.trim().toLowerCase() : ''
+      const source: ForgeSource | undefined = srcRaw === 'gitcode' ? 'gitcode' : srcRaw === 'github' ? 'github' : undefined
+      const key = `${source ?? 'any'}:${draft.repoKey}:${isPull ? 'pull' : 'issue'}:${num}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const lastChecked = this.draftTargetCheckedAt.get(key) ?? 0
+      if (!options?.force && now - lastChecked < PENDING_DRAFT_TARGET_RECHECK_MS) continue
+      this.draftTargetCheckedAt.set(key, now)
+      const forge = (source ? (this.rawForgeBySource.get(source) ?? this.getForges?.()?.get(source)) : undefined)
+        ?? this.resolveForgeForRepo(draft.repoKey, false)
+      if (!forge) continue
+      checked += 1
+      const item = await forge.load(num, isPull).catch(() => undefined)
+      if (!item) continue
+      const lowerState = (item.state ?? '').trim().toLowerCase()
+      const terminal: 'closed' | 'merged' | undefined = item.merged || lowerState === 'merged'
+        ? 'merged'
+        : (lowerState === 'closed' || lowerState === 'close')
+          ? 'closed'
+          : undefined
+      if (!terminal) continue
+      const res = this.reconcileClosedTarget({
+        source: forge.source,
+        repo: draft.repoKey || forge.repository,
+        targetNumber: num,
+        isPull,
+        state: terminal,
+      })
+      closedCount += res.closedDraftIds.length
+    }
+    return closedCount
+  }
+
   async refreshBaseline(params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
     const repoKey = params?.repoKey?.trim() || this.currentRepoKey()
-    const currentBranch = this.service.getSnapshot(repoKey).targetBranch
-    const targetBranch = params?.targetBranch?.trim() || currentBranch || 'main'
+    const revBefore = this.revision
+    const prevYaml = this.lastFetchedYamlByRepo.get(repoKey)
+    const targetBranch = await this.resolveDefaultBranchForRepo(repoKey, params?.targetBranch)
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
-    const res = await this.refreshContextStorage.run({ repoKey }, () =>
+    const refreshCtx: { readonly repoKey: string; fetchedYaml?: string } = { repoKey }
+    const res = await this.refreshContextStorage.run(refreshCtx, () =>
       this.service.refreshBaseline({
         repoKey,
         targetBranch,
@@ -2004,15 +2091,22 @@ export class PolicyEngineBridge {
     this.lastRepoSyncError = res.usedFallback && res.error ? res.error.message : undefined
     this.lastRepoSyncAtByRepo.set(repoKey, nowIso)
     this.lastRepoSyncErrorByRepo.set(repoKey, res.usedFallback && res.error ? res.error.message : undefined)
-    if (res.changed && repoKey === this.currentRepoKey()) {
-      this.syncEffectiveToStore(res.compiled)
+    const repoYamlChanged = !res.usedFallback && prevYaml !== refreshCtx.fetchedYaml
+    if (!res.usedFallback) {
+      this.lastFetchedYamlByRepo.set(repoKey, refreshCtx.fetchedYaml)
+    }
+    // Only project back to Store.settings() when remote `.community-workflow/policy.yaml` actually appeared,
+    // changed, or was removed (never when a concurrent local `settings.pause()` / `settings.save()` raced
+    // with an in-flight baseline fetch on a repo with no policy YAML change).
+    if (res.changed && repoYamlChanged && this.revision === revBefore && repoKey === this.currentRepoKey()) {
+      this.syncEffectiveToStore(this.service.getCompiled(repoKey))
       this.bumpRevision()
     }
     // In dual-host projects (e.g. GitHub + GitCode bound to the same project), also refresh every peer repo equally.
     if (!params?.repoKey) {
       const secondaryRepos = this.activeRepoKeys().filter(k => k !== repoKey)
       for (const secondaryRepo of secondaryRepos) {
-        const secBranch = params?.targetBranch?.trim() || this.service.getSnapshot(secondaryRepo).targetBranch || 'main'
+        const secBranch = await this.resolveDefaultBranchForRepo(secondaryRepo, params?.targetBranch)
         await this.refreshContextStorage.run({ repoKey: secondaryRepo }, async () => {
           const secRes = await this.service.refreshBaseline({
             repoKey: secondaryRepo,
