@@ -585,13 +585,17 @@ export class McpProtocolDispatcher {
           }
         }
         if (name === 'fix-my-pr-ci') {
+          const rawPrNumber = String(args.prNumber ?? args.pr_number ?? '').trim()
+          const prNumber = /^\d+$/.test(rawPrNumber) ? rawPrNumber : ''
           return {
             description: '原位诊断并修复本人 PR 门禁失败',
             messages: [{
               role: 'user',
               content: {
                 type: 'text',
-                text: `${targetCtx}请调用 community_diagnose_my_pr_ci（prNumber=${args.prNumber ?? '18312'}）和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`,
+                text: prNumber
+                  ? `${targetCtx}请调用 community_diagnose_my_pr_ci（prNumber=${prNumber}）和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`
+                  : `${targetCtx}请先调用 community_my_work_status 查询本人当前在途 PR 编号，再调用 community_diagnose_my_pr_ci 和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`,
               },
             }],
           }

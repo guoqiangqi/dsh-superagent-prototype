@@ -1113,31 +1113,44 @@ test('4D trust profile & 10-slot topology render slotDisplayName and maintainer-
   assert.match(evalHtml, /lightweight_spot_check/)
 })
 
-test('renderDecisionViewHtml renders structured PR reviewFeedback findings with file:line and category', () => {
+test('renderDecisionViewHtml renders structured PR reviewFeedback findings, avoids @ on CJK names, translates categories, and auto-selects active swimlane card', () => {
   const view = {
     ...decisionFixture(9),
     kind: 'pr',
+    swimlanes: [
+      { id: 'lane-0', title: 'PR 准入查重', subtitle: '社区准入', cards: [{ id: 'c0', level: 'repository', title: '尚未观测', status: 'unknown', authority: 'System', summary: '未找到该阶段的执行记录', evidence: [] }] },
+      { id: 'lane-3', title: 'AI 代码检视', subtitle: '检视修复', cards: [{ id: 'c3', level: 'plugin', title: 'AI 代码评审', status: 'blocked', authority: 'System', summary: '评审要求修改', evidence: [] }] },
+    ],
     reviewFeedback: {
       verdict: 'changes_requested',
       verdictLabel: '待修改后复审',
       findingCount: 2,
-      reviewers: ['guoqiangqi'],
+      reviewers: ['guoqiangqi', 'AI 评审专家'],
       findings: [
         {
           reviewer: 'guoqiangqi',
-          category: '安全',
+          category: 'Security',
           path: 'src/auth.ts',
           line: 42,
           excerpt: '请补充 token 边界校验，避免空值透传。',
+        },
+        {
+          reviewer: 'AI 评审专家',
+          category: 'Maintainability',
+          excerpt: '建议统一文档开头适用范围描述。',
         },
       ],
     },
   }
   const html = visualizer.renderDecisionViewHtml(view, { tab: 'lanes' })
+  assert.match(html, /只读检查 · AI 代码评审/)
+  assert.doesNotMatch(html, /只读检查 · 尚未观测/)
   assert.match(html, /data-review-feedback="true"/)
   assert.match(html, /检视结论 · 待修改后复审/)
-  assert.match(html, /@guoqiangqi/)
+  assert.match(html, /@guoqiangqi、AI 评审专家/)
+  assert.doesNotMatch(html, /@AI 评审专家/)
   assert.match(html, /<code>src\/auth\.ts:42<\/code>/)
-  assert.match(html, /安全/)
+  assert.match(html, /安全性/)
+  assert.match(html, /可维护性/)
   assert.match(html, /请补充 token 边界校验/)
 })

@@ -3,7 +3,7 @@ import { before, test } from 'node:test'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createThursdayDemoHost, CommunityMcpGatewayService, GitcodeIdentityResolver, McpProtocolDispatcher, createGatewayRequestHandler } from '../src/index.ts'
-import type { McpGatewayHost, IndexedCommunityItem } from '../src/bridges/sa-runtime-host.ts'
+import { detectSubmissionCollisions, type McpGatewayHost, type IndexedCommunityItem } from '../src/bridges/sa-runtime-host.ts'
 import type { ResolvedCommunityIdentity, TargetDecisionTrace } from '../src/types.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from '../src/gateway/item-decision-view.ts'
 import { mapTrustDimensions, mapTriageDetails } from '../src/enhancers/cann-profile-bridge.ts'
@@ -332,4 +332,65 @@ test('MCP prompt tool-name contract & structured PR reviewFeedback (path/line/ex
       assert.ok(registered.has(toolName), `prompt references unregistered MCP tool "${toolName}"`)
     }
   }
+})
+
+test('detectSubmissionCollisions excludes closed and merged items from active collisions', () => {
+  const mergedPr: IndexedCommunityItem = {
+    kind: 'pr',
+    number: 5,
+    title: 'feat: add config helper with safety check',
+    body: 'config helper safety check',
+    state: 'merged',
+    author: 'dev',
+    labels: [],
+    assignees: [],
+    changedPaths: ['src/config.ts'],
+    stage: 'P8',
+    updatedAt: '2026-12-10T00:00:00Z',
+  }
+  const closedIssue: IndexedCommunityItem = {
+    kind: 'issue',
+    number: 6,
+    title: 'config helper safety check failure',
+    body: 'config helper safety check',
+    state: 'closed',
+    author: 'dev',
+    labels: [],
+    assignees: [],
+    changedPaths: [],
+    stage: 'I3',
+    updatedAt: '2026-12-10T00:00:00Z',
+  }
+  const hits = detectSubmissionCollisions({
+    repository: 'sunmao666/dsh-deepseek-prototype',
+    kind: 'pr',
+    title: 'feat: add config helper with safety check',
+    body: 'Adds config helper safety check',
+    changedPaths: ['src/config.ts'],
+    items: [mergedPr, closedIssue],
+    decisions: [],
+    openTickets: [],
+  })
+  assert.deepEqual(hits, [])
+})
+
+test('MCP prompt fix-my-pr-ci accepts prNumber/pr_number and never fabricates demo PR 18312 when omitted', async () => {
+  const { service } = serviceFor('contributor')
+  const dispatcher = new McpProtocolDispatcher(service)
+  const withSnake = await dispatcher.dispatch({
+    jsonrpc: '2.0', id: 1, method: 'prompts/get',
+    params: { name: 'fix-my-pr-ci', arguments: { pr_number: '9' } },
+  }, 'demo-token') as { result?: { messages?: Array<{ content?: { text?: string } }> } }
+  const snakeText = withSnake.result?.messages?.[0]?.content?.text ?? ''
+  assert.match(snakeText, /prNumber=9/)
+  assert.doesNotMatch(snakeText, /18312/)
+
+  const omitted = await dispatcher.dispatch({
+    jsonrpc: '2.0', id: 2, method: 'prompts/get',
+    params: { name: 'fix-my-pr-ci', arguments: {} },
+  }, 'demo-token') as { result?: { messages?: Array<{ content?: { text?: string } }> } }
+  const omittedText = omitted.result?.messages?.[0]?.content?.text ?? ''
+  assert.doesNotMatch(omittedText, /18312/)
+  assert.match(omittedText, /community_my_work_status/)
+  assert.match(omittedText, /community_diagnose_my_pr_ci/)
 })

@@ -1137,6 +1137,7 @@ export function detectSubmissionCollisions(params: {
   }
 
   for (const item of params.items) {
+    if (item.state !== 'open') continue
     if (item.labels.includes('needs-human-review') || (item.kind === 'issue' && linkedIssues.has(item.number))) continue
     const overlappingFiles = item.kind === 'pr' && changedSet.size > 0
       ? item.changedPaths.filter(p => changedSet.has(p))

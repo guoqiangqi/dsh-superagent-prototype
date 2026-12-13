@@ -46,10 +46,26 @@ function readableTime(value) {
 }
 const readableSummary = value => /^(ok|pass|passed|success)$/i.test(String(value ?? '').trim()) ? '检查已完成，结果通过' : String(value ?? '')
 const readableRationale = value => String(value ?? '').replace(/recent_2d_handled/g, '近 2 日处理量').replace(/recent_7d_handled/g, '近 7 日处理量').replace(/recent_30d_handled/g, '近 30 日处理量').replace(/median_response_hours/g, '响应中位数')
+const reviewCategoryLabels = { correctness: '正确性', maintainability: '可维护性', security: '安全性', performance: '性能', style: '规范', docs: '文档', documentation: '文档', testing: '测试', architecture: '架构' }
+const formatReviewerName = value => {
+  const cleaned = String(value ?? '').trim().replace(/^@+/, '')
+  if (!cleaned) return '—'
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(cleaned) ? `@${cleaned}` : cleaned
+}
+const formatReviewCategory = value => {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  return reviewCategoryLabels[raw.toLowerCase()] ?? raw
+}
+function pickDefaultSwimlaneCard(cards) {
+  return cards.find(c => c.status === 'blocked' || c.status === 'pending_approval' || c.status === 'running')
+    ?? [...cards].reverse().find(c => c.status === 'done')
+    ?? cards[0]
+}
 export function renderSwimlanesHtml(swimlanes = [], selectedCardId) {
   const safeLanes = Array.isArray(swimlanes) ? swimlanes : []
   const cards = safeLanes.flatMap(l => Array.isArray(l?.cards) ? l.cards : [])
-  const selected = cards.find(c => c.id === selectedCardId) ?? cards[0]
+  const selected = cards.find(c => c.id === selectedCardId) ?? pickDefaultSwimlaneCard(cards)
   return `<div class="decision-lanes">${safeLanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${(lane.cards ?? []).map(card => `<button type="button" class="decision-node ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"><span class="tag">${esc(levelLabels[card.level] ?? card.level ?? '策略')}</span>${card.slotDisplayName ? `<span class="tag" title="${esc(card.slotId || '')}">${esc(card.slotDisplayName)}</span>` : ''}<strong>${esc(card.title)}</strong><span class="decision-node-summary" title="${esc(readableSummary(card.summary))}">${esc(readableSummary(card.summary).slice(0, 100))}</span><span class="decision-status ${esc(card.status)}">● ${esc(statusLabels[card.status] ?? card.status ?? '未知')}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3>${selected.slotDisplayName ? `<p>标准槽位：<code>${esc(selected.slotId ?? '')}</code>（${esc(selected.slotDisplayName)}）</p>` : ''}<p>${esc(readableSummary(selected.summary))}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(readableTime(selected.updatedAt))}</p>${(selected.evidence ?? []).map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
 }
 const breakdownAxes = candidate => ['moduleFit', 'loadHeadroom', 'roleFit', 'dutyBalance'].map((key, i) => ({ key, label: ['模块匹配', '负荷余量', '角色匹配', '职责均衡'][i], score: candidate?.scoreBreakdown?.[key] ?? null, isNa: candidate?.scoreBreakdown?.[key] == null, evidence: candidate?.rationale ?? '暂无推荐依据' }))
@@ -74,13 +90,14 @@ function renderReviewFeedback(feedback) {
   if (!feedback || typeof feedback !== 'object') return ''
   const findings = Array.isArray(feedback.findings) ? feedback.findings.filter(Boolean) : []
   const reviewers = Array.isArray(feedback.reviewers) && feedback.reviewers.length
-    ? feedback.reviewers.map(r => `@${esc(r)}`).join('、')
+    ? feedback.reviewers.map(r => esc(formatReviewerName(r))).join('、')
     : '—'
   const count = Number.isFinite(feedback.findingCount) ? feedback.findingCount : findings.length
   return `<section class="decision-inspection" data-review-feedback="true"><h3>检视结论 · ${esc(feedback.verdictLabel || feedback.verdict || '已评审')}</h3><p>评审人：${reviewers} · 检视条目：${esc(count)} 条</p>${findings.length ? findings.map(f => {
     const loc = f.path ? `<code>${esc(f.path)}${f.line ? `:${esc(f.line)}` : ''}</code> ` : ''
-    const cat = f.category ? `<span class="tag">${esc(f.category)}</span> ` : ''
-    const who = f.reviewer ? `@${esc(f.reviewer)} · ` : ''
+    const catLabel = formatReviewCategory(f.category)
+    const cat = catLabel ? `<span class="tag">${esc(catLabel)}</span> ` : ''
+    const who = f.reviewer ? `${esc(formatReviewerName(f.reviewer))} · ` : ''
     return `<p>${cat}${loc}${who}${esc(f.excerpt || '')}</p>`
   }).join('') : ''}</section>`
 }

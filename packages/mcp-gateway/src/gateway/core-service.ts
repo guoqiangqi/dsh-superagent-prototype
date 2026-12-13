@@ -1992,7 +1992,7 @@ export class CommunityMcpGatewayService {
           title: needFix
             ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见 · ${fb.verdictLabel}`
             : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见 · 已评论`,
-          summary: `评审方：${fb.reviewers.join('、')} — ${fb.summary}`,
+          summary: `评审方：${fb.reviewers.join('、')} — ${fb.summary.length > 160 ? `${fb.summary.slice(0, 159)}…` : fb.summary}`,
           recommendedAction: st.nextContributorAction,
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
           timestamp: fb.findings[0]?.updatedAt ?? ts,
