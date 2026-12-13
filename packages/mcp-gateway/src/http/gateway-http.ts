@@ -292,7 +292,7 @@ export function createGatewayRequestHandler(
     if (fromParams.selector) {
       return { repo: fromParams.selector, stripped: { ...reqObj, params: fromParams.rest } }
     }
-    if (reqObj.method === 'tools/call' && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
+    if ((reqObj.method === 'tools/call' || reqObj.method === 'prompts/get') && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
       const argsObj = paramsObj.arguments as Record<string, unknown>
       const fromArgs = pickRepoField(argsObj)
       if (fromArgs.selector || fromArgs.rest !== argsObj) {
@@ -730,6 +730,90 @@ export function createGatewayRequestHandler(
     // Explicit per-call inline `repo`/`repository` overrides connection-level `X-Community-Repo` default header.
     const effectiveSelector = inlineRepo || httpRepoSelector || ''
 
+    // Multi-repo `resources/list` and `prompts/list` without a repo selector must succeed cleanly for standard MCP client handshakes
+    const WORKSPACE_SUMMARY_RESOURCE = {
+      uri: 'community://workspace/all-repos-summary',
+      name: 'All-Repos Governance Workspace Summary',
+      description: '跨仓待办、通知与角色权限聚合视图（无需指定单仓）',
+      mimeType: 'application/json',
+    }
+    if ((reqObj.method === 'resources/list' || reqObj.method === 'prompts/list') && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
+      try {
+        let maxRank = 0
+        let firstAuthErr: GatewayAuthError | undefined
+        const slugCounts = new Map<string, number>()
+        for (const p of peerRepos) {
+          const k = p.repository.toLowerCase()
+          slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
+        }
+        for (const item of peerRepos) {
+          const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
+          const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
+          const svc = ambiguous
+            ? ((qualified ? options.resolveRepoService(qualified)?.service : undefined)
+              ?? options.resolveRepoService(item.id)?.service
+              ?? options.resolveRepoService(item.repository)?.service)
+            : (options.resolveRepoService(item.repository)?.service
+              ?? options.resolveRepoService(item.id)?.service
+              ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined))
+          if (!svc) continue
+          try {
+            const viewer = await svc.authenticate(token)
+            maxRank = Math.max(maxRank, roleRankOf(viewer))
+          } catch (repoErr) {
+            if (repoErr instanceof GatewayAuthError) {
+              firstAuthErr ??= repoErr
+              continue
+            }
+            throw repoErr
+          }
+        }
+        if (maxRank === 0) {
+          if (firstAuthErr) throw firstAuthErr
+          const viewer = await fallbackService.authenticate(token)
+          maxRank = roleRankOf(viewer)
+        }
+        if (reqObj.method === 'resources/list') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { resources: [WORKSPACE_SUMMARY_RESOURCE] },
+          }
+        }
+        const repoArg = { name: 'repo', description: '目标仓库（如 owner/repo 或 platform:owner/repo；多仓模式下未设置 X-Community-Repo 时必填）', required: true }
+        const prompts = [
+          {
+            name: 'precheck-before-pr',
+            description: '推送代码前自动拉取目标仓生效仓规快照、检查敏感密钥并检索在途工作避撞',
+            arguments: [
+              repoArg,
+              { name: 'title', description: '拟提交 PR 标题', required: true },
+              { name: 'changedPaths', description: '逗号分隔的改动文件路径', required: false },
+            ],
+          },
+          {
+            name: 'fix-my-pr-ci',
+            description: '拉取本人指定 PR 的脱敏 CI 失败规则诊断与挂载 SDD 规格，在本地完成修复',
+            arguments: [
+              repoArg,
+              { name: 'prNumber', description: 'PR 编号', required: true },
+            ],
+          },
+          ...(maxRank >= 3 ? [{
+            name: 'triage-maintainer-inbox',
+            description: '按维护者注意力配额汇总当前待决洪峰/同根归并卡片与待审 Draft 草稿，逐项辅助拍板',
+            arguments: [repoArg],
+          }] : []),
+        ]
+        return { jsonrpc: '2.0', id, result: { prompts } }
+      } catch (err) {
+        if (err instanceof GatewayAuthError) {
+          return { jsonrpc: '2.0', id, error: { code: -32001, message: err.message, data: { code: err.code, status: err.statusCode } } }
+        }
+        return { jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } }
+      }
+    }
+
     // Multi-repo `tools/list` without a repo selector returns union of tools across peer repos + `community_list_repositories`
     if (reqObj.method === 'tools/list' && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
       try {
@@ -815,6 +899,13 @@ export function createGatewayRequestHandler(
       const dispatched = await matched.dispatcher.dispatch(stripped, token)
       if (reqObj.method === 'tools/call' && typeof paramsObj.name === 'string' && /^community_(?:submit_appeal|review_draft|confirm_decision|preempt_takeover)$/.test(paramsObj.name)) {
         invalidateWorkspaceSummaryCache()
+      }
+      // In multi-repo mode, keep cross-repo workspace resource discoverable in `resources/list` too
+      if (isMultiRepo && reqObj.method === 'resources/list' && dispatched && 'result' in dispatched) {
+        const resultObj = dispatched.result as { resources?: Array<{ readonly uri: string }> } | undefined
+        if (Array.isArray(resultObj?.resources) && !resultObj.resources.some(r => r.uri === WORKSPACE_SUMMARY_RESOURCE.uri)) {
+          return { ...dispatched, result: { ...resultObj, resources: [WORKSPACE_SUMMARY_RESOURCE, ...resultObj.resources] } }
+        }
       }
       // In multi-repo mode, keep cross-repo discovery & aggregation tools visible even when a default X-Community-Repo header is pinned
       if (isMultiRepo && reqObj.method === 'tools/list' && dispatched && 'result' in dispatched) {

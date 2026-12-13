@@ -273,3 +273,58 @@ test('Guardrail 5: workspace/summary isolates upstream 500/timeout failure on on
   assert.ok(okBucket && !okBucket.error, 'healthy peer repo must remain unaffected when sibling throws 502')
   assert.match(String(badBucket?.error ?? ''), /502 Bad Gateway/)
 })
+
+test('Guardrail 6: standard multi-repo MCP client handshake (resources/list, prompts/list, prompts/get inline repo) succeeds without X-Community-Repo', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const svc = new CommunityMcpGatewayService({ host, auth })
+  const disp = new McpProtocolDispatcher(svc)
+  const peerList = [
+    { id: 'repo-a', repository: host.repository, platform: 'gitcode' as const },
+    { id: 'repo-b', repository: 'org/repo-b', platform: 'gitcode' as const },
+  ]
+  const handler = createGatewayRequestHandler({
+    service: svc,
+    dispatcher: disp,
+    listAvailableProjects: () => peerList,
+    resolveRepoService: () => ({ service: svc, dispatcher: disp }),
+  })
+
+  // 1. resources/list without repo header succeeds and advertises workspace resource
+  const resList = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-zhangyujia77', {
+    jsonrpc: '2.0', id: 1, method: 'resources/list', params: {},
+  })
+  assert.equal(resList.status, 200)
+  assert.equal(resList.json?.error, undefined)
+  assert.ok(
+    (resList.json?.result?.resources ?? []).some((r: any) => r.uri === 'community://workspace/all-repos-summary'),
+    'multi-repo resources/list must advertise community://workspace/all-repos-summary',
+  )
+
+  // 2. prompts/list without repo header succeeds (contributor sees 2 prompts, maintainer sees 3)
+  const contribPrompts = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-zhangyujia77', {
+    jsonrpc: '2.0', id: 2, method: 'prompts/list', params: {},
+  })
+  assert.equal(contribPrompts.json?.error, undefined)
+  assert.equal((contribPrompts.json?.result?.prompts ?? []).length, 2)
+
+  const maintPrompts = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-east_yang', {
+    jsonrpc: '2.0', id: 3, method: 'prompts/list', params: {},
+  })
+  assert.equal(maintPrompts.json?.error, undefined)
+  assert.equal((maintPrompts.json?.result?.prompts ?? []).length, 3)
+
+  // 3. prompts/get with inline repo & platform succeeds without X-Community-Repo header!
+  const promptGet = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-zhangyujia77', {
+    jsonrpc: '2.0', id: 4, method: 'prompts/get',
+    params: { name: 'precheck-before-pr', arguments: { repo: host.repository, platform: 'gitcode', title: 'docs: test' } },
+  })
+  assert.equal(promptGet.json?.error, undefined)
+  const promptText = promptGet.json?.result?.messages?.[0]?.content?.text ?? ''
+  assert.match(promptText, new RegExp(`platform=${host.platform ?? 'atomgit'}`))
+  assert.match(promptText, new RegExp(host.repository.replace('/', '\\/')))
+})

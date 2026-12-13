@@ -44,7 +44,7 @@
     "commands": [
       {
         "command": "communityCollab.setGitcodePat",
-        "title": "社区协同：设置 GitCode 个人访问令牌 (PAT)"
+        "title": "社区协同：设置 GitCode / GitHub 个人访问令牌 (PAT)"
       },
       {
         "command": "communityCollab.copyMcpConfig",

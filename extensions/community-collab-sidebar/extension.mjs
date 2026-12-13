@@ -59,7 +59,8 @@ export class DecisionInspectorPanel {
     })
   }
   async open(target) {
-    const { repository, kind, number } = target ?? {}
+    const { repository, platform, kind, number } = target ?? {}
+    const cleanPlatform = (platform === 'github' || platform === 'gitcode' || platform === 'atomgit') ? platform : undefined
     if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1
       || typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || repository.split('/').some(p => p === '.' || p === '..')) return
     if (this.provider.alertContext && this.provider.alertContext.repository !== '__all__' && this.provider.alertContext.repository !== repository) return
@@ -71,13 +72,14 @@ export class DecisionInspectorPanel {
     }
     if (!this.provider.savedToken) return
     this.ensurePanel()
-    this.target = { repository, kind, number }
+    this.target = { repository, ...(cleanPlatform ? { platform: cleanPlatform } : {}), kind, number }
     const seq = ++this.requestSeq; const epoch = this.provider.epoch; const token = this.provider.savedToken; const panel = this.panel
     this.allowedPrompts = new Set(); this.pending = null; panel.webview.postMessage({ type: 'clearDecisionView' })
     const current = () => seq === this.requestSeq && epoch === this.provider.epoch && token === this.provider.savedToken && this.panel === panel
     try {
       const baseUrl = this.provider.getGatewayUrl().replace(/\/+$/, '')
-      const res = await this.provider.fetchImpl(`${baseUrl}/gateway/api/items/${kind}/${number}/decision-view`, { headers: { Authorization: `Bearer ${token}`, 'X-Community-Repo': repository } })
+      const headers = { Authorization: `Bearer ${token}`, 'X-Community-Repo': repository, ...(cleanPlatform ? { 'X-Community-Platform': cleanPlatform } : {}) }
+      const res = await this.provider.fetchImpl(`${baseUrl}/gateway/api/items/${kind}/${number}/decision-view`, { headers })
       if (!res.ok) {
         const errPayload = await res.json().catch(() => ({}))
         const detail = typeof errPayload?.error === 'string' && errPayload.error.trim() ? `：${errPayload.error.trim()}` : ''
@@ -306,7 +308,7 @@ export class CommunitySidebarProvider {
         this.savedToken = msg.token.trim()
         await this.context.secrets.store(SECRET_KEY, this.savedToken)
         this.updatePolling()
-        vscode.window.showInformationMessage('GitCode 个人访问令牌已安全保存至 IDE SecretStorage。')
+        vscode.window.showInformationMessage('个人访问令牌 (PAT) 已安全保存至 IDE SecretStorage。')
       }
 
       if (msg.type === 'sendToCodingAgent' && typeof msg.prompt === 'string') {
@@ -350,7 +352,7 @@ export function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('communityCollab.setGitcodePat', async () => {
       const pat = await vscode.window.showInputBox({
-        title: '设置 GitCode Personal Access Token',
+        title: '设置 GitCode / GitHub Personal Access Token',
         prompt: '用于调用 /api/v5/user 校验社区身份与 OWNERS / SIG 权限（仅存于本机 SecretStorage）',
         password: true,
         ignoreFocusOut: true,
