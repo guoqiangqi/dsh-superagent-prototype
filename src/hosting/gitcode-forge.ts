@@ -254,6 +254,34 @@ export class GitcodeForge implements Forge {
     if (status === 'failed' || status === 'failure' || status === 'canceled' || status === 'cancelled' || status === 'error') return { state: 'failure', detail: status }
     return { state: 'unknown', detail: status }
   }
+  async failedCheckLogs(number: number, signal?: AbortSignal): Promise<{ jobName?: string; detail: string } | undefined> {
+    // Prefer latest CI / robot failure summary from PR comments (AtomGit / GitCode `cann-robot` posts structured gate tables)
+    const comments = await this.comments(number, true, signal).catch(() => [] as ForgeComment[])
+    for (let i = comments.length - 1; i >= 0; i--) {
+      const text = comments[i]?.text ?? ''
+      if (/(?:FAILURE|FAILED|compile_failed|gate|pipeline.*fail|编译失败|门禁失败)/i.test(text)) {
+        const jobMatch = /(?:job|任务|检查项)[:：\s`|]+([A-Za-z0-9_./() -]{2,80})/i.exec(text)
+        return {
+          ...(jobMatch?.[1]?.trim() ? { jobName: jobMatch[1].trim() } : {}),
+          detail: text.slice(0, 3000),
+        }
+      }
+    }
+    const status = await this.checkStatus(number, signal).catch(() => ({ state: 'unknown' as const }))
+    if (status.state === 'failure') {
+      return { jobName: 'gitcode-pipeline', detail: status.detail ?? 'GitCode pipeline failed' }
+    }
+    return undefined
+  }
+  async rerunFailedChecks(number: number, signal?: AbortSignal): Promise<boolean> {
+    // Attempt native GitCode pipeline retry endpoint first; fail open cleanly if host does not expose it
+    try {
+      await this.client.json('POST', `pulls/${number}/pipeline/retry`, {}, signal)
+      return true
+    } catch {
+      return false
+    }
+  }
   async readFile(path: string, ref?: string, signal?: AbortSignal): Promise<string | undefined> {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {

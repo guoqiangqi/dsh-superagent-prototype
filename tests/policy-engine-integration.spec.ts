@@ -2169,7 +2169,7 @@ locked_floors:
     bridge.startTakeover(ticketId, 'maint-alice', 'Maintainer taking over PR #88')
     expect(cancelSpy).toHaveBeenCalledTimes(1)
     expect(cancelSpy).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
-    expect(events).toEqual([`${ticketId}:handed_over`])
+    expect(events).toEqual([`${ticketId}:taking_over`, `${ticketId}:handed_over`])
     // Ticket remains open (reversible takeover, not permanently ended)
     expect(store.tickets.get(ticketId)?.ended).toBeUndefined()
 
@@ -2183,7 +2183,7 @@ locked_floors:
     mockAgent.status = 'idle'
     bridge.resumeTakeover(ticketId, 'maint-alice', 'Handed back to SA')
     await effects.idle('delivery')
-    expect(events).toEqual([`${ticketId}:handed_over`, `${ticketId}:resumed`])
+    expect(events).toEqual([`${ticketId}:taking_over`, `${ticketId}:handed_over`, `${ticketId}:resumed`])
     expect(promptSpy).toHaveBeenCalledTimes(1)
     expect(deliveredSpy).toHaveBeenCalledWith(ticketId, 'asgn-88', ['inp-88'])
 
@@ -3958,6 +3958,9 @@ it('keeps all 7 external-dependency GovernanceSlotAdapters OFF by default and va
       deliveryClosureAssetFeedback: false,
       thirdPartySlotManifestLoader: false,
       retroactiveSpecRecheckDispatch: false,
+      externalProfilePlugins: false,
+      strictWriteLeaseGuard: false,
+      livePlatformPermissionCheck: false,
     })
 
     const r1 = await defaultBridge.slotAdapters.runSandboxReproduction({ repoKey: 'cann/ops-nn', issueNumber: 1 })
@@ -4508,6 +4511,241 @@ egress:
     await gated.comment(20, 'Missing repro\n<!-- dsh-superagent-issue-check -->', false)
     await gated.comment(20, 'Missing repro\n<!-- dsh-superagent-issue-check -->', false)
     expect(postedComments).toHaveLength(1)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('wires all configurable feature flags (OFF=zero impact, ON=active), 3-lane ingress, two-phase takeover, L-Repo slot_plugins, NPU merge gate, delivery closure, profile bridge, and 3082 criterion approval API', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  let repoYaml = `
+version: 2
+business:
+  slot_plugins:
+    pr.code-review:
+      plugin_id: partner-reviewer
+      version: "1.5.0"
+      requires_write_token: false
+      reads_from: ["spec_skill.coding_design_spec"]
+      writes_to:
+        - sub_store_id: "evidence.review_closure_record"
+          write_mode: "auto_append_fact"
+  verification:
+    rules:
+      - id: npu-ops-gate
+        target_branches: ["main"]
+        paths: ["ops/**"]
+        required_ci_jobs: ["smoke-npu"]
+        required_hardware_labels: ["npu:A2"]
+        retroactive: true
+`
+  const mergedCalls: Array<{ number: number; sha?: string }> = []
+  const commentedCalls: Array<{ number: number; body: string; pull?: boolean }> = []
+  const closedIssues: number[] = []
+  const rawForge = makeFakeForge({
+    repository: 'cann/ops-nn',
+    readFile: async (path) => (path === '.community-workflow/policy.yaml' ? repoYaml : undefined),
+    changedPaths: async () => ['ops/matmul.cc'],
+    load: async (num, pull) => ({
+      number: num,
+      title: pull ? 'feat(ops): matmul' : 'bug: crash',
+      body: pull ? 'Fixes #42' : 'repro',
+      state: 'open',
+      user: { login: 'ext-dev' },
+      labels: [],
+      assignees: [{ login: 'maint-alice' }],
+      head: { sha: 'sha-head-999' },
+    }),
+    merge: async (num, sha) => {
+      mergedCalls.push({ number: num, sha })
+      return { merged: true }
+    },
+    comment: async (num, body, pull) => {
+      commentedCalls.push({ number: num, body, pull })
+    },
+    closeIssue: async (num) => {
+      closedIssues.push(num)
+    },
+  })
+  const forges = new ForgeRegistry({ github: () => rawForge })
+  const recheckEvents: Array<{ repoKey: string; count: number }> = []
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+    listOpenTargets: () => [{ targetKind: 'pr', targetNumber: 88, targetBranch: 'main', changedPaths: ['ops/matmul.cc'] }],
+    onRetroactiveRecheck: (plan) => { recheckEvents.push({ repoKey: plan.repoKey, count: plan.affectedTargets.length }) },
+    profilePluginExecutors: {
+      evaluateContributorTrust: async ({ authorLogin }) => authorLogin === 'bad-spammer'
+        ? { decision: 'intercept', redlineTriggered: true, summary: 'T4.4 redline' }
+        : { decision: 'admit', coldStart: true, trustScore: null, summary: 'newcomer ok' },
+      evaluateMaintainerTriage: async () => ({
+        recommendedAssignees: ['maint-lowload'],
+        coReviewers: ['cand-bob'],
+        avoidedOverloaded: ['maint-alice'],
+        executiveSummary: 'avoided overloaded maint-alice',
+      }),
+    },
+  })
+  try {
+    // 1. All 10 feature flags default OFF and produce zero disruption
+    const initialFlags = bridge.getFeatureFlags()
+    expect(Object.values(initialFlags).every(v => v === false)).toBe(true)
+    await bridge.refreshBaseline({ force: true })
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(0)
+    expect(await bridge.evaluateExternalContributorTrust({
+      repository: 'cann/ops-nn', itemType: 'pr', authorLogin: 'bad-spammer', title: 't', body: 'b',
+    })).toBeUndefined()
+
+    // Merge succeeds cleanly when npuShaHardwareReceiptGate & deliveryClosureAssetFeedback are OFF
+    const workflow = new WorkflowDispatch(
+      () => ({}) as never,
+      store,
+      () => SettingsSchema.parse({ policy: { workflow: { roster: 'maintainers', requireCiForMerge: false } } }),
+      { openTask: () => undefined, receive: () => 'stored', tickets: store.tickets } as never,
+      () => 'sa-bot',
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+    await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't1', '@sa-bot merge', 'ext-dev', {
+      number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+    })
+    expect(mergedCalls).toEqual([{ number: 88, sha: 'sha-head-999' }])
+    expect(closedIssues).toEqual([42])
+    // Delivery closure notice was NOT posted on Issue #42 because flag is OFF
+    expect(commentedCalls.some(c => c.number === 42 && !c.pull)).toBe(false)
+
+    // 2. Enable configurable flags via updateFeatureFlags (persisted in SQLite)
+    bridge.updateFeatureFlags({
+      thirdPartySlotManifestLoader: true,
+      retroactiveSpecRecheckDispatch: true,
+      npuShaHardwareReceiptGate: true,
+      deliveryClosureAssetFeedback: true,
+      externalProfilePlugins: true,
+      strictWriteLeaseGuard: true,
+    })
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(1)
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins()[0]?.pluginId).toBe('partner-reviewer')
+
+    // Strict WriteLease guard blocks unleased worker git push when ON
+    const pushDenied = bridge.evaluateToolGuard(
+      { name: 'bash', arguments: { command: 'git push origin feature-1' } },
+      { ticketId: 'T-worker-1', sessionRole: 'worker' },
+    )
+    expect(pushDenied).toMatch(/WriteLease/)
+
+    // External profile plugin bridge works when ON
+    const trustRes = await bridge.evaluateExternalContributorTrust({
+      repository: 'cann/ops-nn', itemType: 'pr', authorLogin: 'bad-spammer', title: 't', body: 'b',
+    })
+    expect(trustRes?.decision).toBe('intercept')
+
+    // NPU SHA hardware receipt gate blocks merge when receipt missing, then passes once receipt appended
+    mergedCalls.length = 0
+    closedIssues.length = 0
+    commentedCalls.length = 0
+    await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't2', '@sa-bot merge', 'ext-dev', {
+      number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+    })
+    expect(mergedCalls).toHaveLength(0)
+
+    bridge.appendVerificationEvidence({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'evidence.npu_hardware_receipt',
+      slotId: 'pr.ci-orchestrator',
+      targetKind: 'pr',
+      targetNumber: 88,
+      commitSha: 'sha-head-999',
+      pluginId: 'ci-npu-runner',
+      summary: 'NPU A2 passed on sha-head-999',
+      payload: { hardwareLabels: ['npu:A2'], passed: true },
+    })
+    await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't3', '@sa-bot merge', 'ext-dev', {
+      number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+    })
+    expect(mergedCalls).toEqual([{ number: 88, sha: 'sha-head-999' }])
+    // With deliveryClosureAssetFeedback=true, linked Issue #42 receives delivery closure notice before close
+    expect(commentedCalls.some(c => c.number === 42 && !c.pull && c.body.includes('#88'))).toBe(true)
+
+    // 3. Path B retroactive recheck dispatches open targets when rule changes with retroactive=true
+    repoYaml = repoYaml.replace('required_ci_jobs: ["smoke-npu"]', 'required_ci_jobs: ["smoke-npu", "abi-compat"]')
+    await bridge.refreshBaseline({ force: true })
+    expect(recheckEvents.length).toBeGreaterThanOrEqual(1)
+    expect(recheckEvents.at(-1)?.count).toBe(1)
+
+    // 4. Two-phase takeover (`taking_over` -> `handed_over` with checklist) & 3-lane PriorityIngressDispatcher
+    const phase1 = bridge.beginTakeover('T-2phase', 'maint-alice', 'emergency')
+    expect(phase1.phase).toBe('taking_over')
+    expect(bridge.isTicketTakenOver('T-2phase')).toBe(true)
+    const phase2 = bridge.reconcileTakeover('T-2phase', {
+      operatorLogin: 'maint-alice',
+      pendingInFlightActions: ['comment:pr-88'],
+      timedOut: true,
+    })
+    expect(phase2.phase).toBe('handed_over')
+    expect(phase2.pendingInFlightActions).toEqual(['comment:pr-88'])
+
+    const ingressRes = bridge.submitIngressEvent({
+      deliveryId: 'deliv-1',
+      object: { platform: 'atomgit', repo: 'cann/ops-nn', kind: 'pr', nativeId: '88' },
+      actor: { login: 'ext-dev', isHuman: true, platformRole: 'contributor' },
+      addressedToAgent: false,
+      boundTickets: [],
+    })
+    expect(ingressRes.decision.verdict).toBe('allow')
+    expect(bridge.auditView().ingress?.publicEvalQueued).toBe(1)
+    bridge.ingressDispatcher.dequeueNext()
+
+    // 5. 3082 Candidate Criterion Approval + Feature Flags HTTP API
+    type Handler = (req: unknown, res: unknown) => Promise<void>
+    let handler: Handler = async () => {}
+    const httpCtx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+    const runtimeMock = {
+      store,
+      policyEngine: bridge,
+    } as unknown as HttpHost
+    registerHttp(httpCtx as never, runtimeMock)
+    const call = async (method: string, path: string, body?: unknown, operator?: string) => {
+      let status = 0, text = ''
+      const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+      await handler({
+        method,
+        url: `/orchestrator/api/${path}`,
+        headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...(operator ? { 'x-dsh-operator': operator } : {}) },
+        async *[Symbol.asyncIterator]() { yield* chunks },
+      }, { writeHead: (c: number) => { status = c }, end: (d: string) => { text = d } })
+      return { status, body: JSON.parse(text) as Record<string, unknown> }
+    }
+    const cand = bridge.proposeCriterionCandidate({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'criterion.code_review_rule',
+      slotId: 'pr.code-review',
+      sourcePlugin: 'review',
+      summary: 'Check null pointer before deref',
+    })
+    const listPending = await call('GET', 'policy/criteria?status=pending')
+    expect(listPending.status).toBe(200)
+    expect((listPending.body.items as Array<{ candidateId: string }>).some(c => c.candidateId === cand.candidateId)).toBe(true)
+    const deniedConfirm = await call('POST', `policy/criteria/${cand.candidateId}/confirm`, {}, 'ext-dev')
+    expect(deniedConfirm.status).toBe(403)
+    const confirmed = await call('POST', `policy/criteria/${cand.candidateId}/confirm`, { operatorLogin: 'maint-alice' })
+    expect(confirmed.status).toBe(200)
+    expect((confirmed.body.candidate as { status: string }).status).toBe('confirmed')
+    const flagToggle = await call('POST', 'policy/feature-flags', { strictWriteLeaseGuard: false })
+    expect(flagToggle.status).toBe(200)
+    expect((flagToggle.body.flags as { strictWriteLeaseGuard: boolean }).strictWriteLeaseGuard).toBe(false)
   } finally {
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }

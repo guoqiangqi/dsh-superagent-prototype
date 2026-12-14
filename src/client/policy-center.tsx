@@ -862,7 +862,33 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     } finally { setBusy(false) }
   }
 
+  const handleCriterion = async (candidateId: string, action: 'confirm' | 'reject') => {
+    const op = operatorLogin.trim() || 'panel-admin'
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const res = action === 'confirm'
+        ? await call('POST policy/criteria/:id/confirm', { project: inspectedProject, id: candidateId, body: { operatorLogin: op } })
+        : await call('POST policy/criteria/:id/reject', { project: inspectedProject, id: candidateId, body: { operatorLogin: op } })
+      if (!res.ok) setError(res.error ?? '候选判据处理失败')
+      else { setNotice(`候选判据 ${candidateId}：${action === 'confirm' ? '已由维护者确认晋升入工程判据库' : '已驳回'}`); await reload(inspectedProject) }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally { setBusy(false) }
+  }
+
+  const toggleFeatureFlag = async (key: string, nextVal: boolean) => {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await call('POST policy/feature-flags', { project: inspectedProject, body: { [key]: nextVal } as Record<string, boolean> })
+      setNotice(`特性开关 ${key} 已切换为 ${nextVal ? '开启' : '关闭（零副作用）'}`)
+      await reload(inspectedProject)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally { setBusy(false) }
+  }
+
   const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending') ?? []
+  const pendingCriteria = audit?.criterionCandidates.filter(c => c.status === 'pending') ?? []
   const isStrict = effective?.sourceMode === 'repo-strict'
   const isGitOpsMode = effective?.sourceMode !== 'sa-panel'
   const activeRepoLabel = formatPolicyRepo(effective?.repoKey) || effective?.repoKey || inspectedProject
@@ -2596,12 +2622,53 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             })}
           </div>
         </div>}
+        {pendingCriteria.length > 0 && <div className="dt-section">
+          <h4 className="dt-section-title">待审批候选判据（工程判据库防投毒闸门 · {pendingCriteria.length} 条）</h4>
+          <p className="dt-hint">领域插件仅产出待审候选提议（Hypothesis），必须经 Maintainer / Committer 人工确认后方可晋升入工程判据库生效。</p>
+          <div className="dt-section">
+            {pendingCriteria.map(c => (
+              <div key={c.candidateId} className="dt-policy-draft-card">
+                <div className="dt-head">
+                  <div className="dt-actions">
+                    <span className="dt-tag" data-tone="info">{c.subStoreId}</span>
+                    <strong>{c.sourcePlugin}</strong>
+                    <span className="dt-tag" data-tone="neutral">{c.slotId}</span>
+                  </div>
+                  <div className="dt-actions">
+                    <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canEditRepo} onClick={() => void handleCriterion(c.candidateId, 'confirm')}>确认入库</button>
+                    <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={() => void handleCriterion(c.candidateId, 'reject')}>驳回</button>
+                  </div>
+                </div>
+                <p className="dt-hint">{c.summary}</p>
+              </div>
+            ))}
+          </div>
+        </div>}
+        {audit?.featureFlags && <div className="dt-section">
+          <h4 className="dt-section-title">外部环境与高影响适配特性开关（默认关闭，关闭零副作用）</h4>
+          <p className="dt-hint">支持按环境或本运维台实时启停外部沙箱、NPU CI/回执门禁、第三方插槽加载、双画像插件与严格写租约守卫。</p>
+          <ul className="dt-list">
+            {Object.entries(audit.featureFlags).map(([flagKey, enabled]) => (
+              <li key={flagKey} className="dt-row">
+                <span><code>{flagKey}</code></span>
+                <span className="dt-tag" data-tone={enabled ? 'ok' : 'neutral'}>{enabled ? '已开启' : '默认关闭'}</span>
+                <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={() => void toggleFeatureFlag(flagKey, !enabled)}>
+                  {enabled ? '关闭' : '开启'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>}
         {audit && <div className="dt-section">
           <dl className="dt-kv">
             <dt>策略快照记录</dt><dd>{audit.snapshots.length} 条</dd>
             <dt>影子演练记录</dt><dd>{audit.shadows.length} 条</dd>
             <dt>安全拦截记录</dt><dd>{audit.intercepts.length} 条</dd>
             <dt>决策审计追踪</dt><dd>{audit.traces.length} 条</dd>
+            <dt>活跃分支写租约</dt><dd>{audit.activeLeases.length} 个</dd>
+            <dt>工程判据候选 / 物证</dt><dd>{audit.criterionCandidates.length} 条候选 · {audit.verificationEvidence.length} 条物证</dd>
+            {audit.ingress && <><dt>三通道准入过载降级（Log-Only）</dt><dd>{audit.ingress.logOnlyCount} 条</dd></>}
+            {audit.registeredSlotPlugins && <><dt>已注册第三方插槽替换</dt><dd>{audit.registeredSlotPlugins.length} 个</dd></>}
           </dl>
           {audit.snapshots.length > 0 && <details>
             <summary className="dt-hint">查看最近策略快照历史（{Math.min(audit.snapshots.length, 10)} 条）</summary>

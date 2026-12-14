@@ -124,7 +124,7 @@ export type DeliveryClosureFeedbackResult =
  * third-party slot loading and retroactive re-check planning.
  */
 export class GovernanceSlotAdapters {
-  private readonly flags: GovernanceFeatureFlags
+  private flags: GovernanceFeatureFlags
   private readonly thirdPartySlots = new Map<string, ThirdPartyPluginManifest>()
 
   constructor(
@@ -135,6 +135,11 @@ export class GovernanceSlotAdapters {
   }
 
   getFeatureFlags(): GovernanceFeatureFlags {
+    return this.flags
+  }
+
+  updateFeatureFlags(patch: Partial<GovernanceFeatureFlags>): GovernanceFeatureFlags {
+    this.flags = resolveGovernanceFeatureFlags({ ...this.flags, ...patch })
     return this.flags
   }
 

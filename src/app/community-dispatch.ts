@@ -198,7 +198,7 @@ export class CommunityDispatch {
       }
       const isEdit = Boolean(cached)
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
-      const decision = plugin
+      let decision = plugin
         ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull, isEdit }, config).decision
         : (() => {
           const profile = touchDeveloperProfile(this.corpus, profileCtx, pull, Date.now(), !isEdit, !isEdit)
@@ -207,6 +207,34 @@ export class CommunityDispatch {
           if (res.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
           return res
         })()
+
+      // Optional external profile plugin (`dsh-contributor-trust-gate` v0.3.0) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
+      // Only redline `intercept` escalates to quarantine; cold-start `N/A` and `defer` never falsely block valid newcomers.
+      if (!decision.blocked && !profileCtx.isMaintainerOrAllowed && this.policyEngine) {
+        const extTrust = await this.policyEngine.evaluateExternalContributorTrust({
+          repository: forge.repository,
+          itemType: pull ? 'pr' : 'issue',
+          authorLogin: login,
+          title: item.title,
+          body: item.body ?? '',
+        }).catch(() => undefined)
+        if (extTrust?.decision === 'intercept') {
+          decision = {
+            outcome: 'spam',
+            blocked: true,
+            quarantine: true,
+            reason: `external-trust-gate-redline: ${extTrust.summary}`,
+            comment: formatGovernanceReport({
+              heading: '准入安全风控：待维护者人工复核',
+              checkName: '准入安全风控（intake-guard）',
+              result: '已暂缓（待人工复核）',
+              summary: '当前提交触发了社区准入合规红线，已自动标记隔离并暂停下游自动评审与算力调度。',
+              nextStep: '如确属正常工程贡献，可由仓库维护者核验并添加 `guard-override` 标签后恢复处理。',
+              marker: GUARD_MARKER,
+            }),
+          }
+        }
+      }
 
       this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, decision)
       this.corpus.recordEvent({
@@ -555,6 +583,19 @@ export class CommunityDispatch {
           confidence: draft.confidence,
         },
       })
+      // Adapter #1 (`issue.sandbox-repro`, gated by `COMMUNITY_ENABLE_SANDBOX_REPRO`, default OFF):
+      // when enabled, runs the zero-credential sandbox repro contract & computes `good first issue` claim window.
+      if (this.policyEngine) {
+        await this.policyEngine.slotAdapters.runSandboxReproduction({
+          repoKey: forge.repository,
+          issueNumber: current.number,
+          runner: async () => ({
+            reproduced: sandbox?.status === 'reproduced' || draft.verdict === 'valid',
+            summary: draft.summary,
+            isGoodFirstIssue: current.labels.some(l => /good[- ]first[- ]issue/i.test(l)),
+          }),
+        })
+      }
     } catch { /* best-effort L1 evidence ledger append */ }
     return draft
   }
@@ -753,6 +794,30 @@ export class CommunityDispatch {
       }
       const result = plugin ? plugin.check(checkInput) : evaluatePrCheck(checkInput)
 
+      // Adapter #3 (`pr.eval-dispatch`, gated by `COMMUNITY_ENABLE_EXTERNAL_CI_NPU`, default OFF):
+      // when enabled, plans doc-only NPU exemption, required CI/hardware jobs & queue priority.
+      if (this.policyEngine) {
+        try {
+          const compiled = this.policyEngine.getCompiled(forge.repository)
+          const mappedTier = profile?.trustTier === 'maintainer' || profile?.trustTier === 'trusted'
+            ? 'high' as const
+            : profile?.trustTier === 'restricted'
+              ? 'restricted' as const
+              : 'standard' as const
+          const ciPlan = this.policyEngine.slotAdapters.planExternalCiNpuOrchestration({
+            repoKey: forge.repository,
+            prNumber: number,
+            targetBranch: compiled.snapshot.targetBranch,
+            changedPaths: paths,
+            compiled,
+            contributorTrustTier: mappedTier,
+          })
+          if (ciPlan.enabled) {
+            this.corpus.setPluginCache(forge.source, forge.repository, 'ci-orchestrator', 'pull', number, fingerprint, ciPlan)
+          }
+        } catch { /* best-effort external CI/NPU dispatch plan */ }
+      }
+
       await forge.setLabels(
         number,
         result.passed ? config.passedLabel : config.failedLabel,
@@ -876,7 +941,29 @@ export class CommunityDispatch {
       const diagnosis = plugin ? plugin.diagnose(diagInput) : diagnoseCiFailure(diagInput)
 
       let nextReruns = priorReruns
-      if (diagnosis.shouldRerun && forge.rerunFailedChecks) {
+      let boundedRerunAllowed = diagnosis.shouldRerun
+      // Adapter #3 (`pr.ci-orchestrator`, gated by `COMMUNITY_ENABLE_EXTERNAL_CI_NPU`, default OFF)
+      if (this.policyEngine) {
+        try {
+          const compiled = this.policyEngine.getCompiled(forge.repository)
+          const changedPaths = typeof forge.changedPaths === 'function'
+            ? await forge.changedPaths(number, this.signal).catch(() => [] as string[])
+            : []
+          const ciPlan = this.policyEngine.slotAdapters.planExternalCiNpuOrchestration({
+            repoKey: forge.repository,
+            prNumber: number,
+            targetBranch: compiled.snapshot.targetBranch,
+            changedPaths,
+            compiled,
+            failureCategory: diagnosis.kind,
+            flakyRerunCount: priorReruns,
+          })
+          if (ciPlan.enabled) {
+            boundedRerunAllowed = diagnosis.shouldRerun && ciPlan.allowBoundedFlakyRerun
+          }
+        } catch { /* best-effort external CI/NPU orchestration check */ }
+      }
+      if (boundedRerunAllowed && forge.rerunFailedChecks) {
         const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
         if (triggered) nextReruns = priorReruns + 1
       }
@@ -944,6 +1031,22 @@ export class CommunityDispatch {
             wokeWorker,
           },
         })
+        // Propose a pending (unconfirmed) CI fault-boundary candidate criterion when an unmatched recurring signal is seen
+        if (!diagnosis.gateHit && diagnosis.errorSignals.length > 0 && this.policyEngine) {
+          this.policyEngine.proposeCriterionCandidate({
+            repoKey: forge.repository,
+            subStoreId: 'criterion.ci_fault_boundary',
+            slotId: 'pr.ci-orchestrator',
+            sourcePlugin: 'ci-doctor',
+            summary: `[PR #${number}] ${diagnosis.kind}: ${diagnosis.errorSignals[0]}`,
+            payload: {
+              prNumber: number,
+              kind: diagnosis.kind,
+              jobName: effectiveJobName ?? 'ci-gate',
+              signals: diagnosis.errorSignals.slice(0, 5),
+            },
+          })
+        }
       } catch { /* best-effort L1 evidence ledger append */ }
     } catch (error) {
       this.log(`ci-doctor ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -1063,6 +1166,29 @@ export class CommunityDispatch {
             outcome: 'closed', blocked: true, detail: effectiveDecision.reason,
           })
           closed += 1
+        }
+        // Adapter #2 (`issue.assisted-fix`, gated by `COMMUNITY_ENABLE_ASSISTED_FIX_AUTO_CLAIM`, default OFF):
+        // evaluates unclaimed `good first issue` items whose claim window has expired.
+        if (!item.pull && this.policyEngine && item.labels.some(l => /good[- ]first[- ]issue/i.test(l))) {
+          try {
+            const claimRes = this.policyEngine.slotAdapters.evaluateAssistedFixAutoClaim({
+              isGoodFirstIssue: true,
+              hasHumanAssignee: Boolean(item.assignees && item.assignees.length > 0),
+              openedAtIso: item.updatedAt ?? new Date().toISOString(),
+              claimWindowHours: 24,
+            })
+            if (claimRes.enabled && claimRes.eligibleForAutoFix) {
+              this.notifyMain({
+                source: forge.source,
+                plugin: 'issue-assisted-fix',
+                place: 'issue',
+                number: item.number,
+                outcome: 'assisted_fix_auto_claim',
+                blocked: false,
+                detail: claimRes.reason,
+              })
+            }
+          } catch { /* best-effort assisted-fix claim evaluation */ }
         }
       }
     }

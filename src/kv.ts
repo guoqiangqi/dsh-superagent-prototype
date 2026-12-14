@@ -118,12 +118,13 @@ export const KV = {
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
-  /** Policy Engine: authoritative source mode, community-level L-Org YAML, persisted panel overlay YAML, Gate ③ enforcement switch, and optimistic revision counter. */
+  /** Policy Engine: authoritative source mode, community-level L-Org YAML, persisted panel overlay YAML, Gate ③ enforcement switch, feature flags, and optimistic revision counter. */
   policyEngine: {
     sourceMode: record<'sa-panel' | 'hybrid' | 'repo-strict'>('policy-engine-source-mode'),
     communityYaml: record<string>('policy-engine-community-yaml'),
     panelOverlayYaml: record<string>('policy-engine-panel-overlay-yaml'),
     gate3Enforced: record<boolean>('policy-engine-gate3-enforced'),
+    featureFlags: record<Partial<Record<string, boolean>>>('policy-engine-feature-flags'),
     revision: record<number>('policy-engine-revision'),
   },
 }

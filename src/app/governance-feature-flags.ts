@@ -21,6 +21,12 @@ export interface GovernanceFeatureFlags {
   readonly thirdPartySlotManifestLoader: boolean
   /** Reverse Re-check Path B: automatically dispatch/wake matching in-flight tickets on `retroactive=true` policy changes. */
   readonly retroactiveSpecRecheckDispatch: boolean
+  /** Automatic workflow integration with external Python profile plugins (`dsh-contributor-trust-gate` & `dsh-maintainer-triage`). */
+  readonly externalProfilePlugins: boolean
+  /** Strict WriteLease enforcement on worker branch-push CLI commands (`git push` / `gitcode push`). */
+  readonly strictWriteLeaseGuard: boolean
+  /** Live platform collaborator API check on high-risk Gate ③ egress writes (when OFF, uses local compiled RBAC). */
+  readonly livePlatformPermissionCheck: boolean
 }
 
 export type GovernanceFeatureFlagKey = keyof GovernanceFeatureFlags
@@ -33,6 +39,9 @@ export const GOVERNANCE_FEATURE_FLAG_ENV_MAP: Readonly<Record<GovernanceFeatureF
   deliveryClosureAssetFeedback: 'COMMUNITY_ENABLE_DELIVERY_ASSET_FEEDBACK',
   thirdPartySlotManifestLoader: 'COMMUNITY_ENABLE_3P_SLOT_PLUGINS',
   retroactiveSpecRecheckDispatch: 'COMMUNITY_ENABLE_RETROACTIVE_RECHECK_DISPATCH',
+  externalProfilePlugins: 'COMMUNITY_ENABLE_PROFILE_PLUGINS',
+  strictWriteLeaseGuard: 'COMMUNITY_ENABLE_STRICT_WRITE_LEASE_GUARD',
+  livePlatformPermissionCheck: 'COMMUNITY_ENABLE_LIVE_PLATFORM_PERM_CHECK',
 })
 
 export const DEFAULT_GOVERNANCE_FEATURE_FLAGS: GovernanceFeatureFlags = Object.freeze({
@@ -43,6 +52,9 @@ export const DEFAULT_GOVERNANCE_FEATURE_FLAGS: GovernanceFeatureFlags = Object.f
   deliveryClosureAssetFeedback: false,
   thirdPartySlotManifestLoader: false,
   retroactiveSpecRecheckDispatch: false,
+  externalProfilePlugins: false,
+  strictWriteLeaseGuard: false,
+  livePlatformPermissionCheck: false,
 })
 
 function parseEnvFlag(value: string | undefined): boolean {
@@ -67,5 +79,8 @@ export function resolveGovernanceFeatureFlags(
     deliveryClosureAssetFeedback: overrides?.deliveryClosureAssetFeedback ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.deliveryClosureAssetFeedback]),
     thirdPartySlotManifestLoader: overrides?.thirdPartySlotManifestLoader ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.thirdPartySlotManifestLoader]),
     retroactiveSpecRecheckDispatch: overrides?.retroactiveSpecRecheckDispatch ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.retroactiveSpecRecheckDispatch]),
+    externalProfilePlugins: overrides?.externalProfilePlugins ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.externalProfilePlugins]),
+    strictWriteLeaseGuard: overrides?.strictWriteLeaseGuard ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.strictWriteLeaseGuard]),
+    livePlatformPermissionCheck: overrides?.livePlatformPermissionCheck ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.livePlatformPermissionCheck]),
   })
 }

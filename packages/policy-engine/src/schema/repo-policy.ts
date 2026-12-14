@@ -4,7 +4,13 @@
  */
 import { parse as parseYaml } from 'yaml'
 import { z } from 'zod'
-import { EGRESS_MODES, SCENARIO_IDS, WORKFLOW_STAGES } from '../types/index.ts'
+import {
+  EGRESS_MODES,
+  SCENARIO_IDS,
+  SHARED_ASSET_SUB_STORES,
+  WORKFLOW_PLUGIN_SLOT_IDS,
+  WORKFLOW_STAGES,
+} from '../types/index.ts'
 import { isSafeRepoRelativePath } from './l-sys.ts'
 
 export class RepoPolicyParseError extends Error {
@@ -104,9 +110,35 @@ export const SkillOrSpecEntrySchema = z
   })
   .strict()
 
+export const SlotPluginOverrideSchema = z
+  .object({
+    plugin_id: IdentifierSchema,
+    version: z.string().trim().min(1).max(64),
+    requires_write_token: z.literal(false).default(false),
+    reads_from: z.array(z.enum(SHARED_ASSET_SUB_STORES)).max(20).optional(),
+    writes_to: z
+      .array(
+        z
+          .object({
+            sub_store_id: z.enum(SHARED_ASSET_SUB_STORES),
+            write_mode: z.enum([
+              'auto_append_fact',
+              'propose_candidate_criterion',
+              'commit_confirmed_criterion',
+              'record_profile_feedback',
+            ]),
+          })
+          .strict(),
+      )
+      .max(20)
+      .optional(),
+  })
+  .strict()
+
 export const OrchestrationBlockSchema = z
   .object({
     plugins: z.record(IdentifierSchema, PluginEntrySchema).optional(),
+    slot_plugins: z.partialRecord(z.enum(WORKFLOW_PLUGIN_SLOT_IDS), SlotPluginOverrideSchema).optional(),
     skills_and_specs: z
       .array(SkillOrSpecEntrySchema)
       .max(100)

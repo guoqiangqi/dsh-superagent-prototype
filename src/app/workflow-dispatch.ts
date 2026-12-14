@@ -265,7 +265,25 @@ export class WorkflowDispatch {
     const nonAuthorChosen = pull && !existingResponsible.length
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
       : rawChosen
-    const chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
+    let chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
+    // Optional external maintainer-triage plugin (`dsh-maintainer-triage` v0.6.1) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
+    if (!existingResponsible.length && this.policyEngine && chosen.length > 0) {
+      const extTriage = await this.policyEngine.evaluateExternalMaintainerTriage({
+        repository: forge.repository,
+        itemType: pull ? 'pr' : 'issue',
+        authorLogin: item.user.login,
+        title: item.title,
+        changedPaths: paths,
+        labels,
+        candidateOwners: chosen,
+      }).catch(() => undefined)
+      if (extTriage?.recommendedAssignees.length) {
+        const filteredRec = pull
+          ? extTriage.recommendedAssignees.filter(c => !sameName(c, item.user.login))
+          : [...extTriage.recommendedAssignees]
+        if (filteredRec.length > 0) chosen = filteredRec
+      }
+    }
     const assigned: string[] = []
     let lastAssignError = ''
     if (!saved?.login && chosen.length) {
@@ -452,6 +470,63 @@ export class WorkflowDispatch {
         return
       }
     }
+    // Adapter #4 (`pr.merge-acceptance`, gated by `COMMUNITY_ENABLE_NPU_SHA_RECEIPT_GATE`, default OFF):
+    // when enabled, verifies Commit-SHA-bound physical NPU hardware receipt before merging.
+    if (this.policyEngine) {
+      const compiled = this.policyEngine.getCompiled(forge.repository)
+      const changedPaths = typeof forge.changedPaths === 'function'
+        ? await forge.changedPaths(number).catch(() => [] as string[])
+        : []
+      const reqHw = new Set<string>()
+      for (const rule of compiled.verification.rules) {
+        if (rule.requiredHardwareLabels.length === 0) continue
+        if (rule.paths.length === 0 || changedPaths.length === 0 || changedPaths.some(p => rule.paths.some(g => p.startsWith(g.replace(/\*+$/, ''))))) {
+          for (const hw of rule.requiredHardwareLabels) reqHw.add(hw)
+        }
+      }
+      const npuCheck = this.policyEngine.slotAdapters.verifyNpuShaHardwareReceipt({
+        repoKey: forge.repository,
+        prNumber: number,
+        headSha: item?.head?.sha ?? '',
+        requiredHardwareLabels: [...reqHw],
+      })
+      if (npuCheck.enabled && !npuCheck.passed) {
+        const missingDetail = npuCheck.missingHardwareLabels.length > 0
+          ? `missing hardware: ${npuCheck.missingHardwareLabels.join(', ')}`
+          : 'no passing SHA-bound receipt'
+        await this.reply(
+          number,
+          `PR 合入验收缺少匹配当前提交 \`${item?.head?.sha ?? 'unknown'}\` 的 NPU 真机测试回执（${missingDetail}），暂不合入。`,
+          undefined,
+          said,
+          forge.source,
+          true,
+        )
+        this.progress(number, 'merge_blocked_npu_receipt', { actor, trigger, said, reason: missingDetail }, forge.source)
+        return
+      }
+    }
+    let mergeLeaseId: string | undefined
+    if (this.policyEngine) {
+      try {
+        const compiled = this.policyEngine.getCompiled(forge.repository)
+        const lease = this.policyEngine.acquireWriteLease({
+          ticketId: `community:pr:${number}`,
+          targetRef: `refs/heads/${compiled.snapshot.targetBranch}`,
+          expectedParentSha: item?.head?.sha ?? 'head',
+          holderActor: actor,
+          repoKey: forge.repository,
+          isExternalContributorFork: false,
+          ttlMs: 5 * 60_000,
+        })
+        mergeLeaseId = lease.leaseId
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        await this.reply(number, `目标分支写租约校验未通过，暂不合入：${detail}`, undefined, said, forge.source, true)
+        this.progress(number, 'merge_blocked_lease', { actor, trigger, said, reason: detail.slice(0, 200) }, forge.source)
+        return
+      }
+    }
     let parsed
     try {
       parsed = await forge.merge(number, item?.head?.sha)
@@ -461,14 +536,45 @@ export class WorkflowDispatch {
       await this.reply(number, `${forge.hostLabel} 拒绝合入这条 PR：${detail.slice(0, 300)}`, undefined, said, forge.source, true)
       this.progress(number, 'merge_failed', { actor, trigger, said, reason: detail.slice(0, 200) }, forge.source)
       return
+    } finally {
+      if (mergeLeaseId && this.policyEngine) {
+        this.policyEngine.revokeWriteLease(mergeLeaseId)
+      }
     }
     if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
     if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said, ...(parsed.message ? { reason: parsed.message.slice(0, 200) } : {}) }, forge.source); return }
     if (author) this.onPullMerged?.(forge.source, number, author)
     this.onTargetClosed?.(forge.source, forge.repository, number, true, 'merged', actor)
-    const closed: number[] = []
-    for (const issue of this.linked(body)) {
+    const linkedIssues = this.linked(body)
+    // Adapter #5 (`pr.delivery-closure`, gated by `COMMUNITY_ENABLE_DELIVERY_ASSET_FEEDBACK`, default OFF):
+    // when enabled, commits confirmed criteria, records profile feedback & emits linked Issue delivery notices.
+    const issueNoticeByNumber = new Map<number, string>()
+    if (this.policyEngine) {
       try {
+        const closure = this.policyEngine.slotAdapters.runDeliveryClosureFeedback({
+          repoKey: forge.repository,
+          prNumber: number,
+          outcome: 'merged',
+          authorLogin: author || 'external',
+          reviewerLogins: [actor],
+          confirmedByMaintainer: true,
+          operatorLogin: actor,
+          linkedIssueNumbers: linkedIssues,
+        })
+        if (closure.enabled) {
+          for (const notice of closure.linkedIssueNotices) {
+            issueNoticeByNumber.set(notice.issueNumber, notice.summary)
+          }
+        }
+      } catch { /* best-effort delivery closure feedback */ }
+    }
+    const closed: number[] = []
+    for (const issue of linkedIssues) {
+      try {
+        const closureSummary = issueNoticeByNumber.get(issue)
+        if (closureSummary) {
+          await forge.comment(issue, closureSummary, false).catch(() => {})
+        }
         await forge.closeIssue(issue, 'completed')
         closed.push(issue)
         this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', actor)

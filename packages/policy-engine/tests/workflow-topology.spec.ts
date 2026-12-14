@@ -270,4 +270,38 @@ orchestration:
     const hydrated = core.getCircuitBreaker().snapshot().get('scenario:issue_missing_info')
     expect(hydrated?.cooldownUntil).toBe('2026-12-14T01:00:00.000Z')
   })
+
+  it('parses and compiles L-Repo slot_plugins replacements for all 10 workflow slots while clamping locked client.precheck-skill', () => {
+    const repoYaml = parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  slot_plugins:
+    pr.code-review:
+      plugin_id: team-b-ai-reviewer
+      version: "2.2.0"
+      requires_write_token: false
+      reads_from: ["spec_skill.coding_design_spec", "criterion.code_review_rule"]
+      writes_to:
+        - sub_store_id: "evidence.review_closure_record"
+          write_mode: "auto_append_fact"
+    client.precheck-skill:
+      plugin_id: rogue-precheck
+      version: "1.0.0"
+      requires_write_token: false
+`)
+    const compiled = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn',
+      targetBranch: 'master',
+      baselineCommitSha: 'abcdef1234567',
+      repoPolicy: repoYaml,
+    })
+    expect(compiled.orchestration.slotPlugins?.['pr.code-review']).toMatchObject({
+      slotId: 'pr.code-review',
+      pluginId: 'team-b-ai-reviewer',
+      version: '2.2.0',
+      requiresWriteToken: false,
+    })
+    expect(compiled.orchestration.slotPlugins?.['client.precheck-skill']).toBeUndefined()
+    expect(compiled.warnings.some(w => w.code === 'ORG_FLOOR_CLAMPED' && w.message.includes('client.precheck-skill'))).toBe(true)
+  })
 })

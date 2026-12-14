@@ -19,6 +19,7 @@ import {
   type PolicyV2Input,
 } from '../schema/policy-v2.ts'
 import { SCENARIO_IDS } from '../schema/repo-policy.ts'
+import { WORKFLOW_PLUGIN_SLOT_REGISTRY } from '../schema/workflow-topology.ts'
 import {
   EGRESS_MODE_RANK,
   POLICY_ACTIONS,
@@ -33,6 +34,8 @@ import {
   type ParsedModuleEntry,
   type PolicyAction,
   type PolicyCompileWarning,
+  type SlotPluginOverride,
+  type WorkflowPluginSlotId,
   type PolicyOriginLayer,
   type PolicySourceMode,
   type ResolvedRepoSigRoster,
@@ -651,6 +654,38 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     )
   }
 
+  // Compile optional L-Repo 10-slot replacement declarations (clamping locked L-Org floor `client.precheck-skill`)
+  const compiledSlotPlugins: Record<string, SlotPluginOverride> = {}
+  if (repo.orchestration?.slot_plugins) {
+    for (const [rawSlotId, entry] of Object.entries(repo.orchestration.slot_plugins)) {
+      if (!entry) continue
+      const slotId = rawSlotId as WorkflowPluginSlotId
+      const descriptor = WORKFLOW_PLUGIN_SLOT_REGISTRY[slotId]
+      if (!descriptor) continue
+      if (!descriptor.replaceableSlot || !descriptor.openEcosystemSlot) {
+        warnings.push({
+          code: 'ORG_FLOOR_CLAMPED',
+          message: `Repository attempted to replace locked L-Org project floor slot "${slotId}" with "${entry.plugin_id}@${entry.version}"; clamped back to immutable project baseline.`,
+        })
+        continue
+      }
+      compiledSlotPlugins[slotId] = Object.freeze({
+        slotId,
+        pluginId: entry.plugin_id,
+        version: entry.version,
+        requiresWriteToken: false as const,
+        ...(entry.reads_from ? { readsFrom: Object.freeze([...entry.reads_from]) } : {}),
+        ...(entry.writes_to
+          ? {
+              writesTo: Object.freeze(
+                entry.writes_to.map(w => Object.freeze({ subStoreId: w.sub_store_id, writeMode: w.write_mode })),
+              ),
+            }
+          : {}),
+      })
+    }
+  }
+
   // 4. Verification domain merge
   const docOnlyExemptGlobs = Object.freeze([...pickWithProvenance<readonly string[]>(provenance, 'business.verification.doc_only_exempt_globs', {
     defaultVal: org.docOnlyExemptGlobs,
@@ -1234,6 +1269,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       floorPlugins,
       plugins: Object.freeze(mergedPlugins),
       skillsAndSpecs: Object.freeze(skillsAndSpecs),
+      ...(Object.keys(compiledSlotPlugins).length > 0 ? { slotPlugins: Object.freeze(compiledSlotPlugins) } : {}),
     }),
     verification: Object.freeze({
       docOnlyExemptGlobs,

@@ -1,4 +1,4 @@
-import { DEFAULT_GOVERNANCE_FEATURE_FLAGS } from './governance-feature-flags.ts'
+import { DEFAULT_GOVERNANCE_FEATURE_FLAGS, type GovernanceFeatureFlags } from './governance-feature-flags.ts'
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -536,6 +536,15 @@ function routes(runtime: HttpHost): Routes {
           verificationEvidence: [],
           criterionCandidates: [],
           retroactiveDiffs: [],
+          registeredSlotPlugins: [],
+          ingress: {
+            preemptQueued: 0,
+            committedQueued: 0,
+            publicEvalQueued: 0,
+            committedFull: false,
+            publicEvalQuotaExhausted: false,
+            logOnlyCount: 0,
+          },
           snapshots: [],
           drafts: [],
           shadows: [],
@@ -555,18 +564,107 @@ function routes(runtime: HttpHost): Routes {
       const lim = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 30)) : 30
       return runtime.policyEngine.auditView(lim)
     },
+    'GET policy/feature-flags': () => {
+      return { flags: runtime.policyEngine?.getFeatureFlags() ?? DEFAULT_GOVERNANCE_FEATURE_FLAGS }
+    },
+    'POST policy/feature-flags': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
+      const req = z.object({
+        sandboxReproExecution: z.boolean().optional(),
+        assistedFixAutoClaim: z.boolean().optional(),
+        externalCiNpuOrchestrator: z.boolean().optional(),
+        npuShaHardwareReceiptGate: z.boolean().optional(),
+        deliveryClosureAssetFeedback: z.boolean().optional(),
+        thirdPartySlotManifestLoader: z.boolean().optional(),
+        retroactiveSpecRecheckDispatch: z.boolean().optional(),
+        externalProfilePlugins: z.boolean().optional(),
+        strictWriteLeaseGuard: z.boolean().optional(),
+        livePlatformPermissionCheck: z.boolean().optional(),
+      }).strict().parse(await body())
+      const flags = runtime.policyEngine!.updateFeatureFlags(req as Partial<GovernanceFeatureFlags>)
+      return { flags }
+    },
+    'GET policy/criteria': ({ query }) => {
+      if (!runtime.policyEngine) return { items: [] }
+      const status = query.status === 'pending' || query.status === 'confirmed' || query.status === 'rejected'
+        ? query.status
+        : undefined
+      const limit = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 50)) : 50
+      return { items: runtime.policyEngine.listCriterionCandidates({ ...(status ? { status } : {}), limit }) }
+    },
+    'POST policy/criteria/propose': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
+      const req = z.object({
+        repoKey: z.string().trim().min(1).max(200).optional(),
+        subStoreId: z.string().trim().min(1).max(80),
+        slotId: z.string().trim().min(1).max(80),
+        sourcePlugin: z.string().trim().min(1).max(120),
+        summary: z.string().trim().min(1).max(600),
+        scopePaths: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
+      }).parse(await body())
+      const candidate = runtime.policyEngine!.proposeCriterionCandidate({
+        ...(req.repoKey ? { repoKey: req.repoKey } : {}),
+        subStoreId: req.subStoreId as never,
+        slotId: req.slotId as never,
+        sourcePlugin: req.sourcePlugin,
+        summary: req.summary,
+        ...(req.scopePaths ? { scopePaths: req.scopePaths } : {}),
+        ...(req.payload ? { payload: req.payload } : {}),
+      })
+      return { candidate }
+    },
+    'POST policy/criteria/:id/confirm': async ({ params, body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
+      let raw: unknown = {}
+      try { raw = await body() } catch { raw = {} }
+      const req = z.object({
+        operatorLogin: z.string().trim().min(1).max(120).optional(),
+      }).parse(raw ?? {})
+      const actor = operator ?? req.operatorLogin ?? 'panel-admin'
+      const candidate = runtime.policyEngine!.confirmCriterionCandidate({
+        candidateId: params.id,
+        confirmedBy: actor,
+        confirmedByMaintainer: true,
+      })
+      if (!candidate) return { ok: false, error: `候选判据 ${params.id} 不存在` }
+      return { ok: true, candidate }
+    },
+    'POST policy/criteria/:id/reject': async ({ params, body, operator }) => {
+      requirePolicyAccess('policy.edit.repo', operator)
+      let raw: unknown = {}
+      try { raw = await body() } catch { raw = {} }
+      const req = z.object({
+        operatorLogin: z.string().trim().min(1).max(120).optional(),
+      }).parse(raw ?? {})
+      const actor = operator ?? req.operatorLogin ?? 'panel-admin'
+      const ok = runtime.policyEngine!.rejectCriterionCandidate(params.id, actor)
+      return ok ? { ok: true } : { ok: false, error: `候选判据 ${params.id} 不存在或已处理` }
+    },
     'POST policy/takeover': async ({ body, operator }) => {
       requirePolicyAccess('policy.takeover', operator)
       const req = z.object({
         ticketId: z.string().trim().min(1).max(120),
-        action: z.enum(['start', 'resume']),
+        action: z.enum(['start', 'begin', 'reconcile', 'resume']),
         operatorLogin: z.string().trim().min(1).max(120),
         reason: z.string().trim().max(400).optional(),
+        timeoutMs: z.number().int().min(1000).max(300_000).optional(),
+        pendingInFlightActions: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+        timedOut: z.boolean().optional(),
       }).parse(await body())
       const actor = operator ?? req.operatorLogin
-      const session = req.action === 'start'
-        ? runtime.policyEngine!.startTakeover(req.ticketId, actor, req.reason)
-        : runtime.policyEngine!.resumeTakeover(req.ticketId, actor, req.reason)
+      const session = req.action === 'begin'
+        ? runtime.policyEngine!.beginTakeover(req.ticketId, actor, req.reason, undefined, req.timeoutMs)
+        : req.action === 'reconcile'
+          ? runtime.policyEngine!.reconcileTakeover(req.ticketId, {
+              operatorLogin: actor,
+              reason: req.reason,
+              pendingInFlightActions: req.pendingInFlightActions,
+              timedOut: req.timedOut,
+            })
+          : req.action === 'start'
+            ? runtime.policyEngine!.startTakeover(req.ticketId, actor, req.reason)
+            : runtime.policyEngine!.resumeTakeover(req.ticketId, actor, req.reason)
       return { session }
     },
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),

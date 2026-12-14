@@ -11,6 +11,7 @@ import {
   POLICY_ACTIONS,
   ROSTER_PREFERENCES,
   SCENARIO_IDS,
+  WORKFLOW_PLUGIN_SLOT_IDS,
   WORKFLOW_STAGES,
   type CommunityRole,
   type CompiledPolicy,
@@ -25,6 +26,7 @@ import {
   RepoPolicyParseError,
   RepoPolicySchema,
   SkillOrSpecEntrySchema,
+  SlotPluginOverrideSchema,
   VerificationBlockSchema,
   type RepoPolicy,
   type RepoPolicyInput,
@@ -345,6 +347,7 @@ export const BusinessRulesBlockSchema = z
     ci_doctor: BusinessCiDoctorBlockSchema.optional(),
     stale: BusinessStaleBlockSchema.optional(),
     plugins: z.record(IdentifierSchema, PluginEntrySchema).optional(),
+    slot_plugins: z.partialRecord(z.enum(WORKFLOW_PLUGIN_SLOT_IDS), SlotPluginOverrideSchema).optional(),
     skills_and_specs: z
       .array(SkillOrSpecEntrySchema)
       .max(100)
@@ -494,6 +497,7 @@ export function normalizePolicyInput(input: AnyRepoPolicyInput | undefined): {
       },
       orchestration: {
         ...(Object.keys(plugins).length > 0 ? { plugins: plugins as RepoPolicyInput['orchestration'] extends { plugins?: infer P } ? P : never } : {}),
+        ...(v2.business?.slot_plugins ? { slot_plugins: v2.business.slot_plugins } : {}),
         ...(v2.business?.skills_and_specs ? { skills_and_specs: v2.business.skills_and_specs } : {}),
       },
       ...(v2.business?.verification ? { verification: v2.business.verification } : {}),

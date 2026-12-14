@@ -19,6 +19,8 @@ import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/cor
 import type { StaleSweepSummary } from './community-dispatch.ts'
 import type { CommunityOverview, CommunityProjectStatus, CreateProjectInput, UpdateProjectInput } from './community-manager.ts'
 import type { PolicyAuditView, PolicyEffectiveView } from './policy-engine-bridge.ts'
+import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
+import type { PersistedCriterionCandidateRecord } from './policy-state-store.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -75,7 +77,13 @@ export interface Api {
   'GET policy/drafts': { query?: { status?: DraftQueueRecord['status']; limit?: number }; response: { items: readonly DraftQueueRecord[] } }
   'POST policy/drafts/:id/resolve': { body: { decision: 'approved' | 'rejected'; operatorLogin: string }; response: { ok: boolean; draft?: DraftQueueRecord; error?: string } }
   'GET policy/audit': { query?: { limit?: number }; response: PolicyAuditView }
-  'POST policy/takeover': { body: { ticketId: string; action: 'start' | 'resume'; operatorLogin: string; reason?: string }; response: { session: TakeoverSessionRecord } }
+  'GET policy/feature-flags': { response: { flags: GovernanceFeatureFlags } }
+  'POST policy/feature-flags': { body: Partial<GovernanceFeatureFlags>; response: { flags: GovernanceFeatureFlags } }
+  'GET policy/criteria': { query?: { status?: 'pending' | 'confirmed' | 'rejected'; limit?: number }; response: { items: readonly PersistedCriterionCandidateRecord[] } }
+  'POST policy/criteria/propose': { body: { repoKey?: string; subStoreId: string; slotId: string; sourcePlugin: string; summary: string; scopePaths?: string[]; payload?: Record<string, unknown> }; response: { candidate: PersistedCriterionCandidateRecord } }
+  'POST policy/criteria/:id/confirm': { body: { operatorLogin?: string }; response: { ok: boolean; candidate?: PersistedCriterionCandidateRecord; error?: string } }
+  'POST policy/criteria/:id/reject': { body: { operatorLogin?: string }; response: { ok: boolean; error?: string } }
+  'POST policy/takeover': { body: { ticketId: string; action: 'start' | 'begin' | 'reconcile' | 'resume'; operatorLogin: string; reason?: string; timeoutMs?: number; pendingInFlightActions?: string[]; timedOut?: boolean }; response: { session: TakeoverSessionRecord } }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }
   'GET models': { response: ModelCatalog }

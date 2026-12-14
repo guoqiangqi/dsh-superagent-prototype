@@ -360,6 +360,18 @@ export interface CompiledBusinessRules {
   readonly assets: readonly MountedSemanticAsset[]
 }
 
+export interface SlotPluginOverride {
+  readonly slotId: WorkflowPluginSlotId
+  readonly pluginId: string
+  readonly version: string
+  readonly requiresWriteToken: false
+  readonly readsFrom?: readonly SharedAssetSubStoreId[]
+  readonly writesTo?: readonly {
+    readonly subStoreId: SharedAssetSubStoreId
+    readonly writeMode: SlotAssetWriteMode
+  }[]
+}
+
 /** Immutable compiled policy object merged across L-Sys ⊕ L-Org ⊕ L-Repo (1:1 domain alignment). */
 export interface CompiledPolicy {
   readonly snapshot: PolicySnapshot
@@ -377,6 +389,7 @@ export interface CompiledPolicy {
     readonly floorPlugins: ReadonlySet<string>
     readonly plugins: Readonly<Record<string, { readonly enabled: boolean; readonly config: Readonly<Record<string, unknown>> }>>
     readonly skillsAndSpecs: readonly MountedSemanticAsset[]
+    readonly slotPlugins?: Readonly<Record<string, SlotPluginOverride>>
   }
   readonly verification: {
     readonly docOnlyExemptGlobs: readonly string[]

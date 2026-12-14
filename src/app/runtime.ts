@@ -195,6 +195,21 @@ export class Runtime extends Service implements SourceHost {
             corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, { state: 'merged' })
           }
         },
+        listOpenTargets: (repoKey) => {
+          const targetBranch = policyEngine?.getCompiled(repoKey).snapshot.targetBranch ?? 'main'
+          const results: Array<{ targetKind: 'issue' | 'pr'; targetNumber: number; targetBranch: string; changedPaths: string[] }> = []
+          for (const src of ['github', 'gitcode'] as const) {
+            for (const item of corpus.listOpen(src, repoKey, undefined, 200)) {
+              results.push({
+                targetKind: item.pull ? 'pr' : 'issue',
+                targetNumber: item.number,
+                targetBranch,
+                changedPaths: [...(item.changedPaths ?? [])],
+              })
+            }
+          }
+          return results
+        },
         onDraftResolved: (ev) => {
           // Always relay real maintainer review state transitions to the main Session so it reflects
           // `待评审 -> 已审批执行 / 改判放行 / 跳过外发 / 否决` and exact executed actions!
@@ -342,7 +357,7 @@ export class Runtime extends Service implements SourceHost {
         confirmIssue: ticket => confirmation.hold(ticket),
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.disposers.push(policyEngine.onTakeover((ticketId, session) => {
-        if (session.phase === 'handed_over') {
+        if (session.phase === 'taking_over' || session.phase === 'handed_over') {
           this.executor.pauseForTakeover(ticketId, session.reason ?? `Human takeover by ${session.operatorLogin}`)
         } else if (session.phase === 'resumed') {
           this.executor.resumeFromTakeover(ticketId)
@@ -802,6 +817,16 @@ export class Runtime extends Service implements SourceHost {
                 ...(delivery ? { deliveryState: delivery.deliveryState } : {}),
               },
             })
+            if (event.blocked || event.outcome === 'changes_requested') {
+              policyEngine.proposeCriterionCandidate({
+                repoKey: event.repo,
+                subStoreId: 'criterion.code_review_rule',
+                slotId: 'pr.code-review',
+                sourcePlugin: event.plugin,
+                summary: `[PR #${event.number}] ${event.detail || event.outcome}`,
+                payload: { source: event.source, prNumber: event.number, outcome: event.outcome },
+              })
+            }
           } catch { /* best-effort L1 evidence ledger append */ }
         })
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
@@ -858,12 +883,42 @@ export class Runtime extends Service implements SourceHost {
         this.inFlight.add(task)
         void task.finally(() => { this.inFlight.delete(task) })
       }
+      const admitViaIngressLane = (params: {
+        readonly host: 'github' | 'gitcode'
+        readonly kind: 'issue' | 'pr'
+        readonly number: number
+        readonly actorLogin: string
+        readonly explicitMention: boolean
+        readonly stage: string
+      }): boolean => {
+        const forge = forges.get(params.host)
+        const repo = forge?.repository || policyEngine.getCompiled().snapshot.repoKey
+        const platform = params.host === 'github' ? 'github' : 'atomgit'
+        const actorLogin = params.actorLogin || 'external'
+        const resolvedRole = policyEngine.resolveActorRole({ login: actorLogin, isHuman: true }, repo).role
+        const res = policyEngine.submitIngressEvent({
+          deliveryId: `${params.host}:${params.stage}:${params.kind}:${params.number}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+          object: { platform, repo, kind: params.kind, nativeId: String(params.number) },
+          actor: { login: actorLogin, isHuman: true, platformRole: resolvedRole },
+          addressedToAgent: params.explicitMention,
+          boundTickets: [],
+        }, repo)
+        if (res.decision.verdict === 'log_only') {
+          log(`ingress lane-3 degraded ${params.host} ${params.kind} #${params.number} to log_only (${res.decision.reasonCode})`)
+          return false
+        }
+        // Drain one item from the priority dispatcher (`preempt > committed > public_eval`) to track live occupancy cleanly
+        policyEngine.ingressDispatcher.dequeueNext()
+        return true
+      }
       const runIssueGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
+        if (!admitViaIngressLane({ host, kind: 'issue', number, actorLogin: preloaded?.user?.login ?? 'external', explicitMention: false, stage: 'issue-gate' })) return false
         if ((await community.guardItem(number, false, host, preloaded)).blocked) return false
         if ((await dedup.run(number, false, host, preloaded)).blocked) return false
         return true
       }
       const runPullGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
+        if (!admitViaIngressLane({ host, kind: 'pr', number, actorLogin: preloaded?.user?.login ?? 'external', explicitMention: false, stage: 'pull-gate' })) return false
         if ((await community.guardItem(number, true, host, preloaded)).blocked) return false
         if ((await dedup.run(number, true, host, preloaded)).blocked) return false
         if ((await community.checkPull(number, host, preloaded)).blocked) return false
@@ -949,6 +1004,14 @@ export class Runtime extends Service implements SourceHost {
           const number = Number(trigger.meta.number)
           if (number) {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
+            admitViaIngressLane({
+              host,
+              kind: trigger.meta.isPr === true ? 'pr' : 'issue',
+              number,
+              actorLogin: trigger.actor.id,
+              explicitMention: true,
+              stage: 'delegate',
+            })
             const decision = await community.guardComment({
               source: host,
               number,
