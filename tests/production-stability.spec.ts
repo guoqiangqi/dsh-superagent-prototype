@@ -1,7 +1,9 @@
 import { createHmac } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
@@ -420,6 +422,148 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
       // 3. SQLite integrity check remains 'ok' after stress burst
       const integrity = store.db.prepare('PRAGMA integrity_check').get() as { integrity_check: string }
       expect(integrity.integrity_check).toBe('ok')
+    } finally {
+      bridge.dispose()
+      store.close()
+    }
+  })
+
+  it('incrementally consumes delivery_profile_feedback into real trust-gate & maintainer-triage SQLite stores with strict idempotency', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prod-profile-consumers-'))
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({
+      sources: { gitcode: { enabled: true, config: { repository: 'cann/ops-nn' } } },
+    }))
+    process.env.COMMUNITY_PANEL_OPERATOR_LOGIN = 'admin-ops'
+
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      initialSourceMode: 'hybrid',
+      featureFlags: { deliveryClosureAssetFeedback: true },
+    })
+    bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['admin-ops'] } } }, 'admin-ops')
+    const req = makeHttpHarness(store, bridge)
+
+    // Copy real production-schema trust-gate SQLite into tmpdir so repo data file is never mutated
+    const trustSrc = resolve('packages/dsh-contributor-trust-gate/data/cann_ops_nn-contributor-profiles.sqlite')
+    const trustDbPath = join(dir, 'trust-profiles.sqlite')
+    copyFileSync(trustSrc, trustDbPath)
+
+    // Create real-schema maintainer-triage SQLite in tmpdir
+    const triageDbPath = join(dir, 'triage-profiles.sqlite')
+    const initTriage = new DatabaseSync(triageDbPath)
+    initTriage.exec(`
+      CREATE TABLE maintainer_profiles (
+        repository TEXT NOT NULL, handle TEXT NOT NULL, display_name TEXT NOT NULL, role TEXT NOT NULL,
+        roles_json TEXT NOT NULL, modules_json TEXT NOT NULL, owned_paths_json TEXT NOT NULL,
+        recent_touched_paths_json TEXT NOT NULL, open_issues_assigned INTEGER, open_prs_reviewing INTEGER,
+        open_prs_engaged INTEGER, recent_2d_handled INTEGER, recent_7d_handled INTEGER, recent_30d_handled INTEGER,
+        median_response_hours REAL, availability TEXT NOT NULL, max_active_wip REAL, tags_json TEXT NOT NULL,
+        PRIMARY KEY (repository, handle)
+      );
+      INSERT INTO maintainer_profiles VALUES (
+        'cann/ops-nn', 'maint-alice', 'Alice', 'maintainer', '["maintainer"]', '["kernels"]', '["kernels/"]',
+        '[]', 2, 3, 4, 1, 5, 12, 4.5, 'available', 6.0, '[]'
+      );
+    `)
+    initTriage.close()
+
+    try {
+      // Emit 2 delivery closure events: one for an existing contributor (`KaranocaVe`), one for a cold-start newcomer
+      bridge.slotAdapters.runDeliveryClosureFeedback({
+        source: 'gitcode', repoKey: 'cann/ops-nn', prNumber: 501, outcome: 'merged',
+        headSha: 'aaaa1111bbbb2222', mergedSha: 'cccc3333dddd4444',
+        authorLogin: 'KaranocaVe', reviewerLogins: ['maint-alice', 'non-roster-guest'],
+        confirmedByMaintainer: false, operatorLogin: 'maint-alice', npuVerification: 'passed',
+      })
+      bridge.slotAdapters.runDeliveryClosureFeedback({
+        source: 'gitcode', repoKey: 'cann/ops-nn', prNumber: 502, outcome: 'merged',
+        headSha: 'eeee5555ffff6666', mergedSha: '777788889999aaaa',
+        authorLogin: 'brand-new-contributor', reviewerLogins: ['maint-alice'],
+        confirmedByMaintainer: false, operatorLogin: 'maint-alice', npuVerification: 'not_required',
+      })
+
+      const mockFetch = async (url: string, init?: RequestInit) => {
+        const u = new URL(url)
+        const path = u.pathname.replace(/^\/orchestrator\/api\//, '') + u.search
+        const res = await req(init?.method ?? 'GET', path, init?.body ? String(init.body) : undefined)
+        return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => res.json }
+      }
+
+      const trustMod: any = await import(pathToFileURL(resolve('packages/dsh-contributor-trust-gate/feedback-consumer.mjs')).href)
+      const triageMod: any = await import(pathToFileURL(resolve('packages/dsh-maintainer-triage/feedback-consumer.mjs')).href)
+
+      const trustBeforeDb = new DatabaseSync(trustDbPath, { readOnly: true })
+      const beforeKaran = JSON.parse(String((trustBeforeDb.prepare("SELECT profile_json FROM contributor_profiles WHERE handle = 'KaranocaVe'").get() as any).profile_json))
+      trustBeforeDb.close()
+
+      // 1. Run trust-gate consumer (consumes 2 events & acks)
+      const trustRun1 = await trustMod.consumeDeliveryFeedback({
+        apiBaseUrl: 'http://127.0.0.1:3082/orchestrator/api',
+        storePath: trustDbPath,
+        repoKey: 'cann/ops-nn',
+        fetchImpl: mockFetch,
+      })
+      expect(trustRun1.fetchedCount).toBe(2)
+      expect(trustRun1.appliedCount).toBe(2)
+      expect(trustRun1.ackedCount).toBe(2)
+
+      // Verify updated existing contributor + cold-start newcomer (unmeasured fields remain null)
+      const trustAfterDb = new DatabaseSync(trustDbPath, { readOnly: true })
+      const afterKaran = JSON.parse(String((trustAfterDb.prepare("SELECT profile_json FROM contributor_profiles WHERE handle = 'KaranocaVe'").get() as any).profile_json))
+      const newDev = JSON.parse(String((trustAfterDb.prepare("SELECT profile_json FROM contributor_profiles WHERE handle = 'brand-new-contributor'").get() as any).profile_json))
+      trustAfterDb.close()
+      expect(afterKaran.merged_prs_count).toBe(beforeKaran.merged_prs_count + 1)
+      expect(afterKaran.open_prs_count).toBe(Math.max(0, beforeKaran.open_prs_count - 1))
+      expect(newDev.merged_prs_count).toBe(1)
+      expect(newDev.issue_validity_rate_decayed).toBeNull()
+
+      // 2. Run maintainer-triage consumer independently (same 2 events still unacked for `maintainer-triage`)
+      const triageRun1 = await triageMod.consumeDeliveryFeedback({
+        apiBaseUrl: 'http://127.0.0.1:3082/orchestrator/api',
+        storePath: triageDbPath,
+        repoKey: 'cann/ops-nn',
+        fetchImpl: mockFetch,
+      })
+      expect(triageRun1.fetchedCount).toBe(2)
+      expect(triageRun1.appliedCount).toBe(2)
+      expect(triageRun1.ackedCount).toBe(2)
+
+      const triageAfterDb = new DatabaseSync(triageDbPath, { readOnly: true })
+      const maintRow = triageAfterDb.prepare("SELECT open_prs_reviewing, open_prs_engaged, recent_2d_handled, recent_7d_handled, recent_30d_handled FROM maintainer_profiles WHERE handle = 'maint-alice'").get() as any
+      const guestRow = triageAfterDb.prepare("SELECT 1 FROM maintainer_profiles WHERE handle = 'non-roster-guest'").get()
+      triageAfterDb.close()
+      expect(maintRow).toEqual({
+        open_prs_reviewing: 1, // 3 - 2
+        open_prs_engaged: 2,   // 4 - 2
+        recent_2d_handled: 3,  // 1 + 2
+        recent_7d_handled: 7,  // 5 + 2
+        recent_30d_handled: 14, // 12 + 2
+      })
+      expect(guestRow).toBeUndefined() // Never fabricates non-roster reviewers
+
+      // 3. Re-running both consumers is a strict no-op (0 fetched, 0 double-counting)
+      const trustRun2 = await trustMod.consumeDeliveryFeedback({
+        apiBaseUrl: 'http://127.0.0.1:3082/orchestrator/api',
+        storePath: trustDbPath,
+        repoKey: 'cann/ops-nn',
+        fetchImpl: mockFetch,
+      })
+      const triageRun2 = await triageMod.consumeDeliveryFeedback({
+        apiBaseUrl: 'http://127.0.0.1:3082/orchestrator/api',
+        storePath: triageDbPath,
+        repoKey: 'cann/ops-nn',
+        fetchImpl: mockFetch,
+      })
+      expect(trustRun2.fetchedCount).toBe(0)
+      expect(triageRun2.fetchedCount).toBe(0)
+
+      // Direct local replay of already-applied receipts also skips cleanly
+      const allFb = bridge.listDeliveryFeedback({ repoKey: 'cann/ops-nn', onlyUnacked: false })
+      expect(trustMod.applyDeliveryFeedbackToTrustStore(trustDbPath, allFb.items).appliedCount).toBe(0)
+      expect(triageMod.applyDeliveryFeedbackToTriageStore(triageDbPath, allFb.items).appliedCount).toBe(0)
     } finally {
       bridge.dispose()
       store.close()
