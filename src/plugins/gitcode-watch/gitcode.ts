@@ -15,7 +15,7 @@ import { adoptGitcodePull, gitcodePullsOf, settleMergedGitcodeIssues } from './g
 import { gitcodeBranchCiTrigger, gitcodeCiTrigger, gitcodeCommentTrigger, gitcodeIssueTrigger, gitcodePage, gitcodePullTrigger, gitcodeThreadKey, parseGitcodeThread, SOURCE, unwrapTwinProvenance, type GitcodeNote, type UnwrappedTwinProvenance } from './gitcode-trigger.ts'
 
 const GitcodeConfigBaseSchema = GitcodeAccountsSchema.extend({
-  pollSeconds: z.number().int().min(60).max(3600).default(60),
+  pollSeconds: z.number().int().min(30).max(3600).default(30),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   maintainersFile: OptionalRosterPathSchema.default(''),
   ownersFile: OptionalRosterPathSchema.default(''),
@@ -115,7 +115,7 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
       hint: { zh: '私有化部署可填写自定义域名（不含 https://），留空使用 gitcode.com。', en: 'Optional custom host name for self-hosted instances (without https://); empty uses gitcode.com.' } },
     { key: 'apiBase', type: 'text', advanced: true, label: { zh: 'API v5 地址（可选）', en: 'API v5 base URL (optional)' },
       hint: { zh: '留空自动从域名推导 https://api.<host>/api/v5。', en: 'Leave empty to derive https://api.<host>/api/v5 from the host.' } },
-    { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' } },
+    { key: 'pollSeconds', type: 'number', advanced: true, min: 30, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new issues' },
       hint: { zh: '打开后做规范检查并按模块指派负责人。从打开时开始，不补读以前的。', en: 'Checks new issues and assigns the module owner. Starts when switched on; earlier ones are not read.' } },
@@ -234,7 +234,7 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       pendingImmediatePass = false
       const config = ctx.config<GitcodeConfig>(SOURCE)
-      let interval = config?.pollSeconds ?? 60
+      let interval = config?.pollSeconds ?? 30
       try {
         if (!config) ctx.report('gitcode', health('paused', 'sourceOff'))
         else if (!ready(config)) ctx.report('gitcode', { state: 'paused', detail: '填写 GitCode 仓库、账号和令牌后开始轮询。' })

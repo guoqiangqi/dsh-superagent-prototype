@@ -866,11 +866,11 @@ describe('github source', () => {
         return 'HTTP/2.0 200 OK\r\n\r\n[]'
       })
       const flaky = await start({}, { enabled: true, config: { failuresBeforeError: 2 } })
-      // Each round reads its notifications once, then waits a minute for the next.
+      // Each round reads its notifications once, then waits 30 seconds for the next.
       const until = async (count: number) => {
         while (round < count) {
           await vi.waitFor(() => expect(round).toBeGreaterThan(0))
-          if (round < count) await vi.advanceTimersByTimeAsync(60_000)
+          if (round < count) await vi.advanceTimersByTimeAsync(30_000)
         }
       }
       await until(3)
@@ -1117,7 +1117,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(1, 3, eof)).toBeUndefined()
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
-  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, maintainersFile: '', ownersFile: '', observeIssues: false,
+  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 30, failuresBeforeError: 3, maintainersFile: '', ownersFile: '', observeIssues: false,
     observePulls: false, observeComments: false, observeCi: false })
 })
 describe('feishu event consumer', () => {
