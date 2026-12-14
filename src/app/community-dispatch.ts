@@ -540,6 +540,22 @@ export class CommunityDispatch {
       savedWork: draft.verdict !== 'needs_more_info',
       detail: draft.summary,
     })
+    try {
+      this.policyEngine?.appendVerificationEvidence({
+        repoKey: forge.repository,
+        subStoreId: 'evidence.sandbox_reproduction',
+        slotId: 'issue.sandbox-repro',
+        targetKind: 'issue',
+        targetNumber: current.number,
+        pluginId: 'issue-verify',
+        summary: draft.summary,
+        payload: {
+          source: forge.source,
+          verdict: draft.verdict,
+          confidence: draft.confidence,
+        },
+      })
+    } catch { /* best-effort L1 evidence ledger append */ }
     return draft
   }
 
@@ -910,6 +926,25 @@ export class CommunityDispatch {
         number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker || diagnosis.kind === 'eng_infra_fault',
         detail,
       })
+      try {
+        this.policyEngine?.appendVerificationEvidence({
+          repoKey: forge.repository,
+          subStoreId: 'evidence.ci_build_log',
+          slotId: 'pr.ci-orchestrator',
+          targetKind: 'pr',
+          targetNumber: number,
+          commitSha: headSha,
+          pluginId: 'ci-doctor',
+          summary: detail,
+          payload: {
+            source: forge.source,
+            kind: diagnosis.kind,
+            jobName: diagnosis.jobName,
+            reran: nextReruns > priorReruns,
+            wokeWorker,
+          },
+        })
+      } catch { /* best-effort L1 evidence ledger append */ }
     } catch (error) {
       this.log(`ci-doctor ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }

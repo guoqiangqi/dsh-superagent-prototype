@@ -66,8 +66,10 @@ import {
   type RosterResolutionResult,
   type ScenarioId,
   type ShadowLedgerRecord,
+  type SharedAssetSubStoreId,
   type SigRosterBundle,
   type TakeoverSessionRecord,
+  type WorkflowPluginSlotId,
   type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
 import { stringify as stringifyYaml } from 'yaml'
@@ -75,11 +77,16 @@ import type { Forge, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
+import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
+import { GovernanceSlotAdapters } from './governance-slot-adapters.ts'
 import {
   SqlitePolicyStateStore,
   type DecisionTargetBinding,
+  type PersistedAdoptionEdgeRecord,
   type PersistedConfirmedDecisionRecord,
+  type PersistedCriterionCandidateRecord,
   type PersistedDecisionRecord,
+  type PersistedVerificationEvidenceRecord,
   type PolicyDecisionStats,
 } from './policy-state-store.ts'
 import type { Store } from './store.ts'
@@ -222,6 +229,8 @@ export interface PolicyEngineBridgeOptions {
   }) => void
   /** Called whenever a held draft is resolved (approved with final decision/override, or rejected) so Runtime can sync gate caches and resume downstream flow. */
   readonly onDraftResolved?: (ev: DraftResolutionEvent) => void
+  /** Optional overrides for external-dependency governance feature flags (all default to `false` / OFF). */
+  readonly featureFlags?: Partial<GovernanceFeatureFlags>
 }
 
 /** Structured maintainer override options when submitting a final conclusion for a held governance step. */
@@ -308,6 +317,7 @@ const inFlightDraftResolutions = new Map<string, { operator: string; startedAt: 
 /** Bridges `@community-workflows/policy-engine` (P1–P5, Gate ③, RBAC, circuits, takeovers) into `dsh-superagent` Runtime. */
 export class PolicyEngineBridge {
   readonly stateStore: SqlitePolicyStateStore
+  readonly slotAdapters: GovernanceSlotAdapters
   readonly service: PolicyEngineCordisService
   private readonly ctx?: Context
   private readonly store: Store
@@ -354,6 +364,7 @@ export class PolicyEngineBridge {
     this.health = options.health
     this.log = options.log ?? (() => {})
     this.stateStore = new SqlitePolicyStateStore(options.store.db)
+    this.slotAdapters = new GovernanceSlotAdapters(this.stateStore, options.featureFlags)
     for (const tid of this.stateStore.listActiveTakeoverTicketIds()) {
       this.activeTakeoverTickets.add(tid)
     }
@@ -3064,13 +3075,156 @@ export class PolicyEngineBridge {
     this.stateStore.revokeWriteLease(leaseId)
   }
 
-  /** Persists a maintainer-confirmed collaboration decision (dedup/PR selection/etc.) into SQLite across restarts. */
+  /** Persists a maintainer-confirmed collaboration decision (dedup/PR selection/etc.) into SQLite across restarts and maintains AdoptionEdges. */
   saveConfirmedDecision(record: PersistedConfirmedDecisionRecord, repoKey?: string): void {
-    this.stateStore.saveConfirmedDecision(repoKey?.trim() || this.currentRepoKey(), record)
+    const resolvedRepo = repoKey?.trim() || this.currentRepoKey()
+    this.stateStore.saveConfirmedDecision(resolvedRepo, record)
+    if (record.revision > 1) {
+      this.stateStore.invalidateAdoptionEdgesForDecision({
+        repoKey: resolvedRepo,
+        decisionId: record.decisionId,
+        newRevision: record.revision,
+        reason: `Decision ${record.decisionId} revised to revision ${record.revision}`,
+      })
+    }
+    const targetKind: 'issue' | 'pr' = record.kind === 'competing_pr_selection' ? 'pr' : 'issue'
+    for (const num of record.relatedNumbers) {
+      if (!Number.isFinite(num) || num <= 0) continue
+      this.stateStore.recordAdoptionEdge({
+        repoKey: resolvedRepo,
+        decisionId: record.decisionId,
+        decisionRevision: record.revision,
+        targetKind,
+        targetNumber: num,
+        adoptedAt: record.confirmedAt,
+      })
+    }
   }
 
   listConfirmedDecisions(limit = 200, repoKey?: string): readonly PersistedConfirmedDecisionRecord[] {
     return this.stateStore.listConfirmedDecisions(repoKey?.trim() ? [repoKey.trim()] : this.activeRepoKeys(), limit)
+  }
+
+  /** Returns the active governance feature flags (all external-dependency flags default to `false`). */
+  getFeatureFlags(): GovernanceFeatureFlags {
+    return this.slotAdapters.getFeatureFlags()
+  }
+
+  recordAdoptionEdge(input: {
+    readonly repoKey?: string
+    readonly decisionId: string
+    readonly decisionRevision: number
+    readonly targetKind: 'issue' | 'pr'
+    readonly targetNumber: number
+    readonly ticketId?: string
+    readonly adoptedAt?: string
+  }): PersistedAdoptionEdgeRecord {
+    return this.stateStore.recordAdoptionEdge({
+      ...input,
+      repoKey: input.repoKey?.trim() || this.currentRepoKey(),
+    })
+  }
+
+  invalidateAdoptionEdgesForDecision(input: {
+    readonly repoKey?: string
+    readonly decisionId: string
+    readonly newRevision?: number
+    readonly reason?: string
+    readonly invalidatedAt?: string
+  }): readonly PersistedAdoptionEdgeRecord[] {
+    return this.stateStore.invalidateAdoptionEdgesForDecision({
+      ...input,
+      repoKey: input.repoKey?.trim() || this.currentRepoKey(),
+    })
+  }
+
+  listAdoptionEdges(filter?: {
+    readonly repoKey?: string
+    readonly decisionId?: string
+    readonly targetKind?: 'issue' | 'pr'
+    readonly targetNumber?: number
+    readonly status?: 'active' | 'invalidated'
+    readonly limit?: number
+  }): readonly PersistedAdoptionEdgeRecord[] {
+    return this.stateStore.listAdoptionEdges({
+      ...filter,
+      repoKey: filter?.repoKey?.trim() ? [filter.repoKey.trim()] : this.activeRepoKeys(),
+    })
+  }
+
+  appendVerificationEvidence(input: {
+    readonly evidenceId?: string
+    readonly repoKey?: string
+    readonly subStoreId: SharedAssetSubStoreId
+    readonly slotId: WorkflowPluginSlotId
+    readonly targetKind: 'issue' | 'pr'
+    readonly targetNumber: number
+    readonly commitSha?: string
+    readonly pluginId: string
+    readonly summary: string
+    readonly payload?: Readonly<Record<string, unknown>>
+    readonly recordedAt?: string
+  }): PersistedVerificationEvidenceRecord {
+    return this.stateStore.appendVerificationEvidence({
+      ...input,
+      repoKey: input.repoKey?.trim() || this.currentRepoKey(),
+    })
+  }
+
+  listVerificationEvidence(filter?: {
+    readonly repoKey?: string
+    readonly subStoreId?: SharedAssetSubStoreId
+    readonly targetKind?: 'issue' | 'pr'
+    readonly targetNumber?: number
+    readonly commitSha?: string
+    readonly limit?: number
+  }): readonly PersistedVerificationEvidenceRecord[] {
+    return this.stateStore.listVerificationEvidence({
+      ...filter,
+      repoKey: filter?.repoKey?.trim() ? [filter.repoKey.trim()] : this.activeRepoKeys(),
+    })
+  }
+
+  proposeCriterionCandidate(input: {
+    readonly candidateId?: string
+    readonly repoKey?: string
+    readonly subStoreId: SharedAssetSubStoreId
+    readonly slotId: WorkflowPluginSlotId
+    readonly sourcePlugin: string
+    readonly scopePaths?: readonly string[]
+    readonly summary: string
+    readonly payload?: Readonly<Record<string, unknown>>
+    readonly createdAt?: string
+  }): PersistedCriterionCandidateRecord {
+    return this.stateStore.proposeCriterionCandidate({
+      ...input,
+      repoKey: input.repoKey?.trim() || this.currentRepoKey(),
+    })
+  }
+
+  confirmCriterionCandidate(input: {
+    readonly candidateId: string
+    readonly confirmedBy: string
+    readonly confirmedByMaintainer: boolean
+    readonly confirmedAt?: string
+  }): PersistedCriterionCandidateRecord | undefined {
+    return this.stateStore.confirmCriterionCandidate(input)
+  }
+
+  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt?: string): boolean {
+    return this.stateStore.rejectCriterionCandidate(candidateId, operatorLogin, rejectedAt)
+  }
+
+  listCriterionCandidates(filter?: {
+    readonly repoKey?: string
+    readonly subStoreId?: SharedAssetSubStoreId
+    readonly status?: 'pending' | 'confirmed' | 'rejected'
+    readonly limit?: number
+  }): readonly PersistedCriterionCandidateRecord[] {
+    return this.stateStore.listCriterionCandidates({
+      ...filter,
+      repoKey: filter?.repoKey?.trim() ? [filter.repoKey.trim()] : this.activeRepoKeys(),
+    })
   }
 
   setCardState(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human', repoKey?: string): void {

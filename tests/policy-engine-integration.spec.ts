@@ -3789,3 +3789,365 @@ it('preserves active human takeover, pending drafts, confirmed decisions, card s
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('enforces Three-Stores-One-Profile L1 ledgers, runtime anti-poisoning boundaries, and AdoptionEdge revision invalidation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'policy-l1-ledgers-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  store.saveSettings(SettingsSchema.parse({
+    sources: { gitcode: { enabled: true, config: { repository: 'cann/ops-nn' } } },
+  }))
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    initialSourceMode: 'hybrid',
+  })
+  try {
+    // 1. Runtime anti-poisoning guard: spec_skill.* is strictly read-only at runtime
+    expect(() => bridge.appendVerificationEvidence({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'spec_skill.high_risk_verification_rule',
+      slotId: 'issue.sandbox-repro',
+      targetKind: 'issue',
+      targetNumber: 101,
+      pluginId: 'malicious-plugin',
+      summary: 'attempt to overwrite protected spec',
+    })).toThrow(/L_SYS_SPEC_SKILL_RUNTIME_READONLY/)
+
+    // 2. Runtime anti-poisoning guard: auto_append_fact into criterion.* is forbidden
+    expect(() => bridge.appendVerificationEvidence({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'criterion.code_review_rule',
+      slotId: 'pr.code-review',
+      targetKind: 'pr',
+      targetNumber: 42,
+      pluginId: 'pr-reviewer',
+      summary: 'attempt to bypass maintainer confirmation',
+    })).toThrow(/L_SYS_CRITERION_DIRECT_WRITE_FORBIDDEN/)
+
+    // 3. Append-only verification_evidence_store: INSERT OR IGNORE preserves immutability
+    const first = bridge.appendVerificationEvidence({
+      evidenceId: 'evd-fixed-1',
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'evidence.sandbox_reproduction',
+      slotId: 'issue.sandbox-repro',
+      targetKind: 'issue',
+      targetNumber: 101,
+      pluginId: 'issue-verify',
+      summary: 'original reproduction fact',
+      payload: { reproduced: true, exitCode: 1 },
+    })
+    bridge.appendVerificationEvidence({
+      evidenceId: 'evd-fixed-1',
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'evidence.sandbox_reproduction',
+      slotId: 'issue.sandbox-repro',
+      targetKind: 'issue',
+      targetNumber: 101,
+      pluginId: 'issue-verify',
+      summary: 'tampered summary should be ignored',
+      payload: { reproduced: false },
+    })
+    const listedEvidence = bridge.listVerificationEvidence({ repoKey: 'cann/ops-nn', targetKind: 'issue', targetNumber: 101 })
+    expect(listedEvidence).toHaveLength(1)
+    expect(listedEvidence[0]?.evidenceId).toBe(first.evidenceId)
+    expect(listedEvidence[0]?.summary).toBe('original reproduction fact')
+    expect(listedEvidence[0]?.payload).toEqual({ reproduced: true, exitCode: 1 })
+
+    // 4. Criterion candidate lifecycle: propose -> reject non-maintainer commit -> allow maintainer commit
+    const cand = bridge.proposeCriterionCandidate({
+      candidateId: 'crit-review-1',
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'criterion.code_review_rule',
+      slotId: 'pr.code-review',
+      sourcePlugin: 'pr-reviewer',
+      scopePaths: ['kernels/flash_attention/**'],
+      summary: 'Always validate tensor alignment before AscendC kernel launch',
+    })
+    expect(cand.status).toBe('pending')
+    expect(() => bridge.confirmCriterionCandidate({
+      candidateId: 'crit-review-1',
+      confirmedBy: 'contributor-x',
+      confirmedByMaintainer: false,
+    })).toThrow(/L_SYS_CRITERION_CONFIRMATION_REQUIRED/)
+
+    const confirmed = bridge.confirmCriterionCandidate({
+      candidateId: 'crit-review-1',
+      confirmedBy: 'maint-alice',
+      confirmedByMaintainer: true,
+    })
+    expect(confirmed?.status).toBe('confirmed')
+    expect(confirmed?.confirmedBy).toBe('maint-alice')
+    expect(bridge.listCriterionCandidates({ repoKey: 'cann/ops-nn', status: 'confirmed' })).toHaveLength(1)
+
+    // 5. AdoptionEdge recording + targeted invalidation when Decision revision bumps
+    bridge.saveConfirmedDecision({
+      decisionId: 'DEC-DEDUP-10',
+      revision: 1,
+      kind: 'root_cause_dedup',
+      summary: 'Issues #10 and #11 share same root cause',
+      primaryNumber: 10,
+      relatedNumbers: [10, 11],
+      confirmedBy: 'maint-alice',
+      confirmedAt: '2026-12-14T01:00:00Z',
+    }, 'cann/ops-nn')
+    // A downstream issue #99 also adopts DEC-DEDUP-10@1
+    bridge.recordAdoptionEdge({
+      repoKey: 'cann/ops-nn',
+      decisionId: 'DEC-DEDUP-10',
+      decisionRevision: 1,
+      targetKind: 'issue',
+      targetNumber: 99,
+      ticketId: 'tkt-99',
+    })
+    expect(bridge.listAdoptionEdges({ repoKey: 'cann/ops-nn', decisionId: 'DEC-DEDUP-10', status: 'active' })).toHaveLength(3)
+
+    // Revising DEC-DEDUP-10 to revision 2 (keeping #10, dropping #11) must invalidate #11 and #99 while refreshing #10 to rev 2
+    bridge.saveConfirmedDecision({
+      decisionId: 'DEC-DEDUP-10',
+      revision: 2,
+      kind: 'root_cause_dedup',
+      summary: 'Revised: only #10 remains in root cause group',
+      primaryNumber: 10,
+      relatedNumbers: [10],
+      confirmedBy: 'maint-alice',
+      confirmedAt: '2026-12-14T02:00:00Z',
+    }, 'cann/ops-nn')
+    const activeEdges = bridge.listAdoptionEdges({ repoKey: 'cann/ops-nn', decisionId: 'DEC-DEDUP-10', status: 'active' })
+    const invalidatedEdges = bridge.listAdoptionEdges({ repoKey: 'cann/ops-nn', decisionId: 'DEC-DEDUP-10', status: 'invalidated' })
+    expect(activeEdges.map(e => [e.targetNumber, e.decisionRevision])).toEqual([[10, 2]])
+    expect(invalidatedEdges.map(e => e.targetNumber).sort((a, b) => a - b)).toEqual([11, 99])
+  } finally {
+    bridge.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and validates full enabled behavior', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'policy-slot-adapters-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  store.saveSettings(SettingsSchema.parse({
+    sources: { gitcode: { enabled: true, config: { repository: 'cann/ops-nn' } } },
+  }))
+
+  // Part A: Default configuration -> every single flag MUST be false and every adapter MUST no-op cleanly
+  const defaultBridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    initialSourceMode: 'hybrid',
+  })
+  try {
+    const flags = defaultBridge.getFeatureFlags()
+    expect(flags).toEqual({
+      sandboxReproExecution: false,
+      assistedFixAutoClaim: false,
+      externalCiNpuOrchestrator: false,
+      npuShaHardwareReceiptGate: false,
+      deliveryClosureAssetFeedback: false,
+      thirdPartySlotManifestLoader: false,
+    })
+
+    const r1 = await defaultBridge.slotAdapters.runSandboxReproduction({ repoKey: 'cann/ops-nn', issueNumber: 1 })
+    const r2 = defaultBridge.slotAdapters.evaluateAssistedFixAutoClaim({ isGoodFirstIssue: true, hasHumanAssignee: false, openedAtIso: '2026-12-01T00:00:00Z' })
+    const r3 = defaultBridge.slotAdapters.planExternalCiNpuOrchestration({
+      repoKey: 'cann/ops-nn', prNumber: 2, targetBranch: 'main', changedPaths: ['README.md'], compiled: defaultBridge.getCompiled(),
+    })
+    const r4 = defaultBridge.slotAdapters.verifyNpuShaHardwareReceipt({
+      repoKey: 'cann/ops-nn', prNumber: 2, headSha: 'abc123', requiredHardwareLabels: ['npu-a2'],
+    })
+    const r5 = defaultBridge.slotAdapters.runDeliveryClosureFeedback({
+      repoKey: 'cann/ops-nn', prNumber: 2, outcome: 'merged', authorLogin: 'dev1', reviewerLogins: ['m1'], confirmedByMaintainer: true, operatorLogin: 'm1',
+    })
+    const r6 = defaultBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'ext-reviewer', version: '1.0.0', slotId: 'pr.code-review', allowPluginWriteToken: false, readsFrom: [], writesTo: [],
+    })
+    for (const r of [r1, r2, r3, r4, r5, r6]) {
+      expect(r.enabled).toBe(false)
+      expect(r.skipped).toBe(true)
+    }
+    // Zero side effects written to evidence ledger when disabled
+    expect(defaultBridge.listVerificationEvidence({ repoKey: 'cann/ops-nn' })).toHaveLength(0)
+  } finally {
+    defaultBridge.dispose()
+  }
+
+  // Part B: Explicitly enabled via `featureFlags` override -> verify all 6 adapters
+  const enabledBridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    initialSourceMode: 'hybrid',
+    featureFlags: {
+      sandboxReproExecution: true,
+      assistedFixAutoClaim: true,
+      externalCiNpuOrchestrator: true,
+      npuShaHardwareReceiptGate: true,
+      deliveryClosureAssetFeedback: true,
+      thirdPartySlotManifestLoader: true,
+    },
+  })
+  try {
+    // 1. Sandbox reproduction appends immutable evidence + computes claim window
+    const repro = await enabledBridge.slotAdapters.runSandboxReproduction({
+      repoKey: 'cann/ops-nn',
+      issueNumber: 201,
+      runner: async () => ({ reproduced: true, summary: 'Reproduced OOM on Ascend910B', isGoodFirstIssue: true, claimWindowHours: 24 }),
+    })
+    expect(repro.enabled && repro.reproduced).toBe(true)
+    expect(repro.enabled && repro.goodFirstIssueClaimWindow).toEqual({ eligible: true, claimWindowHours: 24 })
+
+    // 2. Assisted-fix claim window respects active window and triggers after expiry
+    const tooEarly = enabledBridge.slotAdapters.evaluateAssistedFixAutoClaim({
+      isGoodFirstIssue: true,
+      hasHumanAssignee: false,
+      openedAtIso: '2026-12-14T00:00:00Z',
+      nowIso: '2026-12-14T12:00:00Z',
+      claimWindowHours: 24,
+    })
+    expect(tooEarly.enabled && tooEarly.eligibleForAutoFix).toBe(false)
+    const expired = enabledBridge.slotAdapters.evaluateAssistedFixAutoClaim({
+      isGoodFirstIssue: true,
+      hasHumanAssignee: false,
+      openedAtIso: '2026-12-12T00:00:00Z',
+      nowIso: '2026-12-14T01:00:00Z',
+      claimWindowHours: 48,
+    })
+    expect(expired.enabled && expired.eligibleForAutoFix).toBe(true)
+
+    // 3. External CI/NPU orchestration: doc-only exempt vs high-risk hardware protection & bounded flaky rerun
+    const baseCompiled = enabledBridge.getCompiled()
+    const syntheticCompiled = {
+      ...baseCompiled,
+      business: { ...baseCompiled.business, workflow: { ...baseCompiled.business.workflow, requireCiForMerge: false } },
+      verification: {
+        docOnlyExemptGlobs: ['docs/**', '**/*.md'],
+        rules: [{
+          id: 'npu-kernel',
+          paths: ['kernels/**'],
+          targetBranches: ['main'],
+          requiredCiJobs: ['ci-npu-ut'],
+          requiredHardwareLabels: ['npu-a2'],
+        }],
+      },
+    }
+    const highRiskPlan = enabledBridge.slotAdapters.planExternalCiNpuOrchestration({
+      repoKey: 'cann/ops-nn',
+      prNumber: 301,
+      headSha: 'sha_kernel_1',
+      targetBranch: 'main',
+      changedPaths: ['kernels/matmul.cpp'],
+      compiled: syntheticCompiled,
+      contributorTrustTier: 'high',
+      failureCategory: 'flaky_infra',
+      flakyRerunCount: 1,
+      maxFlakyReruns: 2,
+    })
+    expect(highRiskPlan.enabled && highRiskPlan.highRiskProtected).toBe(true)
+    expect(highRiskPlan.enabled && highRiskPlan.requiredHardwareLabels).toEqual(['npu-a2'])
+    expect(highRiskPlan.enabled && highRiskPlan.allowBoundedFlakyRerun).toBe(true)
+
+    const exhaustedFlaky = enabledBridge.slotAdapters.planExternalCiNpuOrchestration({
+      repoKey: 'cann/ops-nn',
+      prNumber: 301,
+      headSha: 'sha_kernel_1',
+      targetBranch: 'main',
+      changedPaths: ['kernels/matmul.cpp'],
+      compiled: syntheticCompiled,
+      failureCategory: 'flaky_infra',
+      flakyRerunCount: 2,
+      maxFlakyReruns: 2,
+    })
+    expect(exhaustedFlaky.enabled && exhaustedFlaky.allowBoundedFlakyRerun).toBe(false)
+
+    // 4. NPU SHA hardware receipt gate: fails before receipt / wrong SHA, passes once exact SHA receipt lands
+    const beforeReceipt = enabledBridge.slotAdapters.verifyNpuShaHardwareReceipt({
+      repoKey: 'cann/ops-nn',
+      prNumber: 301,
+      headSha: 'sha_kernel_1',
+      requiredHardwareLabels: ['npu-a2'],
+    })
+    expect(beforeReceipt.enabled && beforeReceipt.passed).toBe(false)
+    expect(beforeReceipt.enabled && beforeReceipt.missingHardwareLabels).toEqual(['npu-a2'])
+
+    enabledBridge.appendVerificationEvidence({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'evidence.npu_hardware_receipt',
+      slotId: 'pr.ci-orchestrator',
+      targetKind: 'pr',
+      targetNumber: 301,
+      commitSha: 'sha_kernel_1',
+      pluginId: 'ci-npu-runner',
+      summary: 'Ascend A2 hardware suite passed',
+      payload: { passed: true, hardwareLabels: ['npu-a2'] },
+    })
+    const afterReceipt = enabledBridge.slotAdapters.verifyNpuShaHardwareReceipt({
+      repoKey: 'cann/ops-nn',
+      prNumber: 301,
+      headSha: 'sha_kernel_1',
+      requiredHardwareLabels: ['npu-a2'],
+    })
+    expect(afterReceipt.enabled && afterReceipt.passed).toBe(true)
+    expect(afterReceipt.enabled && afterReceipt.matchedHardwareLabels).toEqual(['npu-a2'])
+
+    // 5. Delivery closure feedback commits approved criterion candidate + emits linked issue notices
+    enabledBridge.proposeCriterionCandidate({
+      candidateId: 'crit-delivery-1',
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'criterion.ci_fault_boundary',
+      slotId: 'pr.ci-orchestrator',
+      sourcePlugin: 'ci-doctor',
+      summary: 'Classify runner OOM exit 137 as eng_infra_fault',
+    })
+    const closure = enabledBridge.slotAdapters.runDeliveryClosureFeedback({
+      repoKey: 'cann/ops-nn',
+      prNumber: 301,
+      outcome: 'merged',
+      authorLogin: 'dev-zhang',
+      reviewerLogins: ['maint-alice', 'committer-bob'],
+      confirmedByMaintainer: true,
+      operatorLogin: 'maint-alice',
+      approvedCandidateIds: ['crit-delivery-1'],
+      linkedIssueNumbers: [201],
+    })
+    expect(closure.enabled && closure.committedCriteria).toHaveLength(1)
+    expect(closure.enabled && closure.linkedIssueNotices[0]?.issueNumber).toBe(201)
+
+    // 6. Third-party open-ecosystem slot registration: allows open slots, blocks core slots & unsafe writes
+    const registered = enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'team-b-ai-reviewer',
+      version: '2.1.0',
+      slotId: 'pr.code-review',
+      allowPluginWriteToken: false,
+      readsFrom: ['spec_skill.coding_design_spec', 'criterion.code_review_rule'],
+      writesTo: [
+        { subStoreId: 'evidence.review_closure_record', writeMode: 'auto_append_fact' },
+        { subStoreId: 'criterion.code_review_rule', writeMode: 'propose_candidate_criterion' },
+      ],
+    })
+    expect(registered.enabled && registered.registeredKey).toBe('pr.code-review:team-b-ai-reviewer@2.1.0')
+    expect(enabledBridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(1)
+
+    // Core self-built slot cannot be replaced by third-party plugin
+    expect(() => enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'rogue-merge-gate',
+      version: '1.0.0',
+      slotId: 'pr.merge-acceptance',
+      allowPluginWriteToken: false,
+      readsFrom: [],
+      writesTo: [],
+    })).toThrow(/core self-built slot/)
+
+    // Third-party plugin attempting direct criterion write or spec_skill write is rejected
+    expect(() => enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'poison-reviewer',
+      version: '1.0.0',
+      slotId: 'pr.code-review',
+      allowPluginWriteToken: false,
+      readsFrom: [],
+      writesTo: [{ subStoreId: 'criterion.code_review_rule', writeMode: 'auto_append_fact' }],
+    })).toThrow(/L_SYS_CRITERION_DIRECT_WRITE_FORBIDDEN/)
+  } finally {
+    enabledBridge.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

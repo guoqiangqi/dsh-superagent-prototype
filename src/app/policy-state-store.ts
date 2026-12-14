@@ -4,18 +4,21 @@
  * 100% backward-compatible while guaranteeing durable bounded retention across restarts.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-  CausalTraceRecord,
-  CircuitRecord,
-  CompiledPolicy,
-  DraftQueueRecord,
-  InterceptLedgerRecord,
-  PersistedSnapshotRecord,
-  PolicyStateStore,
-  PolicyStateStoreBounds,
-  ShadowLedgerRecord,
-  TakeoverSessionRecord,
-  WriteLeaseRecord,
+import {
+  assertSlotAssetWriteSafety,
+  type CausalTraceRecord,
+  type CircuitRecord,
+  type CompiledPolicy,
+  type DraftQueueRecord,
+  type InterceptLedgerRecord,
+  type PersistedSnapshotRecord,
+  type PolicyStateStore,
+  type PolicyStateStoreBounds,
+  type ShadowLedgerRecord,
+  type SharedAssetSubStoreId,
+  type TakeoverSessionRecord,
+  type WorkflowPluginSlotId,
+  type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
 
 /** Compact per-gate step captured on every Policy Engine decision. */
@@ -85,6 +88,52 @@ export interface PersistedConfirmedDecisionRecord {
   readonly confirmedBy: string
   readonly confirmedAt: string
   readonly goalTicketId?: string
+  readonly scopePaths?: readonly string[]
+}
+
+/** Durable `AdoptionEdge` linking a downstream Issue/PR/ticket to an adopted `Decision@revision` for targeted revision re-check. */
+export interface PersistedAdoptionEdgeRecord {
+  readonly repoKey: string
+  readonly decisionId: string
+  readonly decisionRevision: number
+  readonly targetKind: 'issue' | 'pr'
+  readonly targetNumber: number
+  readonly ticketId?: string
+  readonly adoptedAt: string
+  readonly status: 'active' | 'invalidated'
+  readonly invalidatedAt?: string
+  readonly invalidatedReason?: string
+}
+
+/** Append-only objective verification evidence record (`verification_evidence_store`). */
+export interface PersistedVerificationEvidenceRecord {
+  readonly evidenceId: string
+  readonly repoKey: string
+  readonly subStoreId: SharedAssetSubStoreId
+  readonly slotId: WorkflowPluginSlotId
+  readonly targetKind: 'issue' | 'pr'
+  readonly targetNumber: number
+  readonly commitSha?: string
+  readonly pluginId: string
+  readonly summary: string
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly recordedAt: string
+}
+
+/** Criterion candidate proposed by a plugin; NEVER active until explicitly confirmed by a Maintainer/Committer. */
+export interface PersistedCriterionCandidateRecord {
+  readonly candidateId: string
+  readonly repoKey: string
+  readonly subStoreId: SharedAssetSubStoreId
+  readonly slotId: WorkflowPluginSlotId
+  readonly sourcePlugin: string
+  readonly scopePaths: readonly string[]
+  readonly summary: string
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly status: 'pending' | 'confirmed' | 'rejected'
+  readonly confirmedBy?: string
+  readonly confirmedAt?: string
+  readonly createdAt: string
 }
 
 /** Durable SQLite-backed implementation of `PolicyStateStore` with bounded retention per table. */
@@ -239,6 +288,57 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         PRIMARY KEY (repo_key, actor_login, notification_id)
       );
       CREATE INDEX IF NOT EXISTS idx_policy_notification_acks_lookup ON policy_notification_acks(repo_key, actor_login, acked_at DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_adoption_edges (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_key TEXT NOT NULL,
+        decision_id TEXT NOT NULL,
+        decision_revision INTEGER NOT NULL,
+        target_kind TEXT NOT NULL,
+        target_number INTEGER NOT NULL,
+        ticket_id TEXT,
+        adopted_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        invalidated_at TEXT,
+        invalidated_reason TEXT,
+        UNIQUE (repo_key, decision_id, target_kind, target_number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_adoption_edges_decision ON policy_adoption_edges(repo_key, decision_id, status);
+      CREATE INDEX IF NOT EXISTS idx_policy_adoption_edges_target ON policy_adoption_edges(repo_key, target_kind, target_number, status);
+
+      CREATE TABLE IF NOT EXISTS policy_verification_evidence (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        evidence_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        sub_store_id TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        target_kind TEXT NOT NULL,
+        target_number INTEGER NOT NULL,
+        commit_sha TEXT,
+        plugin_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_evidence_target ON policy_verification_evidence(repo_key, target_kind, target_number, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_policy_evidence_substore ON policy_verification_evidence(repo_key, sub_store_id, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS policy_criterion_candidates (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        candidate_id TEXT UNIQUE NOT NULL,
+        repo_key TEXT NOT NULL,
+        sub_store_id TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        source_plugin TEXT NOT NULL,
+        scope_paths_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        confirmed_by TEXT,
+        confirmed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_criterion_candidates_repo ON policy_criterion_candidates(repo_key, sub_store_id, status, seq DESC);
     `)
     this.migrateCompositeRepoKeys()
   }
@@ -831,5 +931,384 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       `SELECT DISTINCT notification_id FROM policy_notification_acks WHERE ${clauses.join(' AND ')} ORDER BY acked_at DESC LIMIT 400`,
     ).all(...params) as Array<{ notification_id: string }>
     return Object.freeze(rows.map(r => r.notification_id))
+  }
+
+  // ==========================================================================
+  // Three-Stores-One-Profile L1 Ledgers (AdoptionEdge, Append-Only Evidence, Criterion Candidates)
+  // ==========================================================================
+
+  /** Records a downstream target adopting a confirmed `Decision@revision` for targeted invalidation on revision. */
+  recordAdoptionEdge(input: {
+    readonly repoKey: string
+    readonly decisionId: string
+    readonly decisionRevision: number
+    readonly targetKind: 'issue' | 'pr'
+    readonly targetNumber: number
+    readonly ticketId?: string
+    readonly adoptedAt?: string
+  }): PersistedAdoptionEdgeRecord {
+    const normRepo = this.normalizeRepoKey(input.repoKey)
+    const adoptedAt = input.adoptedAt ?? new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO policy_adoption_edges (repo_key, decision_id, decision_revision, target_kind, target_number, ticket_id, adopted_at, status, invalidated_at, invalidated_reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL)
+      ON CONFLICT(repo_key, decision_id, target_kind, target_number) DO UPDATE SET
+        decision_revision = excluded.decision_revision,
+        ticket_id = COALESCE(excluded.ticket_id, policy_adoption_edges.ticket_id),
+        adopted_at = excluded.adopted_at,
+        status = 'active',
+        invalidated_at = NULL,
+        invalidated_reason = NULL
+    `).run(normRepo, input.decisionId, input.decisionRevision, input.targetKind, input.targetNumber, input.ticketId ?? null, adoptedAt)
+    return Object.freeze({
+      repoKey: normRepo,
+      decisionId: input.decisionId,
+      decisionRevision: input.decisionRevision,
+      targetKind: input.targetKind,
+      targetNumber: input.targetNumber,
+      ...(input.ticketId ? { ticketId: input.ticketId } : {}),
+      adoptedAt,
+      status: 'active',
+    })
+  }
+
+  /** Invalidates all active adoption edges referencing an older revision of a revised/retracted decision and returns affected edges. */
+  invalidateAdoptionEdgesForDecision(input: {
+    readonly repoKey: string
+    readonly decisionId: string
+    readonly newRevision?: number
+    readonly reason?: string
+    readonly invalidatedAt?: string
+  }): readonly PersistedAdoptionEdgeRecord[] {
+    const normRepo = this.normalizeRepoKey(input.repoKey)
+    const invalidatedAt = input.invalidatedAt ?? new Date().toISOString()
+    const reason = input.reason ?? 'Upstream Decision revised or retracted'
+    const clauses = ['LOWER(repo_key) = ?', 'decision_id = ?', "status = 'active'"]
+    const params: (string | number)[] = [normRepo, input.decisionId]
+    if (typeof input.newRevision === 'number') {
+      clauses.push('decision_revision < ?')
+      params.push(input.newRevision)
+    }
+    const affectedRows = this.db.prepare(
+      `SELECT repo_key, decision_id, decision_revision, target_kind, target_number, ticket_id, adopted_at FROM policy_adoption_edges WHERE ${clauses.join(' AND ')}`,
+    ).all(...params) as Array<{
+      repo_key: string; decision_id: string; decision_revision: number
+      target_kind: 'issue' | 'pr'; target_number: number; ticket_id: string | null; adopted_at: string
+    }>
+    if (affectedRows.length === 0) return Object.freeze([])
+    this.db.prepare(
+      `UPDATE policy_adoption_edges SET status = 'invalidated', invalidated_at = ?, invalidated_reason = ? WHERE ${clauses.join(' AND ')}`,
+    ).run(invalidatedAt, reason, ...params)
+    return Object.freeze(affectedRows.map(r => Object.freeze({
+      repoKey: r.repo_key,
+      decisionId: r.decision_id,
+      decisionRevision: r.decision_revision,
+      targetKind: r.target_kind,
+      targetNumber: r.target_number,
+      ...(r.ticket_id ? { ticketId: r.ticket_id } : {}),
+      adoptedAt: r.adopted_at,
+      status: 'invalidated' as const,
+      invalidatedAt,
+      invalidatedReason: reason,
+    })))
+  }
+
+  listAdoptionEdges(filter?: {
+    readonly repoKey?: string | readonly string[]
+    readonly decisionId?: string
+    readonly targetKind?: 'issue' | 'pr'
+    readonly targetNumber?: number
+    readonly status?: 'active' | 'invalidated'
+    readonly limit?: number
+  }): readonly PersistedAdoptionEdgeRecord[] {
+    const repoFilter = this.repoWhere(filter?.repoKey)
+    const clauses: string[] = []
+    const params: (string | number)[] = []
+    if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
+    if (filter?.decisionId) { clauses.push('decision_id = ?'); params.push(filter.decisionId) }
+    if (filter?.targetKind) { clauses.push('target_kind = ?'); params.push(filter.targetKind) }
+    if (typeof filter?.targetNumber === 'number') { clauses.push('target_number = ?'); params.push(filter.targetNumber) }
+    if (filter?.status) { clauses.push('status = ?'); params.push(filter.status) }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const limit = filter?.limit ?? 200
+    const sql = limit >= 0
+      ? `SELECT repo_key, decision_id, decision_revision, target_kind, target_number, ticket_id, adopted_at, status, invalidated_at, invalidated_reason FROM policy_adoption_edges ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT repo_key, decision_id, decision_revision, target_kind, target_number, ticket_id, adopted_at, status, invalidated_at, invalidated_reason FROM policy_adoption_edges ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    const rows = this.db.prepare(sql).all(...params) as Array<{
+      repo_key: string; decision_id: string; decision_revision: number
+      target_kind: 'issue' | 'pr'; target_number: number; ticket_id: string | null
+      adopted_at: string; status: 'active' | 'invalidated'; invalidated_at: string | null; invalidated_reason: string | null
+    }>
+    return Object.freeze(rows.map(r => Object.freeze({
+      repoKey: r.repo_key,
+      decisionId: r.decision_id,
+      decisionRevision: r.decision_revision,
+      targetKind: r.target_kind,
+      targetNumber: r.target_number,
+      ...(r.ticket_id ? { ticketId: r.ticket_id } : {}),
+      adoptedAt: r.adopted_at,
+      status: r.status,
+      ...(r.invalidated_at ? { invalidatedAt: r.invalidated_at } : {}),
+      ...(r.invalidated_reason ? { invalidatedReason: r.invalidated_reason } : {}),
+    })))
+  }
+
+  /**
+   * Strictly append-only write into `verification_evidence_store` guarded at runtime by `assertSlotAssetWriteSafety`.
+   * Rejects any attempt to write into `spec_skill.*` or `criterion.*` sub-stores (anti-poisoning boundary).
+   */
+  appendVerificationEvidence(input: {
+    readonly evidenceId?: string
+    readonly repoKey: string
+    readonly subStoreId: SharedAssetSubStoreId
+    readonly slotId: WorkflowPluginSlotId
+    readonly targetKind: 'issue' | 'pr'
+    readonly targetNumber: number
+    readonly commitSha?: string
+    readonly pluginId: string
+    readonly summary: string
+    readonly payload?: Readonly<Record<string, unknown>>
+    readonly recordedAt?: string
+  }): PersistedVerificationEvidenceRecord {
+    assertSlotAssetWriteSafety({
+      slotId: input.slotId,
+      subStoreId: input.subStoreId,
+      writeMode: 'auto_append_fact',
+      confirmedByMaintainer: false,
+    })
+    const normRepo = this.normalizeRepoKey(input.repoKey)
+    const recordedAt = input.recordedAt ?? new Date().toISOString()
+    const evidenceId = input.evidenceId?.trim() || `evd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const payload = input.payload ?? {}
+    // Append-only: INSERT OR IGNORE preserves immutability of already recorded machine facts
+    this.db.prepare(`
+      INSERT OR IGNORE INTO policy_verification_evidence (
+        evidence_id, repo_key, sub_store_id, slot_id, target_kind, target_number,
+        commit_sha, plugin_id, summary, payload, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      evidenceId,
+      normRepo,
+      input.subStoreId,
+      input.slotId,
+      input.targetKind,
+      input.targetNumber,
+      input.commitSha ?? null,
+      input.pluginId,
+      input.summary,
+      JSON.stringify(payload),
+      recordedAt,
+    )
+    this.trimTable('policy_verification_evidence', 2000)
+    return Object.freeze({
+      evidenceId,
+      repoKey: normRepo,
+      subStoreId: input.subStoreId,
+      slotId: input.slotId,
+      targetKind: input.targetKind,
+      targetNumber: input.targetNumber,
+      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
+      pluginId: input.pluginId,
+      summary: input.summary,
+      payload,
+      recordedAt,
+    })
+  }
+
+  listVerificationEvidence(filter?: {
+    readonly repoKey?: string | readonly string[]
+    readonly subStoreId?: SharedAssetSubStoreId
+    readonly targetKind?: 'issue' | 'pr'
+    readonly targetNumber?: number
+    readonly commitSha?: string
+    readonly limit?: number
+  }): readonly PersistedVerificationEvidenceRecord[] {
+    const repoFilter = this.repoWhere(filter?.repoKey)
+    const clauses: string[] = []
+    const params: (string | number)[] = []
+    if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
+    if (filter?.subStoreId) { clauses.push('sub_store_id = ?'); params.push(filter.subStoreId) }
+    if (filter?.targetKind) { clauses.push('target_kind = ?'); params.push(filter.targetKind) }
+    if (typeof filter?.targetNumber === 'number') { clauses.push('target_number = ?'); params.push(filter.targetNumber) }
+    if (filter?.commitSha) { clauses.push('commit_sha = ?'); params.push(filter.commitSha) }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const limit = filter?.limit ?? 100
+    const sql = limit >= 0
+      ? `SELECT evidence_id, repo_key, sub_store_id, slot_id, target_kind, target_number, commit_sha, plugin_id, summary, payload, recorded_at FROM policy_verification_evidence ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT evidence_id, repo_key, sub_store_id, slot_id, target_kind, target_number, commit_sha, plugin_id, summary, payload, recorded_at FROM policy_verification_evidence ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    const rows = this.db.prepare(sql).all(...params) as Array<{
+      evidence_id: string; repo_key: string; sub_store_id: SharedAssetSubStoreId; slot_id: WorkflowPluginSlotId
+      target_kind: 'issue' | 'pr'; target_number: number; commit_sha: string | null
+      plugin_id: string; summary: string; payload: string; recorded_at: string
+    }>
+    return Object.freeze(rows.map(r => Object.freeze({
+      evidenceId: r.evidence_id,
+      repoKey: r.repo_key,
+      subStoreId: r.sub_store_id,
+      slotId: r.slot_id,
+      targetKind: r.target_kind,
+      targetNumber: r.target_number,
+      ...(r.commit_sha ? { commitSha: r.commit_sha } : {}),
+      pluginId: r.plugin_id,
+      summary: r.summary,
+      payload: JSON.parse(r.payload) as Readonly<Record<string, unknown>>,
+      recordedAt: r.recorded_at,
+    })))
+  }
+
+  /**
+   * Proposes a candidate criterion (`status = 'pending'`) into `engineering_criterion_store`.
+   * Guarded at runtime by `assertSlotAssetWriteSafety(..., 'propose_candidate_criterion')`; never auto-activates.
+   */
+  proposeCriterionCandidate(input: {
+    readonly candidateId?: string
+    readonly repoKey: string
+    readonly subStoreId: SharedAssetSubStoreId
+    readonly slotId: WorkflowPluginSlotId
+    readonly sourcePlugin: string
+    readonly scopePaths?: readonly string[]
+    readonly summary: string
+    readonly payload?: Readonly<Record<string, unknown>>
+    readonly createdAt?: string
+  }): PersistedCriterionCandidateRecord {
+    assertSlotAssetWriteSafety({
+      slotId: input.slotId,
+      subStoreId: input.subStoreId,
+      writeMode: 'propose_candidate_criterion',
+      confirmedByMaintainer: false,
+    })
+    const normRepo = this.normalizeRepoKey(input.repoKey)
+    const createdAt = input.createdAt ?? new Date().toISOString()
+    const candidateId = input.candidateId?.trim() || `crit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const scopePaths = [...(input.scopePaths ?? [])]
+    const payload = input.payload ?? {}
+    this.db.prepare(`
+      INSERT INTO policy_criterion_candidates (
+        candidate_id, repo_key, sub_store_id, slot_id, source_plugin,
+        scope_paths_json, summary, payload, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      ON CONFLICT(candidate_id) DO UPDATE SET
+        scope_paths_json = excluded.scope_paths_json,
+        summary = excluded.summary,
+        payload = excluded.payload
+      WHERE policy_criterion_candidates.status = 'pending'
+    `).run(
+      candidateId,
+      normRepo,
+      input.subStoreId,
+      input.slotId,
+      input.sourcePlugin,
+      JSON.stringify(scopePaths),
+      input.summary,
+      JSON.stringify(payload),
+      createdAt,
+    )
+    this.trimTable('policy_criterion_candidates', 500)
+    return Object.freeze({
+      candidateId,
+      repoKey: normRepo,
+      subStoreId: input.subStoreId,
+      slotId: input.slotId,
+      sourcePlugin: input.sourcePlugin,
+      scopePaths,
+      summary: input.summary,
+      payload,
+      status: 'pending',
+      createdAt,
+    })
+  }
+
+  /**
+   * Promotes a pending candidate criterion to active (`status = 'confirmed'`) ONLY after explicit Maintainer/Committer confirmation.
+   */
+  confirmCriterionCandidate(input: {
+    readonly candidateId: string
+    readonly confirmedBy: string
+    readonly confirmedByMaintainer: boolean
+    readonly confirmedAt?: string
+  }): PersistedCriterionCandidateRecord | undefined {
+    const row = this.db.prepare(
+      'SELECT candidate_id, repo_key, sub_store_id, slot_id, source_plugin, scope_paths_json, summary, payload, status, created_at FROM policy_criterion_candidates WHERE candidate_id = ?',
+    ).get(input.candidateId) as {
+      candidate_id: string; repo_key: string; sub_store_id: SharedAssetSubStoreId; slot_id: WorkflowPluginSlotId
+      source_plugin: string; scope_paths_json: string; summary: string; payload: string; status: string; created_at: string
+    } | undefined
+    if (!row) return undefined
+    assertSlotAssetWriteSafety({
+      slotId: row.slot_id,
+      subStoreId: row.sub_store_id,
+      writeMode: 'commit_confirmed_criterion',
+      confirmedByMaintainer: input.confirmedByMaintainer,
+    })
+    const confirmedAt = input.confirmedAt ?? new Date().toISOString()
+    this.db.prepare(`
+      UPDATE policy_criterion_candidates
+      SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?
+      WHERE candidate_id = ?
+    `).run(input.confirmedBy, confirmedAt, input.candidateId)
+    return Object.freeze({
+      candidateId: row.candidate_id,
+      repoKey: row.repo_key,
+      subStoreId: row.sub_store_id,
+      slotId: row.slot_id,
+      sourcePlugin: row.source_plugin,
+      scopePaths: JSON.parse(row.scope_paths_json) as string[],
+      summary: row.summary,
+      payload: JSON.parse(row.payload) as Readonly<Record<string, unknown>>,
+      status: 'confirmed',
+      confirmedBy: input.confirmedBy,
+      confirmedAt,
+      createdAt: row.created_at,
+    })
+  }
+
+  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt: string = new Date().toISOString()): boolean {
+    const res = this.db.prepare(`
+      UPDATE policy_criterion_candidates
+      SET status = 'rejected', confirmed_by = ?, confirmed_at = ?
+      WHERE candidate_id = ? AND status = 'pending'
+    `).run(operatorLogin, rejectedAt, candidateId)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  listCriterionCandidates(filter?: {
+    readonly repoKey?: string | readonly string[]
+    readonly subStoreId?: SharedAssetSubStoreId
+    readonly status?: 'pending' | 'confirmed' | 'rejected'
+    readonly limit?: number
+  }): readonly PersistedCriterionCandidateRecord[] {
+    const repoFilter = this.repoWhere(filter?.repoKey)
+    const clauses: string[] = []
+    const params: (string | number)[] = []
+    if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
+    if (filter?.subStoreId) { clauses.push('sub_store_id = ?'); params.push(filter.subStoreId) }
+    if (filter?.status) { clauses.push('status = ?'); params.push(filter.status) }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const limit = filter?.limit ?? 100
+    const sql = limit >= 0
+      ? `SELECT candidate_id, repo_key, sub_store_id, slot_id, source_plugin, scope_paths_json, summary, payload, status, confirmed_by, confirmed_at, created_at FROM policy_criterion_candidates ${where} ORDER BY seq DESC LIMIT ?`
+      : `SELECT candidate_id, repo_key, sub_store_id, slot_id, source_plugin, scope_paths_json, summary, payload, status, confirmed_by, confirmed_at, created_at FROM policy_criterion_candidates ${where} ORDER BY seq DESC`
+    if (limit >= 0) params.push(limit)
+    const rows = this.db.prepare(sql).all(...params) as Array<{
+      candidate_id: string; repo_key: string; sub_store_id: SharedAssetSubStoreId; slot_id: WorkflowPluginSlotId
+      source_plugin: string; scope_paths_json: string; summary: string; payload: string
+      status: 'pending' | 'confirmed' | 'rejected'; confirmed_by: string | null; confirmed_at: string | null; created_at: string
+    }>
+    return Object.freeze(rows.map(r => Object.freeze({
+      candidateId: r.candidate_id,
+      repoKey: r.repo_key,
+      subStoreId: r.sub_store_id,
+      slotId: r.slot_id,
+      sourcePlugin: r.source_plugin,
+      scopePaths: JSON.parse(r.scope_paths_json) as string[],
+      summary: r.summary,
+      payload: JSON.parse(r.payload) as Readonly<Record<string, unknown>>,
+      status: r.status,
+      ...(r.confirmed_by ? { confirmedBy: r.confirmed_by } : {}),
+      ...(r.confirmed_at ? { confirmedAt: r.confirmed_at } : {}),
+      createdAt: r.created_at,
+    })))
   }
 }
