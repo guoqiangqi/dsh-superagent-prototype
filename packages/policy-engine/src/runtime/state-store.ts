@@ -18,6 +18,13 @@ export interface PersistedSnapshotRecord {
   readonly repoKey: string
   readonly snapshot: PolicySnapshot
   readonly effectiveYaml: string
+  /** Keep protected inputs separate from projected settings, so deletion can remove only L-Repo. */
+  readonly baseline?: {
+    readonly yaml?: string
+    readonly owners?: Readonly<Record<string, string>>
+    readonly externalRoster?: Readonly<Record<string, string>>
+    readonly sig?: import('../compiler/sig-roster.ts').SigRosterBundle
+  }
   readonly savedAt: string
 }
 

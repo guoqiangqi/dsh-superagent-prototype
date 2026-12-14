@@ -117,10 +117,11 @@ export interface Api {
     response: { ok: true; evidence: PersistedVerificationEvidenceRecord }
   }
   'GET policy/delivery-feedback': {
-    query?: { repoKey?: string; consumerId?: string; onlyUnacked?: string; limit?: number }
+    query?: { repoKey?: string; consumerId?: string; onlyUnacked?: string; limit?: number; cursor?: number }
     response: {
       consumerId: string
       unackedCount: number
+      nextCursor?: number
       items: readonly (Readonly<Record<string, unknown>> & { readonly receiptId: string; readonly acked: boolean })[]
     }
   }

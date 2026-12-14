@@ -159,9 +159,9 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 1. **红线层（`L-Sys`）不可绕过**：
    - 验证试图跳过 `P8` Commit SHA 核验、绕过 `intake-guard` 红线、伪造 `Mandate` 或放行 `requiresWriteToken !== false` 插件的输入均被硬拒绝。
 2. **组织底线（`L-Org` `community-policy.yaml` + `locked_floors`）单调生效**：
-   - 验证 `locked_floors`（如 `floorPlugins`、`floor_precheck_skills`、`maxEgressMode`、`maxBurstLimitPer10m`、`requireCiForMerge`、`enforceGuardEnabled`、`lockedAdmins`）对所有仓库生效，仓库级配置**只能收严，绝不能削弱或删除**。
+   - 验证 `locked_floors`（如 `floor_plugins`、`floor_skills`、`max_egress_mode`、`max_burst_limit_per_10m`、`require_ci_for_merge`、`enforce_guard_enabled`、`locked_admins`）对所有仓库生效，仓库级配置**只能收严，绝不能削弱或删除**。
    - 验证当仓库缺失 `.community-workflow/policy.yaml` 或省略某字段时，自动回落到 `L-Org` `defaults`（无报错、无空字段崩溃）。
-   - 验证 `L-Org` 锁定的 `floor_precheck_skills` 不会被 `L-Repo` 覆盖丢弃。
+   - 验证 `L-Org` 锁定的 `floor_skills` 不会被 `L-Repo` 覆盖丢弃。
 3. **字段级溯源（`provenance`）与钳制提示准确**：
    - 核对 `/orchestrator/api/policy/effective` 与 MCP `community_inspect_policy` 返回的 `fieldComparisons` / `provenance`，每个字段的来源标签（`L-Sys` / `L-Org` / `L-Repo` / `panel` / `clamped`）必须与实际生效值 100% 吻合，且界面展示清晰凝练、无误导性内部合规水印泄露。
 
@@ -207,7 +207,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 ### 4.1 库 1：仓库规范与 Skill 库（`repo_spec_skill_store` · 4 子库）
 - **覆盖子库**：`spec_skill.issue_precheck_skill`、`spec_skill.pr_precheck_skill`、`spec_skill.coding_design_spec`、`spec_skill.high_risk_verification_rule`。
 - **必检行为与内容**：
-  1. **主干只读与单一真源**：端侧 MCP `community_get_precheck_contract` / `community_precheck_submission` 读取的模板与规则，必须与云端 SA `issue-check`（`.gitcode/.github/ISSUE_TEMPLATE`）、`pr-check`（`cleanBody` 注释剥离 + `ISSUE_REF_RE`）及 `L-Org` `floor_precheck_skills` 保持单一真源一致。
+  1. **主干只读与单一真源**：端侧 MCP `community_get_precheck_contract` / `community_precheck_submission` 读取的模板与规则，必须与云端 SA `issue-check`（`.gitcode/.github/ISSUE_TEMPLATE`）、`pr-check`（`cleanBody` 注释剥离 + `ISSUE_REF_RE`）及 `L-Org` `floor_skills` 保持单一真源一致。
   2. **运行期绝对只读防投毒**：尝试通过运行期账本接口或插件 Manifest 写入任意 `spec_skill.*` 子库，**必须抛出 `L_SYS_SPEC_SKILL_RUNTIME_READONLY`**。
 
 ### 4.2 库 2：工程判据库（`engineering_criterion_store` · 5 子库）与反向路径 A
@@ -229,13 +229,13 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
   2. **在线 3 子库自动留痕**：验证 `issue-verify`、`ci-doctor`、`pr.code-review` 执行完成后均能 best-effort 追加对应子库物证且不阻塞主流程，并可在 `GET /orchestrator/api/policy/audit` 的 `verificationEvidence` 中查验。
   3. **真机 NPU SHA 回执四要素门禁（开关态测试）**：
      - 默认关闭（`COMMUNITY_ENABLE_NPU_SHA_RECEIPT_GATE=false`）时 O(1) 返回 `{ enabled: false, skipped: true }`，零副作用；
-     - 显式开启时，缺失回执、卡型不全或回执 `commitSha` 与 PR 当前 `headSha` 不一致时必须拦截（`passed: false` 并准确列出 `missingHardwareLabels`）；精确匹配 `headSha` 且全部必需卡型通过后方返回 `passed: true`。
+     - 开启后逐项缺失卡型、必测作业、签名或当前提交时须拦截，检查 `missingHardwareLabels`。HMAC 上传接口只提供独立证据。实际合入还需可信调度器的 Ed25519 回执，绑定计划、当前请求、候选合入提交及代码树。按基线和 PR 头提交的顺序核对父提交。合入后回读树与父提交，若不一致必须标记未验证，禁止自动关闭关联 Issue。
 
 ### 4.4 库 4：开发者画像库（`developer_profile_store` · 2 角色双画像）
 - **覆盖视图**：`profile.contributor`（L1 语料画像 + L2 `dsh-contributor-trust-gate` 四维 `T1–T8` × 三级机制 + `S1–S6` 反刷单）与 `profile.maintainer`（L2 `dsh-maintainer-triage` 覆盖 `Maintainer` + `Committer` 专长、待审负荷与 `candidate_committers` 导师陪审）。
 - **必检行为与内容**：
   1. **L1 + L2 默认挂载与冷启动公平性**：
-     - 核对默认环境下 L1 语料画像与 L2 `trust-gate` / `maintainer-triage` 均已正常挂载，Sidebar 维护者视图正确渲染四维标签、混合 `N/A` 指标、可为空的负荷字段与雷达视图；
+     - 核对默认环境下 L1 语料画像与 L2 `trust-gate` / `maintainer-triage` 读取适配器均已挂载。另查 `externalProfilePlugins` 默认关闭，不得把读取能力记作已执行外部影子评估。Sidebar 维护者视图正确渲染四维标签、混合 `N/A` 指标、可为空的负荷字段与雷达视图；
      - **冷启动新人零惩罚**：历史记录不足的新贡献者对应维度必须显示 `N/A`，优选项未命中**绝不扣分降权**。
   2. **高可信不豁免严审硬护栏**：
      - 验证 `contributorTrustTier === 'high'` 命中高危目录规则时，`highRiskProtected` 仍为 `true`，必测 CI Job 与硬件标签**绝不因高可信而被豁免或削减**。
@@ -251,7 +251,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
    - 默认关闭态下注册接口直接返回 `{ enabled: false, skipped: true }`，零副作用。
 3. **10 项默认关闭特性开关与 `3082` 审批接口全量审计**：
    - 在线上 `GET /orchestrator/api/policy/audit` 与 `GET /orchestrator/api/policy/feature-flags` 中确认全部 **10 项开关**默认均为 `false`：`sandboxReproExecution`、`assistedFixAutoClaim`、`externalCiNpuOrchestrator`、`npuShaHardwareReceiptGate`、`deliveryClosureAssetFeedback`、`thirdPartySlotManifestLoader`、`retroactiveSpecRecheckDispatch`、`externalProfilePlugins`、`strictWriteLeaseGuard`、`livePlatformPermissionCheck`；
-   - 核验 `3082` `GET/POST /orchestrator/api/policy/feature-flags` 与 `GET/POST /orchestrator/api/policy/criteria/*`（提报/确认/驳回）均受 `x-orchestrator-request: 1` CSRF 与 `policy.edit.repo` RBAC 保护；
+   - 在 3082 的管理路由验证 `x-orchestrator-request: 1`。按仓库分别测试开关读写、提报、候选列表、确认和驳回。管理权限和判据确认权分开验证，配置编辑权限不能替代 Maintainer / Committer 在目标目录的确认权。未绑定身份、纯管理员或无目标范围权限者不得独立确认，伪造请求体身份无效。
    - 在自动化单测中分别验证开关**关闭态零副作用**与**显式开启态全路径行为准确**。
 
 ---
@@ -295,7 +295,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 出现以下任一情况，**一律判定 No-Go（禁止宣称生产可用或直接放行）**：
 - `SA-COMP-01..09` 存在任意 1 条违规，或任意单测/类型检查/构建失败；
 - `lib/client.js` 出现白名单外的 `require` 依赖；
-- `L-Sys` / `L-Org`（含 `locked_floors` / `floor_precheck_skills`）被下层配置削弱或绕过，或 GitOps 删文件后出现幽灵配置残留；
+- `L-Sys` / `L-Org`（含 `locked_floors` / `floor_skills`）被下层配置削弱或绕过，或 GitOps 删文件后出现幽灵配置残留；
 - 三库一画像防投毒边界被击穿（运行期可写 `spec_skill.*`、非维护者可直写 `criterion.*`、`evidence.*` 可被覆盖篡改，或高可信贡献者错误豁免高危目录必测规约）；
 - 存在角色越权漏洞、跨平台 PAT 混用放行、密钥/内部画像/内部日志泄露；
 - 守护进程任一核心健康项非 `ready`，或任一项目 SQLite `PRAGMA integrity_check !== 'ok'`；
@@ -329,7 +329,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 - 公网 HTTPS `/sidebar` 与静态资源 (`app.mjs`, `decision-visualizer.mjs`, `alert-engine.mjs`, `styles.css`, `icon.svg`): 全部 200 且 MIME/体积正常
 
 #### 4. 专项 A · 规则配置与策略引擎验证
-- 三层继承与底线钳制 (`L-Sys` / `L-Org` / `floor_precheck_skills` / `provenance`): [实测结果]
+- 三层继承与底线钳制 (`L-Sys` / `L-Org` / `floor_skills` / `provenance`): [实测结果]
 - 双形态协同与多仓独立快照 (`hybrid` / 无损合并 / 删 YAML 回退 / `master` 分支探测): [实测结果]
 - 4 角色 + Candidate Committer 培养特性名册路由与纯文档豁免三端一致性: [实测结果]
 - 熔断器、LKG 容错与反向路径 B `retroactiveDiffs`（含冷重启恢复）: [实测结果]

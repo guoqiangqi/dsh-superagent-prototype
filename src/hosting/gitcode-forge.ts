@@ -7,7 +7,7 @@ import type { ReviewFile } from '../plugins/review/registry.ts'
 import { unwrapTwinProvenance } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
-import { confirmsRepositoryWrite } from './forge.ts'
+import { confirmsRepositoryWrite, parseForgeCommit } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
@@ -19,6 +19,7 @@ interface RawItem {
   state?: string
   merged?: boolean
   merged_at?: string | null
+  merge_commit_sha?: string | null
   user?: Person | null
   labels?: { name?: string }[] | null
   assignee?: Person | null
@@ -84,6 +85,7 @@ function itemOf(raw: RawItem, number: number, pull: boolean, agentLogin?: string
     ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
     ...raw.base?.ref ? { baseRef: raw.base.ref } : {},
     ...raw.base?.sha ? { baseSha: raw.base.sha } : {},
+    ...raw.merge_commit_sha ? { mergeCommitSha: raw.merge_commit_sha } : {},
     ...(raw.head?.repo?.full_name || raw.head?.repo?.path_with_namespace ? { headRepo: raw.head.repo.full_name || raw.head.repo.path_with_namespace } : {}),
     ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
@@ -257,6 +259,10 @@ export class GitcodeForge implements Forge {
       }
       throw error
     }
+  }
+  async readCommit(sha: string, signal?: AbortSignal) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) return undefined
+    return parseForgeCommit(await this.client.get<unknown>(`commits/${sha}`, signal), sha)
   }
   async checkStatus(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus> {
     const raw = await this.client.get<RawItem>(`pulls/${number}`, signal)

@@ -53,6 +53,7 @@ export const COVERED_FORGE_READ_MEMBERS: ReadonlySet<string> = new Set([
   'changedPaths',
   'maintainers',
   'hasRepositoryWrite',
+  'readCommit',
   'checkStatus',
   'failedCheckLogs',
   'readFile',

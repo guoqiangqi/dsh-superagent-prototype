@@ -7,7 +7,7 @@ import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { redactSandboxOutput } from '../plugins/auto-responder/verify.ts'
-import { confirmsRepositoryWrite } from './forge.ts'
+import { confirmsRepositoryWrite, parseForgeCommit } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
@@ -19,6 +19,7 @@ const ItemSchema = z.object({
   state: z.string().optional(),
   merged: z.boolean().optional(),
   merged_at: z.string().nullable().optional(),
+  merge_commit_sha: z.string().nullish(),
   user: Person,
   labels: z.array(z.object({ name: z.string() })).nullish(),
   assignees: z.array(Person).nullish(),
@@ -93,6 +94,7 @@ export class GithubForge implements Forge {
       ...raw.head ? { head: { sha: raw.head.sha } } : {},
       ...raw.base?.ref ? { baseRef: raw.base.ref } : {},
       ...raw.base?.sha ? { baseSha: raw.base.sha } : {},
+      ...raw.merge_commit_sha ? { mergeCommitSha: raw.merge_commit_sha } : {},
       ...raw.head?.repo?.full_name ? { headRepo: raw.head.repo.full_name } : {},
       ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
@@ -180,6 +182,10 @@ export class GithubForge implements Forge {
     }
     try { return JSON.parse(raw) as ForgeMerge }
     catch { return { unreadable: true } }
+  }
+  async readCommit(sha: string, signal?: AbortSignal) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) return undefined
+    return parseForgeCommit(await this.call(signal).api(z.unknown(), `commits/${sha}`), sha)
   }
   async checkStatus(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus> {
     const cmds = this.call(signal)

@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto'
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -262,7 +262,7 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
       const badSigRes = await req('POST', 'policy/evidence/npu-receipt', raw, { 'x-community-receipt-signature': 'sha256=deadbeef' })
       expect(badSigRes.status).toBe(403)
 
-      // 2. Valid HMAC signature accepted and unlocks exact-SHA NPU merge gate
+      // HMAC proves the submitted observation only. Merge requires a signed plan and final tree reconciliation.
       const okRes = await req('POST', 'policy/evidence/npu-receipt', raw, { 'x-community-receipt-signature': validSig })
       expect(okRes.status).toBe(200)
       expect(okRes.json?.ok).toBe(true)
@@ -279,7 +279,32 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
         headSha: 'deadbeef12345678',
         requiredHardwareLabels: ['npu-a2'],
       })
-      expect(gatePass.enabled && gatePass.passed).toBe(true)
+      expect(gatePass.enabled && gatePass.passed).toBe(false)
+      const legacy = () => bridge.slotAdapters.legacyNpuReceiptStatus({
+        repoKey: payload.repoKey, source: 'gitcode', prNumber: 77, headSha: payload.commitSha, label: 'npu-a2',
+      })
+      const signed = async (patch: Record<string, unknown>) => {
+        const bytes = JSON.stringify({ ...payload, ...patch })
+        const sig = 'sha256=' + createHmac('sha256', 'ci-npu-test-secret-01').update(bytes).digest('hex')
+        return req('POST', 'policy/evidence/npu-receipt', bytes, { 'x-community-receipt-signature': sig })
+      }
+      expect(legacy()).toBe('passed')
+      expect((await signed({ source: 'github' })).status).toBe(403)
+      expect((await signed({ repoKey: 'other/repo' })).status).toBe(403)
+      expect((await signed({ source: undefined })).status).toBe(403)
+      expect((await signed({ repoKey: undefined })).status).toBe(403)
+      expect((await signed({ pluginId: 'trusted-ci' })).status).toBe(400)
+      expect((await signed({ passed: false })).status).toBe(409)
+      expect((await signed({ evidenceId: 'failure-2', passed: false })).status).toBe(200)
+      expect(legacy()).toBe('failed')
+      expect((await signed({})).json.evidence.evidenceId).toBe(okRes.json.evidence.evidenceId)
+      expect((await signed({ evidenceId: 'late-pass' })).status).toBe(200)
+      expect(legacy()).toBe('failed')
+      const afterReplay = await req('GET', 'policy/evidence?subStoreId=evidence.npu_hardware_receipt&targetKind=pr&targetNumber=77')
+      expect(afterReplay.json.items).toHaveLength(3)
+      delete process.env.COMMUNITY_NPU_RECEIPT_HMAC_SECRET
+      expect((await signed({})).status).toBe(403)
+      process.env.COMMUNITY_NPU_RECEIPT_HMAC_SECRET = 'ci-npu-test-secret-01'
 
       const gateStale = bridge.slotAdapters.verifyNpuShaHardwareReceipt({
         repoKey: 'cann/ops-nn',
@@ -302,7 +327,7 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
         reviewerLogins: ['maint-alice'],
         confirmedByMaintainer: false,
         operatorLogin: 'maint-alice',
-        npuVerification: 'passed',
+        npuVerification: 'unverified',
       })
       expect(fb.enabled).toBe(true)
 
@@ -447,7 +472,11 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
     const req = makeHttpHarness(store, bridge)
 
     // Copy real production-schema trust-gate SQLite into tmpdir so repo data file is never mutated
-    const trustSrc = resolve('packages/dsh-contributor-trust-gate/data/cann_ops_nn-contributor-profiles.sqlite')
+    // Packages are siblings of SuperAgent in the main repo and nested in its standalone mirror.
+    const packagesRoot = existsSync(resolve(import.meta.dirname, '../packages/dsh-contributor-trust-gate'))
+      ? resolve(import.meta.dirname, '../packages')
+      : resolve(import.meta.dirname, '../../packages')
+    const trustSrc = resolve(packagesRoot, 'dsh-contributor-trust-gate/data/cann_ops_nn-contributor-profiles.sqlite')
     const trustDbPath = join(dir, 'trust-profiles.sqlite')
     copyFileSync(trustSrc, trustDbPath)
 
@@ -492,8 +521,8 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
         return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => res.json }
       }
 
-      const trustMod: any = await import(pathToFileURL(resolve('packages/dsh-contributor-trust-gate/feedback-consumer.mjs')).href)
-      const triageMod: any = await import(pathToFileURL(resolve('packages/dsh-maintainer-triage/feedback-consumer.mjs')).href)
+      const trustMod: any = await import(pathToFileURL(resolve(packagesRoot, 'dsh-contributor-trust-gate/feedback-consumer.mjs')).href)
+      const triageMod: any = await import(pathToFileURL(resolve(packagesRoot, 'dsh-maintainer-triage/feedback-consumer.mjs')).href)
 
       const trustBeforeDb = new DatabaseSync(trustDbPath, { readOnly: true })
       const beforeKaran = JSON.parse(String((trustBeforeDb.prepare("SELECT profile_json FROM contributor_profiles WHERE handle = 'KaranocaVe'").get() as any).profile_json))

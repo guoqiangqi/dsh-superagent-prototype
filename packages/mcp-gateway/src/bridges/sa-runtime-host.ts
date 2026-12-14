@@ -225,6 +225,7 @@ export interface McpGatewayHost {
   }): Promise<{ readonly ok: boolean; readonly note?: string; readonly unblockedGate?: boolean; readonly cascadedCount?: number; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
   resolveTargetChangedPaths?(number: number, isPull: boolean): Promise<readonly string[]>
   listIndexedItems(): readonly IndexedCommunityItem[]
+  getConfirmedDecision?(decisionId: string): ConfirmedDecisionRecord | undefined
   listConfirmedDecisions(): readonly ConfirmedDecisionRecord[]
   listOpenGoalTickets(): readonly OpenGoalTicketSummary[]
   /** Optional live platform state reconciliation (auto-closes stale drafts/takeovers and refreshes labels/titles/new items). */

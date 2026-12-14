@@ -342,6 +342,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/dedup-dispatch.ts` | `DedupDispatch`: runs the intake-dedup plugin before issue-check, triage, and PR review using `src/analysis/` retrieval and `ForgeRegistry` |
 | `src/app/community-dispatch.ts` | `CommunityDispatch`: coordinates `intake-guard`, `auto-responder`, `issue-triage-label`, `pr-check`, `ci-doctor`, `stale-lifecycle`, and weekly insights |
 | `src/app/community-manager.ts` | `CommunityManager`: multi-repo community control plane embedding isolated single-repo `Runtime` engines under one service & unified HTTP multiplexer |
+| `src/app/assisted-fix.ts` | Explicit human authorization, isolated reproduction, acceptance check, write lease, draft PR readback and ticket linkage |
+| `src/app/delivery-profile.ts` | Durable delivery facts, idempotent consumption, retry and scoped contributor and maintainer views |
+| `src/app/trusted-ci.ts` | Signed, nonce-bound CI plans and hardware receipts for the candidate merge tree |
+| `src/app/isolated-sandbox.ts` | Staged inputs, DSH confinement, OS isolation, bounded output and process cleanup |
+| `src/app/trusted-slot-executors.ts` | Host-registered, version-pinned owner selection and safe fallback |
+| `src/app/slot-worker.ts` | Code entry for the credential-free reference owner selector |
 | `src/app/governance-feature-flags.ts` | Default-OFF (`false`) feature-flag registry (`COMMUNITY_ENABLE_*`) gating external-dependency workflow slot capabilities so main-flow production runs without side effects |
 | `src/app/governance-slot-adapters.ts` | `GovernanceSlotAdapters`: feature-flagged runtime adapters for sandbox repro, assisted-fix auto-claim, external CI/NPU orchestration, NPU SHA receipt gate, delivery closure feedback, and 3rd-party open-ecosystem slot manifests |
 | `src/app/profile-plugin-bridge.ts` | `ExternalProfilePluginBridge`: feature-flagged (`COMMUNITY_ENABLE_PROFILE_PLUGINS`) bridge invoking `dsh-contributor-trust-gate` (v0.3.0) and `dsh-maintainer-triage` (v0.6.1) with fail-open fallback to built-in L1 rules |
@@ -466,6 +472,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/profile-delivery-and-slot-execution.spec.ts` | Real child process replacement, feedback consumption and failure recovery |
+| `tests/policy-recovery.spec.ts` | Cold recovery, permission checks, transactional rollback and concurrent delivery |
+| `tests/trusted-ci.spec.ts` | Trusted CI scheduling, signatures, freshness and merge identity |
+| `tests/ci-fixture.ts` | Test-only signed CI and forge fixtures |
 | `tests/dispatch-events.spec.ts` | Check and review event outcomes, optional telemetry, duplicate suppression, held drafts, and publication failures |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |

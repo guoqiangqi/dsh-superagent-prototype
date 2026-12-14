@@ -113,6 +113,8 @@ export interface SaPolicyEngineBridgeLike {
     readonly activeLeases: readonly WriteLeaseRecord[]
   }
   saveConfirmedDecision?(record: ConfirmedDecisionRecord, repoKey?: string): void
+  getConfirmedDecision?(decisionId: string, repoKey?: string): ConfirmedDecisionRecord | undefined
+  saveConfirmedCardDecision?(cardId: string, record: ConfirmedDecisionRecord, repoKey?: string): void
   listConfirmedDecisions?(limit?: number, repoKey?: string): readonly ConfirmedDecisionRecord[]
   setCardState?(cardId: string, status: 'Confirmed_Decision' | 'Taken_Over_By_Human', repoKey?: string): void
   listCardStates?(repoKey?: string): Readonly<Record<string, 'Confirmed_Decision' | 'Taken_Over_By_Human'>>
@@ -1689,6 +1691,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       return { ...trace, ...(feedback ? { prReviewFeedback: feedback } : {}) }
     },
     listIndexedItems: listIndexedItemsSync,
+    getConfirmedDecision: decisionId => {
+      const repo = options.getRepository().trim() || undefined
+      const engine = options.policyEngine
+      if (engine.getConfirmedDecision) return engine.getConfirmedDecision(decisionId, repo)
+      return (engine.listConfirmedDecisions?.(-1, repo) ?? decisions).find(d => d.decisionId === decisionId)
+    },
     listConfirmedDecisions: () => {
       const persisted = options.policyEngine.listConfirmedDecisions?.(200, options.getRepository().trim() || undefined)
       if (!persisted) return decisions
@@ -2223,6 +2231,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
       return cards
     },
     markCardResolved(cardId, resolution) {
+      // Persist the decision, its derived edges and the card before updating any in-memory view.
+      const repoScope = options.getRepository().trim() || undefined
+      if (resolution.decision && options.policyEngine.saveConfirmedCardDecision) {
+        options.policyEngine.saveConfirmedCardDecision(cardId, resolution.decision, repoScope)
+      } else {
+        if (resolution.decision) options.policyEngine.saveConfirmedDecision?.(resolution.decision, repoScope)
+        options.policyEngine.setCardState?.(cardId, resolution.status, repoScope)
+      }
       if (!cardStates.has(cardId) && cardStates.size >= 1_000) {
         const oldestKey = cardStates.keys().next().value
         if (oldestKey !== undefined) cardStates.delete(oldestKey)
@@ -2230,10 +2246,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
       cardStates.set(cardId, resolution.status)
       liveItemMetaCache.clear()
       cachedRecentItems = undefined
-      const repoScope = options.getRepository().trim() || undefined
-      options.policyEngine.setCardState?.(cardId, resolution.status, repoScope)
       if (resolution.decision) {
-        options.policyEngine.saveConfirmedDecision?.(resolution.decision, repoScope)
+        const prior = decisions.findIndex(d => d.decisionId === resolution.decision?.decisionId)
+        if (prior >= 0) decisions.splice(prior, 1)
         decisions.unshift(resolution.decision)
         if (decisions.length > 500) decisions.length = 500
       }

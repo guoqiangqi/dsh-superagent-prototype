@@ -114,7 +114,7 @@ export const SlotPluginOverrideSchema = z
   .object({
     plugin_id: IdentifierSchema,
     version: z.string().trim().min(1).max(64),
-    requires_write_token: z.literal(false).default(false),
+    requires_write_token: z.literal(false),
     reads_from: z.array(z.enum(SHARED_ASSET_SUB_STORES)).max(20).optional(),
     writes_to: z
       .array(

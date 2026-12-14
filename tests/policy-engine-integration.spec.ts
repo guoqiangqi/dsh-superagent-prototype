@@ -1,3 +1,4 @@
+import { HEAD, BASE, CANDIDATE, FINAL, mockCi, readCommit } from './ci-fixture.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -4151,7 +4152,7 @@ it('keeps all 7 external-dependency GovernanceSlotAdapters OFF by default and va
     })
     expect(exhaustedFlaky.enabled && exhaustedFlaky.allowBoundedFlakyRerun).toBe(false)
 
-    // 4. NPU SHA hardware receipt gate: fails before receipt / wrong SHA, passes once exact SHA receipt lands
+    // 4. Neither missing receipts nor an unsigned row matching the PR head can authorize a merge.
     const beforeReceipt = enabledBridge.slotAdapters.verifyNpuShaHardwareReceipt({
       repoKey: 'cann/ops-nn',
       prNumber: 301,
@@ -4178,8 +4179,8 @@ it('keeps all 7 external-dependency GovernanceSlotAdapters OFF by default and va
       headSha: 'sha_kernel_1',
       requiredHardwareLabels: ['npu-a2'],
     })
-    expect(afterReceipt.enabled && afterReceipt.passed).toBe(true)
-    expect(afterReceipt.enabled && afterReceipt.matchedHardwareLabels).toEqual(['npu-a2'])
+    expect(afterReceipt.enabled && afterReceipt.passed).toBe(false)
+    expect(afterReceipt.enabled && afterReceipt.missingHardwareLabels).toEqual(['npu-a2'])
 
     // 5. Delivery closure feedback commits approved criterion candidate + emits linked issue notices
     enabledBridge.proposeCriterionCandidate({
@@ -4606,6 +4607,7 @@ business:
         required_hardware_labels: ["npu:A2"]
         retroactive: true
 `
+  const runner = mockCi('npu:A2', 'smoke-npu')
   const mergedCalls: Array<{ number: number; sha?: string }> = []
   const commentedCalls: Array<{ number: number; body: string; pull?: boolean }> = []
   const closedIssues: number[] = []
@@ -4621,11 +4623,12 @@ business:
       user: { login: 'ext-dev' },
       labels: [],
       assignees: [{ login: 'maint-alice' }],
-      head: { sha: 'sha-head-999' }, baseRef: 'main', baseSha: 'base',
+      head: { sha: HEAD }, baseRef: 'main', baseSha: BASE, mergeCommitSha: CANDIDATE,
     }),
+    readCommit,
     merge: async (num, sha) => {
       mergedCalls.push({ number: num, sha })
-      return { merged: true }
+      return { merged: true, sha: FINAL }
     },
     comment: async (num, body, pull) => {
       commentedCalls.push({ number: num, body, pull })
@@ -4684,9 +4687,9 @@ business:
     )
     await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't1', '@sa-bot merge', 'ext-dev', {
       number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
-      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: HEAD },
     })
-    expect(mergedCalls).toEqual([{ number: 88, sha: 'sha-head-999' }])
+    expect(mergedCalls).toEqual([{ number: 88, sha: HEAD }])
     expect(closedIssues).toEqual([42])
     // Delivery closure notice was NOT posted on Issue #42 because flag is OFF
     expect(commentedCalls.some(c => c.number === 42 && !c.pull)).toBe(false)
@@ -4749,7 +4752,7 @@ business:
     commentedCalls.length = 0
     await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't2', '@sa-bot merge', 'ext-dev', {
       number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
-      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: HEAD },
     })
     expect(mergedCalls).toHaveLength(0)
 
@@ -4759,16 +4762,19 @@ business:
       slotId: 'pr.ci-orchestrator',
       targetKind: 'pr',
       targetNumber: 88,
-      commitSha: 'sha-head-999',
+      commitSha: HEAD,
       pluginId: 'ci-npu-runner',
       summary: 'NPU A2 passed on sha-head-999',
       payload: { source: 'github', hardwareLabels: ['npu:A2'], passed: true, passedJobs: ['smoke-npu'] },
     })
+    await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 'unsigned', '@sa-bot merge', 'ext-dev', await rawForge.load(88, true))
+    expect(mergedCalls).toHaveLength(0)
+    runner.respond()
     await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't3', '@sa-bot merge', 'ext-dev', {
       number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
-      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: 'sha-head-999' },
+      user: { login: 'ext-dev' }, labels: [], assignees: [{ login: 'maint-alice' }], head: { sha: HEAD },
     })
-    expect(mergedCalls).toEqual([{ number: 88, sha: 'sha-head-999' }])
+    expect(mergedCalls).toEqual([{ number: 88, sha: HEAD }])
     // With deliveryClosureAssetFeedback=true, linked Issue #42 receives delivery closure notice before close
     expect(commentedCalls.some(c => c.number === 42 && !c.pull && c.body.includes('#88'))).toBe(true)
 

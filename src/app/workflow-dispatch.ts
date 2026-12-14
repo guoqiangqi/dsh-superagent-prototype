@@ -1,4 +1,5 @@
 /** Assigns module owners and turns one @mention into one ticket, a close, a merge, or a refusal across GitHub and GitCode. */
+import { proposeAssistedFix } from './assisted-fix.ts'
 import { formatGovernanceReport } from '../analysis/report.ts'
 import type { Engine, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
@@ -66,7 +67,10 @@ export class WorkflowDispatch {
   async mention(trigger: Trigger): Promise<void> {
     const number = Number(trigger.meta.number)
     if (!number) return
-    const deliveryKey = `mention:${trigger.id}`
+    const legacyKey = 'mention:' + trigger.id
+    const deliveryKey = 'mention.v2:' + JSON.stringify([trigger.source, this.forges.get(trigger.source === 'gitcode' ? 'gitcode' : 'github')?.repository,
+      trigger.meta.isPr === true, number, trigger.id])
+    if (this.policyEngine?.stateStore.hasSeenDelivery(legacyKey)) return
     if (this.inflightMentions.has(deliveryKey) || this.handledMentions.has(deliveryKey) || this.policyEngine?.stateStore.hasSeenDelivery(deliveryKey)) {
       return
     }
@@ -91,6 +95,22 @@ export class WorkflowDispatch {
     // Route explicit PR re-review mentions (e.g. `@agent 再次review`, `@agent 重新评审`) straight to ReviewDispatch.request
     // so unchanged PR commits receive a clear explanation instead of opening an unrelated `explain` worker ticket.
     const spokenForReview = trigger.text.replace(/\[?@[A-Za-z0-9_-]+\]?(?:\([^)]+\))?/g, '').trim()
+    // A reserved authorization cannot fall through to an ordinary code worker.
+    if (trigger.text.includes('授权辅助修复')) {
+      const match = /^@([\w-]+)\s+授权辅助修复[ \t]+(\S+)[ \t]+([^\r\n]{1,500})$/u.exec(trigger.text.trim())
+      const forge = this.forges.require(source)
+      const host = this.policyEngine?.assistedFixHost()
+      if (!this.policyEngine || !host || pull || !match || !sameName(match[1]!, forge.login)
+        || !trigger.human || trigger.source !== source || trigger.actor.source !== source
+        || checkBlocksAccept(this.settings().issueCheck.enabled, this.settings().issueCheck.blockAccept, this.store.get(this.checkKey(number, source))?.passed)) {
+        this.progress(number, 'refused', { reason: 'assisted_fix_unavailable', actor, trigger: trigger.id }, source)
+        return
+      }
+      const receipt = await proposeAssistedFix(this.policyEngine, host, forge, { source, repository: forge.repository,
+        issue: number, actor, path: match[2]!, acceptance: match[3]!, triggerId: trigger.id })
+      this.progress(number, 'opened', { task: 'assisted-fix', ticket: receipt.ticketId, pr: receipt.number, actor, trigger: trigger.id }, source)
+      return
+    }
     const isExplicitPrReviewAsk = pull
       && Boolean(this.onReviewRequest)
       && /^(?:请|麻烦|帮忙|帮我)?\s*(?:再次|重新|再|继续)?\s*(?:review|re-?review|评审|代码评审|code\s*review)(?:\s*(?:一下|一遍|下|这条\s*pr|本\s*pr))?[。！!？?]*$/i.test(spokenForReview)
@@ -290,7 +310,11 @@ export class WorkflowDispatch {
     const nonAuthorChosen = pull && !existingResponsible.length
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
       : rawChosen
-    const chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
+    const builtInOwners = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
+    const chosen = !pull && !existingResponsible.length && this.policyEngine?.getFeatureFlags().thirdPartySlotManifestLoader
+      ? await this.policyEngine.slotAdapters.chooseIssueOwners(this.policyEngine, {
+          repoKey: forge.repository, source: forge.source, number, owners: builtInOwners,
+        }) : builtInOwners
     // Optional external maintainer-triage plugin (`dsh-maintainer-triage` v0.6.1) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
     if (!existingResponsible.length && this.policyEngine?.getFeatureFlags().externalProfilePlugins && chosen.length > 0) {
       const extTriage = await this.policyEngine.evaluateExternalMaintainerTriage({
@@ -301,7 +325,8 @@ export class WorkflowDispatch {
         title: item.title,
         changedPaths: paths,
         labels,
-        candidateOwners: chosen,
+        // The shadow comparator must see the original pool, not the production plugin selection.
+        candidateOwners: builtInOwners,
       }).catch(() => undefined)
       if (extTriage) {
         // The first rollout is shadow-only. No external recommendation may replace the OWNERS decision.
@@ -509,7 +534,7 @@ export class WorkflowDispatch {
       this.progress(number, 'merge_failed', { actor, trigger, said, reason: reason.slice(0, 200) }, forge.source)
       return
     }
-    if (author) this.onPullMerged?.(forge.source, number, author)
+    if (author && !parsed.deliveryUnverified) this.onPullMerged?.(forge.source, number, author)
     this.onTargetClosed?.(forge.source, forge.repository, number, true, 'merged', actor)
     const issueNoticeByNumber = new Map(parsed.linkedIssueNotices?.map(notice => [notice.issueNumber, notice.summary]))
     const closed: number[] = []
@@ -519,6 +544,7 @@ export class WorkflowDispatch {
         if (closureSummary) {
           await forge.comment(issue, closureSummary, false).catch(() => {})
         }
+        if (parsed.deliveryUnverified) continue
         await forge.closeIssue(issue, 'completed')
         const state = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'issue', number: issue })?.deliveryState
         if (state && state !== 'executed') continue
@@ -528,7 +554,7 @@ export class WorkflowDispatch {
         this.log(`close linked issue #${issue} after merging #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    const suffix = closed.length ? `已关闭关联 Issue ${closed.map(n => `#${n}`).join('、')}。` : ''
+    const suffix = parsed.deliveryUnverified ? '最终合入代码树尚未核验通过，请重新验证。' : closed.length ? `已关闭关联 Issue ${closed.map(n => `#${n}`).join('、')}。` : ''
     try {
       await this.reply(number, `已按 @${actor} 的要求合入这条 PR。${suffix}`, undefined, said, forge.source, true)
     } catch (error) {

@@ -122,6 +122,7 @@ export const KV = {
   policyEngine: {
     sourceMode: record<'sa-panel' | 'hybrid' | 'repo-strict'>('policy-engine-source-mode'),
     communityYaml: record<string>('policy-engine-community-yaml'),
+    repoPanelPatches: record<Record<string, Record<string, unknown>>>('policy-engine-repo-panel-patches'),
     panelOverlayYaml: record<string>('policy-engine-panel-overlay-yaml'),
     gate3Enforced: record<boolean>('policy-engine-gate3-enforced'),
     featureFlags: record<Partial<Record<string, boolean>>>('policy-engine-feature-flags'),

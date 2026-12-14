@@ -407,11 +407,8 @@ export class PolicyEngineBridge {
   private gate3Enforced: boolean
   private communityYaml: string
   private panelOverlayRaw: PolicyV2Input
-  private lastRepoSyncAt?: string
-  private lastRepoSyncError?: string
   private readonly lastRepoSyncAtByRepo = new Map<string, string>()
   private readonly lastRepoSyncErrorByRepo = new Map<string, string | undefined>()
-  private readonly lastFetchedYamlByRepo = new Map<string, string | undefined>()
   private readonly detectedBranchByRepo = new Map<string, string>()
   private readonly draftTargetCheckedAt = new Map<string, number>()
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
@@ -499,6 +496,8 @@ export class PolicyEngineBridge {
       }
     }
     this.panelOverlayRaw = mergedOverlay
+    // Store the original panel baseline before projecting any protected YAML into legacy Settings.
+    if (!persistedOverlayYaml.trim()) options.store.set(KV.policyEngine.panelOverlayYaml, stringifyYaml(mergedOverlay))
     const bridgeRef = this
 
     this.service = createCordisPolicyEngineService({
@@ -512,19 +511,18 @@ export class PolicyEngineBridge {
         reader: {
           readFileAtProtectedSha: async (path, ref) => {
             const refreshCtx = this.refreshContextStorage.getStore()
-            const forge = this.resolveForgeForRepo(refreshCtx?.repoKey)
-            if (!forge) return undefined
+            const forge = this.resolveForgeForRepo(refreshCtx?.repoKey, false)
+            if (!forge) {
+              if (this.getForges || this.service.core.getRepoYaml(refreshCtx?.repoKey)) throw new Error('Target repository is not available')
+              return undefined
+            }
             const isSynthetic = !ref || ref.startsWith('protected:') || ref.startsWith('panel:') || ref.startsWith('baseline:')
             const gitRef = isSynthetic ? undefined : ref
-            const content = path === '.community-workflow/policy.yaml'
-              ? await forge.readFile(path, gitRef).catch(error => {
-                const status = (error as { code?: number; status?: number } | null)?.code
-                  ?? (error as { status?: number } | null)?.status
-                const msg = error instanceof Error ? error.message : String(error)
-                if (status === 404 || /\b404\b|not found/i.test(msg)) return undefined
-                throw error
-              })
-              : await forge.readFile(path, gitRef).catch(() => undefined)
+            const content = await forge.readFile(path, gitRef).catch(error => {
+              const detail = error as { status?: number; code?: number } | null
+              if ((detail?.status ?? detail?.code) === 404) return undefined
+              throw error
+            })
             if (refreshCtx && path === '.community-workflow/policy.yaml' && content !== undefined) {
               refreshCtx.fetchedYaml = content
             }
@@ -533,9 +531,9 @@ export class PolicyEngineBridge {
         },
         loadExternalRosterFile: async (ref) => {
           const refreshCtx = this.refreshContextStorage.getStore()
-          const forge = this.resolveForgeForRepo(refreshCtx?.repoKey)
-          if (!forge) return undefined
-          return await forge.maintainers(ref).catch(() => undefined)
+          const forge = this.resolveForgeForRepo(refreshCtx?.repoKey, false)
+          if (!forge) throw new Error('Target roster repository is not available')
+          return await forge.maintainers(ref)
         },
         loadSigRosterBundle: async (req) => this.loadSigRosterBundleForRefresh(req),
         get ownersCandidatePaths(): readonly string[] {
@@ -564,6 +562,13 @@ export class PolicyEngineBridge {
             this.service.applyPanelPatch({ repoKey: extraRepo, patch: seedPatch, operatorLogin: 'startup-seed' })
           } catch { /* best-effort seed for secondary bound repo */ }
         }
+      }
+    }
+    if (this.sourceMode !== 'repo-strict') {
+      const patches = this.store.get(KV.policyEngine.repoPanelPatches) ?? {}
+      for (const key of this.activeRepoKeys()) {
+        const patch = patches[key.toLowerCase()]
+        if (patch) this.service.applyPanelPatch({ repoKey: key, patch, operatorLogin: 'startup-repo-overlay' })
       }
     }
     if (!options.isChildRuntime) {
@@ -734,14 +739,9 @@ export class PolicyEngineBridge {
     return undefined
   }
 
-  /** P2: Resolves the DSH permission preset for a Session based on active L-Org/L-Repo policy strictness. */
+  /** A worker's ability to propose code never grants unrestricted host access. */
   resolveSessionPermissionPreset(role: 'orchestrator' | 'worker'): 'workspace-write' | 'danger-full-access' {
-    const org = this.service.core.getOrgBaseline()
-    const maxEgress = org.lockedFloors?.maxEgressMode
-    if (role === 'worker' && (maxEgress === 'off' || maxEgress === 'shadow')) {
-      return 'workspace-write'
-    }
-    return 'danger-full-access'
+    return role === 'worker' ? 'workspace-write' : 'danger-full-access'
   }
 
   /**
@@ -833,18 +833,18 @@ export class PolicyEngineBridge {
   }
 
   /** P2: Builds the RBAC capability snapshot for a panel caller (local `owner` when `operatorLogin` omitted). */
-  accessSnapshot(operatorLogin?: string): PolicyAccessSnapshot {
+  accessSnapshot(operatorLogin?: string, repoKey?: string): PolicyAccessSnapshot {
     const trimmed = operatorLogin?.trim()
     if (!trimmed || trimmed === 'owner') {
       return buildPanelAccessSnapshot({ principal: 'owner', isOwner: true })
     }
-    const roleResolution = this.resolveActorRole({ login: trimmed, isHuman: true })
+    const roleResolution = this.resolveActorRole({ login: trimmed, isHuman: true }, repoKey)
     return buildPanelAccessSnapshot({ principal: trimmed, isOwner: false, roleResolution })
   }
 
   /** P2: Fail-closed capability check for Policy Center management endpoints. */
-  checkPanelAccess(capability: PolicyPanelCapability, operatorLogin?: string): PolicyAccessDecision {
-    return evaluatePanelAccess(this.accessSnapshot(operatorLogin), capability)
+  checkPanelAccess(capability: PolicyPanelCapability, operatorLogin?: string, repoKey?: string): PolicyAccessDecision {
+    return evaluatePanelAccess(this.accessSnapshot(operatorLogin, repoKey), capability)
   }
 
   /** Compiles the live stage-ordered Governance Procedures (SOPs) from the active compiled policy and circuits. */
@@ -985,6 +985,11 @@ export class PolicyEngineBridge {
   }
 
   /** All repository keys active inside this runtime (every mounted GitHub/GitCode repository treated equally). */
+  /** A single policy key cannot safely select between two source platforms. */
+  isAmbiguousRepository(repoKey: string): boolean {
+    return this.boundRepoBindings().filter(b => b.repoKey.toLowerCase() === repoKey.trim().toLowerCase()).length > 1
+  }
+
   activeRepoKeys(): readonly string[] {
     const keys = new Set<string>()
     for (const binding of this.boundRepoBindings()) {
@@ -1060,7 +1065,7 @@ export class PolicyEngineBridge {
       if (isSafeRepoRelativePath(trimmed)) paths.add(trimmed)
     }
     const refreshCtx = this.refreshContextStorage.getStore()
-    const yamlText = refreshCtx?.fetchedYaml ?? this.service?.core.getRepoYaml(refreshCtx?.repoKey ?? this.currentRepoKey())
+    const yamlText = refreshCtx ? refreshCtx.fetchedYaml : this.service?.core.getRepoYaml(this.currentRepoKey())
     if (yamlText?.trim()) {
       try {
         const normalized = normalizePolicyInput(parsePolicyYaml(yamlText))
@@ -1090,7 +1095,7 @@ export class PolicyEngineBridge {
     readonly baselineCommitSha: string
   }): Promise<SigRosterBundle | undefined> {
     const refreshCtx = this.refreshContextStorage.getStore()
-    const yamlText = refreshCtx?.fetchedYaml ?? this.service.core.getRepoYaml(req.repoKey)
+    const yamlText = refreshCtx ? refreshCtx.fetchedYaml : this.service.core.getRepoYaml(req.repoKey)
     if (!yamlText?.trim()) return undefined
 
     let rosterCfg: {
@@ -1527,6 +1532,9 @@ export class PolicyEngineBridge {
         if (!highRiskWrite) {
           return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
         }
+        if (this.sourceMode === 'repo-strict' && this.isAmbiguousRepository(repoKey)) {
+          return { stillAuthorized: false, checkedAt: now, freshnessTtlMs: 0 }
+        }
         const self = bridge.scopeStorage.getStore()?.authorSelfService
         const checkLive = this.getFeatureFlags().livePlatformPermissionCheck
         let stillAuthorized = false
@@ -1831,6 +1839,13 @@ export class PolicyEngineBridge {
     return undefined
   }
 
+  /** Only protected repository policy can enable a trusted draft publisher. */
+  assistedFixHost() {
+    return this.sourceMode === 'repo-strict' && this.getFeatureFlags().assistedFixAutoClaim
+      ? this.readOptionalService<import('./assisted-fix.ts').AssistedFixHost>('superagentAssistedFix')
+      : undefined
+  }
+
   getSourceMode(): PolicySourceMode {
     return this.sourceMode
   }
@@ -1876,10 +1891,8 @@ export class PolicyEngineBridge {
       requireCiForMerge: this.panelOverlayRaw.business?.workflow?.require_ci_for_merge ?? rawSettings.policy.workflow.requireCiForMerge,
       maxEgressScenarios: this.panelOverlayRaw.service?.egress?.scenarios as Readonly<Record<string, string>> | undefined,
     })
-    const syncedAt = this.lastRepoSyncAtByRepo.get(repoKey) ?? this.lastRepoSyncAt
-    const syncError = this.lastRepoSyncErrorByRepo.has(repoKey)
-      ? this.lastRepoSyncErrorByRepo.get(repoKey)
-      : this.lastRepoSyncError
+    const syncedAt = this.lastRepoSyncAtByRepo.get(repoKey)
+    const syncError = this.lastRepoSyncErrorByRepo.get(repoKey)
     const boundRepos = this.boundRepoBindings().map(b => {
       const bYaml = this.service.core.getRepoYaml(b.repoKey)
       const bSnap = this.service.getSnapshot(b.repoKey)
@@ -1904,7 +1917,7 @@ export class PolicyEngineBridge {
       provenance: eff.provenance,
       fieldComparisons,
       procedures: compileGovernanceProcedures(eff.compiled, this.service.getCircuitBreaker().snapshot()),
-      access: this.accessSnapshot(operatorLogin),
+      access: this.accessSnapshot(operatorLogin, repoKey),
       service: {
         rbac: {
           ...eff.compiled.service.rbac,
@@ -2090,8 +2103,19 @@ export class PolicyEngineBridge {
           if (extraKey === primaryKey) continue
           this.service.applyPanelPatch({ repoKey: extraKey, patch, operatorLogin })
         }
-        this.projectCompiledBackToStore(res.compiled, true)
-        this.persistPanelOverlay(patch)
+        if (primaryKey === this.currentRepoKey()) this.projectCompiledBackToStore(res.compiled, true)
+        const patches = this.store.get(KV.policyEngine.repoPanelPatches) ?? {}
+        if (targetRepoKey?.trim()) {
+          const key = primaryKey.toLowerCase()
+          this.store.set(KV.policyEngine.repoPanelPatches, { ...patches, [key]: deepMergeOverlay(patches[key] ?? {}, patch) })
+        } else {
+          this.persistPanelOverlay(patch)
+          if (Object.keys(patches).length) {
+            this.store.set(KV.policyEngine.repoPanelPatches, Object.fromEntries(
+              Object.entries(patches).map(([key, prev]) => [key, deepMergeOverlay(prev, patch)]),
+            ))
+          }
+        }
         const nextRev = this.bumpRevision()
         return { ...res, revision: nextRev, currentRevision: nextRev }
       } catch (err) {
@@ -2266,7 +2290,7 @@ export class PolicyEngineBridge {
     if (explicitBranch?.trim()) return explicitBranch.trim()
     const cached = this.detectedBranchByRepo.get(repoKey)
     if (cached) return cached
-    const wrapped = this.resolveForgeForRepo(repoKey, false) ?? this.resolveForgeForRepo(repoKey)
+    const wrapped = this.resolveForgeForRepo(repoKey, false)
     const candidateRaw = wrapped ? this.rawForgeBySource.get(wrapped.source) : undefined
     const rawForge = candidateRaw && wrapped && candidateRaw.repository.trim().toLowerCase() === wrapped.repository.trim().toLowerCase()
       ? candidateRaw
@@ -2412,10 +2436,22 @@ export class PolicyEngineBridge {
 
   async refreshBaseline(params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
     const repoKey = params?.repoKey?.trim() || this.currentRepoKey()
+    const flight = JSON.stringify([repoKey, params?.targetBranch, params?.baselineCommitSha, !params?.repoKey])
+    const running = this.pendingRefreshes.get(flight)
+    if (running) return running
+    const request = this.refreshProtectedRepo(repoKey, params).finally(() => this.pendingRefreshes.delete(flight))
+    this.pendingRefreshes.set(flight, request)
+    return request
+  }
+
+  private readonly pendingRefreshes = new Map<string, Promise<PolicyRefreshResult>>()
+
+  private async refreshProtectedRepo(repoKey: string, params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
     const revBefore = this.revision
-    const prevYaml = this.lastFetchedYamlByRepo.get(repoKey)
+    const prevYaml = this.service.core.getRepoYaml(repoKey)
     let prevCompiled: CompiledPolicy | undefined
     try { prevCompiled = this.service.getCompiled(repoKey) } catch { prevCompiled = undefined }
+    if (params?.force) this.detectedBranchByRepo.delete(repoKey)
     const targetBranch = await this.resolveDefaultBranchForRepo(repoKey, params?.targetBranch)
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
     const refreshCtx: { readonly repoKey: string; fetchedYaml?: string } = { repoKey }
@@ -2428,14 +2464,9 @@ export class PolicyEngineBridge {
       }),
     )
     const nowIso = new Date().toISOString()
-    this.lastRepoSyncAt = nowIso
-    this.lastRepoSyncError = res.usedFallback && res.error ? res.error.message : undefined
     this.lastRepoSyncAtByRepo.set(repoKey, nowIso)
     this.lastRepoSyncErrorByRepo.set(repoKey, res.usedFallback && res.error ? res.error.message : undefined)
     const repoYamlChanged = !res.usedFallback && prevYaml !== refreshCtx.fetchedYaml
-    if (!res.usedFallback) {
-      this.lastFetchedYamlByRepo.set(repoKey, refreshCtx.fetchedYaml)
-    }
     if (res.changed && !res.usedFallback) {
       this.recordPathBDiffIfChanged(repoKey, prevCompiled, this.service.getCompiled(repoKey), nowIso)
     }
@@ -2445,7 +2476,7 @@ export class PolicyEngineBridge {
     // Only project back to Store.settings() when remote `.community-workflow/policy.yaml` actually appeared,
     // changed, or was removed (never when a concurrent local `settings.pause()` / `settings.save()` raced
     // with an in-flight baseline fetch on a repo with no policy YAML change).
-    if (res.changed && repoYamlChanged && this.revision === revBefore && repoKey === this.currentRepoKey()) {
+    if (repoYamlChanged && this.revision === revBefore && repoKey === this.currentRepoKey()) {
       this.syncEffectiveToStore(this.service.getCompiled(repoKey))
       this.bumpRevision()
     }
@@ -2453,26 +2484,7 @@ export class PolicyEngineBridge {
     if (!params?.repoKey) {
       const secondaryRepos = this.activeRepoKeys().filter(k => k !== repoKey)
       for (const secondaryRepo of secondaryRepos) {
-        const secBranch = await this.resolveDefaultBranchForRepo(secondaryRepo, params?.targetBranch)
-        let secPrev: CompiledPolicy | undefined
-        try { secPrev = this.service.getCompiled(secondaryRepo) } catch { secPrev = undefined }
-        await this.refreshContextStorage.run({ repoKey: secondaryRepo }, async () => {
-          const secRes = await this.service.refreshBaseline({
-            repoKey: secondaryRepo,
-            targetBranch: secBranch,
-            baselineCommitSha: `protected:${secBranch}:${Date.now()}`,
-            force: params?.force,
-          })
-          const secNow = new Date().toISOString()
-          this.lastRepoSyncAtByRepo.set(secondaryRepo, secNow)
-          this.lastRepoSyncErrorByRepo.set(secondaryRepo, secRes.usedFallback && secRes.error ? secRes.error.message : undefined)
-          if (secRes.changed && !secRes.usedFallback) {
-            this.recordPathBDiffIfChanged(secondaryRepo, secPrev, this.service.getCompiled(secondaryRepo), secNow)
-          }
-          if (!secRes.usedFallback) {
-            this.syncCompiledSlotPlugins(this.service.getCompiled(secondaryRepo))
-          }
-        }).catch(() => {})
+        await this.refreshBaseline({ repoKey: secondaryRepo, force: params?.force })
       }
     }
     return res
@@ -3598,9 +3610,34 @@ export class PolicyEngineBridge {
   }
 
   /** Persists a maintainer-confirmed collaboration decision (dedup/PR selection/etc.) into SQLite across restarts and maintains AdoptionEdges. */
+  getConfirmedDecision(decisionId: string, repoKey?: string): PersistedConfirmedDecisionRecord | undefined {
+    return this.stateStore.getConfirmedDecision(repoKey?.trim() || this.currentRepoKey(), decisionId)
+  }
+
+  saveConfirmedCardDecision(cardId: string, record: PersistedConfirmedDecisionRecord, repoKey?: string): void {
+    this.withWriteLock(() => {
+      this.saveConfirmedDecision(record, repoKey)
+      this.setCardState(cardId, 'Confirmed_Decision', repoKey)
+    })
+  }
+
   saveConfirmedDecision(record: PersistedConfirmedDecisionRecord, repoKey?: string): void {
     const resolvedRepo = repoKey?.trim() || this.currentRepoKey()
-    this.stateStore.saveConfirmedDecision(resolvedRepo, record)
+    this.withWriteLock(() => {
+      const previous = this.stateStore.getConfirmedDecision(resolvedRepo, record.decisionId)
+      if (!Number.isSafeInteger(record.revision) || record.revision < 1 || !Number.isSafeInteger(record.primaryNumber) || record.primaryNumber <= 0) {
+        throw new Error('INVALID_CONFIRMED_DECISION')
+      }
+      if (previous && previous.revision >= record.revision) {
+        if (JSON.stringify(previous) === JSON.stringify(record)) return
+        throw new Error('STALE_DECISION_REVISION')
+      }
+      this.stateStore.saveConfirmedDecision(resolvedRepo, record)
+      this.updateAdoptionEdges(record, resolvedRepo)
+    })
+  }
+
+  private updateAdoptionEdges(record: PersistedConfirmedDecisionRecord, resolvedRepo: string): void {
     if (record.revision > 1) {
       this.stateStore.invalidateAdoptionEdgesForDecision({
         repoKey: resolvedRepo,
@@ -3674,7 +3711,9 @@ export class PolicyEngineBridge {
     readonly changedPaths?: readonly string[]
   }): Promise<ExternalTrustGateResult | undefined> {
     if (!this.slotAdapters.getFeatureFlags().externalProfilePlugins) return undefined
-    return this.profilePlugins.evaluateContributorTrust(input)
+    const deliveryHistory = this.getFeatureFlags().deliveryClosureAssetFeedback
+      ? this.stateStore.deliveryProfiles.read(input.platform, input.repository, [input.authorLogin]) : []
+    return this.profilePlugins.evaluateContributorTrust({ ...input, deliveryHistory })
   }
 
   /** Evaluates external `dsh-maintainer-triage` ONLY when `externalProfilePlugins` flag is enabled; returns `undefined` cleanly when OFF. */
@@ -3690,7 +3729,9 @@ export class PolicyEngineBridge {
     readonly candidateOwners: readonly string[]
   }): Promise<ExternalMaintainerTriageResult | undefined> {
     if (!this.slotAdapters.getFeatureFlags().externalProfilePlugins) return undefined
-    return this.profilePlugins.evaluateMaintainerTriage(input)
+    const deliveryHistory = this.getFeatureFlags().deliveryClosureAssetFeedback
+      ? this.stateStore.deliveryProfiles.read(input.platform, input.repository, input.candidateOwners) : []
+    return this.profilePlugins.evaluateMaintainerTriage({ ...input, deliveryHistory })
   }
 
   recordAdoptionEdge(input: {
@@ -3853,40 +3894,27 @@ export class PolicyEngineBridge {
     readonly consumerId?: string
     readonly onlyUnacked?: boolean
     readonly limit?: number
-  }): {
-    readonly consumerId: string
-    readonly unackedCount: number
-    readonly items: readonly (Readonly<Record<string, unknown>> & { readonly receiptId: string; readonly acked: boolean })[]
-  } {
+    readonly cursor?: number
+  }) {
     const consumerId = filter?.consumerId?.trim() || 'default-profile-consumer'
-    const limit = Math.max(1, Math.min(200, filter?.limit ?? 50))
-    const repoKeys = filter?.repoKey?.trim() ? [filter.repoKey.trim()] : this.activeRepoKeys()
-    const ackedSet = new Set(this.stateStore.listAckedNotificationIds(repoKeys, `profile-consumer:${consumerId}`))
-    const rawReceipts = this.stateStore.listAuditReceipts<Record<string, unknown>>(repoKeys, Math.max(limit * 4, 200))
-    const allFeedback = rawReceipts
-      .filter(r => r && r.kind === 'delivery_profile_feedback' && typeof r.receiptId === 'string')
-      .map(r => Object.freeze({
-        ...r,
-        receiptId: String(r.receiptId),
-        acked: ackedSet.has(String(r.receiptId)),
-      }))
-    const unackedCount = allFeedback.filter(item => !item.acked).length
-    const items = (filter?.onlyUnacked ? allFeedback.filter(item => !item.acked) : allFeedback).slice(0, limit)
-    return { consumerId, unackedCount, items: Object.freeze(items) }
+    const key = filter?.repoKey?.trim() || this.currentRepoKey()
+    const repo = this.activeRepoKeys().find(r => r.toLowerCase() === key.toLowerCase())
+    if (!repo) return { consumerId, unackedCount: 0, items: [], nextCursor: undefined }
+    return this.stateStore.deliveryProfiles.page(repo, consumerId, !!filter?.onlyUnacked,
+      Math.max(1, Math.min(200, filter?.limit ?? 50)), filter?.cursor ?? 0)
   }
 
-  /** Records idempotent consumer acknowledgement for processed `delivery_profile_feedback` receipts. */
   ackDeliveryFeedback(input: {
     readonly consumerId?: string
     readonly receiptIds: readonly string[]
     readonly repoKey?: string
-  }): { readonly ok: true; readonly consumerId: string; readonly ackedCount: number } {
+  }) {
     const consumerId = input.consumerId?.trim() || 'default-profile-consumer'
-    const ids = [...new Set(input.receiptIds.map(id => id.trim()).filter(Boolean))]
-    if (ids.length > 0) {
-      this.stateStore.ackNotifications(input.repoKey?.trim() || this.currentRepoKey(), `profile-consumer:${consumerId}`, ids)
-    }
-    return { ok: true, consumerId, ackedCount: ids.length }
+    const key = input.repoKey?.trim() || this.currentRepoKey()
+    const repo = this.activeRepoKeys().find(r => r.toLowerCase() === key.toLowerCase())
+    const ids = input.receiptIds.map(id => id.trim()).filter(Boolean)
+    const ackedCount = repo ? this.stateStore.deliveryProfiles.acknowledge(repo, consumerId, ids) : 0
+    return { ok: true as const, consumerId, ackedCount }
   }
 
   listRetroactiveDiffs(limit = 30, targetRepoKey?: string): readonly RetroactivePolicyDiffRecord[] {
@@ -3912,7 +3940,7 @@ export class PolicyEngineBridge {
     const repoKey = targetRepoKey?.trim() || this.currentRepoKey()
     const repoKeys = targetRepoKey?.trim() ? [repoKey] : this.activeRepoKeys()
     return {
-      snapshots: this.stateStore.listSnapshots(repoKey, limit),
+      snapshots: this.stateStore.listSnapshots(repoKey, limit).map(({ baseline: _private, ...view }) => view),
       drafts: this.stateStore.listDrafts({ repoKey: repoKeys, limit }),
       shadows: this.stateStore.listShadows(repoKeys, limit),
       intercepts: this.stateStore.listIntercepts(repoKeys, limit),

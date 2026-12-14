@@ -406,3 +406,47 @@ test('granting a mixed quarantine primary leaves the other target draft, appeal 
   const remaining = await f.host.getStaticMaintainerCards()
   assert.equal(remaining.find(c => c.cardId === 'CARD-GUARD-8')?.authorityStatus, 'Hypothesis_Pending_Human_Decision')
 })
+
+test('a pending card with earlier history advances the repository decision revision beyond the inbox window', async () => {
+  const f = await fixture([item(7, { kind: 'issue', stage: 'I0', labels: ['needs-human-review'] })])
+  const card = (await f.host.getStaticMaintainerCards()).find(c => c.category === 'flood_anomaly_batch')!
+  const id = 'DEC-' + card.cardId
+  f.bridge.getConfirmedDecision = (key: string, repo: string) => {
+    assert.equal(repo, demo.repository)
+    assert.equal(key, id)
+    return { decisionId: key, revision: 8 }
+  }
+  const saved: Array<{ revision: number; targets: unknown }> = []
+  f.bridge.saveConfirmedCardDecision = (cardId: string, decision: typeof saved[number], repository: string) => {
+    assert.equal(cardId, card.cardId)
+    assert.equal(repository, demo.repository)
+    saved.push(decision)
+  }
+  await f.service.confirmCardDecision('demo-pat-east_yang', { cardId: card.cardId, action: 'grant_guard_override' })
+  assert.equal(saved[0]?.revision, 9)
+  assert.deepEqual(saved[0]?.targets, [{ kind: 'issue', number: 7 }])
+})
+
+test('summary and notification reads skip private profile work while full inbox still enriches', async () => {
+  let reads = 0
+  const host: McpGatewayHost = { ...demo, enrichDecisionCardProfiles: async input => { reads++; return input.card } }
+  const service = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: host.repository, allowDemoPersonas: true }) })
+  const token = 'demo-pat-east_yang'
+  const handler = createGatewayRequestHandler({ service, dispatcher: new McpProtocolDispatcher(service) })
+  const req = Object.assign(Readable.from([]), { method: 'GET', url: '/gateway/api/workspace/summary',
+    headers: { host: 'localhost', authorization: 'Bearer ' + token } }) as unknown as IncomingMessage
+  let text = ''
+  const res = { setHeader() {}, writeHead(code: number) { assert.equal(code, 200); return this },
+    end(body: unknown) { text = String(body) } } as unknown as ServerResponse
+  await handler(req, res)
+  const summary = JSON.parse(text)
+  assert.equal(summary.viewerLogin, 'east_yang')
+  assert.ok(summary.totals.pendingDecisions > 0)
+  assert.doesNotMatch(text, /cannTrustAdvisory|cannTriageAdvisory|authorProfile/)
+  const feed = await service.getRoleNotifications(token)
+  assert.equal(reads, 0)
+  const full = await service.getMaintainerInbox(token)
+  assert.ok(reads > 0)
+  assert.equal(feed.items.length, full.notifications?.length)
+  assert.equal(summary.totals.pendingDecisions, full.cards.filter(card => card.authorityStatus === 'Hypothesis_Pending_Human_Decision').length)
+})

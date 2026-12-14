@@ -3,6 +3,7 @@
  * PolicyEngineBridge gates calls on externalProfilePlugins. Only explicitly configured,
  * repository-bound snapshots can produce shadow advice. Failure leaves L1 rules intact.
  */
+import type { DeliveryProfile } from './delivery-profile.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -13,6 +14,7 @@ interface ProfileAdvice {
   readonly pluginVersion?: string
   readonly snapshotSha256?: string
   readonly evaluationSha256?: string
+  readonly deliveryHistory?: readonly DeliveryProfile[]
 }
 
 export interface ExternalTrustGateResult extends ProfileAdvice {
@@ -34,6 +36,7 @@ export interface ExternalMaintainerTriageResult extends ProfileAdvice {
 }
 
 interface ProfileInput {
+  readonly deliveryHistory?: readonly DeliveryProfile[]
   readonly repository: string
   readonly platform?: string
   readonly number?: number
@@ -104,11 +107,14 @@ async function runWorker(input: TrustInput | TriageInput, kind: keyof typeof wor
   return result
 }
 
-function provenance(result: WorkerResult): ProfileAdvice {
+function provenance(result: WorkerResult, input: ProfileInput): ProfileAdvice {
   return {
     authority: 'Hypothesis', egressMode: 'shadow', pluginVersion: result.trace.plugin_version,
     snapshotSha256: result.trace.snapshot_sha256 ?? result.data_freshness?.snapshot_sha256,
     evaluationSha256: result.analysis.evaluation_sha256,
+    // Delivery evidence is a separate, scoped view. Snapshots may already include these PRs.
+    // Never add these counters to worker scores or bypass any review requirement.
+    ...(input.deliveryHistory?.length ? { deliveryHistory: input.deliveryHistory } : {}),
   }
 }
 
@@ -133,7 +139,7 @@ export class ExternalProfilePluginBridge {
         || (res.verdict === 'intercept') !== profile.redline_triggered) return undefined
       const talent = profile.talent_cultivation
       return Object.freeze({
-        ...provenance(res),
+        ...provenance(res, input),
         decision: res.verdict,
         queuePriority: res.queue_priority,
         trustScore: profile.trust_score,
@@ -166,7 +172,7 @@ export class ExternalProfilePluginBridge {
         .filter((row: WorkerResult) => recommended.includes(row.mentor) && notAuthor(row.handle))
         .map((row: WorkerResult) => row.handle)
       return Object.freeze({
-        ...provenance(res),
+        ...provenance(res, input),
         recommendedAssignees: Object.freeze(recommended),
         coReviewers: Object.freeze(coReviewers),
         avoidedOverloaded: Object.freeze(avoided),

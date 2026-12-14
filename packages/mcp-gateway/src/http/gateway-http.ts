@@ -351,7 +351,7 @@ export function createGatewayRequestHandler(
         const viewer = await svc.authenticate(token)
         const isMaint = viewer.capabilities.canViewMaintainerInbox
         const [inbox, myWork, notifFeed] = await Promise.all([
-          isMaint ? svc.getMaintainerInbox(token) : Promise.resolve(undefined),
+          isMaint ? svc.getMaintainerInbox(token, { summaryOnly: true }) : Promise.resolve(undefined),
           svc.getMyWorkStatus(token),
           !isMaint ? svc.getRoleNotifications(token) : Promise.resolve(undefined),
         ])

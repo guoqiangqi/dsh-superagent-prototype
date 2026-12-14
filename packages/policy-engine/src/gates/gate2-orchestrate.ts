@@ -77,6 +77,7 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
     const binding = resolvedSlot && compiled.orchestration.slotPlugins?.[resolvedSlot.slotId]
     // Only select a replacement that the host actually supplied for this slot, version and stage.
     // Keep the built-in fallback when the replacement is absent or disabled. Floors always run.
+    if (binding && !isFloor && !input.enableSlotOverrides && !resolvedSlot!.defaultPluginIds.includes(manifest.pluginId)) continue
     if (binding && !isFloor && input.enableSlotOverrides) {
       const selected = validatedManifests.find(m => m.slotId === binding.slotId
         && m.pluginId === binding.pluginId && m.version === binding.version

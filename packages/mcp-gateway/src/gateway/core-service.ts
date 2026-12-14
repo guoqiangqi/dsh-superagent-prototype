@@ -1328,7 +1328,7 @@ export class CommunityMcpGatewayService {
     }
   }
 
-  async getMaintainerInbox(token: string | undefined): Promise<MaintainerInboxView> {
+  async getMaintainerInbox(token: string | undefined, options: { summaryOnly?: boolean } = {}): Promise<MaintainerInboxView> {
     const viewer = await this.authenticate(token)
     this.assertCanViewMaintainerInbox(viewer)
     await this.host.syncLiveStates?.()
@@ -1561,7 +1561,7 @@ export class CommunityMcpGatewayService {
 
     const enrichedCards: MaintainerInboxCard[] = await Promise.all(quotaBoundedCards.map(async (card) => {
       // Strictly strip internal developer profile, trust & triage load dossiers from candidate observers & out_of_scope_readonly cards (`SA-COMP-05`)
-      if (isCandidateObserver || card.scopeAccess === 'out_of_scope_readonly') {
+      if (options.summaryOnly || isCandidateObserver || card.scopeAccess === 'out_of_scope_readonly') {
         if (!card.authorProfile && !card.cannTrustAdvisory && !card.cannTriageAdvisory) return card
         const { authorProfile: _ap, cannTrustAdvisory: _ct, cannTriageAdvisory: _tr, ...clean } = card
         void _ap
@@ -1642,7 +1642,7 @@ export class CommunityMcpGatewayService {
     let activeTakeovers: MaintainerInboxView['activeTakeovers'] = []
     let recentAuditReceipts: readonly OutboundGovernanceReceipt[] = []
     if (isMaintRole) {
-      const inbox = await this.getMaintainerInbox(token)
+      const inbox = await this.getMaintainerInbox(token, { summaryOnly: true })
       const items = inbox.notifications ?? []
       acknowledgedIds = inbox.acknowledgedNotificationIds ?? acknowledgedIds
       return {
@@ -3245,9 +3245,13 @@ export class CommunityMcpGatewayService {
 
     // A guard override writes only the primary target; related quarantined items remain pending.
     const affectedTargets = params.action === 'grant_guard_override' ? [primaryTarget] : targets
+    const decisionId = `DEC-${card.cardId}`
+    const previous = this.host.getConfirmedDecision
+      ? this.host.getConfirmedDecision(decisionId)
+      : this.host.listConfirmedDecisions().find(decision => decision.decisionId === decisionId)
     const decisionRecord = {
-      decisionId: `DEC-${card.cardId}`,
-      revision: 1,
+      decisionId,
+      revision: (previous?.revision ?? 0) + 1,
       kind: card.category === 'root_cause_dedup'
         ? 'root_cause_dedup' as const
         : card.category === 'competing_pr_selection'

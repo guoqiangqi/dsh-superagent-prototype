@@ -6,8 +6,10 @@
  * Because all flags default to `false`, calling any adapter in default production mode
  * returns `{ enabled: false, skipped: true }` in O(1) without impacting the active main workflow.
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { TrustedSlotExecutors } from './trusted-slot-executors.ts'
 import type { Forge, ForgeItem, ForgeMerge } from '../hosting/forge.ts'
+import { buildCiPlan, matchingDevice, TrustedCiQueue, type CiPlan } from './trusted-ci.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
   WORKFLOW_PLUGIN_SLOT_REGISTRY,
@@ -66,7 +68,7 @@ export function recordProfileShadow(
 export async function mergeWithGovernance(
   forge: Forge, policy: PolicyEngineBridge | undefined, number: number, actor: string,
   expectedHeadSha?: string, requireCiWithoutPolicy = false, linkedIssueNumbers?: readonly number[],
-): Promise<ForgeMerge & { linkedIssueNotices?: readonly { issueNumber: number; summary: string }[] }> {
+): Promise<ForgeMerge & { deliveryUnverified?: boolean; linkedIssueNotices?: readonly { issueNumber: number; summary: string }[] }> {
   const compiled = policy?.getCompiled(forge.repository)
   const requireCi = compiled?.business.workflow.requireCiForMerge ?? requireCiWithoutPolicy
   if (requireCi) {
@@ -89,7 +91,8 @@ export async function mergeWithGovernance(
     return { merged: false, message: '未能确认 PR 的目标分支及基线提交，暂不合入。' }
   }
   const branch = current.baseRef || compiled.snapshot.targetBranch
-  let npuVerification: 'passed' | 'not_required' | 'unchecked' = 'unchecked'
+  let npuVerification: 'passed' | 'not_required' | 'unchecked' | 'unverified' = 'unchecked'
+  let tested: CiPlan | undefined
   if (flags.npuShaHardwareReceiptGate) {
     const paths = await forge.changedPaths(number).catch(() => [] as string[])
     const required = new Map<string, Set<string>>()
@@ -100,14 +103,29 @@ export async function mergeWithGovernance(
         required.set(label, jobs)
       }
     }
-    const check = policy.slotAdapters.verifyNpuShaHardwareReceipt({
-      repoKey: forge.repository, source: forge.source, prNumber: number, headSha: expectedHeadSha,
-      requiredHardwareLabels: [...required.keys()], requiredJobsByHardware: required,
-    })
-    if (!check.enabled || !check.passed) {
-      return { merged: false, message: `PR 合入验收缺少匹配当前提交 ${expectedHeadSha} 的 NPU 真机测试回执或必测用例通过记录，暂不合入。` }
+    npuVerification = 'not_required'
+    if (required.size) {
+      tested = await buildCiPlan(forge, current, compiled, paths).catch(() => undefined)
+      if (!tested) return { merged: false, message: '无法确认待合入提交、父提交及代码树，暂不合入。' }
+      const fresh = await policy.slotAdapters.trustedCi.sync(tested, false)
+      const check = policy.slotAdapters.verifyNpuShaHardwareReceipt({
+        repoKey: forge.repository, source: forge.source, prNumber: number, headSha: expectedHeadSha,
+        requiredHardwareLabels: [...required.keys()], requiredJobsByHardware: required, plan: tested,
+      })
+      if (fresh.status !== 'passed' || !check.enabled || !check.passed || !fresh.evidenceId
+        || !check.matchedEvidenceIds.includes(fresh.evidenceId)) {
+        return { merged: false, message: '缺少当前合入版本的可信 NPU 真机回执或必测用例未通过，暂不合入。' }
+      }
+      npuVerification = 'unverified'
     }
-    npuVerification = required.size ? 'passed' : 'not_required'
+    // The asynchronous receipt check must not authorize a later head, base or new policy.
+    const latest = await forge.load(number, true)
+    if (latest.state !== 'open' || latest.draft || latest.mergeable === false || latest.head?.sha !== expectedHeadSha
+      || latest.baseSha !== current.baseSha || latest.baseRef !== branch || latest.mergeCommitSha !== current.mergeCommitSha
+      || policy.getCompiled(forge.repository).snapshot.domains.verification !== compiled.snapshot.domains.verification
+      || policy.checkMergeReadiness(forge, number, latest)) {
+      return { merged: false, message: '目标分支、验证策略或 PR 状态发生变化，请重新核验。' }
+    }
   }
   // Distinct attempts even for the same PR must not hold simultaneous leases on one target ref.
   const lease = policy.acquireWriteLease({
@@ -121,6 +139,35 @@ export async function mergeWithGovernance(
   } finally {
     policy.revokeWriteLease(lease.leaseId)
   }
+  if (result.merged === true && !result.unreadable && tested) {
+    // The host may create a new merge commit. Only the same tree and parents carry
+    // the candidate's proof forward. An already completed merge cannot be undone here.
+    let finalSha = result.sha
+    let finalTree: string | undefined
+    try {
+      if (!finalSha) {
+        const after = await forge.load(number, true)
+        if (after.merged && after.head?.sha === expectedHeadSha) finalSha = after.mergeCommitSha
+      }
+      const actual = finalSha ? await forge.readCommit?.(finalSha) : undefined
+      finalTree = actual?.treeSha
+      if (actual && actual.sha === finalSha && actual.treeSha === tested.treeSha && actual.parents.length === 2
+        && actual.parents[0] === tested.baseSha && actual.parents[1] === expectedHeadSha) npuVerification = 'passed'
+    } catch { /* A read failure does not undo a merge or prove its contents. */ }
+    const deliveryUnverified = npuVerification !== 'passed'
+    result = { ...result, sha: finalSha }
+    try {
+      policy.stateStore.appendVerificationEvidence({
+        evidenceId: 'ci:final:' + tested.planId + ':' + (finalSha ?? 'unknown'),
+        repoKey: forge.repository, targetKind: 'pr', targetNumber: number, commitSha: finalSha,
+        slotId: 'pr.ci-orchestrator', subStoreId: 'evidence.ci_build_log', pluginId: 'ci-final-reconciliation',
+        summary: deliveryUnverified ? '最终合入树待重新验证' : '最终合入树与实测树一致',
+        payload: { source: forge.source, planId: tested.planId, testedSha: tested.checkoutSha,
+          testedTree: tested.treeSha, finalTree, finalSha, npuVerification },
+      })
+    } catch { /* Never report a completed platform merge as failed because of a local audit error. */ }
+  }
+  const outcome = { ...result, ...(tested && npuVerification !== 'passed' && result.merged ? { deliveryUnverified: true } : {}) }
   if (result.merged === true && !result.unreadable && policy.getFeatureFlags().deliveryClosureAssetFeedback) {
     try {
       const feedback = policy.slotAdapters.runDeliveryClosureFeedback({
@@ -130,10 +177,10 @@ export async function mergeWithGovernance(
         // Merge authorization alone is not consent to promote any criterion.
         confirmedByMaintainer: false, linkedIssueNumbers, npuVerification,
       })
-      if (feedback.enabled) return { ...result, linkedIssueNotices: feedback.linkedIssueNotices }
+      if (feedback.enabled) return { ...outcome, linkedIssueNotices: feedback.linkedIssueNotices }
     } catch { /* A local feedback failure cannot turn a completed host merge into a failed one. */ }
   }
-  return result
+  return outcome
 }
 
 export interface GatedAdapterDisabledResult {
@@ -251,7 +298,9 @@ export type DeliveryClosureFeedbackResult =
  * third-party slot loading and retroactive re-check planning.
  */
 export class GovernanceSlotAdapters {
+  readonly trustedCi: TrustedCiQueue
   private flags: GovernanceFeatureFlags
+  readonly trustedExecutors = new TrustedSlotExecutors()
   private readonly thirdPartySlots = new Map<string, Map<string, ThirdPartyPluginManifest>>()
   private readonly thirdPartyExecutors = new Map<string, ThirdPartySlotExecutor>()
 
@@ -260,6 +309,7 @@ export class GovernanceSlotAdapters {
     flagOverrides?: Partial<GovernanceFeatureFlags>,
   ) {
     this.flags = resolveGovernanceFeatureFlags(flagOverrides)
+    this.trustedCi = new TrustedCiQueue(stateStore)
   }
 
   getFeatureFlags(): GovernanceFeatureFlags {
@@ -433,6 +483,32 @@ export class GovernanceSlotAdapters {
     }
   }
 
+  /** Independent legacy diagnostic. No merge plan or tree is attested by HMAC.
+   * Legacy messages have no trusted attempt counter, so a failure is sticky for
+   * exactly this source, repo, PR, SHA and label, irrespective of arrival order.
+   */
+  legacyNpuReceiptStatus(input: {
+    repoKey: string; source: Forge['source']; prNumber: number; headSha: string; label: string
+  }): 'passed' | 'failed' | 'missing' {
+    const secret = process.env.COMMUNITY_NPU_RECEIPT_HMAC_SECRET?.trim()
+    if (!secret) return 'missing'
+    const scope = [input.repoKey.toLowerCase(), input.source, input.prNumber, input.headSha.toLowerCase()]
+    let found = false
+    for (const row of this.stateStore.listVerificationEvidence({
+      repoKey: input.repoKey, targetNumber: input.prNumber, targetKind: 'pr', commitSha: input.headSha.toLowerCase(),
+      subStoreId: 'evidence.npu_hardware_receipt', limit: -1,
+    })) {
+      if (!row.evidenceId.startsWith('hmac:npu:') || row.payload.source !== input.source) continue
+      const { tag, ...receipt } = row.payload
+      if (receipt.verifiedByHmac !== true || !Array.isArray(receipt.hardwareLabels) || !receipt.hardwareLabels.includes(input.label)) continue
+      const expected = createHmac('sha256', secret).update('community-npu-fact-v1:' + JSON.stringify([scope, receipt])).digest('hex')
+      if (tag !== expected) continue
+      if (receipt.passed !== true) return 'failed'
+      found = true
+    }
+    return found ? 'passed' : 'missing'
+  }
+
   /**
    * 4. `pr.merge-acceptance`: verifies Commit-SHA-bound physical NPU hardware receipts before merge.
    */
@@ -442,6 +518,7 @@ export class GovernanceSlotAdapters {
     readonly headSha: string
     readonly requiredHardwareLabels: readonly string[]
     readonly source?: Forge['source']
+    readonly plan?: CiPlan
     readonly requiredJobsByHardware?: ReadonlyMap<string, ReadonlySet<string>>
   }): NpuShaHardwareReceiptCheckResult {
     if (!this.flags.npuShaHardwareReceiptGate) {
@@ -460,30 +537,19 @@ export class GovernanceSlotAdapters {
         matchedEvidenceIds: [],
       }
     }
-    const receipts = input.headSha.trim() ? this.stateStore.listVerificationEvidence({
-      repoKey: input.repoKey,
-      subStoreId: 'evidence.npu_hardware_receipt',
-      targetKind: 'pr',
-      targetNumber: input.prNumber,
-      commitSha: input.headSha,
-      limit: 50,
-    }) : []
     const matchedLabels = new Set<string>()
     const matchedIds = new Set<string>()
-    for (const label of required) {
-      // Evidence is newest-first. A later failed or incomplete run invalidates a previous green receipt.
-      const receipt = receipts.find(r => {
-        if (input.source && r.payload.source !== input.source) return false
-        if (!r.commitSha || r.commitSha !== input.headSha || r.slotId !== 'pr.ci-orchestrator') return false
-        const labels = Array.isArray(r.payload.hardwareLabels) ? r.payload.hardwareLabels : [r.payload.hardwareLabel]
-        return labels.some(value => typeof value === 'string' && value.trim().toLowerCase() === label.toLowerCase())
-      })
-      if (receipt?.payload.passed !== true) continue
-      const requiredJobs = input.requiredJobsByHardware?.get(label)
-      const passedJobs = Array.isArray(receipt.payload.passedJobs) ? receipt.payload.passedJobs : []
-      if (requiredJobs && [...requiredJobs].some(job => !passedJobs.includes(job))) continue
-      matchedLabels.add(label)
-      matchedIds.add(receipt.evidenceId)
+    const plan = input.plan
+    if (plan && plan.headSha === input.headSha && plan.repoKey === input.repoKey
+      && plan.source === input.source && plan.prNumber === input.prNumber) {
+      const latest = this.trustedCi.latest(plan)
+      if (latest?.passed) for (const label of required) {
+        const jobs = [...(input.requiredJobsByHardware?.get(label) ?? [])]
+        if (plan.hardware.some(row => row.label === label) && matchingDevice(latest.proof, label, jobs)) {
+          matchedLabels.add(label)
+          matchedIds.add(latest.evidenceId)
+        }
+      }
     }
     const missing = required.filter(label => !matchedLabels.has(label))
     return {
@@ -512,7 +578,7 @@ export class GovernanceSlotAdapters {
     readonly source?: Forge['source']
     readonly headSha?: string
     readonly mergedSha?: string
-    readonly npuVerification?: 'passed' | 'not_required' | 'unchecked'
+    readonly npuVerification?: 'passed' | 'not_required' | 'unchecked' | 'unverified'
     readonly approvedCandidateIds?: readonly string[]
     readonly linkedIssueNumbers?: readonly number[]
   }): DeliveryClosureFeedbackResult {
@@ -537,13 +603,14 @@ export class GovernanceSlotAdapters {
       outcome: input.outcome,
     }
     const receiptId = ['delivery', input.source, input.repoKey, input.prNumber, input.headSha, input.outcome].join(':')
-    this.stateStore.saveAuditReceipt(input.repoKey, {
+    this.stateStore.saveDeliveryFeedback({
       kind: 'delivery_profile_feedback', receiptId, source: input.source,
       repository: input.repoKey, prNumber: input.prNumber, headSha: input.headSha, mergedSha: input.mergedSha,
       npuVerification: input.npuVerification, profileFeedbackDelta,
     })
     const pr = `PR ${input.source === 'gitcode' ? '!' : '#'}${input.prNumber}`
-    const verification = input.npuVerification === 'passed' ? '受审提交的 NPU 真机必测回执已核验通过。'
+    const verification = input.npuVerification === 'passed' ? '最终合入代码树与 NPU 真机必测通过版本一致。'
+      : input.npuVerification === 'unverified' ? '最终合入代码树尚未核验通过，请重新验证。'
       : input.npuVerification === 'not_required' ? '本次改动未命中 NPU 必测规则。' : '未核验 NPU 真机回执。'
     const linkedIssueNotices = (input.linkedIssueNumbers ?? [])
       .filter(n => Number.isInteger(n) && n > 0)
@@ -586,6 +653,8 @@ export class GovernanceSlotAdapters {
     const registeredKey = `${manifest.slotId}:${manifest.pluginId}@${manifest.version}`
     const key = repoKey.trim().toLowerCase()
     const slots = this.thirdPartySlots.get(key) ?? new Map<string, ThirdPartyPluginManifest>()
+    // An executor is trusted for one validated manifest only, including the version.
+    this.thirdPartyExecutors.delete(key + '::' + manifest.slotId)
     slots.set(manifest.slotId, Object.freeze({
       ...manifest,
       readsFrom: Object.freeze([...manifest.readsFrom]),
@@ -593,6 +662,35 @@ export class GovernanceSlotAdapters {
     }))
     this.thirdPartySlots.set(key, slots)
     return { enabled: true, skipped: false, registeredKey }
+  }
+
+  /** A replacement can select only an index from the host's existing OWNERS pool.
+   * Gate ③ and the host retain all write authority. Draft/shadow results cannot re-route production. */
+  async chooseIssueOwners(policy: PolicyEngineBridge, input: {
+    readonly repoKey: string; readonly source: Forge['source']; readonly number: number; readonly owners: readonly string[]
+  }): Promise<readonly string[]> {
+    if (!this.flags.thirdPartySlotManifestLoader || !input.owners.length) return input.owners
+    const bySlot = this.thirdPartySlots.get(input.repoKey.trim().toLowerCase())
+    const binding = bySlot?.get('issue.triage-assign')
+    if (!binding) return input.owners
+    let outcome: 'fallback' | 'failed' | 'auto' | 'shadow' | 'draft' = 'fallback'
+    let chosen: string | undefined
+    try {
+      const result = await this.trustedExecutors.choose(policy, binding, {
+        stage: 'I1', source: input.source, repoKey: input.repoKey, number: input.number, candidateCount: input.owners.length,
+      })
+      if (result && this.thirdPartySlots.get(input.repoKey.trim().toLowerCase())?.get(binding.slotId) === binding) {
+        outcome = result.mode
+        if (result.mode === 'auto') chosen = input.owners[result.index]
+      }
+    } catch { outcome = 'failed' }
+    try {
+      this.stateStore.saveAuditReceipt(input.repoKey, {
+        kind: 'slot_execution', pluginId: binding.pluginId, slotId: binding.slotId, version: binding.version,
+        source: input.source, repository: input.repoKey, number: input.number, stage: 'I1', outcome,
+      })
+    } catch { return input.owners }
+    return chosen ? [chosen] : input.owners
   }
 
   clearRepoPlugins(repoKey: string): void {
@@ -647,11 +745,9 @@ export class GovernanceSlotAdapters {
     const builtinId = input.builtinPluginId ?? `builtin:${input.slotId}`
     const repoNorm = input.repoKey.trim().toLowerCase()
     const manifest = this.flags.thirdPartySlotManifestLoader
-      ? (this.thirdPartySlots.get(repoNorm)?.get(input.slotId) ?? this.thirdPartySlots.get('')?.get(input.slotId))
-      : undefined
-    const executor = manifest
-      ? (this.thirdPartyExecutors.get(`${repoNorm}::${input.slotId}`) ?? this.thirdPartyExecutors.get(`::${input.slotId}`))
-      : undefined
+      ? this.thirdPartySlots.get(repoNorm)?.get(input.slotId) : undefined
+    const executorKey = repoNorm + '::' + input.slotId
+    const executor = manifest ? this.thirdPartyExecutors.get(executorKey) : undefined
 
     if (!manifest || !executor) {
       const output = await input.fallback()
@@ -678,6 +774,10 @@ export class GovernanceSlotAdapters {
           timer = setTimeout(() => reject(new Error(`Third-party slot plugin "${manifest.pluginId}" timed out after ${timeoutMs}ms`)), timeoutMs)
         }),
       ])
+      if (!this.flags.thirdPartySlotManifestLoader || this.thirdPartySlots.get(repoNorm)?.get(input.slotId) !== manifest
+        || this.thirdPartyExecutors.get(executorKey) !== executor) {
+        throw new Error('Slot registration changed during execution')
+      }
       if (result === undefined) {
         throw new Error(`Third-party slot plugin "${manifest.pluginId}" returned undefined`)
       }
@@ -697,7 +797,7 @@ export class GovernanceSlotAdapters {
           slotId: input.slotId,
           pluginId: manifest.pluginId,
           version: manifest.version,
-          reason,
+          reason: 'Executor failed, timed out or was replaced',
         })
       } catch { /* best-effort fallback audit */ }
       const output = await input.fallback()

@@ -208,3 +208,36 @@ it('freezes queued drafts by ticket or target, even if takeover begins during pe
   expect((await resolve('approved')).ok).toBe(true)
   expect(writes).toHaveBeenCalledTimes(1)
 })
+
+it('confines ordinary workers and refuses ambiguous repo-strict cross-platform writes', async () => {
+  const { engine, forge, writes } = createHost()
+  expect(engine.resolveSessionPermissionPreset('worker')).toBe('workspace-write')
+  engine.setSourceMode('repo-strict')
+  engine.updateFeatureFlags({ livePlatformPermissionCheck: true })
+  const gated = engine.wrapForge(forge)
+  engine.wrapForge({ ...forge, source: 'gitcode', hostLabel: 'GitCode' })
+  expect(engine.isAmbiguousRepository(repoKey)).toBe(true)
+  await engine.withExplicitMandate('alice', { targetNumber: 15 }, () => gated.closeIssue(15))
+  expect(writes).not.toHaveBeenCalled()
+})
+
+it('invalidates stale executors and never borrows an unscoped executor for a repository', async () => {
+  const { engine } = createHost()
+  engine.updateFeatureFlags({ thirdPartySlotManifestLoader: true })
+  const slots = engine.slotAdapters
+  const manifest = { pluginId: 'reference-review', slotId: 'pr.code-review', version: '1.0.0',
+    requiresWriteToken: false, readsFrom: [], writesTo: [] } as const
+  const executor = vi.fn(async () => 'extension')
+  const run = () => slots.executeSlotWithFallback({ repoKey, slotId: manifest.slotId, payload: {}, fallback: () => 'builtin' })
+  slots.registerThirdPartyPluginManifest(manifest)
+  slots.registerThirdPartySlotExecutor({ ...manifest, executor })
+  slots.registerThirdPartyPluginManifest(manifest, repoKey)
+  expect((await run()).output).toBe('builtin')
+  slots.registerThirdPartySlotExecutor({ ...manifest, repoKey, executor })
+  expect((await run()).output).toBe('extension')
+  const pending = run()
+  slots.registerThirdPartyPluginManifest({ ...manifest, version: '2.0.0' }, repoKey)
+  expect((await pending).output).toBe('builtin')
+  expect((await run()).output).toBe('builtin')
+  expect(executor).toHaveBeenCalledTimes(2)
+})

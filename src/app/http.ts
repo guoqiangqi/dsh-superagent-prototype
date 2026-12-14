@@ -13,7 +13,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import {
   SHARED_ASSET_SUB_STORE_REGISTRY, WORKFLOW_PLUGIN_SLOT_REGISTRY, type SharedAssetSubStoreId, type WorkflowPluginSlotId,
-  resolveActorRole, POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
+  POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
 import type { CommunityDispatch } from './community-dispatch.ts'
 import type { CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
@@ -263,10 +263,9 @@ function panelRequest(req: IncomingMessage, query: Record<string, string>) {
 }
 
 function canManageFlags(engine: PolicyEngineBridge, login?: string): boolean {
-  if (!login) return engine.checkPanelAccess('policy.edit.org').allowed
   // A project-wide flag applies to every bound repository, not just the one being inspected.
   const repos = engine.activeRepoKeys()
-  return repos.length > 0 && repos.every(repo => resolveActorRole(engine.getCompiled(repo), { login, isHuman: true }).role === 'admin')
+  return repos.length > 0 && repos.every(repo => engine.checkPanelAccess('policy.edit.repo', login, repo).allowed)
 }
 
 function boundRepo(engine: PolicyEngineBridge, repoKey: string): string {
@@ -313,6 +312,17 @@ function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+  const requireEdit = (operator?: string, repoKey?: string) => {
+    const engine = runtime.policyEngine
+    if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+    if (!repoKey) {
+      if (!canManageFlags(engine, operator)) throw new RouteError(403, '需要所有目标仓库的运维权限')
+      return undefined
+    }
+    const key = boundRepo(engine, repoKey)
+    if (!engine.checkPanelAccess('policy.edit.repo', operator, key).allowed) throw new RouteError(403, '需要目标仓库运维权限')
+    return key
+  }
   const requirePolicyAccess = (capability: PolicyPanelCapability, operator?: string) => {
     if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
     const decision = runtime.policyEngine.checkPanelAccess(capability, operator)
@@ -446,24 +456,22 @@ function routes(runtime: HttpHost): Routes {
       return runtime.policyEngine.validateCandidateYaml(req.yaml, req.repoKey)
     },
     'POST policy/apply-yaml': async ({ body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
       const req = z.object({
         yaml: z.string().max(256 * 1024),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
         expectedRevision: z.number().int().positive().optional(),
         repoKey: z.string().trim().min(1).max(200).optional(),
       }).parse(await body())
-      return runtime.policyEngine!.applyRepoYaml(req.yaml, operator ?? req.operatorLogin, req.expectedRevision, req.repoKey)
+      return runtime.policyEngine!.applyRepoYaml(req.yaml, operator ?? req.operatorLogin, req.expectedRevision, requireEdit(operator, req.repoKey))
     },
     'POST policy/apply-patch': async ({ body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
       const req = z.object({
         patch: z.record(z.string(), z.unknown()),
         operatorLogin: z.string().trim().min(1).max(120).default('panel-admin'),
         expectedRevision: z.number().int().positive().optional(),
         repoKey: z.string().trim().min(1).max(200).optional(),
       }).parse(await body())
-      return runtime.policyEngine!.applyPatchAndSyncSettings(req.patch, operator ?? req.operatorLogin, req.expectedRevision, req.repoKey)
+      return runtime.policyEngine!.applyPatchAndSyncSettings(req.patch, operator ?? req.operatorLogin, req.expectedRevision, requireEdit(operator, req.repoKey))
     },
     'PUT policy/community': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
@@ -474,15 +482,12 @@ function routes(runtime: HttpHost): Routes {
       return runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision)
     },
     'POST policy/refresh': async ({ body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
-      let raw: unknown = {}
-      try { raw = await body() } catch { raw = {} }
+      // Only the server can identify the protected baseline; never load a caller-selected PR ref.
       const req = z.object({
         repoKey: z.string().trim().min(1).max(200).optional(),
-        targetBranch: z.string().trim().min(1).max(120).optional(),
-        baselineCommitSha: z.string().trim().min(1).max(120).optional(),
         force: z.boolean().optional(),
-      }).parse(raw ?? {})
+      }).strict().parse(await body())
+      req.repoKey = requireEdit(operator, req.repoKey)
       const res = await runtime.policyEngine!.refreshBaseline(req)
       return {
         usedFallback: res.usedFallback,
@@ -672,8 +677,9 @@ function routes(runtime: HttpHost): Routes {
         : audit.criterionCandidates.filter(row => matches && mayReview(engine, row, login))
       return { ...audit, canEditFeatureFlags, criterionCandidates }
     },
-    'GET policy/feature-flags': () => {
-      return { flags: runtime.policyEngine?.getFeatureFlags() ?? DEFAULT_GOVERNANCE_FEATURE_FLAGS }
+    'GET policy/feature-flags': ({ operator }) => {
+      requireEdit(panelIdentity(operator))
+      return { flags: runtime.policyEngine!.getFeatureFlags() }
     },
     'POST policy/feature-flags': async ({ body, operator }) => {
       const engine = runtime.policyEngine
@@ -694,7 +700,9 @@ function routes(runtime: HttpHost): Routes {
       }).parse(query)
       const rows = engine.listCriterionCandidates({ repoKey: repoKey && boundRepo(engine, repoKey), status, limit })
       const visible = rows.filter(row => mayReview(engine, row, login))
-      const items = canManageFlags(engine, login) ? rows : visible
+      const manage = repoKey ? engine.checkPanelAccess('policy.edit.repo', login, boundRepo(engine, repoKey)).allowed
+        : canManageFlags(engine, login)
+      const items = manage ? rows : visible
       const reviewableIds = visible.filter(row => row.status === 'pending').map(row => row.candidateId)
       return { items, reviewerLogin: login, reviewableIds }
     },
@@ -712,7 +720,7 @@ function routes(runtime: HttpHost): Routes {
         payload: z.record(z.string(), z.unknown()).optional(),
       }).strict().parse(await body())
       const repoKey = boundRepo(engine, req.repoKey ?? engine.effectiveView().repoKey)
-      if (login && engine.resolveActorRole({ login, isHuman: true }, repoKey).role !== 'admin') {
+      if (!engine.checkPanelAccess('policy.edit.repo', login, repoKey).allowed) {
         throw new RouteError(403, '需要目标仓库运维权限')
       }
       if (!isCriterionProposal(req.slotId, req.subStoreId)) throw new RouteError(400, '该插槽无权向此子库提议判据')
@@ -742,29 +750,17 @@ function routes(runtime: HttpHost): Routes {
         }),
       }
     },
-    'POST policy/evidence/npu-receipt': async ({ body, rawBody, headers, operator }) => {
+    'POST policy/evidence/npu-receipt': async ({ rawBody, headers }) => {
       const engine = runtime.policyEngine
       if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
       const hmacSecret = process.env.COMMUNITY_NPU_RECEIPT_HMAC_SECRET?.trim()
-      let raw: Buffer | undefined
-      if (hmacSecret) {
-        const sig = typeof headers?.['x-community-receipt-signature'] === 'string'
-          ? headers['x-community-receipt-signature'].trim()
-          : ''
-        raw = rawBody ? await rawBody() : Buffer.from(JSON.stringify(await body()), 'utf8')
-        const expected = `sha256=${createHmac('sha256', hmacSecret).update(raw).digest('hex')}`
-        if (!sig || !safeSecretEquals(expected, sig)) {
-          throw new RouteError(403, 'NPU 真机回执 HMAC-SHA256 签名校验失败')
-        }
-      } else if (!canManageFlags(engine, panelIdentity(operator))) {
-        throw new RouteError(403, '投递 NPU 真机回执需要项目运维权限或配置 COMMUNITY_NPU_RECEIPT_HMAC_SECRET 验签')
-      }
+      const sig = headers?.['x-community-receipt-signature']
+      if (!hmacSecret || !rawBody || typeof sig !== 'string') throw new RouteError(403, '需要配置 HMAC 并提供有效签名')
+      const raw = await rawBody()
+      const expected = 'sha256=' + createHmac('sha256', hmacSecret).update(raw).digest('hex')
+      if (!safeSecretEquals(expected, sig.trim())) throw new RouteError(403, 'NPU 真机回执 HMAC-SHA256 签名校验失败')
       let parsedRaw: unknown
-      if (raw) {
-        try { parsedRaw = JSON.parse(raw.toString('utf8')) } catch { throw new RouteError(400, 'Invalid JSON body') }
-      } else {
-        parsedRaw = await body()
-      }
+      try { parsedRaw = JSON.parse(raw.toString('utf8')) } catch { throw new RouteError(400, 'Invalid JSON body') }
       const req = z.object({
         evidenceId: z.string().trim().min(1).max(200).optional(),
         repoKey: z.string().trim().min(1).max(200).optional(),
@@ -778,40 +774,48 @@ function routes(runtime: HttpHost): Routes {
         pluginId: z.string().trim().min(1).max(120).optional(),
         summary: z.string().trim().min(1).max(600).optional(),
       }).strict().parse(parsedRaw)
-      const repoKey = boundRepo(engine, req.repoKey ?? engine.effectiveView().repoKey)
+      // Both fields must be part of the signed bytes. A default repo can change after signing.
+      const binding = engine.boundRepoBindings().find(row =>
+        row.platform === req.source && row.repoKey.toLowerCase() === req.repoKey?.toLowerCase())
+      if (!binding || !req.source) throw new RouteError(403, '回执来源与项目绑定仓库不匹配')
+      if (req.pluginId === 'trusted-ci') throw new RouteError(400, '保留的调度器身份')
+      const repoKey = binding.repoKey.toLowerCase()
+      const commitSha = req.commitSha.toLowerCase()
       const passedJobs = req.passedJobs ?? (req.passed ? (req.executedJobs ?? []) : [])
+      if (req.executedJobs && passedJobs.some(job => !req.executedJobs!.includes(job))) throw new RouteError(400, '通过的用例未执行')
+      const scope = [repoKey, req.source, req.prNumber, commitSha]
+      const receipt = {
+        source: req.source, passed: req.passed, hardwareLabels: req.hardwareLabels,
+        executedJobs: req.executedJobs ?? passedJobs, passedJobs, verifiedByHmac: true,
+        externalId: req.evidenceId, reporter: req.pluginId, summary: req.summary,
+      }
+      const mac = (key: string, value: unknown) => createHmac('sha256', hmacSecret).update(key + JSON.stringify(value)).digest('hex')
+      const tag = mac('community-npu-fact-v1:', [scope, receipt])
+      const evidenceId = 'hmac:npu:' + mac('community-npu-id-v1:', [scope, req.evidenceId ?? tag])
       const evidence = engine.appendVerificationEvidence({
-        ...(req.evidenceId ? { evidenceId: req.evidenceId } : {}),
-        repoKey,
-        subStoreId: 'evidence.npu_hardware_receipt',
-        slotId: 'pr.ci-orchestrator',
-        targetKind: 'pr',
-        targetNumber: req.prNumber,
-        commitSha: req.commitSha,
-        pluginId: req.pluginId ?? 'ci-npu-runner',
-        summary: req.summary ?? `NPU 真机回执 (${req.hardwareLabels.join(', ')}) @ ${req.commitSha.slice(0, 12)}: ${req.passed ? 'passed' : 'failed'}`,
-        payload: {
-          ...(req.source ? { source: req.source } : {}),
-          passed: req.passed,
-          hardwareLabels: req.hardwareLabels,
-          ...(req.executedJobs ? { executedJobs: req.executedJobs } : {}),
-          ...(passedJobs.length ? { passedJobs } : {}),
-          verifiedByHmac: Boolean(hmacSecret),
-        },
+        evidenceId, repoKey, subStoreId: 'evidence.npu_hardware_receipt', slotId: 'pr.ci-orchestrator',
+        targetKind: 'pr', targetNumber: req.prNumber, commitSha, pluginId: req.pluginId ?? 'ci-npu-runner',
+        summary: req.summary ?? 'HMAC NPU receipt ' + (req.passed ? 'passed' : 'failed'),
+        payload: { ...receipt, tag },
       })
+      if (evidence.payload.tag !== tag) throw new RouteError(409, '回执标识已绑定其他内容')
       return { ok: true as const, evidence }
     },
-    'GET policy/delivery-feedback': ({ query }) => {
+    'GET policy/delivery-feedback': ({ query, operator }) => {
       const engine = runtime.policyEngine
-      if (!engine) return { consumerId: query.consumerId || 'default-profile-consumer', unackedCount: 0, items: [] }
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      const login = panelIdentity(operator)
+      if (!login) throw new RouteError(403, '需要绑定的运维身份')
       const q = z.object({
         repoKey: z.string().trim().min(1).max(200).optional(),
         consumerId: z.string().trim().min(1).max(120).optional(),
         onlyUnacked: z.enum(['1', 'true', '0', 'false']).optional(),
+        cursor: z.coerce.number().int().nonnegative().optional(),
         limit: z.coerce.number().int().min(1).max(200).default(50),
       }).parse(query)
       return engine.listDeliveryFeedback({
-        ...(q.repoKey ? { repoKey: boundRepo(engine, q.repoKey) } : {}),
+        repoKey: requireEdit(login, q.repoKey ?? engine.effectiveView().repoKey),
+        cursor: q.cursor,
         ...(q.consumerId ? { consumerId: q.consumerId } : {}),
         onlyUnacked: q.onlyUnacked === '1' || q.onlyUnacked === 'true',
         limit: q.limit,
@@ -820,13 +824,14 @@ function routes(runtime: HttpHost): Routes {
     'POST policy/delivery-feedback/ack': async ({ body, operator }) => {
       const engine = runtime.policyEngine
       if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
-      if (!canManageFlags(engine, panelIdentity(operator))) throw new RouteError(403, '需要项目运维权限以确认画像回灌消费')
+      const login = panelIdentity(operator)
+      if (!login) throw new RouteError(403, '需要绑定的运维身份')
       const req = z.object({
         consumerId: z.string().trim().min(1).max(120).optional(),
-        receiptIds: z.array(z.string().trim().min(1).max(240)).min(1).max(200),
+        receiptIds: z.array(z.string().trim().min(1).max(512)).min(1).max(200),
         repoKey: z.string().trim().min(1).max(200).optional(),
       }).strict().parse(await body())
-      const repoKey = req.repoKey ? boundRepo(engine, req.repoKey) : undefined
+      const repoKey = requireEdit(login, req.repoKey ?? engine.effectiveView().repoKey)
       return engine.ackDeliveryFeedback({ ...req, ...(repoKey ? { repoKey } : {}) })
     },
     'POST policy/takeover': async ({ body, operator }) => {

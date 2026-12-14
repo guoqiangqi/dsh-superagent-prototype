@@ -1,7 +1,6 @@
 /** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
-import { execFile } from 'node:child_process'
+import { issueSandboxCopy, runIsolatedSandbox } from './isolated-sandbox.ts'
 import { createHash } from 'node:crypto'
-import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
 import { completeAnalysis, resolveAnalysisModel } from '../analysis/judge.ts'
@@ -18,6 +17,7 @@ import { allowedSender, type Settings } from '../policy.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
 import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { isNonUrgentGoodFirstIssue, recordProfileShadow } from './governance-slot-adapters.ts'
+import { buildCiPlan, type CiResult } from './trusted-ci.ts'
 import { governanceRelay } from './notices.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
@@ -26,7 +26,7 @@ import {
 } from '../plugins/auto-responder/plugin.ts'
 import {
   ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification,
-  redactSandboxOutput, sanitizedSandboxEnv, verdictLabel, type IssueVerificationDraft, type SandboxVerificationOutcome,
+  redactSandboxOutput, verdictLabel, type IssueVerificationDraft, type SandboxVerificationOutcome,
 } from '../plugins/auto-responder/verify.ts'
 import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
 import {
@@ -43,7 +43,6 @@ import {
   STALE_MARKER, evaluateStale, type StaleLifecycleService,
 } from '../plugins/stale-lifecycle/plugin.ts'
 
-const execFileAsync = promisify(execFile)
 
 export interface StaleSweepSummary {
   scanned: number
@@ -461,10 +460,54 @@ export class CommunityDispatch {
   private async runIssueVerification(forge: Forge, current: CorpusItem, publishStandalone: boolean): Promise<IssueVerificationDraft | null> {
     const config = this.settings().autoResponder
     const sandboxEnabled = config.sandboxVerify && this.policyEngine?.getFeatureFlags().sandboxReproExecution === true
-    const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, config.sourceAttribution,
-      sandboxEnabled, config.sandboxCommand])).digest('hex')
-    const cached = this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
-    if (cached && cached.fingerprint === fingerprint) return cached.result.draft ?? null
+    let sandbox: SandboxVerificationOutcome | undefined
+    const nonDefect = current.labels.some(label => /^(?:kind[/: -])?(?:question|docs?|feature|enhancement|duplicate|invalid)$/i.test(label))
+    const defect = current.labels.some(label => /(?:^|[/: -])(?:bug|defect|regression|crash|缺陷)$/i.test(label))
+      || /(?:\b(?:bug|defect|regression|crash|error|exception|traceback|failed|failure)\b|报错|缺陷|异常|失败|崩溃)/i.test(`${current.title}\n${current.body}`)
+    let copy: ReturnType<typeof issueSandboxCopy>
+    let isolation: string | undefined
+    const run = sandboxEnabled && this.policyEngine && !nonDefect && defect && config.sandboxCommand.trim()
+    if (run) {
+      try { copy = issueSandboxCopy(forge.source, forge.repository, current.number) }
+      catch { sandbox = { status: 'error' } }
+    }
+    const inputSha256 = copy?.sha256
+    const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, current.labels, config.sourceAttribution,
+      sandboxEnabled, config.sandboxCommand, config.sandboxTimeoutSeconds, inputSha256])).digest('hex')
+    try {
+      const cached = this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
+      if (cached && cached.fingerprint === fingerprint) return cached.result.draft ?? null
+      if (run && this.policyEngine && copy) {
+        const result = await runIsolatedSandbox({
+          policy: this.policyEngine, workspaceRoot: copy.root, mode: 'read-only', signal: this.signal,
+          issueNumber: current.number, timeoutMs: config.sandboxTimeoutSeconds * 1000, argv: ['/bin/sh', '-c', run],
+        })
+        isolation = result.isolation
+        // Raw fixture output never enters model prompts, public comments or evidence.
+        sandbox = result.status === 'completed'
+          ? { status: result.exitCode === 0 ? 'not_reproduced' : 'reproduced', exitCode: result.exitCode }
+          : { status: result.status === 'skipped' ? 'skipped' : 'error' }
+      } else if (run && !sandbox) sandbox = { status: 'skipped' }
+    } finally { copy?.dispose() }
+
+    // Record the runner's observed result independently of any model opinion or availability.
+    if (this.policyEngine?.getFeatureFlags().sandboxReproExecution
+      && (sandbox?.status === 'reproduced' || sandbox?.status === 'not_reproduced')) {
+      const { status, exitCode } = sandbox
+      await this.policyEngine.slotAdapters.runSandboxReproduction({
+        repoKey: forge.repository,
+        issueNumber: current.number,
+        runner: async () => ({
+          reproduced: status === 'reproduced',
+          summary: `Sandbox: ${status} (exit ${exitCode})`,
+          isGoodFirstIssue: isNonUrgentGoodFirstIssue(current.labels),
+          envSnapshot: {
+            source: forge.source, exitCode, enforcement: 'full', isolation, inputSha256,
+            commandSha256: createHash('sha256').update(config.sandboxCommand).digest('hex'),
+          },
+        }),
+      }).catch(() => this.log(`issue-verify ${forge.source} #${current.number}: sandbox evidence unavailable`))
+    }
 
     await this.ensureCorpusFresh?.(forge.source).catch(() => {})
     const sig = extractSignals(current.title, current.body)
@@ -480,75 +523,6 @@ export class CommunityDispatch {
         const content = await forge.readFile(relPath, undefined, this.signal).catch(() => undefined)
         if (content) sourceSnippets.push({ path: relPath, excerpt: content.slice(0, 2500) })
       }
-    }
-
-    let sandbox: SandboxVerificationOutcome | undefined
-    const nonDefect = current.labels.some(label => /^(?:kind[/: -])?(?:question|docs?|feature|enhancement|duplicate|invalid)$/i.test(label))
-    const defect = current.labels.some(label => /(?:^|[/: -])(?:bug|defect|regression|crash|缺陷)$/i.test(label))
-      || /(?:\b(?:bug|defect|regression|crash|error|exception|traceback|failed|failure)\b|报错|缺陷|异常|失败|崩溃)/i.test(`${current.title}\n${current.body}`)
-    if (sandboxEnabled && this.policyEngine && !nonDefect && defect) {
-      const cmd = config.sandboxCommand.trim()
-      if (!cmd) {
-        sandbox = { status: 'skipped' }
-      } else {
-        const rawArgv = ['sh', '-c', cmd]
-        const confinement = await this.policyEngine.confineSandboxCommand(rawArgv, {
-          workspaceRoot: process.cwd(), mode: 'read-only', signal: this.signal,
-        })
-        if (confinement.blockedReason) {
-          sandbox = { status: 'error', output: confinement.blockedReason }
-        } else if (confinement.enforcement !== 'full' || !confinement.argv[0]) {
-          // Sanitizing process.env does not isolate files, credentials or the network.
-          sandbox = { status: 'skipped' }
-        } else {
-          const [execBin, ...execArgs] = confinement.argv
-          try {
-            const { stdout, stderr } = await execFileAsync(execBin ?? 'sh', execArgs, {
-              signal: this.signal,
-              timeout: config.sandboxTimeoutSeconds * 1000,
-              maxBuffer: 256 * 1024,
-              env: sanitizedSandboxEnv(current.number),
-            })
-            sandbox = { status: 'not_reproduced', exitCode: 0, output: redactSandboxOutput(`${stdout}\n${stderr}`.trim()).slice(0, 1200) }
-          } catch (err) {
-            const e = err as { code?: number | string; killed?: boolean; stdout?: string; stderr?: string; message?: string }
-            const exitCode = typeof e.code === 'number' ? e.code : 1
-            const rawStderr = `${e.stderr ?? ''}\n${e.message ?? ''}`
-            const out = redactSandboxOutput(`${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || '')
-            if (e.killed) {
-              sandbox = { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
-            } else if (typeof e.code !== 'number' || exitCode === 126 || exitCode === 127) {
-              sandbox = { status: 'error', output: 'Sandbox runner unavailable or failed to start' }
-            } else {
-              const kind = this.policyEngine.classifySandboxFailure(exitCode, rawStderr, confinement)
-              sandbox = kind === 'runner_failed'
-                ? { status: 'error', exitCode, output: `[sandbox runner failure] ${out}`.slice(0, 1200) }
-                : kind === 'sandbox_denied'
-                  ? { status: 'error', exitCode, output: `[sandbox read-only denial] ${out}`.slice(0, 1200) }
-                  : { status: 'reproduced', exitCode, output: out.slice(0, 1200) }
-            }
-          }
-        }
-      }
-    }
-
-    // Record the runner's observed result independently of any model opinion or availability.
-    if (this.policyEngine?.getFeatureFlags().sandboxReproExecution
-      && (sandbox?.status === 'reproduced' || sandbox?.status === 'not_reproduced')) {
-      const { status, exitCode } = sandbox
-      await this.policyEngine.slotAdapters.runSandboxReproduction({
-        repoKey: forge.repository,
-        issueNumber: current.number,
-        runner: async () => ({
-          reproduced: status === 'reproduced',
-          summary: `Sandbox: ${status} (exit ${exitCode})`,
-          isGoodFirstIssue: isNonUrgentGoodFirstIssue(current.labels),
-          envSnapshot: {
-            source: forge.source, exitCode, enforcement: 'full',
-            commandSha256: createHash('sha256').update(config.sandboxCommand).digest('hex'),
-          },
-        }),
-      }).catch(() => this.log(`issue-verify ${forge.source} #${current.number}: sandbox evidence unavailable`))
     }
 
     const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
@@ -571,7 +545,9 @@ export class CommunityDispatch {
       this.log(`issue-verify ${forge.source} #${current.number}: unparseable model response (${raw.length} chars); skipping cache so next run can retry`)
       return null
     }
-    this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, draft })
+    if (!run || isolation) {
+      this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, draft })
+    }
 
     // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
     if (draft.confidence === 'high') {
@@ -737,6 +713,39 @@ export class CommunityDispatch {
     })
   }
 
+  private async scheduleCi(forge: Forge, item: ForgeItem, paths: string[], fingerprint: string, refresh: boolean) {
+    const policy = this.policyEngine
+    if (!policy?.getFeatureFlags().externalCiNpuOrchestrator || this.signal.aborted || this.paused?.()) return
+    const number = item.number
+    try {
+      const prior = this.corpus.getPluginCache<{ syncedAt: number; execution?: CiResult }>(
+        forge.source, forge.repository, 'ci-orchestrator', 'pull', number,
+      )
+      if (!refresh && prior?.fingerprint === fingerprint && Date.now() - prior.result.syncedAt < 30_000) return
+      const compiled = policy.getCompiled(forge.repository)
+      const tier = this.corpus.getDeveloperProfile(forge.source, forge.repository, item.user.login)?.trustTier
+      const plan = policy.slotAdapters.planExternalCiNpuOrchestration({
+        repoKey: forge.repository, prNumber: number, targetBranch: item.baseRef || compiled.snapshot.targetBranch,
+        headSha: item.head?.sha, changedPaths: paths, compiled,
+        contributorTrustTier: tier === 'maintainer' || tier === 'trusted' ? 'high' : tier === 'restricted' ? 'restricted' : 'standard',
+      })
+      if (!plan.enabled) return
+      let execution: CiResult = { status: 'not_required' }
+      if (plan.requiredCiJobs.length || plan.requiredHardwareLabels.length) {
+        const request = await buildCiPlan(forge, item, compiled, paths, this.signal).catch(() => undefined)
+        if (this.signal.aborted || this.paused?.() || !policy.getFeatureFlags().externalCiNpuOrchestrator
+          || policy.isTicketOrTargetTakenOver?.(undefined, number, true, forge.repository, forge.source)) return
+        execution = request ? await policy.slotAdapters.trustedCi.sync(request, true, plan.queuePriority, this.signal)
+          : { status: 'unavailable' }
+      }
+      this.corpus.setPluginCache(forge.source, forge.repository, 'ci-orchestrator', 'pull', number, fingerprint,
+        { ...plan, execution, syncedAt: Date.now() })
+      if (['unavailable', 'invalid', 'not_configured'].includes(execution.status)) {
+        this.log(`ci-orchestrator ${forge.source} #${number}: ${execution.status}`)
+      }
+    } catch { this.log(`ci-orchestrator ${forge.source} #${number}: scheduling unavailable`) }
+  }
+
   /**
    * 4. Pre-review PR specification gate & concurrent open-PR file conflict warning.
    * Uses persistent `plugin_cache` keyed by `(title, body, headSha, changedPaths)` so polling rounds never double-count unchanged PRs.
@@ -749,7 +758,8 @@ export class CommunityDispatch {
     })
     if (!forge) return unavailable()
     const enabled = this.policyEngine ? this.policyEngine.businessRules(forge.repository).prCheck.enabled : config.enabled
-    if (!enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    const externalCi = !!this.policyEngine?.getFeatureFlags().externalCiNpuOrchestrator
+    if (!enabled && !externalCi) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     try {
       const item = preloaded ?? await forge.load(number, true, this.signal)
       if (item.state !== 'open') return unavailable()
@@ -758,7 +768,12 @@ export class CommunityDispatch {
         return { passed: true, blocked: true, failures: [], warnings: [], conflicts: [] }
       }
       // Exempt PRs authored by the agent itself so automated worker PRs proceed directly to review.
-      if (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase()) {
+      if (!enabled || (forge.login && item.user.login.toLowerCase() === forge.login.toLowerCase())) {
+        if (externalCi) {
+          const paths = await forge.changedPaths(number, this.signal).catch(() => [] as string[])
+          const verification = this.policyEngine?.getCompiled(forge.repository).snapshot.domains.verification
+          await this.scheduleCi(forge, item, paths, JSON.stringify([item.head?.sha, item.baseSha, item.mergeCommitSha, verification]), forceRecheck)
+        }
         return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
       }
       const pullFiles = config.blockSecrets && typeof forge.pullFiles === 'function'
@@ -771,7 +786,11 @@ export class CommunityDispatch {
       const verification = (flags?.retroactiveSpecRecheckDispatch || flags?.externalCiNpuOrchestrator) ? this.policyEngine?.getCompiled(forge.repository).snapshot.domains.verification : ''
       const fingerprint = JSON.stringify([item.title, item.body, item.head?.sha, item.baseRef, rawPaths, verification, flags?.externalCiNpuOrchestrator])
       const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
-      if (!forceRecheck && cached && cached.fingerprint === fingerprint) return cached.result
+      const ciFingerprint = JSON.stringify([fingerprint, item.baseSha, item.mergeCommitSha])
+      if (!forceRecheck && cached && cached.fingerprint === fingerprint) {
+        if (externalCi && cached.result.passed && !cached.result.blocked) await this.scheduleCi(forge, item, rawPaths, ciFingerprint, false)
+        return cached.result
+      }
 
       if (config.conflictWarning) {
         await this.ensureCorpusFresh?.(forge.source).catch(() => {})
@@ -794,30 +813,7 @@ export class CommunityDispatch {
       }
       const result = plugin ? plugin.check(checkInput) : evaluatePrCheck(checkInput)
 
-      // Adapter #3 (`pr.eval-dispatch`, gated by `COMMUNITY_ENABLE_EXTERNAL_CI_NPU`, default OFF):
-      // when enabled, plans doc-only NPU exemption, required CI/hardware jobs & queue priority.
-      if (result.passed && !result.blocked && this.policyEngine?.getFeatureFlags().externalCiNpuOrchestrator) {
-        try {
-          const compiled = this.policyEngine.getCompiled(forge.repository)
-          const mappedTier = profile?.trustTier === 'maintainer' || profile?.trustTier === 'trusted'
-            ? 'high' as const
-            : profile?.trustTier === 'restricted'
-              ? 'restricted' as const
-              : 'standard' as const
-          const ciPlan = this.policyEngine.slotAdapters.planExternalCiNpuOrchestration({
-            repoKey: forge.repository,
-            prNumber: number,
-            targetBranch: item.baseRef || compiled.snapshot.targetBranch,
-            headSha: item.head?.sha,
-            changedPaths: rawPaths,
-            compiled,
-            contributorTrustTier: mappedTier,
-          })
-          if (ciPlan.enabled) {
-            this.corpus.setPluginCache(forge.source, forge.repository, 'ci-orchestrator', 'pull', number, fingerprint, ciPlan)
-          }
-        } catch { /* best-effort external CI/NPU dispatch plan */ }
-      }
+      if (externalCi && result.passed && !result.blocked) await this.scheduleCi(forge, item, rawPaths, ciFingerprint, true)
 
       await forge.setLabels(
         number,

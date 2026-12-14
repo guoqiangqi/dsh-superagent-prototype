@@ -35,11 +35,11 @@ function panel(login?: string, multi = false) {
     ready: Promise.resolve(), resolveHost: () => host, listProjects: () => [{ id: 'default', running: true }],
   } as never)
   else registerHttp({ webServer } as never, host)
-  async function call(path: string, body?: unknown, operator?: string) {
+  async function call(path: string, body?: unknown, operator?: string, csrf = true) {
     let status = 0, text = ''
     await handler({
       method: body === undefined ? 'GET' : 'POST', url: '/orchestrator/api/policy/' + path,
-      headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', 'x-dsh-operator': operator },
+      headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': csrf ? '1' : undefined, 'x-dsh-operator': operator },
       async *[Symbol.asyncIterator]() {
         if (body !== undefined) yield Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
       },
@@ -165,4 +165,24 @@ it('keeps the unbound local console compatible while disallowing live draft acti
   expect((await call('drafts/review/resolve', { decision: 'approved', operatorLogin: 'alice' })).status).toBe(403)
   vi.stubEnv(loginKey, 'owner')
   expect((await call('access')).status).toBe(403)
+})
+
+it.each([false, true])('protects flags and criteria by CSRF, role and the server-selected protected branch (multi=%s)', async multi => {
+  const { call } = panel('ops', multi)
+  const flags = (await call('feature-flags')).body.flags as Record<string, boolean>
+  expect(Object.values(flags)).toEqual(Array(10).fill(false))
+  expect((await call('audit')).body.featureFlags).toEqual(flags)
+  for (const key of Object.keys(flags)) {
+    expect((await call('feature-flags', { [key]: true })).body.flags).toMatchObject({ [key]: true })
+    expect((await call('feature-flags', { [key]: false })).body.flags).toEqual(flags)
+  }
+  for (const path of ['feature-flags', 'criteria', 'criteria/propose', 'criteria/id/confirm', 'criteria/id/reject']) {
+    expect((await call(path, {}, undefined, false)).status).toBe(403)
+    expect((await call(path, undefined, undefined, false)).status).toBe(403)
+  }
+  expect((await call('refresh', { targetBranch: 'unmerged', baselineCommitSha: 'pr-head' })).status).toBe(400)
+  expect((await call('apply-patch', { repoKey: 'not/bound', patch: {} })).status).toBe(403)
+  vi.stubEnv(loginKey, 'stranger')
+  expect((await call('feature-flags')).status).toBe(403)
+  expect((await call('criteria/propose', proposal)).status).toBe(403)
 })

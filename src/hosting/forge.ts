@@ -43,6 +43,8 @@ export interface ForgeItem {
   /** Target branch and its tip, distinct from the contributor's head commit. */
   baseRef?: string
   baseSha?: string
+  /** Candidate merge commit while open, actual merge commit once merged. */
+  mergeCommitSha?: string
   /** Full name (`owner/repo`) of a pull request's head repository, when known. */
   headRepo?: string
   /** Whether maintainers may push to an external fork pull request branch. */
@@ -56,6 +58,20 @@ export interface ForgeItem {
   mergeable?: boolean
   /** Last update timestamp (ISO-8601), when returned by the host. */
   updatedAt?: string
+}
+
+export interface ForgeCommit {
+  sha: string
+  treeSha: string
+  parents: string[]
+}
+
+/** Read GitHub/GitCode-compatible commit metadata without inferring a tree from a commit ID. */
+export function parseForgeCommit(raw: unknown, expectedSha: string): ForgeCommit | undefined {
+  const value = raw as { sha?: string; commit?: { tree?: { sha?: string } }; parents?: { sha?: string }[] } | undefined
+  const treeSha = value?.commit?.tree?.sha
+  if (!treeSha || value?.sha !== expectedSha || !Array.isArray(value.parents)) return undefined
+  return { sha: expectedSha, treeSha, parents: value.parents.map(parent => parent.sha ?? '') }
 }
 
 /** Aggregated CI / pipeline status on a pull request head commit. */
@@ -145,6 +161,7 @@ export interface Forge {
   closePull(number: number, signal?: AbortSignal): Promise<void>
   merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge>
   /** Optional aggregated CI/pipeline status for a pull request's current head commit. */
+  readCommit?(sha: string, signal?: AbortSignal): Promise<ForgeCommit | undefined>
   checkStatus?(number: number, signal?: AbortSignal): Promise<ForgeCheckStatus>
   /** Optional hook to re-run failed CI jobs/workflows on a PR head commit (used by ci-doctor for flaky infra errors). */
   rerunFailedChecks?(number: number, signal?: AbortSignal): Promise<boolean>

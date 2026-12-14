@@ -173,6 +173,8 @@ export class PolicyEngineCore implements PolicyEnginePort {
       })
     }
 
+    this.panelOverlayByRepo.set(this.defaultRepoKey, options.initialPanelOverlay)
+    if (this.restoreProtectedBaseline(this.defaultRepoKey)) return
     const initialCompiled = compilePolicy({
       repoKey: this.defaultRepoKey,
       targetBranch: this.defaultBranch,
@@ -187,7 +189,6 @@ export class PolicyEngineCore implements PolicyEnginePort {
     })
 
     this.compiledByRepo.set(this.defaultRepoKey, initialCompiled)
-    this.panelOverlayByRepo.set(this.defaultRepoKey, options.initialPanelOverlay)
     this.ownersContentByRepo.set(this.defaultRepoKey, options.initialOwnersFilesContent)
     this.externalRosterByRepo.set(this.defaultRepoKey, options.initialExternalRosterFilesContent)
     this.sigBundleByRepo.set(this.defaultRepoKey, options.initialSigRosterBundle)
@@ -199,12 +200,42 @@ export class PolicyEngineCore implements PolicyEnginePort {
     return repoKey ?? this.defaultRepoKey
   }
 
+  private restoreProtectedBaseline(repoKey: string): CompiledPolicy | undefined {
+    if (this.sourceMode === 'sa-panel') return undefined
+    try {
+      const saved = this.stateStore.getLatestSnapshot(repoKey)
+      const baseline = saved?.baseline
+      if (!saved || !baseline || saved.repoKey !== repoKey) return undefined
+      const compiled = compilePolicy({
+        repoKey, targetBranch: saved.snapshot.targetBranch, baselineCommitSha: saved.snapshot.baselineCommitSha,
+        repoPolicy: baseline.yaml === undefined ? undefined : parsePolicyYaml(baseline.yaml),
+        panelOverlay: this.panelOverlayByRepo.get(repoKey), sourceMode: this.sourceMode,
+        ownersFilesContent: baseline.owners, externalRosterFilesContent: baseline.externalRoster,
+        sigRosterBundle: baseline.sig, orgBaseline: this.orgBaseline,
+      })
+      this.repoYamlByRepo.set(repoKey, baseline.yaml)
+      this.ownersContentByRepo.set(repoKey, baseline.owners)
+      this.externalRosterByRepo.set(repoKey, baseline.externalRoster)
+      this.sigBundleByRepo.set(repoKey, baseline.sig)
+      this.compiledByRepo.set(repoKey, compiled)
+      this.compiler.seedLastKnownGood(repoKey, compiled)
+      return compiled
+    } catch { return undefined }
+  }
+
   private persistSnapshot(repoKey: string, compiled: CompiledPolicy): void {
+    const owners = this.ownersContentByRepo.get(repoKey)
+    const roster = this.externalRosterByRepo.get(repoKey)
     this.stateStore.saveCompiledLkg?.(repoKey, compiled)
     this.stateStore.saveSnapshot({
       repoKey,
       snapshot: compiled.snapshot,
       effectiveYaml: exportPolicyYaml(compiled),
+      ...(this.repoYamlByRepo.has(repoKey) ? { baseline: {
+        yaml: this.repoYamlByRepo.get(repoKey), sig: this.sigBundleByRepo.get(repoKey),
+        owners: owners instanceof Map ? Object.fromEntries(owners) : owners,
+        externalRoster: roster instanceof Map ? Object.fromEntries(roster) : roster,
+      } } : {}),
       savedAt: compiled.snapshot.compiledAt,
     })
   }
@@ -242,6 +273,8 @@ export class PolicyEngineCore implements PolicyEnginePort {
     const existing = this.compiledByRepo.get(key)
     if (existing) return existing
 
+    const recovered = this.restoreProtectedBaseline(key)
+    if (recovered) return recovered
     // Cold-start fallback for an uninitialized repoKey: compile pure L-Org baseline
     const fallback = compilePolicy({
       repoKey: key,
@@ -369,12 +402,9 @@ export class PolicyEngineCore implements PolicyEnginePort {
     }
 
     const flightKey = `${req.repoKey}@${req.targetBranch}@${req.baselineCommitSha}`
-    if (!req.force) {
-      const existingFlight = this.inFlightRefreshes.get(flightKey)
-      if (existingFlight) {
-        return existingFlight
-      }
-    }
+    // Force bypasses stale caches, never an identical refresh already reading the same revision.
+    const existingFlight = this.inFlightRefreshes.get(flightKey)
+    if (existingFlight) return existingFlight
 
     const timeoutMs = req.timeoutMs ?? this.defaultRefreshTimeoutMs
     const task = this.executeRefresh(req, timeoutMs).finally(() => {
@@ -387,7 +417,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
   }
 
   private async executeRefresh(req: PolicyRefreshRequest, timeoutMs: number): Promise<PolicyRefreshResult> {
-    const previous = this.compiledByRepo.get(req.repoKey)
+    const previous = this.compiledByRepo.get(req.repoKey) ?? this.restoreProtectedBaseline(req.repoKey)
 
     try {
       const fetched = await withBoundedTimeout(
@@ -430,7 +460,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err))
       // Dual-tier LKG fail-safe: 1) in-memory LKG -> 2) persisted store LKG -> 3) pure L-Sys + L-Org baseline
-      const lkg = previous
+      const lkg = this.compiledByRepo.get(req.repoKey) ?? previous
         ?? this.compiler.getLastKnownGood(req.repoKey)
         ?? this.recoverPersistedLkg(req.repoKey, req.targetBranch)
         ?? compilePolicy({
@@ -444,7 +474,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
       const annotated: CompiledPolicy = Object.freeze({
         ...lkg,
         warnings: Object.freeze([
-          ...lkg.warnings,
+          ...lkg.warnings.filter(w => w.code !== 'LKG_FALLBACK_ON_INVALID_CONFIG'),
           {
             code: 'LKG_FALLBACK_ON_INVALID_CONFIG' as const,
             message: `Baseline refresh failed for ${req.repoKey}@${req.baselineCommitSha}; retained LKG snapshot: ${error.message}`,
@@ -512,22 +542,18 @@ export class PolicyEngineCore implements PolicyEnginePort {
 
     const externalRosterFilesContent = new Map<string, string>()
     if (fetcher.loadExternalRosterFile && yamlText) {
-      try {
-        const parsed = parsePolicyYaml(yamlText)
-        if (parsed.version === 2) {
-          const refs = [
-            parsed.service?.rbac?.maintainers_file,
-            parsed.service?.rbac?.owners_file,
-          ].filter((r): r is string => typeof r === 'string' && r.includes(':'))
-          for (const ref of refs) {
-            const content = await fetcher.loadExternalRosterFile(ref)
-            if (content !== undefined) {
-              externalRosterFilesContent.set(ref, content)
-            }
+      const parsed = parsePolicyYaml(yamlText)
+      if (parsed.version === 2) {
+        const refs = [
+          parsed.service?.rbac?.maintainers_file,
+          parsed.service?.rbac?.owners_file,
+        ].filter((r): r is string => typeof r === 'string' && r.includes(':'))
+        for (const ref of refs) {
+          const content = await fetcher.loadExternalRosterFile(ref)
+          if (content !== undefined) {
+            externalRosterFilesContent.set(ref, content)
           }
         }
-      } catch {
-        // Schema errors will be caught and cleanly handled by SafePolicyCompiler
       }
     }
 

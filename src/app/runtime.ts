@@ -586,6 +586,11 @@ export class Runtime extends Service implements SourceHost {
             }
           }
         }
+        const scoped = getActiveSource(filterSource)
+        for (const row of policyEngine.stateStore.assistedFixes.bindings(scoped, getActiveRepo(scoped))) {
+          if (!map.has('issue:' + row.issue)) map.set('issue:' + row.issue, { ticketId: row.ticket, stage: 'I2' })
+          if (!map.has('pr:' + row.pr)) map.set('pr:' + row.pr, { ticketId: row.ticket, stage: 'P1' })
+        }
         return map
       }
       const reconcileTargetClosed = (
@@ -656,7 +661,7 @@ export class Runtime extends Service implements SourceHost {
           if (!item) return undefined
           const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
           return { ...item, kind, assignees: [], changedPaths: item.changedPaths ?? [],
-            stage: bound?.stage ?? (kind === 'pr' ? (item.state !== 'open' ? 'P8' : 'P1') : (item.state !== 'open' ? 'I3' : 'I1')),
+            stage: item.state !== 'open' ? (kind === 'pr' ? 'P8' : 'I3') : bound?.stage ?? (kind === 'pr' ? 'P1' : 'I1'),
             goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
         },
         getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full') => {

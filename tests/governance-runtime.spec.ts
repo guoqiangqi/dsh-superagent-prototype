@@ -1,3 +1,7 @@
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { HEAD, BASE, CANDIDATE, FINAL, mockCi, readCommit } from './ci-fixture.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CorpusStore } from '../src/analysis/corpus.ts'
@@ -26,7 +30,7 @@ function setup() {
     number: 42, title: 'fix: regression in the reduction kernel',
     body: 'Issue details with full reproduction instructions and expected results',
     user: { login: 'author' }, state: 'open', labels: [], assignees: [],
-    head: { sha: 'current' }, baseRef: 'release/23', baseSha: 'base',
+    head: { sha: HEAD }, baseRef: 'release/23', baseSha: BASE, mergeCommitSha: CANDIDATE,
   }
   const compiled = {
     snapshot: { snapshotId: 'snapshot', domains: { orchestration: 'hash', verification: 'ver1' }, targetBranch: 'main', baselineCommitSha: 'baseline' },
@@ -63,7 +67,7 @@ function setup() {
     load: vi.fn(async () => item),
     changedPaths: vi.fn(async () => ['kernels/fast/reduce.cpp']),
     checkStatus: vi.fn(async () => ({ state: 'success' })),
-    merge: vi.fn(async () => ({ merged: true })), comments: vi.fn(async () => []),
+    readCommit, merge: vi.fn(async () => ({ merged: true, sha: FINAL })), comments: vi.fn(async () => []),
     setLabels: vi.fn(async () => {}), comment: vi.fn(async () => {}), addAssignee: vi.fn(async () => {}),
     maintainers: vi.fn(async () => '- repository-owner'), readFile: vi.fn(async () => undefined),
     rerunFailedChecks: vi.fn(async () => true),
@@ -74,21 +78,19 @@ function setup() {
     new AbortController().signal, vi.fn(), tell, new ForgeRegistry({ github: () => forge }),
     undefined, undefined, undefined, undefined, policy,
   )
-  const pass = (overrides = {}, commitSha = 'current') => stateStore.appendVerificationEvidence({
-    repoKey: forge.repository, subStoreId: 'evidence.npu_hardware_receipt', slotId: 'pr.ci-orchestrator', targetKind: 'pr',
-    targetNumber: item.number, commitSha, pluginId: 'ci-runner', summary: 'NPU tests',
-    payload: { source: forge.source, passed: true, hardwareLabels: ['NPU-A2'], passedJobs: ['smoke'], ...overrides },
-  })
-  const merge = () => mergeWithGovernance(forge, policy, item.number, 'maintainer', 'current')
+  const { respond: pass } = mockCi()
+  const merge = () => mergeWithGovernance(forge, policy, item.number, 'maintainer', HEAD)
   return { dispatch, settings, corpus, policy, stateStore, slotAdapters, forge, compiled, item, tell, pass, merge }
 }
 
 describe('Governance adapters on live dispatch paths', () => {
   it('binds the latest passing receipt to the host, PR, exact SHA, required jobs and hardware on the actual target branch', async () => {
     const { pass, merge, forge, policy } = setup()
-    pass({}, 'old')
-    pass({ source: 'gitcode' })
-    pass({ hardwareLabels: ['NPU-B1'] })
+    pass({ headSha: '1'.repeat(40) })
+    expect((await merge()).merged).toBe(false)
+    pass({ planId: '2'.repeat(64) })
+    expect((await merge()).merged).toBe(false)
+    pass({ hardware: [{ label: 'NPU-B1', device: 'test-device', passed: true, passedJobs: ['smoke'] }] })
     expect((await merge()).merged).toBe(false)
     pass({ passedJobs: [] })
     expect((await merge()).merged).toBe(false)
@@ -99,9 +101,9 @@ describe('Governance adapters on live dispatch paths', () => {
     pass()
     expect((await merge()).merged).toBe(true)
     expect(policy.acquireWriteLease).toHaveBeenCalledWith(expect.objectContaining({
-      targetRef: 'refs/heads/release/23', expectedParentSha: 'base', holderActor: 'maintainer',
+      targetRef: 'refs/heads/release/23', expectedParentSha: BASE, holderActor: 'maintainer',
     }))
-    expect(forge.merge).toHaveBeenCalledExactlyOnceWith(42, 'current')
+    expect(forge.merge).toHaveBeenCalledExactlyOnceWith(42, HEAD)
     expect(policy.revokeWriteLease).toHaveBeenCalledWith('attempt')
   })
 
@@ -131,10 +133,10 @@ describe('Governance adapters on live dispatch paths', () => {
     vi.mocked(forge.merge).mockResolvedValueOnce({ unreadable: true })
     await merge()
     expect(stateStore.listAuditReceipts()).toHaveLength(0)
-    const result = await mergeWithGovernance(forge, policy, 42, 'maintainer', 'current', true, [13])
-    expect(result.linkedIssueNotices?.[0]?.summary).toContain('受审提交的 NPU 真机必测回执已核验通过')
+    const result = await mergeWithGovernance(forge, policy, 42, 'maintainer', HEAD, true, [13])
+    expect(result.linkedIssueNotices?.[0]?.summary).toContain('最终合入代码树与 NPU 真机必测通过版本一致')
     expect(stateStore.listAuditReceipts(forge.repository)).toMatchObject([{
-      kind: 'delivery_profile_feedback', source: 'github', headSha: 'current', prNumber: 42,
+      kind: 'delivery_profile_feedback', source: 'github', headSha: HEAD, prNumber: 42,
       profileFeedbackDelta: { outcome: 'merged', authorLogin: 'author', reviewerLogins: ['maintainer'] },
     }])
   })
@@ -197,7 +199,13 @@ describe('Governance adapters on live dispatch paths', () => {
     expect((await github.checkStatus(42)).state).toBe('success')
   })
 
-  it('skips disabled, non-defect and incompletely isolated runners and records only actual command results', async () => {
+  it('skips disabled, non-defect, incomplete and unwrapped runners, even if they report full', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-input-'))
+    vi.stubEnv('COMMUNITY_SANDBOX_INPUT_ROOT', root)
+    cleanup.push(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }) })
+    const staged = join(root, 'github/acme/repo/42')
+    mkdirSync(staged, { recursive: true })
+    writeFileSync(join(staged, 'input'), 'fixture')
     const { dispatch, settings, policy, stateStore, slotAdapters, forge, item } = setup()
     Object.assign(settings.autoResponder, {
       enabled: false, verifyValidity: true, sandboxVerify: true, sandboxCommand: 'exit 0', scanDocs: false,
@@ -211,13 +219,11 @@ describe('Governance adapters on live dispatch paths', () => {
     expect(policy.confineSandboxCommand).toHaveBeenCalledTimes(1)
     expect(stateStore.listVerificationEvidence()).toHaveLength(0)
     vi.mocked(policy.confineSandboxCommand).mockResolvedValueOnce({
-      enforcement: 'full', argv: ['sh', '-c', 'exit 0'], denialSignatures: [], runnerFailureRules: [],
+      enforcement: 'full', argv: ['/bin/sh', '-c', 'exit 0'], denialSignatures: [], runnerFailureRules: [],
     })
     await dispatch.autoRespondIssue(item.number, forge.source, item)
-    expect(stateStore.listVerificationEvidence()).toMatchObject([{
-      targetNumber: 42, slotId: 'issue.sandbox-repro',
-      payload: { reproduced: false, envSnapshot: { source: 'github', exitCode: 0 } },
-    }])
+    expect(policy.confineSandboxCommand).toHaveBeenCalledTimes(2)
+    expect(stateStore.listVerificationEvidence()).toHaveLength(0)
   })
 
   it('does not turn an absent runner into sandbox evidence', async () => {
@@ -268,7 +274,7 @@ describe('Governance adapters on live dispatch paths', () => {
     await dispatch.checkPull(item.number, forge.source, item)
     await dispatch.checkPull(item.number, forge.source, item)
     expect(plans()).toHaveLength(1)
-    expect(plans()[0]).toMatchObject({ commitSha: 'current', payload: { requiredHardwareLabels: ['NPU-A2'] } })
+    expect(plans()[0]).toMatchObject({ commitSha: HEAD, payload: { requiredHardwareLabels: ['NPU-A2'] } })
     compiled.snapshot.domains.verification = 'ver2'
     await dispatch.checkPull(item.number, forge.source, item)
     await dispatch.checkPull(item.number, forge.source, item, true)

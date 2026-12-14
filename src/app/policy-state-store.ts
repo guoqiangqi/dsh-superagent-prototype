@@ -4,6 +4,8 @@
  * 100% backward-compatible while guaranteeing durable bounded retention across restarts.
  */
 import type { DatabaseSync } from 'node:sqlite'
+import { AssistedFixLedger } from './assisted-fix.ts'
+import { DeliveryProfiles, type DeliveryProfileFact } from './delivery-profile.ts'
 import {
   assertSlotAssetWriteSafety,
   matchesAnyGlob,
@@ -172,6 +174,8 @@ export function isCriterionProposal(slotId: WorkflowPluginSlotId, subStoreId: Sh
 export class SqlitePolicyStateStore implements PolicyStateStore {
   private readonly bounds: Required<PolicyStateStoreBounds> & { readonly maxDecisions: number }
   private readonly compiledLkg = new Map<string, CompiledPolicy>()
+  readonly assistedFixes: AssistedFixLedger
+  readonly deliveryProfiles: DeliveryProfiles
 
   constructor(private readonly db: DatabaseSync, bounds: PolicyStateStoreBounds = {}) {
     this.bounds = {
@@ -184,6 +188,8 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       maxDecisions: 1000,
     }
     this.ensureTables()
+    this.assistedFixes = new AssistedFixLedger(db)
+    this.deliveryProfiles = new DeliveryProfiles(db)
   }
 
   private ensureTables(): void {
@@ -340,7 +346,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
 
       CREATE TABLE IF NOT EXISTS policy_verification_evidence (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        evidence_id TEXT UNIQUE NOT NULL,
+        evidence_id TEXT NOT NULL,
         repo_key TEXT NOT NULL,
         sub_store_id TEXT NOT NULL,
         slot_id TEXT NOT NULL,
@@ -350,7 +356,8 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         plugin_id TEXT NOT NULL,
         summary TEXT NOT NULL,
         payload TEXT NOT NULL,
-        recorded_at TEXT NOT NULL
+        recorded_at TEXT NOT NULL,
+        UNIQUE(repo_key, evidence_id)
       );
       CREATE INDEX IF NOT EXISTS idx_policy_evidence_target ON policy_verification_evidence(repo_key, target_kind, target_number, seq DESC);
       CREATE INDEX IF NOT EXISTS idx_policy_evidence_substore ON policy_verification_evidence(repo_key, sub_store_id, seq DESC);
@@ -373,6 +380,30 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       CREATE INDEX IF NOT EXISTS idx_policy_criterion_candidates_repo ON policy_criterion_candidates(repo_key, sub_store_id, status, seq DESC);
     `)
     this.migrateCompositeRepoKeys()
+    const schema = this.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'policy_verification_evidence'").get()
+    if (/evidence_id\s+TEXT\s+UNIQUE/i.test(String(schema?.sql))) {
+      // Existing evidence IDs were globally unique. Preserve rows and original sequence numbers.
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db.exec(`
+          ALTER TABLE policy_verification_evidence RENAME TO policy_evidence_legacy;
+          CREATE TABLE policy_verification_evidence (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, evidence_id TEXT NOT NULL, repo_key TEXT NOT NULL,
+            sub_store_id TEXT NOT NULL, slot_id TEXT NOT NULL, target_kind TEXT NOT NULL,
+            target_number INTEGER NOT NULL, commit_sha TEXT, plugin_id TEXT NOT NULL, summary TEXT NOT NULL,
+            payload TEXT NOT NULL, recorded_at TEXT NOT NULL, UNIQUE(repo_key, evidence_id)
+          );
+          INSERT INTO policy_verification_evidence SELECT * FROM policy_evidence_legacy;
+          DROP TABLE policy_evidence_legacy;
+          CREATE INDEX idx_policy_evidence_target ON policy_verification_evidence(repo_key, target_kind, target_number, seq DESC);
+          CREATE INDEX idx_policy_evidence_substore ON policy_verification_evidence(repo_key, sub_store_id, seq DESC);
+          COMMIT;
+        `)
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
   }
 
   /**
@@ -471,7 +502,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       return norm ? { clause: 'LOWER(repo_key) = ?', params: [norm] } : { clause: '', params: [] }
     }
     const keys = [...new Set(repoKey.map(k => k.trim().toLowerCase()).filter(Boolean))]
-    if (keys.length === 0) return { clause: '', params: [] }
+    if (keys.length === 0) return { clause: '0', params: [] }
     if (keys.length === 1) return { clause: 'LOWER(repo_key) = ?', params: [keys[0]!] }
     return { clause: `LOWER(repo_key) IN (${keys.map(() => '?').join(', ')})`, params: keys }
   }
@@ -701,10 +732,19 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   // ==========================================================================
 
   markDeliverySeen(deliveryId: string): boolean {
-    const res = this.db.prepare('INSERT OR IGNORE INTO policy_deliveries (delivery_id) VALUES (?)').run(deliveryId)
-    if (res.changes === 0) return false
-    this.trimTable('policy_deliveries', this.bounds.maxSeenDeliveries)
-    return true
+    // Claim and retention must commit together. A failed trim must leave the delivery retryable
+    // without committing or rolling back any surrounding Store.atomic() transaction.
+    this.db.exec('SAVEPOINT policy_delivery')
+    try {
+      const res = this.db.prepare('INSERT OR IGNORE INTO policy_deliveries (delivery_id) VALUES (?)').run(deliveryId)
+      const accepted = Number(res.changes) > 0
+      if (accepted) this.trimTable('policy_deliveries', this.bounds.maxSeenDeliveries)
+      this.db.exec('RELEASE policy_delivery')
+      return accepted
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK TO policy_delivery; RELEASE policy_delivery')
+      throw error
+    }
   }
 
   hasSeenDelivery(deliveryId: string): boolean {
@@ -787,6 +827,12 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     }
   }
 
+  getConfirmedDecision(repoKey: string, id: string): PersistedConfirmedDecisionRecord | undefined {
+    const row = this.db.prepare('SELECT payload FROM policy_confirmed_decisions WHERE repo_key = ? AND decision_id = ?')
+      .get(this.normalizeRepoKey(repoKey), id)
+    return row ? JSON.parse(String(row.payload)) as PersistedConfirmedDecisionRecord : undefined
+  }
+
   saveConfirmedDecision(repoKey: string, record: PersistedConfirmedDecisionRecord): void {
     const normRepo = this.normalizeRepoKey(repoKey)
     this.db.prepare(`
@@ -796,7 +842,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
         confirmed_at = excluded.confirmed_at,
         payload = excluded.payload
     `).run(record.decisionId, normRepo, record.confirmedAt, JSON.stringify(record))
-    this.trimTable('policy_confirmed_decisions', 500)
+    // Confirmed revisions remain authoritative for adoption edges, including after cold restart.
   }
 
   listConfirmedDecisions(repoKey?: string | readonly string[], limit = 200): readonly PersistedConfirmedDecisionRecord[] {
@@ -835,6 +881,19 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       }
     }
     return out
+  }
+
+  saveDeliveryFeedback(fact: DeliveryProfileFact): void {
+    this.db.exec('SAVEPOINT profile_delivery')
+    try {
+      this.saveAuditReceipt(fact.repository, { ...fact })
+      this.deliveryProfiles.enqueue(fact)
+      this.db.exec('RELEASE profile_delivery')
+    } catch (error) {
+      this.db.exec('ROLLBACK TO profile_delivery; RELEASE profile_delivery')
+      throw error
+    }
+    this.deliveryProfiles.replay()
   }
 
   saveAuditReceipt(repoKey: string, receipt: Readonly<Record<string, unknown>>): void {
@@ -992,6 +1051,9 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }): PersistedAdoptionEdgeRecord {
     const normRepo = this.normalizeRepoKey(input.repoKey)
     const adoptedAt = input.adoptedAt ?? new Date().toISOString()
+    if ((this.getConfirmedDecision(normRepo, input.decisionId)?.revision ?? 0) > input.decisionRevision) {
+      throw new Error('STALE_ADOPTION_REVISION')
+    }
     this.db.prepare(`
       INSERT INTO policy_adoption_edges (repo_key, decision_id, decision_revision, target_kind, target_number, ticket_id, adopted_at, status, invalidated_at, invalidated_reason)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL)
@@ -1124,8 +1186,8 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     const recordedAt = input.recordedAt ?? new Date().toISOString()
     const evidenceId = input.evidenceId?.trim() || `evd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const payload = input.payload ?? {}
-    // Append-only: INSERT OR IGNORE preserves immutability of already recorded machine facts
-    this.db.prepare(`
+    // Return the stored fact on retries, never the incoming replacement payload.
+    const result = this.db.prepare(`
       INSERT OR IGNORE INTO policy_verification_evidence (
         evidence_id, repo_key, sub_store_id, slot_id, target_kind, target_number,
         commit_sha, plugin_id, summary, payload, recorded_at
@@ -1143,7 +1205,11 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       JSON.stringify(payload),
       recordedAt,
     )
-    this.trimTable('policy_verification_evidence', 2000)
+    if (!result.changes) {
+      const original = this.listVerificationEvidence({ repoKey: normRepo, evidenceId, limit: 1 })[0]
+      if (!original) throw new Error('Evidence was not persisted')
+      return original
+    }
     return Object.freeze({
       evidenceId,
       repoKey: normRepo,
@@ -1160,21 +1226,27 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
   }
 
   listVerificationEvidence(filter?: {
+    readonly evidenceId?: string
     readonly repoKey?: string | readonly string[]
     readonly subStoreId?: SharedAssetSubStoreId
     readonly targetKind?: 'issue' | 'pr'
     readonly targetNumber?: number
     readonly commitSha?: string
+    readonly pluginId?: string
+    readonly planId?: string
     readonly limit?: number
   }): readonly PersistedVerificationEvidenceRecord[] {
     const repoFilter = this.repoWhere(filter?.repoKey)
     const clauses: string[] = []
     const params: (string | number)[] = []
     if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
+    if (filter?.evidenceId) { clauses.push('evidence_id = ?'); params.push(filter.evidenceId) }
     if (filter?.subStoreId) { clauses.push('sub_store_id = ?'); params.push(filter.subStoreId) }
     if (filter?.targetKind) { clauses.push('target_kind = ?'); params.push(filter.targetKind) }
     if (typeof filter?.targetNumber === 'number') { clauses.push('target_number = ?'); params.push(filter.targetNumber) }
     if (filter?.commitSha) { clauses.push('commit_sha = ?'); params.push(filter.commitSha) }
+    if (filter?.pluginId) { clauses.push('plugin_id = ?'); params.push(filter.pluginId) }
+    if (filter?.planId) { clauses.push("json_extract(payload, '$.planId') = ?"); params.push(filter.planId) }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const limit = filter?.limit ?? 100
     const sql = limit >= 0

@@ -113,6 +113,7 @@ export interface SaForgeLike<
   closeIssue(number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal): Promise<void>
   closePull(number: number, signal?: AbortSignal): Promise<void>
   merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<SaForgeMergeLike>
+  readCommit?(sha: string, signal?: AbortSignal): Promise<{ sha: string; treeSha: string; parents: string[] } | undefined>
   checkStatus?(number: number, signal?: AbortSignal): Promise<SaForgeCheckStatusLike>
   rerunFailedChecks?(number: number, signal?: AbortSignal): Promise<boolean>
   failedCheckLogs?(number: number, signal?: AbortSignal): Promise<{ jobName?: string; detail: string } | undefined>
@@ -285,6 +286,7 @@ export class PolicyGatedForge<
   readonly interceptLedger: InterceptRecordedEntry[] = []
   readonly freshnessSuppressedCount = { total: 0 }
 
+  readonly readCommit?: SaForgeLike['readCommit']
   readonly checkStatus?: (number: number, signal?: AbortSignal) => Promise<SaForgeCheckStatusLike>
   readonly rerunFailedChecks?: (number: number, signal?: AbortSignal) => Promise<boolean>
   readonly failedCheckLogs?: (number: number, signal?: AbortSignal) => Promise<{ jobName?: string; detail: string } | undefined>
@@ -300,6 +302,7 @@ export class PolicyGatedForge<
   ) {
     this.inner = inner
     this.options = options
+    if (inner.readCommit) this.readCommit = (sha, signal) => inner.readCommit!(sha, signal)
     if (inner.checkStatus) {
       this.checkStatus = (number, signal) => inner.checkStatus!(number, signal)
     }

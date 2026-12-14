@@ -181,7 +181,7 @@ export class Sessions {
       this.ctx.logger.warn('dsh-superagent could not unarchive managed session %s: %s', id, String(error))
     }
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
+  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets role-specific permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -197,7 +197,7 @@ export class Sessions {
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    const preset = this.host.policyEngine?.resolveSessionPermissionPreset(role) ?? 'danger-full-access'
+    const preset = this.host.policyEngine?.resolveSessionPermissionPreset(role) ?? (role === 'worker' ? 'workspace-write' : 'danger-full-access')
     ctx.permissionPresets.set(result.agent.session, preset)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
