@@ -86,7 +86,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
      - 验证返回 `featureFlags` 全部外部开关为 `false`；
      - 验证 `adoptionEdges`、`verificationEvidence`、`criterionCandidates`、`retroactiveDiffs` 等结构体完整存在。
 4. **公网反代与静态资源全量验证**
-   - 通过公网域名（如 `https://governance-agent.oss-compass.io`）逐个请求 `/sidebar` 及所有前端引用的静态文件（`app.mjs`、`decision-view.mjs`、`alert-engine.mjs`、`styles.css`、`icon.svg`）：
+   - 通过公网域名（如 `https://governance-agent.oss-compass.io`）逐个请求 `/sidebar` 及所有前端引用的静态文件（`app.mjs`、`decision-visualizer.mjs`、`alert-engine.mjs`、`styles.css`、`icon.svg`）：
      - HTTP 状态码必须为 `200`；
      - `Content-Type` 必须匹配（`.mjs` 为 JavaScript，`.css` 为 CSS，绝不能掉进兜底 `application/octet-stream`）；
      - 文件大小与关键标识符正常（绝不能返回 3 字节 `ok`）。
@@ -243,15 +243,16 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
      - 维护者鉴权端可查看完整画像上下文与导师陪审建议；
      - 贡献者端（`contributor_public`）及 GitCode / GitHub 公开评论中，**严禁泄露任何内部信誉分值、四维原始评分、反刷单内部规则（`S1–S6`）或维护者内部负荷数据**。
 
-### 4.5 10 大标准插件插槽、泳道排序与 7 项外部特性开关
+### 4.5 10 大标准插件插槽、泳道排序与 10 项默认关闭特性开关
 1. **标准插槽与泳道排序一致**：
    - 验证 Issue 决策视图泳道与 PR 决策视图泳道严格遵循 `WORKFLOW_PLUGIN_SLOT_REGISTRY` 规范顺序，默认插件映射准确、无乱序或重复泳道。
 2. **第三方开放插槽安全校验**：
    - 开启 `COMMUNITY_ENABLE_3P_SLOT_PLUGINS` 测试时，验证第三方插件 `Manifest` 必须声明 `requiresWriteToken: false`（与 `policy-engine` `PluginManifest` 对齐），且全部 `writesTo` 均通过 `assertSlotAssetWriteSafety` 校验；越权直写 `spec_skill.*` 或 `criterion.*`、或尝试声明写令牌必须抛出 `L-Sys` 错误。
    - 默认关闭态下注册接口直接返回 `{ enabled: false, skipped: true }`，零副作用。
-3. **7 项默认关闭特性开关全量审计**：
-   - 在线上 `GET /orchestrator/api/policy/audit` 中确认以下 7 项开关默认全部为 `false`：`sandboxReproExecution`、`assistedFixAutoClaim`、`externalCiNpuOrchestrator`、`npuShaHardwareReceiptGate`、`deliveryClosureAssetFeedback`、`thirdPartySlotManifestLoader`、`retroactiveSpecRecheckDispatch`；
-   - 在自动化单测中分别验证 7 项开关**关闭态零副作用**与**显式开启态全路径行为准确**。
+3. **10 项默认关闭特性开关与 `3082` 审批接口全量审计**：
+   - 在线上 `GET /orchestrator/api/policy/audit` 与 `GET /orchestrator/api/policy/feature-flags` 中确认全部 **10 项开关**默认均为 `false`：`sandboxReproExecution`、`assistedFixAutoClaim`、`externalCiNpuOrchestrator`、`npuShaHardwareReceiptGate`、`deliveryClosureAssetFeedback`、`thirdPartySlotManifestLoader`、`retroactiveSpecRecheckDispatch`、`externalProfilePlugins`、`strictWriteLeaseGuard`、`livePlatformPermissionCheck`；
+   - 核验 `3082` `GET/POST /orchestrator/api/policy/feature-flags` 与 `GET/POST /orchestrator/api/policy/criteria/*`（提报/确认/驳回）均受 `x-orchestrator-request: 1` CSRF 与 `policy.edit.repo` RBAC 保护；
+   - 在自动化单测中分别验证开关**关闭态零副作用**与**显式开启态全路径行为准确**。
 
 ---
 
@@ -315,7 +316,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 - 双仓 parity (`diff -rq`): 0 差异（已同步 commit: `<repoA_sha>` / `<repoB_sha>`）
 - `SA-COMP-01..09`: 0 违规（扫描 N 个 TS 文件）
 - 构建与产物检查: `tsdown` PASS；`lib/client.js` requires = `["react","react-dom","react/jsx-runtime"]`
-- 默认开关审计: 全部 7 项 `COMMUNITY_ENABLE_*` 均为 `false`
+- 默认开关审计: 全部 10 项 `COMMUNITY_ENABLE_*` 均为 `false`
 
 #### 2. Layer 1 · 自动化测试与护栏结果
 - `@community-workflows/policy-engine`: X/X PASS
@@ -325,7 +326,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 #### 3. Layer 2 · 运行态、持久层与公网静态资源
 - 服务健康 (`3082` + `3088`): 全部组件 `ready`，`errors: {}`
 - SQLite `PRAGMA integrity_check`: N/N 项目均为 `ok`（含复合主键与 L1 三张账本表）
-- 公网 HTTPS `/sidebar` 与静态资源 (`app.mjs`, `decision-view.mjs`, `alert-engine.mjs`, `styles.css`, `icon.svg`): 全部 200 且 MIME/体积正常
+- 公网 HTTPS `/sidebar` 与静态资源 (`app.mjs`, `decision-visualizer.mjs`, `alert-engine.mjs`, `styles.css`, `icon.svg`): 全部 200 且 MIME/体积正常
 
 #### 4. 专项 A · 规则配置与策略引擎验证
 - 三层继承与底线钳制 (`L-Sys` / `L-Org` / `floor_precheck_skills` / `provenance`): [实测结果]
