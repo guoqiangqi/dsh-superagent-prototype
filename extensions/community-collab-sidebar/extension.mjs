@@ -188,6 +188,7 @@ export class CommunitySidebarProvider {
       const res = await this.fetchImpl(`${context.gatewayUrl}${endpoint}`, { headers: {
         Authorization: `Bearer ${token}`,
         ...(isAllRepos ? {} : { 'X-Community-Repo': context.repository }),
+        ...(!isAllRepos && context.platform ? { 'X-Community-Platform': context.platform } : {}),
       }, signal: controller.signal })
       if (!res.ok) return
       const data = await res.json()

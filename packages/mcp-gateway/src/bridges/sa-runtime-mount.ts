@@ -2036,6 +2036,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
           savedNpuJobs: 0,
           summary: `社区 ${displayRef}${extraNums} 当前处于推进阶段 ${stage}，维护者可原位拍板或一键人工接管。`,
           targetNumbers: extracted.numbers,
+          targets: extracted.numbers.map(number => ({
+            kind: matchingCorpus.find(item => item.number === number)?.kind ?? (isPull ? 'pr' : 'issue'),
+            number,
+          })),
           goalTicketId: targetRef,
           routedMaintainers: routed,
           pairedCoReviewers: matchCandidates(routed, boundPaths),
@@ -2075,6 +2079,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           savedNpuJobs: quarantined.filter(q => q.kind === 'pr').length,
           summary: `SA intake-guard 已为 ${quarantined.length} 条待复核投稿添加 needs-human-review 隔离标签，维护者可确认保持隔离或一键授予 guard-override 放行。`,
           targetNumbers: nums,
+          targets: quarantined.map(({ kind, number }) => ({ kind, number })),
           goalTicketId: targetRef,
           routedMaintainers: routedDefault,
           pairedCoReviewers: [],
@@ -2104,6 +2109,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           savedNpuJobs: 0,
           summary: `SA intake-dedup 已标记 Issue #${dup.number} 为候选重复单；维护者可确认归并或添加 dedup-override 保持独立跟踪。`,
           targetNumbers: [dup.number],
+          targets: [{ kind: dup.kind, number: dup.number }],
           goalTicketId: targetRef,
           routedMaintainers: routedDefault,
           pairedCoReviewers: matchCandidates(routedDefault, dup.changedPaths),
@@ -2142,6 +2148,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           savedNpuJobs: group.length - 1,
           summary: `检测到 ${group.length} 个开放 PR 修改了相同文件（${sharedPaths.slice(0, 3).join(', ')}），维护者可确认主线选稿并指派主审。`,
           targetNumbers: group.map(g => g.number),
+          targets: group.map(({ kind, number }) => ({ kind, number })),
           goalTicketId: targetRef,
           routedMaintainers: routedDefault,
           pairedCoReviewers: matchCandidates(routedDefault, sharedPaths),
@@ -2180,6 +2187,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           summary: `作者 @${appeal.authorLogin} 提交结构化复议（${isGuard ? '申请 guard-override 解除隔离' : '申请 dedup-override 判为独立单'}）：${appeal.reason}`,
           ...(appeal.counterExample ? { counterExampleWarning: `贡献者反例/补充依据：${appeal.counterExample}` } : {}),
           targetNumbers: [appeal.number],
+          targets: [{ kind: appeal.kind, number: appeal.number }],
           goalTicketId: targetRef,
           routedMaintainers: routedDefault,
           pairedCoReviewers: matchCandidates(routedDefault, targetItem?.changedPaths ?? []),
@@ -2410,7 +2418,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         }
       }
 
-      // 2. L2 CANN Profile Enhancer (`dsh-contributor-trust-gate` v0.2.1 + `dsh-maintainer-triage` v0.6.1), mounted by default
+      // 2. L2 CANN Profile Enhancer (`dsh-contributor-trust-gate` v0.3.0 + `dsh-maintainer-triage` v0.6.1), mounted by default
       const enhancerDisabled = options.profileEnhancer === false || process.env.COMMUNITY_MCP_PROFILE_ENHANCER === '0'
       const activeEnhancer = enhancerDisabled
         ? undefined

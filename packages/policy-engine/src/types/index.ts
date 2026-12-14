@@ -191,6 +191,17 @@ export interface MountedSemanticAsset {
   readonly stages: readonly WorkflowStage[]
   readonly baselineCommitSha: string
   readonly enforcement: 'advisory' | 'enforced'
+  /** True when locked by L-Org project-level floor skills (single repos cannot remove, redirect, or downgrade). */
+  readonly lockedByProjectFloor?: boolean
+}
+
+export interface LOrgFloorSkillSpec {
+  readonly id: string
+  readonly kind: 'skill'
+  readonly defaultPath: string
+  readonly appliesToPaths: readonly string[]
+  readonly stages: readonly WorkflowStage[]
+  readonly enforcement: 'enforced'
 }
 
 export interface CompiledVerificationRule {
@@ -577,9 +588,10 @@ export interface WorkflowPluginSlotDescriptor {
   readonly stages: readonly WorkflowStage[]
   readonly readsFrom: readonly SharedAssetSubStoreId[]
   readonly writesTo: readonly SlotAssetWriteContract[]
-  /** Built-in atomic plugins / packages mapped to this canonical slot by default. */
+  /** Built-in default plugins provided out-of-the-box for this slot. */
   readonly defaultPluginIds: readonly string[]
-  /** Whether external / sibling-team plugins commonly plug into this slot and are benchmarked by 评估引擎. */
+  /** All 10 issue/pr workflow slots are replaceable (`true`); `client.precheck-skill` is locked by L-Org project floor (`false`). */
+  readonly replaceableSlot: boolean
   readonly openEcosystemSlot: boolean
   readonly publicSurfacePolicy: 'objective_facts_only' | 'client_local_only'
   readonly summary: string

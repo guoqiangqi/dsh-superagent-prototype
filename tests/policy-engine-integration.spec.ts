@@ -383,13 +383,17 @@ locked_floors:
     const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
     registerHttp(ctx as never, { ready: Promise.resolve(), store, policyEngine: bridge } as unknown as HttpHost)
 
-    const callHttp = async (method: string, path: string, body?: unknown) => {
+    const callHttp = async (method: string, path: string, body?: unknown, operator?: string) => {
       let status = 0, text = ''
       const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
       const req = {
         method,
         url: `/orchestrator/api/${path}`,
-        headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+        headers: {
+          host: '127.0.0.1:3082',
+          'x-orchestrator-request': '1',
+          ...(operator ? { 'x-dsh-operator': operator } : {}),
+        },
         async *[Symbol.asyncIterator]() { yield* chunks },
       }
       await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
@@ -974,13 +978,17 @@ locked_floors:
     const httpCtx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
     registerCommunityHttp(httpCtx as never, manager)
 
-    const callHttp = async (method: string, path: string, body?: unknown) => {
+    const callHttp = async (method: string, path: string, body?: unknown, operator?: string) => {
       let status = 0, text = ''
       const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
       const req = {
         method,
         url: `/orchestrator/api/${path}`,
-        headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+        headers: {
+          host: '127.0.0.1:3082',
+          'x-orchestrator-request': '1',
+          ...(operator ? { 'x-dsh-operator': operator } : {}),
+        },
         async *[Symbol.asyncIterator]() { yield* chunks },
       }
       await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
@@ -1051,6 +1059,8 @@ locked_floors:
     expect(syncOpsRes.status).toBe(200)
     expect((syncOpsRes.body.settings as { guard?: { burstLimitPerTenMin?: number }; stale?: { enabled?: boolean } }).guard?.burstLimitPerTenMin).toBe(5)
     expect((syncOpsRes.body.settings as { stale?: { enabled?: boolean } }).stale?.enabled).toBe(true)
+    const syncDeniedRes = await callHttp('POST', 'policy/sync-settings', undefined, 'ext-contributor')
+    expect(syncDeniedRes.status).toBe(403)
 
     // Verify durable decision persistence & telemetry in Policy Center audit view
     defaultBridge.decide({ trigger: 'issue.opened', actorLogin: 'ext-user' })
@@ -3245,10 +3255,13 @@ locked_floors:
     try {
       await forges.require('github').comment(401, '<!-- dsh-superagent-auto-responder -->\n需要确认的答复', false)
       const draftId = bridge.listDrafts('pending')[0]!.draftId
-      const { createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver } = await import('../../packages/mcp-gateway/src/index.ts')
-      const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge as unknown as Parameters<typeof createSaPolicyEngineBridgeGatewayHost>[0]['policyEngine'], getRepository: () => 'cann/ops-nn', getPrimarySource: () => 'github', getForge: () => forge })
+      const mcpGatewaySpecifier: string = existsSync(new URL('../packages/mcp-gateway/src/index.ts', import.meta.url))
+        ? '../packages/mcp-gateway/src/index.ts'
+        : '../../packages/mcp-gateway/src/index.ts'
+      const { createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver }: any = await import(mcpGatewaySpecifier)
+      const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge, getRepository: () => 'cann/ops-nn', getPrimarySource: () => 'github', getForge: () => forge })
       const gateway = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: 'cann/ops-nn', verifyPatWithApi: async () => ({ login: 'maint-alice' }) }) })
-      const actionId = host.gatedForge.draftQueue.find(d => d.payload.__draftId === draftId)?.actionId ?? draftId
+      const actionId = host.gatedForge.draftQueue.find((d: { payload?: { __draftId?: string }; actionId?: string }) => d.payload?.__draftId === draftId)?.actionId ?? draftId
       const one = gateway.reviewHeldDraft('test-token', { actionId, decision: 'approve' })
       await started
       const two = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'core-bob' })
@@ -3722,11 +3735,10 @@ it('preserves active human takeover, pending drafts, confirmed decisions, card s
   const dir = createTempDir()
   const dbPath = join(dir, 'orchestrator.sqlite')
   const makeBridgeForStore = (s: Store) => {
-    const gcForge = makeFakeForge({
+    const gcForge = Object.assign(makeFakeForge({
       source: 'gitcode',
       repository: 'sunmao666/dsh-deepseek-prototype',
-      defaultBranch: async () => 'main',
-    })
+    }), { defaultBranch: async () => 'main' })
     const forges = new ForgeRegistry({ gitcode: () => gcForge })
     const b = new PolicyEngineBridge({
       store: s,
@@ -3923,7 +3935,7 @@ it('enforces Three-Stores-One-Profile L1 ledgers, runtime anti-poisoning boundar
   }
 })
 
-it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and validates full enabled behavior', async () => {
+it('keeps all 7 external-dependency GovernanceSlotAdapters OFF by default and validates full enabled behavior', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'policy-slot-adapters-'))
   const store = new Store(join(dir, 'orchestrator.sqlite'))
   store.saveSettings(SettingsSchema.parse({
@@ -3960,7 +3972,7 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
       repoKey: 'cann/ops-nn', prNumber: 2, outcome: 'merged', authorLogin: 'dev1', reviewerLogins: ['m1'], confirmedByMaintainer: true, operatorLogin: 'm1',
     })
     const r6 = defaultBridge.slotAdapters.registerThirdPartyPluginManifest({
-      pluginId: 'ext-reviewer', version: '1.0.0', slotId: 'pr.code-review', allowPluginWriteToken: false, readsFrom: [], writesTo: [],
+      pluginId: 'ext-reviewer', version: '1.0.0', slotId: 'pr.code-review', requiresWriteToken: false, readsFrom: [], writesTo: [],
     })
     const r7 = defaultBridge.slotAdapters.planRetroactiveSpecRecheck({
       diffs: [],
@@ -4038,6 +4050,8 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
           paths: ['kernels/**'],
           targetBranches: ['main'],
           requiredCiJobs: ['ci-npu-ut'],
+          optionalCiJobs: [],
+          retroactive: false,
           requiredHardwareLabels: ['npu-a2'],
         }],
       },
@@ -4124,12 +4138,12 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
     expect(closure.enabled && closure.committedCriteria).toHaveLength(1)
     expect(closure.enabled && closure.linkedIssueNotices[0]?.issueNumber).toBe(201)
 
-    // 6. Third-party open-ecosystem slot registration: allows open slots, blocks core slots & unsafe writes
+    // 6. Third-party open-ecosystem slot registration: allows all 10 workflow slots, blocks locked L-Org floor precheck Skill & unsafe writes
     const registered = enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
       pluginId: 'team-b-ai-reviewer',
       version: '2.1.0',
       slotId: 'pr.code-review',
-      allowPluginWriteToken: false,
+      requiresWriteToken: false,
       readsFrom: ['spec_skill.coding_design_spec', 'criterion.code_review_rule'],
       writesTo: [
         { subStoreId: 'evidence.review_closure_record', writeMode: 'auto_append_fact' },
@@ -4137,24 +4151,34 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
       ],
     })
     expect(registered.enabled && registered.registeredKey).toBe('pr.code-review:team-b-ai-reviewer@2.1.0')
-    expect(enabledBridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(1)
 
-    // Core self-built slot cannot be replaced by third-party plugin
-    expect(() => enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
-      pluginId: 'rogue-merge-gate',
+    const mergeGatePlugin = enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'team-c-merge-verifier',
       version: '1.0.0',
       slotId: 'pr.merge-acceptance',
-      allowPluginWriteToken: false,
+      requiresWriteToken: false,
+      readsFrom: ['evidence.npu_hardware_receipt', 'profile.maintainer'],
+      writesTo: [],
+    })
+    expect(mergeGatePlugin.enabled && mergeGatePlugin.registeredKey).toBe('pr.merge-acceptance:team-c-merge-verifier@1.0.0')
+    expect(enabledBridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(2)
+
+    // L-Org project floor precheck Skill slot cannot be replaced by third-party plugin
+    expect(() => enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
+      pluginId: 'rogue-precheck-override',
+      version: '1.0.0',
+      slotId: 'client.precheck-skill',
+      requiresWriteToken: false,
       readsFrom: [],
       writesTo: [],
-    })).toThrow(/core self-built slot/)
+    })).toThrow(/project floor precheck Skill/)
 
     // Third-party plugin attempting direct criterion write or spec_skill write is rejected
     expect(() => enabledBridge.slotAdapters.registerThirdPartyPluginManifest({
       pluginId: 'poison-reviewer',
       version: '1.0.0',
       slotId: 'pr.code-review',
-      allowPluginWriteToken: false,
+      requiresWriteToken: false,
       readsFrom: [],
       writesTo: [{ subStoreId: 'criterion.code_review_rule', writeMode: 'auto_append_fact' }],
     })).toThrow(/L_SYS_CRITERION_DIRECT_WRITE_FORBIDDEN/)
@@ -4230,5 +4254,261 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
     enabledBridge.dispose()
     store.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('records adoption edges for primary-only, explicit PR, legacy PR and mixed typed decisions', () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn' })
+  try {
+    const common = { revision: 1, summary: 'confirmed', primaryNumber: 10, relatedNumbers: [], confirmedBy: 'maintainer', confirmedAt: '2026-12-14T01:00:00Z' }
+    bridge.saveConfirmedDecision({ ...common, decisionId: 'single', kind: 'root_cause_dedup' })
+    bridge.saveConfirmedDecision({ ...common, decisionId: 'pr', kind: 'flood_quarantine', targetKind: 'pr', relatedNumbers: [10, 11, 11] })
+    bridge.saveConfirmedDecision({ ...common, decisionId: 'legacy-pr', kind: 'competing_pr_selection' })
+    bridge.saveConfirmedDecision({ ...common, decisionId: 'mixed', kind: 'flood_quarantine', targets: [
+      { kind: 'issue', number: 10 }, { kind: 'pr', number: 10 }, { kind: 'pr', number: 11 }, { kind: 'pr', number: 11 },
+    ] })
+    const edges = (decisionId: string) => bridge.listAdoptionEdges({ repoKey: 'cann/ops-nn', decisionId })
+      .map(e => `${e.targetKind}:${e.targetNumber}`).sort()
+    expect(edges('single')).toEqual(['issue:10'])
+    expect(edges('pr')).toEqual(['pr:10', 'pr:11'])
+    expect(edges('legacy-pr')).toEqual(['pr:10'])
+    expect(edges('mixed')).toEqual(['issue:10', 'pr:10', 'pr:11'])
+    expect(bridge.listConfirmedDecisions().find(d => d.decisionId === 'mixed')?.targets).toHaveLength(4)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('rejects missing or write-enabled third-party manifests without weakening replaceable slots', () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', featureFlags: { thirdPartySlotManifestLoader: true } })
+  try {
+    const external = { pluginId: 'third-party', version: '1', slotId: 'pr.merge-acceptance', readsFrom: [], writesTo: [] }
+    for (const manifest of [external, { ...external, requiresWriteToken: true }]) {
+      expect(() => bridge.slotAdapters.registerThirdPartyPluginManifest(JSON.parse(JSON.stringify(manifest)))).toThrow(/requiresWriteToken=false/)
+    }
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins()).toEqual([])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('adapter doc-only matrix matches applicable rules and conservatively retains verification for unknown paths', () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', featureFlags: { externalCiNpuOrchestrator: true } })
+  try {
+    const base = bridge.getCompiled()
+    for (const rulePaths of [['ops/**'], ['**'], ['*'], ['docs/**'], []]) {
+      for (const requireCiForMerge of [false, true]) {
+        for (const paths of [['docs/a.md'], []]) {
+          for (const targetBranch of ['main', 'release']) {
+            for (const required of ['job', 'hardware', 'optional']) {
+              const compiled = {
+                ...base, business: { ...base.business, workflow: { ...base.business.workflow, requireCiForMerge } },
+                verification: { docOnlyExemptGlobs: ['docs/**'], rules: [{
+                  id: 'matrix', paths: rulePaths, targetBranches: ['main'], optionalCiJobs: ['lint'], retroactive: false,
+                  requiredCiJobs: required === 'job' ? ['unit'] : [], requiredHardwareLabels: required === 'hardware' ? ['npu:A2'] : [],
+                }] },
+              }
+              const plan = bridge.slotAdapters.planExternalCiNpuOrchestration({ repoKey: 'cann/ops-nn', prNumber: 1, targetBranch, changedPaths: paths, compiled })
+              expect(plan.enabled).toBe(true)
+              if (!plan.enabled) throw new Error('adapter unexpectedly disabled')
+              const applicable = targetBranch === 'main' && (paths.length === 0 || rulePaths[0] !== 'ops/**')
+              expect(plan.isDocOnlyExempt).toBe(paths.length > 0 && !requireCiForMerge && (!applicable || required === 'optional'))
+              expect(plan.requiredCiJobs).toEqual(applicable && required === 'job' ? ['unit'] : [])
+              expect(plan.requiredHardwareLabels).toEqual(applicable && required === 'hardware' ? ['npu:A2'] : [])
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('restores Path B from reopened SQLite despite mixed receipts and merges new in-memory diffs by time and repo', async () => {
+  const dir = createTempDir()
+  const dbPath = join(dir, 'orchestrator.sqlite')
+  let store = new Store(dbPath)
+  let yaml = 'version: 2\nbusiness:\n  verification:\n    rules: []\n'
+  const forge = makeFakeForge({ async readFile(path) { return path === '.community-workflow/policy.yaml' ? yaml : undefined } })
+  const forges = new ForgeRegistry({ github: () => forge })
+  const makeBridge = () => new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn', getForges: () => forges, initialSourceMode: 'hybrid' })
+  let bridge = makeBridge()
+  try {
+    await bridge.refreshBaseline({ force: true })
+    const history = { kind: 'policy_retroactive_diff', repoKey: 'cann/ops-nn', recordedAt: '2026-01-01T00:00:00Z', fromSnapshotId: 'old-0', toSnapshotId: 'old-1', retroactiveCount: 0, diffs: [] }
+    bridge.saveAuditReceipt({ ...history, receiptId: 'history' }, 'cann/ops-nn')
+    // Insert out of timestamp order; filtering and sorting must precede the requested limit.
+    bridge.saveAuditReceipt({ ...history, receiptId: 'older', recordedAt: '2025-01-01T00:00:00Z', toSnapshotId: 'older' }, 'cann/ops-nn')
+    bridge.saveAuditReceipt({ ...history, receiptId: 'other-repo', repoKey: 'cann/runtime', toSnapshotId: 'foreign' }, 'cann/runtime')
+    for (let i = 0; i < 240; i++) bridge.saveAuditReceipt({ receiptId: `ordinary-${i}`, kind: 'platform_write', createdAt: '2026-12-14T00:00:00Z' })
+    bridge.dispose(); store.close()
+    store = new Store(dbPath); bridge = makeBridge()
+    expect(bridge.listRetroactiveDiffs(1, 'CANN/OPS-NN')[0]?.toSnapshotId).toBe('old-1')
+    expect(bridge.listRetroactiveDiffs(30, 'cann/ops-nn').map(d => d.toSnapshotId)).toEqual(['old-1', 'older'])
+    expect(bridge.listRetroactiveDiffs(30, 'cann/runtime').map(d => d.toSnapshotId)).toEqual(['foreign'])
+    await bridge.refreshBaseline({ force: true })
+    yaml = 'version: 2\nbusiness:\n  verification:\n    rules:\n      - id: new-rule\n        paths: ["ops/**"]\n        target_branches: ["main"]\n        required_ci_jobs: ["unit"]\n        retroactive: true\n'
+    await bridge.refreshBaseline({ force: true })
+    const merged = bridge.listRetroactiveDiffs(30, 'cann/ops-nn')
+    expect(merged.some(d => d.diffs.some(diff => diff.ruleId === 'new-rule'))).toBe(true)
+    expect(merged.slice(-2).map(d => d.toSnapshotId)).toEqual(['old-1', 'older'])
+    expect(new Set(merged.map(d => `${d.fromSnapshotId}:${d.toSnapshotId}:${d.recordedAt}`)).size).toBe(merged.length)
+    expect(merged.map(d => d.recordedAt)).toEqual([...merged].sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt)).map(d => d.recordedAt))
+    expect(bridge.listRetroactiveDiffs(1, 'cann/ops-nn')).toEqual(merged.slice(0, 1))
+    expect(bridge.listRetroactiveDiffs(0, 'cann/ops-nn')).toEqual([])
+    expect(bridge.auditView(30, 'cann/ops-nn').retroactiveDiffs).toEqual(merged)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('keeps a primary adoption edge when explicit targets omit it or revision two provides an empty list', () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn' })
+  try {
+    const record = { decisionId: 'primary-required', kind: 'triage_assignment' as const, primaryNumber: 10,
+      relatedNumbers: [], confirmedBy: 'maintainer', confirmedAt: '2026-12-14T01:00:00Z', summary: 'confirmed' }
+    bridge.saveConfirmedDecision({ ...record, revision: 1, targets: [{ kind: 'pr', number: 11 }] })
+    const active = () => bridge.listAdoptionEdges({ repoKey: 'cann/ops-nn', decisionId: record.decisionId, status: 'active' })
+    expect(active().map(e => `${e.targetKind}:${e.targetNumber}`).sort()).toEqual(['issue:10', 'pr:11'])
+    bridge.saveConfirmedDecision({ ...record, revision: 2, targets: [] })
+    expect(active()).toEqual([expect.objectContaining({ targetKind: 'issue', targetNumber: 10, decisionRevision: 2 })])
+    bridge.saveConfirmedDecision({ ...record, revision: 3, targets: [{ kind: 'pr', number: 10 }] })
+    expect(active()).toEqual([expect.objectContaining({ targetKind: 'pr', targetNumber: 10, decisionRevision: 3 })])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('skips malformed JSON and incomplete historical Path B receipts without breaking audit views', () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const bridge = new PolicyEngineBridge({ store, getRepository: () => 'cann/ops-nn' })
+  try {
+    const valid = { kind: 'policy_retroactive_diff', repoKey: 'cann/ops-nn', fromSnapshotId: 'old', toSnapshotId: 'new', recordedAt: '2026-12-14T01:00:00Z', retroactiveCount: 0, diffs: [] }
+    bridge.saveAuditReceipt({ ...valid, receiptId: 'valid' })
+    const insert = store.db.prepare('INSERT INTO policy_audit_receipts (receipt_id, repo_key, created_at, payload) VALUES (?, ?, ?, ?)')
+    const invalid = ['{', '{"kind":"policy_retroactive_diff"}',
+      ...[{ repoKey: '' }, { repoKey: 12 }, { fromSnapshotId: null }, { toSnapshotId: 1 }, { recordedAt: null }, { diffs: {} }, { retroactiveCount: '0' }]
+        .map(fields => JSON.stringify({ ...valid, ...fields })),
+    ]
+    invalid.forEach((payload, i) => insert.run(`bad-${i}`, 'cann/ops-nn', '2026-12-14T02:00:00Z', payload))
+    expect(() => bridge.listAuditReceipts()).not.toThrow()
+    expect(() => bridge.listRetroactiveDiffs()).not.toThrow()
+    expect(() => bridge.auditView()).not.toThrow()
+    expect(bridge.listRetroactiveDiffs()).toEqual([expect.objectContaining(valid)])
+    expect(bridge.auditView().retroactiveDiffs).toEqual([expect.objectContaining(valid)])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('enforces WriteLease exclusivity + L-Sys external fork block, shared-ref takeover revocation, Gate 3 adoption/quota/freshness hooks, and policy/sync-settings RBAC', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const postedComments: string[] = []
+  const existingComments: Array<{ id: number; actor: string; text: string }> = []
+  const repoPolicyYaml = `
+version: 1
+egress:
+  scenarios:
+    issue_missing_info: auto
+    issue_root_cause_dedup: auto
+`
+  const rawForge = makeFakeForge({
+    repository: 'cann/ops-nn',
+    readFile: async (path) => (path === '.community-workflow/policy.yaml' ? repoPolicyYaml : undefined),
+    comments: async () => existingComments as never,
+    comment: async (_n, body) => {
+      postedComments.push(body)
+      existingComments.push({ id: existingComments.length + 1, actor: 'sa-bot', text: body })
+    },
+  })
+  const forges = new ForgeRegistry({ github: () => rawForge })
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'repo-strict',
+    initialGate3Enforced: true,
+  })
+  try {
+    await bridge.refreshBaseline({ force: true })
+    // 1. WriteLease rejects external contributor fork (`L-Sys`)
+    expect(() => bridge.acquireWriteLease({
+      ticketId: 'T-fork',
+      targetRef: 'refs/heads/fix-1',
+      expectedParentSha: 'sha-1',
+      holderActor: 'maintainer-a',
+      isExternalContributorFork: true,
+    })).toThrow(/L-Sys violation/)
+
+    // 2. WriteLease enforces `(repo, targetRef)` exclusivity across distinct tickets
+    const lease1 = bridge.acquireWriteLease({
+      ticketId: 'T-1',
+      targetRef: 'refs/heads/release-shared',
+      expectedParentSha: 'sha-1',
+      holderActor: 'maintainer-a',
+    })
+    expect(() => bridge.acquireWriteLease({
+      ticketId: 'T-2',
+      targetRef: 'refs/heads/release-shared',
+      expectedParentSha: 'sha-1',
+      holderActor: 'maintainer-b',
+    })).toThrow(/WRITE_LEASE_CONFLICT/)
+
+    // 3. startTakeover revokes active write lease for the ticket
+    bridge.startTakeover('T-1', 'maintainer-a', 'urgent takeover')
+    expect(bridge.stateStore.getWriteLease(lease1.leaseId)?.revoked).toBe(true)
+
+    // 4. Gate 3 `areAdoptedDecisionsCurrent` blocks outbound write when adopted Decision@v1 is revised to v2
+    bridge.saveConfirmedDecision({
+      decisionId: 'DEC-DEDUP-1',
+      revision: 1,
+      kind: 'root_cause_dedup',
+      primaryNumber: 10,
+      relatedNumbers: [11],
+      confirmedBy: 'maintainer-a',
+      confirmedAt: '2026-12-14T01:00:00Z',
+      summary: 'v1 dedup',
+    })
+    bridge.saveConfirmedDecision({
+      decisionId: 'DEC-DEDUP-1',
+      revision: 2,
+      kind: 'root_cause_dedup',
+      primaryNumber: 10,
+      relatedNumbers: [],
+      confirmedBy: 'maintainer-a',
+      confirmedAt: '2026-12-14T02:00:00Z',
+      summary: 'v2 revised dedup',
+    })
+    const gated = bridge.wrapForge(rawForge)
+    const snap = bridge.getCompiled().snapshot
+    await (gated as any).withScope(
+      {
+        scenarioId: 'issue_root_cause_dedup',
+        readSet: {
+          createdUnderSnapshot: snap,
+          adoptedDecisions: [{ decisionId: 'DEC-DEDUP-1', revision: 1 }],
+        },
+      },
+      () => gated.comment(11, 'Stale dedup notice\n<!-- dsh-superagent-dedup -->', false),
+    )
+    expect(postedComments).toHaveLength(0)
+
+    // 5. Gate 3 `isCommentSupersededOnFreshReread` suppresses exact duplicate comment on thread
+    await gated.comment(20, 'Missing repro\n<!-- dsh-superagent-issue-check -->', false)
+    await gated.comment(20, 'Missing repro\n<!-- dsh-superagent-issue-check -->', false)
+    expect(postedComments).toHaveLength(1)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })

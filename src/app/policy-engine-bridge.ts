@@ -204,6 +204,16 @@ export interface RetroactivePolicyDiffRecord {
   readonly diffs: readonly PolicyScopeDiff[]
 }
 
+function isRetroactivePolicyDiffRecord(value: unknown): value is RetroactivePolicyDiffRecord {
+  return typeof value === 'object' && value !== null
+    && 'repoKey' in value && typeof value.repoKey === 'string' && value.repoKey.trim().length > 0
+    && 'fromSnapshotId' in value && typeof value.fromSnapshotId === 'string'
+    && 'toSnapshotId' in value && typeof value.toSnapshotId === 'string'
+    && 'recordedAt' in value && typeof value.recordedAt === 'string'
+    && 'diffs' in value && Array.isArray(value.diffs)
+    && 'retroactiveCount' in value && typeof value.retroactiveCount === 'number'
+}
+
 export interface PolicyAuditView {
   readonly snapshots: readonly PersistedSnapshotRecord[]
   readonly drafts: readonly DraftQueueRecord[]
@@ -1431,6 +1441,53 @@ export class PolicyEngineBridge {
         if (!lease || lease.revoked) return false
         return Date.parse(lease.expiresAt) > Date.now()
       },
+      areAdoptedDecisionsCurrent: (adopted) => {
+        if (adopted.length === 0) return true
+        const confirmedById = new Map(this.stateStore.listConfirmedDecisions(repoKey, 500).map(d => [d.decisionId, d]))
+        const invalidatedEdges = this.stateStore.listAdoptionEdges({ repoKey, status: 'invalidated', limit: 500 })
+        for (const ref of adopted) {
+          const latest = confirmedById.get(ref.decisionId)
+          if (latest && latest.revision > ref.revision) return false
+          if (invalidatedEdges.some(edge => edge.decisionId === ref.decisionId && edge.decisionRevision === ref.revision)) {
+            return false
+          }
+        }
+        return true
+      },
+      getMaintainerPendingCounts: () => {
+        const counts: Record<string, number> = {}
+        for (const draft of this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 500 })) {
+          for (const login of draft.routedMaintainers) {
+            counts[login] = (counts[login] ?? 0) + 1
+          }
+        }
+        return counts
+      },
+      getPolicyDiffsSinceSnapshot: (snapshotId) => {
+        const matched = this.listRetroactiveDiffs(50, repoKey).filter(r => r.fromSnapshotId === snapshotId)
+        return matched.length > 0 ? matched.flatMap(r => [...r.diffs]) : undefined
+      },
+      isCommentSupersededOnFreshReread: ({ latestComments, proposedBody }) => {
+        const normalizedProposed = proposedBody.trim()
+        if (!normalizedProposed || latestComments.length === 0) return false
+        const markerMatch = /<!--\s*dsh-superagent-[a-z0-9:_-]+\s*-->/i.exec(normalizedProposed)
+        const marker = markerMatch?.[0]
+        const compiled = this.getCompiled(repoKey)
+        const trustedBots = new Set([...compiled.admission.trustedBots].map(b => b.toLowerCase()))
+        const selfLogin = forge.login?.toLowerCase()
+        for (const existing of latestComments) {
+          const existingBody = (existing.text ?? '').trim()
+          if (!existingBody) continue
+          // Exact duplicate body already posted on thread -> suppress duplicate spam
+          if (existingBody === normalizedProposed) return true
+          // Another trusted community bot (not self) already posted the same governance marker
+          const author = existing.actor?.toLowerCase()
+          if (marker && author && author !== selfLogin && trustedBots.has(author) && existingBody.includes(marker)) {
+            return true
+          }
+        }
+        return false
+      },
       throwOnIntercept: false,
       onDecision: (decision, kind) => {
         const nowIso = new Date().toISOString()
@@ -2163,8 +2220,10 @@ export class PolicyEngineBridge {
     this.recentRetroactiveDiffs.unshift(entry)
     if (this.recentRetroactiveDiffs.length > 50) this.recentRetroactiveDiffs.length = 50
     try {
+      const receiptId = `pathb:${repoKey}:${nextCompiled.snapshot.snapshotId}:${recordedAt}`
       this.stateStore.saveAuditReceipt(repoKey, {
-        id: `pathb:${repoKey}:${nextCompiled.snapshot.snapshotId}:${recordedAt}`,
+        receiptId,
+        id: receiptId,
         kind: 'policy_retroactive_diff',
         ...entry,
       })
@@ -3053,10 +3112,20 @@ export class PolicyEngineBridge {
     })
     this.stateStore.saveTakeoverSession(record)
     this.activeTakeoverTickets.add(ticketId)
-    // Revoke any active write leases bound to this ticket
-    for (const lease of this.stateStore.listActiveWriteLeases(resolvedRepoKey)) {
+    // Revoke any active write leases bound to this ticket AND any shared `(repo, targetRef)` leases touched by it
+    const activeLeases = this.stateStore.listActiveWriteLeases(resolvedRepoKey)
+    const touchedRefs = new Set<string>()
+    for (const lease of activeLeases) {
       if (lease.ticketId === ticketId) {
+        touchedRefs.add(lease.targetRef)
         this.stateStore.revokeWriteLease(lease.leaseId)
+      }
+    }
+    if (touchedRefs.size > 0) {
+      for (const lease of activeLeases) {
+        if (lease.ticketId !== ticketId && touchedRefs.has(lease.targetRef)) {
+          this.stateStore.revokeWriteLease(lease.leaseId)
+        }
       }
     }
     this.notifyTakeover(ticketId, record)
@@ -3113,12 +3182,26 @@ export class PolicyEngineBridge {
     readonly targetRef: string
     readonly expectedParentSha: string
     readonly holderActor: string
+    readonly repoKey?: string
+    readonly isExternalContributorFork?: boolean
     readonly ttlMs?: number
   }): WriteLeaseRecord {
+    if (input.isExternalContributorFork) {
+      throw new Error(`L-Sys violation: external contributor fork ref "${input.targetRef}" cannot acquire a WriteLease`)
+    }
+    const resolvedRepo = input.repoKey?.trim() || this.currentRepoKey()
     const nowMs = Date.now()
+    // Enforce `(repoKey, targetRef)` exclusivity across active non-expired leases
+    for (const active of this.stateStore.listActiveWriteLeases(resolvedRepo)) {
+      if (active.targetRef !== input.targetRef) continue
+      if (Date.parse(active.expiresAt) <= nowMs) continue
+      if (active.ticketId !== input.ticketId) {
+        throw new Error(`WRITE_LEASE_CONFLICT: active lease "${active.leaseId}" already holds ${resolvedRepo}:${input.targetRef} for ticket ${active.ticketId}`)
+      }
+    }
     const lease: WriteLeaseRecord = Object.freeze({
       leaseId: `lease_${input.ticketId}_${nowMs}`,
-      repoKey: this.currentRepoKey(),
+      repoKey: resolvedRepo,
       ticketId: input.ticketId,
       targetRef: input.targetRef,
       expectedParentSha: input.expectedParentSha,
@@ -3147,15 +3230,21 @@ export class PolicyEngineBridge {
         reason: `Decision ${record.decisionId} revised to revision ${record.revision}`,
       })
     }
-    const targetKind: 'issue' | 'pr' = record.kind === 'competing_pr_selection' ? 'pr' : 'issue'
-    for (const num of record.relatedNumbers) {
-      if (!Number.isFinite(num) || num <= 0) continue
+    const defaultTargetKind = record.targetKind ?? (record.kind === 'competing_pr_selection' ? 'pr' : 'issue')
+    const targets = record.targets ?? record.relatedNumbers.map(number => ({ kind: defaultTargetKind, number }))
+    const primaryTarget = record.targets?.find(target => target.number === record.primaryNumber)
+      ?? { kind: defaultTargetKind, number: record.primaryNumber }
+    const seen = new Set<string>()
+    for (const target of [primaryTarget, ...targets]) {
+      const key = `${target.kind}:${target.number}`
+      if (!Number.isInteger(target.number) || target.number <= 0 || seen.has(key)) continue
+      seen.add(key)
       this.stateStore.recordAdoptionEdge({
         repoKey: resolvedRepo,
         decisionId: record.decisionId,
         decisionRevision: record.revision,
-        targetKind,
-        targetNumber: num,
+        targetKind: target.kind,
+        targetNumber: target.number,
         adoptedAt: record.confirmedAt,
       })
     }
@@ -3323,11 +3412,19 @@ export class PolicyEngineBridge {
     const repoNorms = new Set(
       (targetRepoKey?.trim() ? [targetRepoKey.trim()] : this.activeRepoKeys()).map(k => k.toLowerCase()),
     )
-    return Object.freeze(
-      this.recentRetroactiveDiffs
-        .filter(d => repoNorms.size === 0 || repoNorms.has(d.repoKey.toLowerCase()))
-        .slice(0, Math.max(0, limit)),
+    const persisted = this.stateStore.listAuditReceipts<unknown>(
+      [...repoNorms], -1, 'policy_retroactive_diff',
     )
+    const merged = new Map<string, RetroactivePolicyDiffRecord>()
+    for (const entry of [...persisted, ...this.recentRetroactiveDiffs]) {
+      if (!isRetroactivePolicyDiffRecord(entry)) continue
+      if (repoNorms.size > 0 && !repoNorms.has(entry.repoKey.toLowerCase())) continue
+      const key = JSON.stringify([entry.repoKey.toLowerCase(), entry.fromSnapshotId, entry.toSnapshotId, entry.recordedAt])
+      merged.set(key, entry)
+    }
+    return Object.freeze([...merged.values()]
+      .sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt))
+      .slice(0, Math.max(0, limit)))
   }
 
   auditView(limit = 30, targetRepoKey?: string): PolicyAuditView {

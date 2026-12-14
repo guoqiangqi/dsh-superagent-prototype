@@ -159,6 +159,122 @@ function stripCodeCommentsPreservingLines(source: string): string {
     .replace(/(^|[^:])\/\/.*$/gm, (_full, prefix: string) => prefix)
 }
 
+/** Mask comments and literals without changing offsets; braces inside them are not syntax. */
+function maskNonCode(source: string, maskLiterals = true): string {
+  // Use UTF-16 offsets, matching RegExp indices and String.slice even for non-BMP text.
+  const masked = source.split('')
+  const blank = (start: number, end: number) => {
+    for (let i = start; i < end; i++) if (source[i] !== '\n' && source[i] !== '\r') masked[i] = ' '
+  }
+  const commentEnd = (start: number): number => {
+    if (source[start + 1] === '/') {
+      const end = source.indexOf('\n', start + 2)
+      return end < 0 ? source.length : end
+    }
+    const end = source.indexOf('*/', start + 2)
+    return end < 0 ? source.length : end + 2
+  }
+  const literalEnd = (start: number): number => {
+    const quote = source[start]
+    let i = start + 1
+    while (i < source.length) {
+      if (source[i] === '\\') { i += 2; continue }
+      if (source[i] === quote) return i + 1
+      if (quote === '`' && source[i] === '$' && source[i + 1] === '{') {
+        let depth = 1
+        i += 2
+        while (i < source.length && depth > 0) {
+          const ch = source[i]
+          if (ch === "'" || ch === '"' || ch === '`') { i = literalEnd(i); continue }
+          if (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*')) { i = commentEnd(i); continue }
+          if (ch === '{') depth++
+          if (ch === '}') depth--
+          i++
+        }
+        continue
+      }
+      i++
+    }
+    return source.length
+  }
+  let previous = ''
+  for (let i = 0; i < source.length;) {
+    const ch = source[i]!
+    if (/\s/.test(ch)) { i++; continue }
+    if (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*')) {
+      const end = commentEnd(i)
+      blank(i, end); i = end; continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = literalEnd(i)
+      if (maskLiterals) blank(i, end)
+      previous = 'literal'; i = end; continue
+    }
+    // Regex literals may contain quotes and braces, too. Division cannot start an expression.
+    if (ch === '/' && (!previous || /^(?:[=(:,[!&|?;{}]|return|throw|case|=>)$/.test(previous))) {
+      let end = i + 1
+      let inClass = false
+      while (end < source.length && source[end] !== '\n') {
+        if (source[end] === '\\') { end += 2; continue }
+        if (source[end] === '[') inClass = true
+        else if (source[end] === ']') inClass = false
+        else if (source[end] === '/' && !inClass) { end++; break }
+        end++
+      }
+      if (maskLiterals) blank(i, end)
+      previous = 'literal'; i = end; continue
+    }
+    const word = /^[\w$]+/.exec(source.slice(i))?.[0]
+    previous = word ?? ch
+    i += word?.length ?? 1
+  }
+  return masked.join('')
+}
+
+/** Locate method declarations (not calls), then balance lexical parameter/body delimiters. */
+function effectiveViewBodies(source: string): { bodies: string[]; extractionFailed: boolean } {
+  const code = maskNonCode(source)
+  const declaration = /(?:^|[;{}])\s*(?:(?:public|private|protected|async|static|override)\s+)*effectiveView\s*\(/g
+  const bodies: string[] = []
+  let extractionFailed = false
+  const afterBalanced = (start: number, open: string, close: string): number => {
+    let depth = 0
+    for (let i = start; i < code.length; i++) {
+      if (code[i] === open) depth++
+      if (code[i] === close && --depth === 0) return i + 1
+    }
+    return -1
+  }
+  const skipSpace = (start: number) => {
+    while (start < code.length && /\s/.test(code[start]!)) start++
+    return start
+  }
+  for (const match of code.matchAll(declaration)) {
+    const paramsStart = match.index + match[0].lastIndexOf('(')
+    let bodyStart = afterBalanced(paramsStart, '(', ')')
+    if (bodyStart < 0) { extractionFailed = true; continue }
+    bodyStart = skipSpace(bodyStart)
+    if (code[bodyStart] === ':') {
+      bodyStart++
+      while (bodyStart < code.length && !/[{;}]/.test(code[bodyStart]!)) bodyStart++
+      // An inline object return type is followed by the actual method body.
+      if (code[bodyStart] === '{') {
+        const typeEnd = afterBalanced(bodyStart, '{', '}')
+        if (typeEnd >= 0 && code[skipSpace(typeEnd)] === '{') bodyStart = skipSpace(typeEnd)
+      }
+    } else if (code[bodyStart] !== '{') {
+      // Unqualified calls such as effectiveView(); are not declarations.
+      if (bodyStart >= code.length) extractionFailed = true
+      continue
+    }
+    if (code[bodyStart] !== '{') { extractionFailed = true; continue }
+    const bodyEnd = afterBalanced(bodyStart, '{', '}')
+    if (bodyEnd < 0) { extractionFailed = true; continue }
+    bodies.push(maskNonCode(source.slice(bodyStart, bodyEnd), false))
+  }
+  return { bodies, extractionFailed }
+}
+
 /**
  * Runs all 6 architectural compliance checks against a `superagent` source tree on disk.
  */
@@ -458,9 +574,16 @@ export function auditSuperagentCompliance(superagentRootDir: string): Superagent
     }
   }
   if (existsSync(bridgeFile)) {
-    const bridgeText = stripCodeCommentsPreservingLines(readFileSync(bridgeFile, 'utf8'))
-    const effMatch = /effectiveView\(\)[\s\S]*?\n  \}/.exec(bridgeText)
-    if (effMatch && /\b(?:token|secret|apiKey|password)\b/i.test(effMatch[0])) {
+    const { bodies, extractionFailed } = effectiveViewBodies(readFileSync(bridgeFile, 'utf8'))
+    if (extractionFailed) {
+      violations.push({
+        ruleId: 'SA-COMP-08',
+        severity: 'warning',
+        file: 'src/app/policy-engine-bridge.ts',
+        message: 'Could not extract complete effectiveView method body for credential audit',
+      })
+    }
+    if (bodies.some(body => /\b(?:token|secret|apiKey|password)\b/i.test(body))) {
       violations.push({
         ruleId: 'SA-COMP-08',
         severity: 'error',

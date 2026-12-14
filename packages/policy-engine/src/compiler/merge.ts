@@ -571,17 +571,85 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     mergedPlugins[pluginId] = Object.freeze({ enabled, config: mergedConfig })
   }
 
-  const skillsAndSpecs: MountedSemanticAsset[] = (repo.orchestration?.skills_and_specs ?? []).map(item =>
-    Object.freeze({
-      id: item.id,
-      kind: item.kind,
-      repoRelativePath: item.path,
-      appliesToPaths: Object.freeze([...item.applies_to_paths]),
-      stages: Object.freeze([...item.stages]),
-      baselineCommitSha: input.baselineCommitSha,
-      enforcement: item.enforcement,
-    }),
-  )
+  const floorSkillSpecs = org.floorSkills ?? []
+  const lockedFloorSkillIds = new Set<string>([
+    ...floorSkillSpecs.map(s => s.id),
+    ...(org.lockedFloors?.floorSkillIds ?? []),
+  ])
+  const floorSkillById = new Map(floorSkillSpecs.map(s => [s.id, s]))
+
+  const skillsAndSpecs: MountedSemanticAsset[] = []
+  const seenFloorSkillIds = new Set<string>()
+
+  for (const item of repo.orchestration?.skills_and_specs ?? []) {
+    const floorSpec = lockedFloorSkillIds.has(item.id) ? floorSkillById.get(item.id) : undefined
+    if (floorSpec) {
+      seenFloorSkillIds.add(item.id)
+      const tampered =
+        item.kind !== floorSpec.kind
+        || item.enforcement !== floorSpec.enforcement
+        || item.path !== floorSpec.defaultPath
+        || floorSpec.stages.some(st => !item.stages.includes(st))
+        || floorSpec.appliesToPaths.some(p => !item.applies_to_paths.includes(p))
+      if (tampered) {
+        warnings.push({
+          code: 'ORG_FLOOR_CLAMPED',
+          message: `Repository attempted to modify or downgrade L-Org project floor Skill "${item.id}"; clamped back to immutable project baseline contract.`,
+        })
+      }
+      skillsAndSpecs.push(
+        Object.freeze({
+          id: floorSpec.id,
+          kind: floorSpec.kind,
+          repoRelativePath: floorSpec.defaultPath,
+          appliesToPaths: Object.freeze([...floorSpec.appliesToPaths]),
+          stages: Object.freeze([...floorSpec.stages]),
+          baselineCommitSha: input.baselineCommitSha,
+          enforcement: floorSpec.enforcement,
+          lockedByProjectFloor: true,
+        }),
+      )
+      continue
+    }
+
+    const isLockedCustomFloorSkill = lockedFloorSkillIds.has(item.id)
+    if (isLockedCustomFloorSkill && item.enforcement !== 'enforced') {
+      warnings.push({
+        code: 'ORG_FLOOR_CLAMPED',
+        message: `Repository attempted to downgrade L-Org locked floor Skill "${item.id}" to "${item.enforcement}"; clamped back to "enforced".`,
+      })
+    }
+
+    skillsAndSpecs.push(
+      Object.freeze({
+        id: item.id,
+        kind: item.kind,
+        repoRelativePath: item.path,
+        appliesToPaths: Object.freeze([...item.applies_to_paths]),
+        stages: Object.freeze([...item.stages]),
+        baselineCommitSha: input.baselineCommitSha,
+        enforcement: isLockedCustomFloorSkill ? 'enforced' : item.enforcement,
+        ...(isLockedCustomFloorSkill ? { lockedByProjectFloor: true } : {}),
+      }),
+    )
+  }
+
+  // Always inject project-level baseline floor Skills (e.g. Issue/PR precheck normalization) even if omitted in repo policy.yaml
+  for (const floorSpec of floorSkillSpecs) {
+    if (!lockedFloorSkillIds.has(floorSpec.id) || seenFloorSkillIds.has(floorSpec.id)) continue
+    skillsAndSpecs.push(
+      Object.freeze({
+        id: floorSpec.id,
+        kind: floorSpec.kind,
+        repoRelativePath: floorSpec.defaultPath,
+        appliesToPaths: Object.freeze([...floorSpec.appliesToPaths]),
+        stages: Object.freeze([...floorSpec.stages]),
+        baselineCommitSha: input.baselineCommitSha,
+        enforcement: floorSpec.enforcement,
+        lockedByProjectFloor: true,
+      }),
+    )
+  }
 
   // 4. Verification domain merge
   const docOnlyExemptGlobs = Object.freeze([...pickWithProvenance<readonly string[]>(provenance, 'business.verification.doc_only_exempt_globs', {

@@ -90,12 +90,17 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
   // 4. Resolve verification matrix (required CI jobs, NPU hardware tags, doc-only exemption)
   const isDocOnlyExempt =
     input.changedPaths.length > 0
+    && compiled.business.workflow.requireCiForMerge !== true
     && input.changedPaths.every(filePath => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, filePath))
+    && !compiled.verification.rules.some(rule =>
+      matchesTargetBranch(rule.targetBranches, input.targetBranch)
+      && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
+      && (rule.paths.length === 0 || input.changedPaths.some(path => matchesAnyGlob(rule.paths, path))))
 
   const matchedRules = compiled.verification.rules.filter(rule => {
     if (!matchesTargetBranch(rule.targetBranches, input.targetBranch)) return false
     if (input.changedPaths.length === 0) return false
-    return input.changedPaths.some(filePath => matchesAnyGlob(rule.paths, filePath))
+    return rule.paths.length === 0 || input.changedPaths.some(filePath => matchesAnyGlob(rule.paths, filePath))
   })
 
   return Object.freeze({

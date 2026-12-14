@@ -1119,7 +1119,7 @@ test('renderDecisionViewHtml renders structured PR reviewFeedback findings, avoi
     kind: 'pr',
     swimlanes: [
       { id: 'lane-0', title: 'PR 准入查重', subtitle: '社区准入', cards: [{ id: 'c0', level: 'repository', title: '尚未观测', status: 'unknown', authority: 'System', summary: '未找到该阶段的执行记录', evidence: [] }] },
-      { id: 'lane-3', title: 'AI 代码检视', subtitle: '检视修复', cards: [{ id: 'c3', level: 'plugin', title: 'AI 代码评审', status: 'blocked', authority: 'System', summary: '评审要求修改', evidence: [] }] },
+      { id: 'lane-2', title: 'AI 代码检视', subtitle: '代码检视', cards: [{ id: 'c3', level: 'plugin', title: 'AI 代码评审', status: 'blocked', authority: 'System', summary: '评审要求修改', evidence: [] }] },
     ],
     reviewFeedback: {
       verdict: 'changes_requested',
@@ -1178,4 +1178,36 @@ test('cross-platform repo switch renders actionable platform auth card instead o
   assert.match(bodyHtml, /输入 GitHub PAT/)
   assert.match(bodyHtml, /返回全部仓库/)
   assert.equal(h.app.state.token, 'gitcode-pat-only', 'switching to unauthenticated other-platform repo must NOT erase existing GitCode PAT')
+})
+
+test('decision renderer preserves all five Issue and PR lanes in the canonical visual sequence', () => {
+  const lanes = {
+    issue: ['Issue 准入查重', 'Issue 沙箱复现', 'Issue 分诊派单', 'Issue 辅助修复', '验收与交付闭环'],
+    pr: ['PR 准入查重', 'PR 评估调度', 'AI 代码检视', 'CI 智能编排', 'PR 合入验收与交付闭环'],
+  }
+  for (const [kind, titles] of Object.entries(lanes)) {
+    const view = { ...decisionFixture(42), kind, swimlanes: titles.map((title, index) => ({
+      id: `lane-${index}`, title, subtitle: '', cards: [],
+    })) }
+    const html = visualizer.renderDecisionViewHtml(view, { tab: 'lanes' })
+    let previous = -1
+    for (const title of titles) {
+      const position = html.indexOf(title)
+      assert.ok(position > previous, `${kind}: ${title} follows its previous lane`)
+      previous = position
+    }
+  }
+})
+
+test('CommunitySidebarProvider.probe forwards X-Community-Platform header on single-repo collapsed polling', async () => {
+  const h = await hostHarness()
+  await h.sync(evaluateAlerts({}, snapshot()), { repository: 'cann/ops-nn', platform: 'gitcode', canViewMaintainerInbox: false })
+  h.view.visible = false
+  await h.visibility.fire()
+  h.setResponse({ items: [] })
+  await h.provider.probe()
+  assert.equal(h.requests.at(-1).init.headers['X-Community-Repo'], 'cann/ops-nn')
+  assert.equal(h.requests.at(-1).init.headers['X-Community-Platform'], 'gitcode')
+  h.provider.dispose()
+  deactivate()
 })

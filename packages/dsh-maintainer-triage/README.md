@@ -57,17 +57,11 @@ GITCODE_API_TOKEN="<你的只读Token>" python3 scripts/sync-gitcode-profiles.py
 
 ## 本地测试与验证（完整源码工程仓库）
 
-> 说明：随包团队分发件（`*-team.zip` / `*.tgz`）为精简运行包，不含开发期 `tests/` 目录与 `verify-isolated-harness.py`；收件方可按 `BUNDLE_GUIDE.md` 的开箱案例与 `data/samples/cann_catlass-sample-replay.json` 验收。
+> 说明：本包当前随仓附带完整 Python 单元测试套件（`tests/python/`）；如需离线回放验证，可配合 `BUNDLE_GUIDE.md` 的开箱案例与 `data/samples/cann_catlass-sample-replay.json` 执行。
 
 ```sh
-# 1. Python 核心（跨仓 sig_roster 合并、候补分条目观察期与主池隔离、严格大小写、容量链、YAML AST 与待审状态机）
+# Python 核心测试（跨仓 sig_roster 合并、候补分条目观察期与主池隔离、严格大小写、容量链、YAML AST 与待审状态机）
 python3 -B -m unittest discover -s tests/python -v
-
-# 2. Node 桥接、全量配置锁、流挂起实时用量、宿主出站 Schema 与 1.4 MB 硬预算测试
-node --test tests/*.test.mjs
-
-# 3. 隔离 Harness 环境安装 / Cordis Schema 加载 / Worker 执行 / 卸载后 dsh --dump-config 合成配置逐字节恢复验收
-python3 scripts/verify-isolated-harness.py
 ```
 
 ## 安装到本机 Harness（可选）

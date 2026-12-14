@@ -1,7 +1,7 @@
 /**
  * End-to-End Integration & Security Redline Tests for `@community-workflows/mcp-gateway`.
  *
- * Tests real `policy-engine` compilation & gates, real `dsh-contributor-trust-gate` (v0.2.0) and
+ * Tests real `policy-engine` compilation & gates, real `dsh-contributor-trust-gate` (v0.3.0) and
  * `dsh-maintainer-triage` (v0.6.1) Python/Node executions, real HTTP `/mcp` + `/gateway/api/*` routes,
  * and real `stdio` subprocess MCP framing (newline-delimited & Content-Length).
  */
@@ -338,7 +338,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.match(overview.items.find((i: any) => i.number === 18312).ciDiagnosis.gateRuleId, /GATE-CXX-109/)
   })
 
-  it('4. integrates live CANN plugins (v0.2.0 trust-gate & v0.6.1 maintainer-triage) and enforces Candidate Committer vs Maintainer Gate ①/③ boundaries', async () => {
+  it('4. integrates live CANN plugins (v0.3.0 trust-gate & v0.6.1 maintainer-triage) and enforces Candidate Committer vs Maintainer Gate ①/③ boundaries', async () => {
     // Candidate Committer (`TaoAnqi`) can read co-review inbox, but is blocked from approving Drafts or confirming Decisions
     const candInboxRes = await httpCall(`/gateway/api/maintainer/inbox`, {
       headers: { authorization: 'Bearer demo-pat-TaoAnqi' },

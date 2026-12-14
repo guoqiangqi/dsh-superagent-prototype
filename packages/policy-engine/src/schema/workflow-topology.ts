@@ -2,8 +2,10 @@
  * Canonical Community Agentic Collaboration Network Topology:
  * - Four Shared Asset Bases ("三库一画像": 仓库规范与 Skill 库 · 工程判据库 · 验证证据库 · 开发者画像库)
  *   and their 15 concrete sub-stores ("细化小方格");
- * - Canonical Workflow Plugin Slots (Client Precheck Skill + 4 ISSUE Plugins + 6 PR Plugins)
- *   decoupling logical orchestration/evaluation slots from underlying self-built or 3rd-party `pluginId` implementations;
+ * - Canonical Workflow Plugin Slots (Client Precheck Skill + 4 ISSUE Slots + 6 PR Slots):
+ *   every slot ships with built-in default plugins out-of-the-box and is openly replaceable per repository under Gate ② zero-write-token isolation;
+ * - P3–P4 (CI) and P5–P6 (AI review) are stable stage identifiers; visual and plugin execution order
+ *   follows `sequence`: AI code review before CI orchestration.
  * - Deterministic anti-poisoning write guards enforcing `Fact` auto-append vs `Criterion` maintainer-confirmed commit.
  */
 import type {
@@ -29,7 +31,7 @@ const RAW_SHARED_ASSET_BASES = {
       'spec_skill.coding_design_spec',
       'spec_skill.high_risk_verification_rule',
     ],
-    summary: '从受保护主干分支只读加载的规范化预检 Skill、模块设计与编码规范、高危目录与必测规约（与确定性策略引擎解耦）。',
+    summary: '由策略引擎统一管理挂载位置与底线：Skill 仅承载标准化工作流契约指导（其中 Issue/PR 规范化属 L-Org 项目底线 Skill 锁定不可改），具体定制规则与规范文件在各代码仓主干自主维护。',
   },
   engineering_criterion_store: {
     baseId: 'engineering_criterion_store',
@@ -77,14 +79,14 @@ const RAW_SHARED_ASSET_SUB_STORES = {
     baseId: 'repo_spec_skill_store',
     displayName: 'Issue 规范化 Skill',
     writeAuthority: 'protected_branch_readonly',
-    summary: '仓库级 Issue 模板契约与必填环境/复现要素预检 Skill，供端侧 Coding Agent 与云端准入同源调用。',
+    summary: '项目级底线 Skill（L-Org 锁定不可删改）：承载 Issue 规范化工作流契约指导，通过仓库贡献指南牵引，支持本地仓预置或经 MCP 动态调取位置并结合目标仓模板执行预检。',
   },
   'spec_skill.pr_precheck_skill': {
     subStoreId: 'spec_skill.pr_precheck_skill',
     baseId: 'repo_spec_skill_store',
     displayName: 'PR 规范化 Skill',
     writeAuthority: 'protected_branch_readonly',
-    summary: '仓库级 PR 描述规范、关联单据、DCO/CLA 与敏感文件自检 Skill。',
+    summary: '项目级底线 Skill（L-Org 锁定不可删改）：承载 PR 规范化工作流契约指导，通过仓库贡献指南牵引，支持本地仓预置或经 MCP 动态调取位置并结合目标仓规则执行预检。',
   },
   'spec_skill.coding_design_spec': {
     subStoreId: 'spec_skill.coding_design_spec',
@@ -200,9 +202,10 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
     ],
     writesTo: [],
     defaultPluginIds: ['community-contributor-collab', 'mcp-precheck'],
+    replaceableSlot: false,
     openEcosystemSlot: false,
     publicSurfacePolicy: 'client_local_only',
-    summary: '在端侧 Coding Agent 提交前拉取生效仓规 Skill 做本地规范预检与在途查重避撞（云端准入插件提供同源硬兜底）。',
+    summary: '项目级底线 Skill（L-Org 锁定不可替换）：经仓库贡献指南牵引，在端侧 Coding Agent 提交前通过本地预置或 MCP 动态寻址加载项目底线预检 Skill 与目标仓规则，完成自检与在途查重避撞。',
   },
   'issue.intake-dedup': {
     slotId: 'issue.intake-dedup',
@@ -225,7 +228,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       'intake-dedup',
       'dsh-community-contributor-trust-gate',
     ],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '执行红线反刷单拦截、必填要素校验与跨单同根查重，在启动复现沙箱前低成本短路噪音并一次性通知补齐缺项。',
   },
@@ -244,6 +248,7 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       { subStoreId: 'evidence.sandbox_reproduction', writeMode: 'auto_append_fact' },
     ],
     defaultPluginIds: ['issue-verify', 'auto-responder', 'reproduction'],
+    replaceableSlot: true,
     openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '仅对非重复且要素齐备的缺陷单在无凭据沙箱执行最小复现并沉淀物证；简单可复现问题标记 good first issue 按分级认领窗推送贡献者认领。',
@@ -261,7 +266,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
     ],
     writesTo: [],
     defaultPluginIds: ['dsh-community-maintainer-triage', 'issue-triage-label'],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '读取维护者画像（Maintainer / Committer 专长与实时在手负荷防过载），精准推荐承接责任人并附前置查重与复现上下文。',
   },
@@ -278,6 +284,7 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
     ],
     writesTo: [],
     defaultPluginIds: ['workflow-dispatch', 'dsh-sandbox-fixer'],
+    replaceableSlot: true,
     openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '针对认领窗超时未领的简单问题或经维护者显式授权的任务，在隔离沙箱生成候选修复补丁并经目标工单贯通转入 PR 工作流。',
@@ -304,7 +311,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       'security-check',
       'dsh-community-contributor-trust-gate',
     ],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '核验 PR 规范与敏感文件、拦截触及红线的恶意刷单、调用同题判据查重与多稿归拢，一次性通知作者补齐或劝退。',
   },
@@ -324,7 +332,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       { subStoreId: 'criterion.low_value_pattern', writeMode: 'propose_candidate_criterion' },
     ],
     defaultPluginIds: ['dsh-community-contributor-trust-gate', 'vit-resource-scheduler'],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '结合低价值判据、高危目录规约与贡献者画像（建议项/优选项），编排 AI 代码检视与 CI/NPU 算力队列优先级（高可信绝不豁免高危深审）。',
   },
@@ -345,9 +354,10 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       { subStoreId: 'criterion.code_review_rule', writeMode: 'propose_candidate_criterion' },
     ],
     defaultPluginIds: ['review', 'reviewer'],
+    replaceableSlot: true,
     openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
-    summary: '开放检视插槽（支持自研与第三方检视插件）：读取代码检视判据开展多轮增量检视交互，自动记录检视闭环证据并提议候选新判据。',
+    summary: '读取模块编码规范与代码检视判据开展多轮增量检视交互，自动记录检视闭环证据并提议候选新判据（待维护者确认入库）。',
   },
   'pr.ci-orchestrator': {
     slotId: 'pr.ci-orchestrator',
@@ -367,9 +377,10 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       { subStoreId: 'criterion.ci_fault_boundary', writeMode: 'propose_candidate_criterion' },
     ],
     defaultPluginIds: ['ci-doctor', 'gate-rules-db'],
+    replaceableSlot: true,
     openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
-    summary: '开放 CI 插槽：按改动范围动态裁剪必测 Job 与 NPU 调用（如纯文档免 NPU）；结合 CI 故障定界判据对平台偶发抖动有界静默重跑，仅代码问题通知提交者。',
+    summary: '按改动范围动态裁剪必测 Job 与 NPU 调用（如纯文档免 NPU）；结合 CI 故障定界判据对平台偶发抖动有界静默重跑，仅代码问题通知提交者。',
   },
   'pr.merge-acceptance': {
     slotId: 'pr.merge-acceptance',
@@ -388,7 +399,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
     ],
     writesTo: [],
     defaultPluginIds: ['dsh-community-maintainer-triage', 'p8-sha-acceptance'],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '对账最终待合入代码 Commit SHA 的真机验证证据与检视闭环，按维护者画像匹配 Committer / Maintainer 人工终审（插件端呈现画像等全量辅助信息，AtomGit 原帖仅展示客观工程核验结果）。',
   },
@@ -413,7 +425,8 @@ const RAW_WORKFLOW_PLUGIN_SLOTS = {
       { subStoreId: 'profile.maintainer', writeMode: 'record_profile_feedback' },
     ],
     defaultPluginIds: ['stale-lifecycle', 'delivery-closure'],
-    openEcosystemSlot: false,
+    replaceableSlot: true,
+    openEcosystemSlot: true,
     publicSurfacePolicy: 'objective_facts_only',
     summary: '依据合入或拒绝终裁将经确认的判据正式写入工程判据库、履约事实回灌开发者画像，通知提交者与审核人并在关联 Issue 原帖汇总回告验证结论。',
   },

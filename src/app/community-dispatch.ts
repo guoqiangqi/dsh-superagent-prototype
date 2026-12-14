@@ -939,7 +939,7 @@ export class CommunityDispatch {
           payload: {
             source: forge.source,
             kind: diagnosis.kind,
-            jobName: diagnosis.jobName,
+            jobName: effectiveJobName ?? 'ci-gate',
             reran: nextReruns > priorReruns,
             wokeWorker,
           },

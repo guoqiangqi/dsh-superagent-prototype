@@ -39,7 +39,7 @@ export interface ThirdPartyPluginManifest {
   readonly pluginId: string
   readonly version: string
   readonly slotId: WorkflowPluginSlotId
-  readonly allowPluginWriteToken: false
+  readonly requiresWriteToken: false
   readonly readsFrom: readonly SharedAssetSubStoreId[]
   readonly writesTo: readonly { readonly subStoreId: SharedAssetSubStoreId; readonly writeMode: SlotAssetWriteMode }[]
 }
@@ -120,9 +120,8 @@ export type DeliveryClosureFeedbackResult =
     }
 
 /**
- * Feature-flagged adapter facade for the 6 external-environment-dependent workflow plugin slots
- * (`issue.sandbox-repro`, `issue.assisted-fix`, `pr.eval-dispatch`, `pr.ci-orchestrator`,
- * `pr.merge-acceptance`, `pr.delivery-closure`, and third-party Open Ecosystem Slot loading).
+ * Feature-flagged facade with 7 adapter methods for external workflow execution,
+ * third-party slot loading and retroactive re-check planning.
  */
 export class GovernanceSlotAdapters {
   private readonly flags: GovernanceFeatureFlags
@@ -247,7 +246,8 @@ export class GovernanceSlotAdapters {
       && paths.every(p => matchesAnyGlob(input.compiled.verification.docOnlyExemptGlobs, p))
       && !input.compiled.verification.rules.some(rule =>
         matchesTargetBranch(rule.targetBranches, input.targetBranch)
-        && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0))
+        && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
+        && (rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))))
 
     const jobs = new Set<string>()
     const hw = new Set<string>()
@@ -255,7 +255,7 @@ export class GovernanceSlotAdapters {
     if (!isDocOnlyExempt) {
       for (const rule of input.compiled.verification.rules) {
         if (!matchesTargetBranch(rule.targetBranches, input.targetBranch)) continue
-        const matched = paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))
+        const matched = paths.length === 0 || rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))
         if (matched) {
           for (const j of rule.requiredCiJobs) jobs.add(j)
           for (const h of rule.requiredHardwareLabels) hw.add(h)
@@ -424,7 +424,7 @@ export class GovernanceSlotAdapters {
 
   /**
    * 6. Open Ecosystem Slot third-party `PluginManifest` validator & registry.
-   * Enforces `openEcosystemSlot === true`, `allowPluginWriteToken === false`, and `assertSlotAssetWriteSafety`.
+   * Enforces `openEcosystemSlot === true`, `requiresWriteToken === false`, and `assertSlotAssetWriteSafety`.
    */
   registerThirdPartyPluginManifest(manifest: ThirdPartyPluginManifest):
     | GatedAdapterDisabledResult
@@ -432,15 +432,15 @@ export class GovernanceSlotAdapters {
     if (!this.flags.thirdPartySlotManifestLoader) {
       return this.disabled('thirdPartySlotManifestLoader', '第三方开放生态插件 Manifest 动态接入')
     }
-    if (manifest.allowPluginWriteToken !== false) {
-      throw new Error(`L-Sys violation: third-party plugin "${manifest.pluginId}" must declare allowPluginWriteToken=false`)
+    if (manifest.requiresWriteToken !== false) {
+      throw new Error(`L-Sys violation: third-party plugin "${manifest.pluginId}" must declare requiresWriteToken=false`)
     }
     const slot = WORKFLOW_PLUGIN_SLOT_REGISTRY[manifest.slotId]
     if (!slot) {
       throw new Error(`Unknown workflow plugin slot: ${manifest.slotId}`)
     }
-    if (!slot.openEcosystemSlot) {
-      throw new Error(`Slot "${manifest.slotId}" is a core self-built slot and does not allow third-party plugin replacement`)
+    if (!slot.replaceableSlot || !slot.openEcosystemSlot) {
+      throw new Error(`Slot "${manifest.slotId}" is locked as an L-Org project floor precheck Skill and does not allow third-party plugin replacement`)
     }
     for (const w of manifest.writesTo) {
       assertSlotAssetWriteSafety({

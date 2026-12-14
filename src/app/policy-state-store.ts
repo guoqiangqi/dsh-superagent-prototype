@@ -79,6 +79,8 @@ export interface PolicyDecisionStats {
 
 /** Durable maintainer-confirmed collaboration decision persisted across SA restarts. */
 export interface PersistedConfirmedDecisionRecord {
+  readonly targetKind?: 'issue' | 'pr'
+  readonly targets?: readonly { readonly kind: 'issue' | 'pr'; readonly number: number }[]
   readonly decisionId: string
   readonly revision: number
   readonly kind: 'root_cause_dedup' | 'competing_pr_selection' | 'triage_assignment' | 'flood_quarantine'
@@ -821,15 +823,26 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     this.trimTable('policy_audit_receipts', 500)
   }
 
-  listAuditReceipts<T = Record<string, unknown>>(repoKey?: string | readonly string[], limit = 200): readonly T[] {
+  listAuditReceipts<T = Record<string, unknown>>(repoKey?: string | readonly string[], limit = 200, kind?: string): readonly T[] {
     const filter = this.repoWhere(repoKey)
     const params: (string | number)[] = [...filter.params]
-    const where = filter.clause ? `WHERE ${filter.clause}` : ''
+    const clauses = filter.clause ? [filter.clause] : []
+    if (kind) {
+      clauses.push("json_valid(payload) = 1 AND json_extract(payload, '$.kind') = ?")
+      params.push(kind)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const sql = limit >= 0
       ? `SELECT payload FROM policy_audit_receipts ${where} ORDER BY seq DESC LIMIT ?`
       : `SELECT payload FROM policy_audit_receipts ${where} ORDER BY seq DESC`
     if (limit >= 0) params.push(limit)
-    return Object.freeze(this.db.prepare(sql).all(...params).map(r => JSON.parse(String(r.payload)) as T))
+    return Object.freeze(this.db.prepare(sql).all(...params).flatMap(row => {
+      try {
+        return [JSON.parse(String(row.payload)) as T]
+      } catch {
+        return [] // Historical corrupt receipts must not break the audit view.
+      }
+    }))
   }
 
   getTakeoverGeneration(ticketId: string, repoKey?: string): number {

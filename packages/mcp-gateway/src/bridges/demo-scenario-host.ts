@@ -3,7 +3,7 @@
  *
  * Runs the REAL `@community-workflows/policy-engine` (`compilePolicy`, `PolicyGovernanceHub`,
  * `PolicyGatedForge`, `cann/community` SIG roster, `candidate_committers`) AND invokes the REAL
- * `dsh-contributor-trust-gate` (v0.2.0) & `dsh-maintainer-triage` (v0.6.1) engines against
+ * `dsh-contributor-trust-gate` (v0.3.0) & `dsh-maintainer-triage` (v0.6.1) engines against
  * authentic `cann/ops-nn` and `cann/catlass` datasets!
  *
  * Covers the complete 4-act Thursday Demo storyline:

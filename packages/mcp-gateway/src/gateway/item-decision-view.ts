@@ -1,4 +1,4 @@
-import { resolveWorkflowPluginSlot, type WorkflowStage } from '../../../policy-engine/src/index.ts'
+import { resolveWorkflowPluginSlot, type WorkflowStage, type WorkflowPluginSlotId } from '../../../policy-engine/src/index.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
 import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, CommunityRepoPlatform, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 import { detectPublicDesensitizationViolation, redactDiagnosticText } from './desensitize.ts'
@@ -33,29 +33,57 @@ const pluginTitles: Record<string, string> = {
 const actionTitles: Record<string, string> = { post_comment: '发布回复', set_labels: '更新标签', assign_reviewer: '指派责任人', assign: '指派责任人', request_review: '指派评审人', publish_review: '代码评审', review: '代码评审', close: '关闭事项', merge: '合入变更', close_or_merge: '关闭或合入', sync_check_status: '同步检查状态', push_branch: '推送修复分支' }
 const epoch = (value?: string) => { const ms = Date.parse(value ?? ''); return Number.isFinite(ms) ? ms : 0 }
 
-function laneIndex(value: string): number | undefined {
+const SLOT_LANES: Readonly<Partial<Record<WorkflowPluginSlotId, number>>> = {
+  'issue.intake-dedup': 0,
+  'issue.sandbox-repro': 1,
+  'issue.triage-assign': 2,
+  'issue.assisted-fix': 3,
+  'pr.intake-dedup': 0,
+  'pr.eval-dispatch': 1,
+  'pr.code-review': 2,
+  'pr.ci-orchestrator': 3,
+  'pr.merge-acceptance': 4,
+  'pr.delivery-closure': 4,
+}
+
+function laneIndex(value: string, kind: 'issue' | 'pr', stage?: string): number | undefined {
+  const slot = slotMeta(value, kind, stage)
+  if (slot.slotId && SLOT_LANES[slot.slotId] !== undefined) return SLOT_LANES[slot.slotId]
   const key = value.replaceAll('-', '_')
   if (/lifecycle|close|merge/.test(key)) return 4
-  if (/intake|issue_check|issue_missing_info|pr_check|dedup/.test(key)) return 0
-  if (/triage|assign|set_labels|reviewer_recommendation/.test(key)) return 1
-  if (/verify|ci_doctor/.test(key)) return 2
-  if (/review/.test(key)) return 3
-  if (/auto_responder|trust_gate/.test(key)) return 0
+  if (/intake|issue_check|issue_missing_info|pr_check|dedup|security_check/.test(key)) return 0
+  if (/trust_gate/.test(key)) {
+    return slotMeta('dsh-contributor-trust-gate', kind, stage).slotId === 'pr.eval-dispatch' ? 1 : 0
+  }
+  if (kind === 'issue') {
+    if (/verify|repro/.test(key)) return 1
+    if (/triage|assign|set_labels|reviewer_recommendation/.test(key)) return 2
+    if (/assisted_fix|workflow_dispatch|code|review|push_branch/.test(key)) return 3
+    if (/auto_responder/.test(key)) return 0
+  } else {
+    if (/eval_dispatch|vit/.test(key)) return 1
+    if (/triage/.test(key)) return 4
+    if (/review/.test(key)) return 2
+    if (/ci_doctor|ci_orchestrator|ci_diagnosis|sync_check_status/.test(key)) return 3
+  }
   return undefined
 }
 function recordLane(item: IndexedCommunityItem, record: { plugin?: string; scenarioId?: string; actionKind?: string; kind?: string }): number {
   for (const value of [record.plugin, record.scenarioId, record.actionKind, record.kind]) {
-    const lane = value ? laneIndex(value) : undefined
+    const lane = value ? laneIndex(value, item.kind, item.stage) : undefined
     if (lane !== undefined) return lane
   }
-  return item.kind === 'pr' ? 3 : 0
+  return item.kind === 'pr' ? 2 : 0
 }
-function recordTitle(record: { scenarioId?: string; actionKind?: string; kind?: string }): string {
+function recordTitle(record: { scenarioId?: string; actionKind?: string; kind?: string }, kind: 'issue' | 'pr'): string {
   const action = record.actionKind ?? record.kind
   if (record.scenarioId === 'pr_incremental_review' && (!action || action === 'post_comment')) return '代码评审'
   if (action && actionTitles[action]) return actionTitles[action]!
-  const lane = laneIndex(record.scenarioId ?? '')
-  return ['规范检查', '分诊指派', '有效性验证', '代码评审', '事项闭环'][lane ?? 0]!
+  const lane = laneIndex(record.scenarioId ?? '', kind)
+  const titles = kind === 'pr'
+    ? ['规范检查', '评估调度', '代码评审', 'CI 编排', '事项闭环']
+    : ['规范检查', '沙箱复现', '分诊指派', '辅助修复', '事项闭环']
+  return titles[lane ?? 0]!
 }
 function decisionAction(d: TargetDecisionTrace['decisions'][number]): string | undefined {
   return d.actionKind ?? (/^egress:([a-z_]+)$/.exec(d.trigger)?.[1])
@@ -100,9 +128,12 @@ function slotMeta(pluginId: string, kind: 'issue' | 'pr', stage?: string) {
 }
 function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boolean): DecisionSwimlane[] {
   const titles = item.kind === 'pr'
-    ? ['PR 准入查重', 'PR 评估调度', 'CI 智能编排', 'AI 代码检视', 'PR 合入验收与交付闭环']
-    : ['Issue 准入查重', 'Issue 分诊派单', 'Issue 沙箱复现', 'Issue 辅助修复', '验收与交付闭环']
-  const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: ['社区准入', '分诊调度', '验证证据', '检视修复', '事项闭环'][i]!, cards: [] }))
+    ? ['PR 准入查重', 'PR 评估调度', 'AI 代码检视', 'CI 智能编排', 'PR 合入验收与交付闭环']
+    : ['Issue 准入查重', 'Issue 沙箱复现', 'Issue 分诊派单', 'Issue 辅助修复', '验收与交付闭环']
+  const subtitles = item.kind === 'pr'
+    ? ['社区准入', '评估调度', '代码检视', 'CI 编排', '合入闭环']
+    : ['社区准入', '沙箱复现', '分诊派单', '辅助修复', '事项闭环']
+  const result: { id: string; title: string; subtitle: string; cards: DecisionSwimlaneCard[] }[] = titles.map((title, i) => ({ id: `lane-${i}`, title, subtitle: subtitles[i]!, cards: [] }))
   const events = (trace.pipelineEvents?.events ?? []).filter(e => full || isPublicPluginOutcome(e.plugin, e.outcome))
   const latestEvents = [...events].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id)
     .filter((event, index, all) => all.findIndex(e => e.plugin === event.plugin) === index)
@@ -114,8 +145,8 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     const newerFeedback = feedback && !/^(failed|partial_failed)$/.test(event.outcome) && feedbackTime > epoch(event.createdAt)
     const outcome = newerFeedback ? feedback.verdict : event.outcome
     const resolvedDraft = full && outcome === 'held_draft' && (trace.drafts ?? []).some(d =>
-      recordLane(item, d) === (laneIndex(event.plugin) ?? 0) && d.status !== 'pending' && epoch(d.resolvedAt) >= epoch(event.createdAt))
-    result[laneIndex(event.plugin) ?? 0]!.cards.push({ id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? '自动化检查', ...slot, level: 'plugin', authority: 'System',
+      recordLane(item, d) === (laneIndex(event.plugin, item.kind, item.stage) ?? 0) && d.status !== 'pending' && epoch(d.resolvedAt) >= epoch(event.createdAt))
+    result[laneIndex(event.plugin, item.kind, item.stage) ?? 0]!.cards.push({ id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? '自动化检查', ...slot, level: 'plugin', authority: 'System',
       status: (newerFeedback ? outcome === 'changes_requested' : event.blocked) || /^(failed|partial_failed)$/.test(outcome) ? 'blocked' : outcome === 'held_draft' ? (item.state === 'open' && !resolvedDraft ? 'pending_approval' : 'skipped') : /skip/.test(outcome) ? 'skipped' : /running|pending/.test(outcome) ? 'running' : 'done',
       summary: resolvedDraft ? '历史评审草稿已处理' : full ? outcomeSummary(outcome, newerFeedback ? feedback.summary : event.detail) : publicText(outcomeSummary(outcome)),
       updatedAt: newerFeedback ? new Date(feedbackTime).toISOString() : event.createdAt,
@@ -132,7 +163,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
   }
   const feedback = trace.prReviewFeedback
   if (item.kind === 'pr' && !events.some(e => /^(review|reviewer)$/.test(e.plugin)) && feedback) {
-    result[3]!.cards.push({ id: 'public-review', title: pluginTitles.review!, level: 'plugin', authority: 'System', status: feedback.verdict === 'changes_requested' ? 'blocked' : 'done', summary: publicText(outcomeSummary(feedback.verdict)), evidence: [{ key: 'public-review', label: '公开评审结论', evidence: full ? feedback.summary : publicText(feedback.summary) }] })
+    result[2]!.cards.push({ id: 'public-review', title: pluginTitles.review!, level: 'plugin', authority: 'System', status: feedback.verdict === 'changes_requested' ? 'blocked' : 'done', summary: publicText(outcomeSummary(feedback.verdict)), evidence: [{ key: 'public-review', label: '公开评审结论', evidence: full ? feedback.summary : publicText(feedback.summary) }] })
   }
   if (full) {
     for (const cache of trace.pluginCaches ?? []) {
@@ -142,14 +173,14 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       if (!evidence.length) continue
       const slot = slotMeta(cache.plugin, item.kind, item.stage)
       const eventIds = new Set(events.filter(e => e.plugin === cache.plugin).map(e => `event-${e.id}`))
-      const lane = result[laneIndex(cache.plugin) ?? 0]!
+      const lane = result[laneIndex(cache.plugin, item.kind, item.stage) ?? 0]!
       const index = lane.cards.reduce((best, card, i) => eventIds.has(card.id) && (best < 0 || epoch(card.updatedAt) > epoch(lane.cards[best]!.updatedAt)) ? i : best, -1)
       if (index >= 0) lane.cards[index] = { ...lane.cards[index]!, evidence: [...lane.cards[index]!.evidence, ...evidence] }
       else lane.cards.push({ id: `cache-${cache.plugin}`, title: pluginTitles[cache.plugin] ?? '自动化检查', ...slot, level: 'plugin', authority: 'System', status: 'idle', summary: '已保存检查依据，尚无执行回执', updatedAt: cache.updatedAt, evidence })
     }
     for (const d of trace.drafts ?? []) {
       const stateLabel = ({ pending: '待维护者审发', approved: '已批准', rejected: '已拒绝', discarded: '已丢弃', expired: '已过期' } as Record<string, string>)[d.status] ?? '历史状态'
-      result[recordLane(item, d)]!.cards.push({ id: `draft-${d.draftId}`, title: `待审草稿 · ${recordTitle(d)}`, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' && item.state === 'open' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: item.state !== 'open' && d.status === 'pending' ? '事项已结束，无需审发历史草稿' : stateLabel, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: (d.routedMaintainers ?? []).join(', ') }] })
+      result[recordLane(item, d)]!.cards.push({ id: `draft-${d.draftId}`, title: `待审草稿 · ${recordTitle(d, item.kind)}`, level: 'repository', authority: d.status === 'approved' ? 'Decision' : 'Hypothesis', egressMode: 'draft', status: d.status === 'pending' && item.state === 'open' ? 'pending_approval' : d.status === 'approved' ? 'done' : 'skipped', summary: item.state !== 'open' && d.status === 'pending' ? '事项已结束，无需审发历史草稿' : stateLabel, updatedAt: d.resolvedAt ?? d.createdAt, evidence: [{ key: 'routing', label: '审发责任人', evidence: (d.routedMaintainers ?? []).join(', ') }] })
     }
     const groups = new Map<string, TargetDecisionTrace['decisions'][number][]>()
     for (const d of trace.decisions ?? []) {
@@ -169,7 +200,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       const shadow = d.verdict === 'record_shadow'
       const blocked = d.verdict === 'deny' || d.verdict === 'quarantine'
       const disposition = pending ? '待维护者审发' : d.verdict === 'hold_draft' ? '历史审发已收敛' : shadow ? '仅影子观察，不阻断主流程' : blocked ? '出口/准入策略判定' : '策略放行'
-      result[recordLane(item, d)]!.cards.push({ id: `decision-${d.id}`, title: `策略门禁 · ${!d.scenarioId && !d.actionKind && !d.plugin ? '历史审批' : recordTitle(d)}`, level: 'community',
+      result[recordLane(item, d)]!.cards.push({ id: `decision-${d.id}`, title: `策略门禁 · ${!d.scenarioId && !d.actionKind && !d.plugin ? '历史审批' : recordTitle(d, item.kind)}`, level: 'community',
         authority: pending || shadow ? 'Hypothesis' : 'Decision', egressMode: shadow ? 'shadow' : pending ? 'draft' : d.effectiveEgressMode,
         status: pending ? 'pending_approval' : blocked ? 'blocked' : d.verdict === 'hold_draft' && draft?.status !== 'approved' ? 'skipped' : 'done',
         summary: `${disposition}：${d.summary}`, updatedAt: d.recordedAt,
@@ -248,9 +279,11 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
     return { id, title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId, ...slot, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] }
   }
   swimlanes[0] = { ...swimlanes[0]!, cards: [...swimlanes[0]!.cards,
-    ...((trace.pipelineEvents?.events ?? []).some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')]),
-    advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
-  swimlanes[1] = { ...swimlanes[1]!, cards: [...swimlanes[1]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
+    ...((trace.pipelineEvents?.events ?? []).some(e => e.plugin === 'intake-guard') ? [] : [advisory('intake-guard', 'intake-guard')])] }
+  const trustLane = laneIndex('dsh-contributor-trust-gate', item.kind, item.stage) ?? 0
+  swimlanes[trustLane] = { ...swimlanes[trustLane]!, cards: [...swimlanes[trustLane]!.cards, advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
+  const triageLane = item.kind === 'issue' ? 2 : 4
+  swimlanes[triageLane] = { ...swimlanes[triageLane]!, cards: [...swimlanes[triageLane]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
   const platformPrefix = platform ? `platform=${platform}，` : ''
   const pendingDraftCount = (trace.drafts ?? []).filter(d => d.status === 'pending').length
   const maintainerNextActions = item.state !== 'open'

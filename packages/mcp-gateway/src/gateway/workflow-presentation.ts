@@ -56,5 +56,6 @@ export function effectiveItemStage(item: Pick<IndexedCommunityItem, 'kind' | 'st
 export function isDocumentOnlyExempt(paths: readonly string[], compiled: CompiledPolicy, targetBranch: string): boolean {
   return compiled.business.workflow.requireCiForMerge !== true && paths.length > 0 && paths.every(path => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, path))
     && !compiled.verification.rules.some(rule => matchesTargetBranch(rule.targetBranches, targetBranch)
-      && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0))
+      && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
+        && (rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))))
 }

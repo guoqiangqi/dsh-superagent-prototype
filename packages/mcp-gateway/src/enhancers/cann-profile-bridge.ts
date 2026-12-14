@@ -821,7 +821,7 @@ export class CannProfileEnhancer {
   }
 
   /**
-   * Evaluates contributor trust & anti-spam signals using `dsh-contributor-trust-gate` v0.2.1.
+   * Evaluates contributor trust & anti-spam signals using `dsh-contributor-trust-gate` v0.3.0.
    * Supports both persisted store (`store_path`) and live inline `profile` projection from SA `corpus.sqlite`.
    */
   async evaluateContributor(workItem: {

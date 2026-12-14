@@ -1,3 +1,4 @@
+import type { SaPolicyEngineBridgeLike } from '../src/bridges/sa-runtime-mount.ts'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -20,7 +21,7 @@ async function fixture(items = [item(7)], getTargetDecisionTrace?: McpGatewayHos
     effectiveView: () => ({ repoKey: demo.repository, effectiveYaml: '', repoPolicy: { found: false, branch: 'master', commitSha: 'sha' } }), listDrafts: () => [], isTicketTakenOver: () => false, startTakeover: () => ({}), resumeTakeover: () => ({}), listAuditReceipts: () => receipts } as any
   const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge, getRepository: () => demo.repository, getPrimarySource: () => 'gitcode', getForge: () => forge, listCorpusItems: () => items, getTargetDecisionTrace })
   const service = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: demo.repository, allowDemoPersonas: true }) })
-  return { forge, host, service, receipts, setCompiled: (value: CompiledPolicy) => { compiled = value } }
+  return { forge, host, service, bridge, receipts, setCompiled: (value: CompiledPolicy) => { compiled = value } }
 }
 test('actual contributor response orders open work by epoch, then invalid/missing times by number', async () => {
   const f = await fixture([item(99, { updatedAt: '2026-12-11T09:00:00+08:00' }), item(3, { updatedAt: '2026-12-11T02:00:00Z' }), item(9, { updatedAt: 'bad' }), item(10, { updatedAt: '' })])
@@ -57,7 +58,7 @@ test('review public fallback strips repeated categories and remains available in
   assert.equal(trace.prReviewFeedback?.verdict, 'changes_requested')
   const view = await f.service.getItemDecisionView('demo-pat-zhangyujia77', 'pr', 7)
   assert.equal(view.stage, status.stage)
-  assert.equal(view.swimlanes[3]!.cards[0]!.status, 'blocked')
+  assert.equal(view.swimlanes[2]!.cards[0]!.status, 'blocked')
 })
 test('receipts resolve only known local targets, retain concrete steps, and update real target state', async () => {
   const f = await fixture([item(7, { state: 'merged' })])
@@ -173,7 +174,7 @@ for (const [text, verdict] of [
   const feedback = (await f.host.getTargetDecisionTrace!('pr', 7, 'public')).prReviewFeedback!
   assert.equal(feedback.verdict, verdict)
   assert.equal(view.evaluations[0]!.axes[3]!.score, null)
-  assert.equal(view.swimlanes[3]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
+  assert.equal(view.swimlanes[2]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
 })
 
 test('F2: structured platform verdict takes precedence over ambiguous or contradictory review prose', async () => {
@@ -229,7 +230,7 @@ test('H4: actual public review projection redacts internal plugin IDs while full
   assert.doesNotMatch(JSON.stringify(publicView), /dsh-contributor-trust-gate|dsh-maintainer-triage|intake-guard|intake-dedup|auto-responder/)
   const fullView = await f.service.getItemDecisionView('demo-pat-east_yang', 'pr', 7)
   assert.equal(fullView.visibility, 'maintainer_full')
-  assert.ok(fullView.swimlanes[3]!.cards.some(c => c.evidence.some(e => e.evidence.includes('dsh-contributor-trust-gate / dsh-maintainer-triage'))))
+  assert.ok(fullView.swimlanes[2]!.cards.some(c => c.evidence.some(e => e.evidence.includes('dsh-contributor-trust-gate / dsh-maintainer-triage'))))
 })
 
 test('F2: a later non-approval statement cannot inherit an earlier LGTM score', async () => {
@@ -304,4 +305,104 @@ test('P0-P8 canonical stage: both merged and closed PRs resolve to P8 and inline
   assert.equal(parsed.error, undefined, `unexpected MCP error: ${out}`)
   const payload = JSON.parse(parsed.result.content[0].text)
   assert.equal(payload.title, 'Repo B PR')
+})
+
+test('presentation doc-only exemption matrix matches branch, path, mandatory jobs/hardware and workflow requirements', () => {
+  const base = demo.hub.currentPolicy()
+  for (const rulePaths of [['ops/**'], ['**'], ['*'], ['docs/**'], []]) {
+    for (const requireCiForMerge of [false, true]) {
+      for (const paths of [['docs/a.md'], []]) {
+        for (const branch of ['main', 'release']) {
+          for (const required of ['job', 'hardware', 'optional']) {
+            const compiled: CompiledPolicy = {
+              ...base, business: { ...base.business, workflow: { ...base.business.workflow, requireCiForMerge } },
+              verification: { docOnlyExemptGlobs: ['docs/**'], rules: [{
+                id: 'matrix', paths: rulePaths, targetBranches: ['main'], optionalCiJobs: ['lint'], retroactive: false,
+                requiredCiJobs: required === 'job' ? ['unit'] : [], requiredHardwareLabels: required === 'hardware' ? ['npu:A2'] : [],
+              }] },
+            }
+            assert.equal(isDocumentOnlyExempt(paths, compiled, branch), paths.length > 0 && !requireCiForMerge
+              && (branch !== 'main' || rulePaths[0] === 'ops/**' || required === 'optional'))
+          }
+        }
+      }
+    }
+  }
+})
+
+test('mixed quarantine decisions preserve real kinds through runtime cards and confirmed decisions', async () => {
+  const f = await fixture([item(7, { kind: 'issue', stage: 'I0', labels: ['needs-human-review'] }), item(8, { labels: ['needs-human-review'] })])
+  const cards = await f.host.getStaticMaintainerCards()
+  const card = cards.find(c => c.category === 'flood_anomaly_batch')!
+  assert.deepEqual(card.targets, [{ kind: 'issue', number: 7 }, { kind: 'pr', number: 8 }])
+  await f.service.confirmCardDecision('demo-pat-east_yang', { cardId: card.cardId, action: 'grant_guard_override' })
+  const decision = f.host.listConfirmedDecisions()[0]!
+  assert.equal(decision.targetKind, 'issue')
+  assert.deepEqual(decision.targets, [{ kind: 'issue', number: 7 }])
+  assert.deepEqual(decision.relatedNumbers, [])
+  assert.doesNotMatch(decision.summary, /#8/)
+  assert.ok((await f.forge.load(7, false)).labels.some(l => l.name === 'guard-override'))
+  // This alignment preserves the existing primary-target platform write scope.
+  assert.ok((await f.forge.load(8, true)).labels.some(l => l.name === 'needs-human-review'))
+})
+
+
+test('a PR quarantine primary is persisted as a PR even though the card category is not PR selection', async () => {
+  const f = await fixture([item(8, { labels: ['needs-human-review'] })])
+  const card = (await f.host.getStaticMaintainerCards()).find(c => c.category === 'flood_anomaly_batch')!
+  await f.service.confirmCardDecision('demo-pat-east_yang', { cardId: card.cardId, action: 'grant_guard_override' })
+  const decision = f.host.listConfirmedDecisions()[0]!
+  assert.equal(decision.targetKind, 'pr')
+  assert.deepEqual(decision.targets, [{ kind: 'pr', number: 8 }])
+  assert.ok((await f.forge.load(8, true)).labels.some(l => l.name === 'guard-override'))
+})
+
+
+test('granting a mixed quarantine primary leaves the other target draft, appeal and card pending', async () => {
+  const f = await fixture([item(7, { kind: 'issue', stage: 'I0', labels: ['needs-human-review'] }), item(8, { labels: ['needs-human-review'] })])
+  // Refresh corpus labels from platform state, as the runtime's recent-items provider does.
+  Object.assign(f.forge, { listRecent: async () => Promise.all([
+    f.forge.load(7, false).then(row => ({ ...row, kind: 'issue' })),
+    f.forge.load(8, true).then(row => ({ ...row, kind: 'pr' })),
+  ]) })
+  // Model the draft-store side effect at the bridge boundary; assert the exact calls as well as status.
+  const drafts = new Map<string, 'pending' | 'rejected'>([['issue:7', 'pending'], ['pr:8', 'pending']])
+  const reconciled: string[] = []
+  const reconcile: NonNullable<SaPolicyEngineBridgeLike['reconcileDraftsForCardDecision']> = input => {
+    assert.deepEqual(input.scenarios, ['intake_coarse_screening'])
+    return input.targetNumbers.map(number => {
+      const key = `${input.isPull ? 'pr' : 'issue'}:${number}`
+      drafts.set(key, 'rejected')
+      reconciled.push(key)
+      return key
+    })
+  }
+  const persisted: Parameters<NonNullable<SaPolicyEngineBridgeLike['saveConfirmedDecision']>>[0][] = []
+  const cardStates = new Map<string, string>()
+  f.bridge.reconcileDraftsForCardDecision = reconcile
+  f.bridge.saveConfirmedDecision = (record: typeof persisted[number]) => persisted.push(record)
+  f.bridge.setCardState = (id: string, status: string) => cardStates.set(id, status)
+  for (const [kind, number] of [['issue', 7], ['pr', 8]] as const) {
+    f.host.saveAppeal!({ appealId: `appeal-${number}`, repository: demo.repository, kind, number,
+      appealType: 'guard_override', authorLogin: 'zhangyujia77', reason: '复核隔离', status: 'pending', createdAt: '2026-12-14T00:00:00Z' })
+  }
+  const card = (await f.host.getStaticMaintainerCards()).find(c => c.cardId === 'CARD-GUARD-7')!
+  await f.service.confirmCardDecision('demo-pat-east_yang', { cardId: card.cardId, action: 'grant_guard_override' })
+  assert.ok((await f.forge.load(7, false)).labels.some(l => l.name === 'guard-override'))
+  assert.ok(!(await f.forge.load(7, false)).labels.some(l => l.name === 'needs-human-review'))
+  assert.ok((await f.forge.load(8, true)).labels.some(l => l.name === 'needs-human-review'))
+  assert.deepEqual(reconciled, ['issue:7'])
+  assert.equal(drafts.get('issue:7'), 'rejected')
+  assert.equal(drafts.get('pr:8'), 'pending')
+  assert.equal(f.host.listAppeals!().find(a => a.number === 7)?.resolutionOutcome, 'approved')
+  assert.equal(f.host.listAppeals!().find(a => a.number === 7)?.status, 'resolved')
+  assert.equal(f.host.listAppeals!().find(a => a.number === 8)?.status, 'pending')
+  assert.equal(f.host.listAppeals!().find(a => a.number === 8)?.resolutionOutcome, undefined)
+  assert.deepEqual(persisted[0]?.targets, [{ kind: 'issue', number: 7 }])
+  assert.deepEqual(persisted[0]?.relatedNumbers, [])
+  assert.deepEqual(f.host.listConfirmedDecisions()[0], persisted[0])
+  assert.equal(cardStates.get('CARD-GUARD-7'), 'Confirmed_Decision')
+  assert.equal(cardStates.has('CARD-GUARD-8'), false)
+  const remaining = await f.host.getStaticMaintainerCards()
+  assert.equal(remaining.find(c => c.cardId === 'CARD-GUARD-8')?.authorityStatus, 'Hypothesis_Pending_Human_Decision')
 })

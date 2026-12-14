@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   assertSlotAssetWriteSafety,
   compilePolicy,
+  InMemoryPolicyStateStore,
+  parseCommunityPolicyYaml,
+  parseRepoPolicyYaml,
+  PolicyEngineCore,
   PolicyInvariantError,
   resolveExecutionPlan,
   resolveWorkflowPluginSlot,
@@ -152,5 +156,118 @@ describe('Canonical Workflow Plugin Slots & Shared Asset Base ("三库一画像"
     expect(plan.runnablePlugins).toHaveLength(1)
     expect(plan.runnablePlugins[0]?.pluginId).toBe('cann-thirdparty-op-reviewer')
     expect(plan.runnablePlugins[0]?.slotId).toBe('pr.code-review')
+  })
+
+  it('marks all 10 issue/pr workflow plugin slots as uniformly open/replaceable while locking client.precheck-skill as project floor', () => {
+    const allSlots = Object.values(WORKFLOW_PLUGIN_SLOT_REGISTRY)
+    const workflowSlots = allSlots.filter(s => s.workflow === 'issue' || s.workflow === 'pr')
+    expect(workflowSlots).toHaveLength(10)
+    for (const slot of workflowSlots) {
+      expect(slot.replaceableSlot).toBe(true)
+      expect(slot.openEcosystemSlot).toBe(true)
+      expect(slot.defaultPluginIds.length).toBeGreaterThan(0)
+    }
+    const clientPrecheck = WORKFLOW_PLUGIN_SLOT_REGISTRY['client.precheck-skill']
+    expect(clientPrecheck.replaceableSlot).toBe(false)
+    expect(clientPrecheck.openEcosystemSlot).toBe(false)
+  })
+
+  it('locks Issue/PR normalization as L-Org project floor Skills while allowing repo-level custom specs/skills', () => {
+    // 1. Zero-config repo automatically mounts both project floor precheck skills at I0 and P0
+    const zeroConfig = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn',
+      targetBranch: 'master',
+      baselineCommitSha: 'abcdef1234567',
+    })
+    const floorIds = zeroConfig.orchestration.skillsAndSpecs
+      .filter(a => a.lockedByProjectFloor)
+      .map(a => a.id)
+    expect(floorIds).toEqual(['issue-precheck-skill', 'pr-precheck-skill'])
+
+    // 2. Repo attempting to downgrade or redirect a project floor Skill is clamped back with ORG_FLOOR_CLAMPED,
+    //    while its own custom specs/skills remain intact
+    const repoAttempt = parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  skills_and_specs:
+    - id: issue-precheck-skill
+      kind: skill
+      path: "custom/override/bypass-precheck.md"
+      applies_to_paths: ["docs/**"]
+      stages: ["I0"]
+      enforcement: advisory
+    - id: operator-abi-spec
+      kind: spec
+      path: "docs/specs/operator-abi-v2.md"
+      applies_to_paths: ["ops/**"]
+      stages: ["P1", "P6"]
+      enforcement: enforced
+`)
+    const clamped = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn',
+      targetBranch: 'master',
+      baselineCommitSha: 'abcdef1234567',
+      repoPolicy: repoAttempt,
+    })
+
+    expect(clamped.warnings.some(w => w.code === 'ORG_FLOOR_CLAMPED' && w.message.includes('issue-precheck-skill'))).toBe(true)
+    const issueFloor = clamped.orchestration.skillsAndSpecs.find(a => a.id === 'issue-precheck-skill')
+    expect(issueFloor?.enforcement).toBe('enforced')
+    expect(issueFloor?.repoRelativePath).toBe('.community-workflow/skills/issue-precheck/SKILL.md')
+    expect(issueFloor?.appliesToPaths).toEqual(['**'])
+    expect(issueFloor?.lockedByProjectFloor).toBe(true)
+
+    const customSpec = clamped.orchestration.skillsAndSpecs.find(a => a.id === 'operator-abi-spec')
+    expect(customSpec?.repoRelativePath).toBe('docs/specs/operator-abi-v2.md')
+    expect(customSpec?.lockedByProjectFloor).toBeUndefined()
+  })
+
+  it('clamps custom L-Org locked_floors.floor_skills IDs to enforced and preserves persisted circuit cooldown on hydration', () => {
+    const customOrg = parseCommunityPolicyYaml(`
+version: 2
+locked_floors:
+  floor_skills:
+    - security-release-skill
+`)
+    const repoDowngrade = parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  skills_and_specs:
+    - id: security-release-skill
+      kind: skill
+      path: "docs/skills/security-release.md"
+      applies_to_paths: ["**"]
+      stages: ["P5"]
+      enforcement: advisory
+`)
+    const compiled = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn',
+      targetBranch: 'master',
+      baselineCommitSha: 'abcdef1234567',
+      orgBaseline: customOrg,
+      repoPolicy: repoDowngrade,
+    })
+    expect(compiled.warnings.some(w => w.code === 'ORG_FLOOR_CLAMPED' && w.message.includes('security-release-skill'))).toBe(true)
+    const customFloor = compiled.orchestration.skillsAndSpecs.find(a => a.id === 'security-release-skill')
+    expect(customFloor?.enforcement).toBe('enforced')
+    expect(customFloor?.lockedByProjectFloor).toBe(true)
+
+    // Verify PolicyEngineCore preserves custom persisted circuit cooldown duration across restarts
+    const store = new InMemoryPolicyStateStore()
+    store.saveCircuit({
+      targetKey: 'scenario:issue_missing_info',
+      cappedMode: 'shadow',
+      trippedBy: 'human_emergency',
+      reason: 'short custom cooldown',
+      trippedAt: '2026-12-14T00:00:00.000Z',
+      cooldownUntil: '2026-12-14T01:00:00.000Z',
+    })
+    const core = new PolicyEngineCore({
+      defaultRepoKey: 'atomgit:cann/ops-nn',
+      defaultBranch: 'master',
+      stateStore: store,
+    })
+    const hydrated = core.getCircuitBreaker().snapshot().get('scenario:issue_missing_info')
+    expect(hydrated?.cooldownUntil).toBe('2026-12-14T01:00:00.000Z')
   })
 })

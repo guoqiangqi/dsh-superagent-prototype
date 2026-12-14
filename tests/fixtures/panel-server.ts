@@ -1,3 +1,4 @@
+import { DEFAULT_GOVERNANCE_FEATURE_FLAGS } from '../../src/app/governance-feature-flags.ts'
 /**
  * Typed fake management API server for panel tests. Implements every route in `src/app/api.ts` and records any
  * undeclared query parameter or body mismatch in `server.misuse`, which `usePanelServer` asserts is empty after each test.
@@ -495,6 +496,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET policy/drafts': { query: ['status', 'limit'], answer: () => ({ items: [] }) },
   'POST policy/drafts/:id/resolve': { body: true, answer: () => ({ ok: true }) },
   'GET policy/audit': { query: ['limit'], answer: () => ({
+    featureFlags: DEFAULT_GOVERNANCE_FEATURE_FLAGS,
+    adoptionEdges: [],
+    verificationEvidence: [],
+    criterionCandidates: [],
+    retroactiveDiffs: [],
     snapshots: [],
     drafts: [],
     shadows: [],

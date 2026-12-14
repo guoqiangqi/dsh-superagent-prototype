@@ -804,7 +804,8 @@ egress:
       mandate: makeExplicitMaintainerMandate(compiled),
       circuitState: new Map(),
     })
-    expect(docPlan.verification.isDocOnlyExempt).toBe(true)
+    // The effective workflow requires CI for merge, so documentation is not exempt.
+    expect(docPlan.verification.isDocOnlyExempt).toBe(false)
     expect(docPlan.verification.requiredHardwareLabels).toEqual([])
   })
 

@@ -403,7 +403,7 @@ describe('workflow dispatch', () => {
     expect(git.calls.filter(call => call.method === 'PUT')).toEqual([])
     expect(bodies(git, 8)).toContain('外部提交者不能处理自己的 PR')
     await workflow.mention(mention('p2', 8, 'owner', '@SunMao666 合入', true))
-    expect(git.calls).toContainEqual({ method: 'PUT', path: 'pulls/8/merge', body: {} })
+    expect(git.calls).toContainEqual({ method: 'PUT', path: 'pulls/8/merge', body: { sha: 'sha-1' } })
     expect(git.calls).toContainEqual({ method: 'PATCH', path: 'issues/4', body: { state: 'closed', state_reason: 'completed' } })
     expect(git.calls).toContainEqual({ method: 'PATCH', path: 'issues/5', body: { state: 'closed', state_reason: 'completed' } })
     expect(git.items.get(8)!.state).toBe('open')

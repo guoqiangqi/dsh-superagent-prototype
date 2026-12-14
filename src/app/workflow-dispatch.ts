@@ -454,7 +454,7 @@ export class WorkflowDispatch {
     }
     let parsed
     try {
-      parsed = await forge.merge(number)
+      parsed = await forge.merge(number, item?.head?.sha)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       this.log(`merge #${number} on ${forge.source} failed: ${detail}`)

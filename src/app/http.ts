@@ -1,3 +1,4 @@
+import { DEFAULT_GOVERNANCE_FEATURE_FLAGS } from './governance-feature-flags.ts'
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -427,12 +428,12 @@ function routes(runtime: HttpHost): Routes {
       }
     },
     'POST policy/sync-settings': ({ operator }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      runtime.policyEngine.syncEffectiveToStore()
+      requirePolicyAccess('policy.edit.repo', operator)
+      runtime.policyEngine!.syncEffectiveToStore()
       return {
         ok: true,
         settings: runtime.store.settings(),
-        effective: runtime.policyEngine.effectiveView(operator),
+        effective: runtime.policyEngine!.effectiveView(operator),
       }
     },
     'POST policy/simulate-rbac': async ({ body }) => {
@@ -530,6 +531,11 @@ function routes(runtime: HttpHost): Routes {
     'GET policy/audit': ({ query }) => {
       if (!runtime.policyEngine) {
         return {
+          featureFlags: DEFAULT_GOVERNANCE_FEATURE_FLAGS,
+          adoptionEdges: [],
+          verificationEvidence: [],
+          criterionCandidates: [],
+          retroactiveDiffs: [],
           snapshots: [],
           drafts: [],
           shadows: [],

@@ -1,3 +1,4 @@
+import { WORKFLOW_PLUGIN_SLOT_REGISTRY, resolveWorkflowPluginSlot } from '../../policy-engine/src/index.ts'
 import assert from 'node:assert/strict'
 import { before, test } from 'node:test'
 import { Readable } from 'node:stream'
@@ -162,7 +163,7 @@ test('legacy public labels are conservative, review comments and merged state ne
   }
   for (const verdict of ['approved', 'commented', 'changes_requested'] as const) {
     const view = buildPublicItemDecisionView(item, 'org/repo', { ...emptyTrace, prReviewFeedback: reviewFeedback(verdict) })
-    assert.equal(view.swimlanes[3]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
+    assert.equal(view.swimlanes[2]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
     assert.equal(view.evaluations[0]!.axes[3]!.score, verdict === 'approved' ? 100 : null)
   }
   const merged = buildPublicItemDecisionView(item, 'org/repo', emptyTrace)
@@ -185,7 +186,7 @@ test('structured routing keeps actions separate, collapses history, and retires 
   const lane = (id: string) => view.swimlanes.find(l => l.cards.some(c => c.id === id))!
   assert.equal(lane('decision-held').id, 'lane-0'); assert.equal(lane('draft-d1').id, 'lane-0')
   assert.equal(lane('decision-labels').id, 'lane-0'); assert.equal(lane('decision-legacy').id, 'lane-0')
-  assert.equal(lane('decision-latest').id, 'lane-1'); assert.equal(lane('decision-verify').id, 'lane-2')
+  assert.equal(lane('decision-latest').id, 'lane-2'); assert.equal(lane('decision-verify').id, 'lane-1')
   assert.equal(lane('decision-review').id, 'lane-3'); assert.equal(lane('decision-close').id, 'lane-4')
   const cards = view.swimlanes.flatMap(l => l.cards)
   assert.equal(cards.find(c => c.id === 'decision-held')!.status, 'done')
@@ -220,12 +221,12 @@ test('latest event or newer public review retires a historical held event; evide
   const approved = event(2, 'approved', '2026-12-11T02:00:00Z')
   const current = { ...emptyTrace, pipelineEvents: { events: [held, approved], truncated: false } }
   const full = buildFullItemDecisionView({ ...item, state: 'open' }, 'org/repo', current, {})
-  assert.equal(full.swimlanes[3]!.cards.length, 1)
-  assert.equal(full.swimlanes[3]!.cards[0]!.status, 'done')
-  assert.match(JSON.stringify(full.swimlanes[3]!.cards[0]!.evidence), /held_draft/)
+  assert.equal(full.swimlanes[2]!.cards.length, 1)
+  assert.equal(full.swimlanes[2]!.cards[0]!.status, 'done')
+  assert.match(JSON.stringify(full.swimlanes[2]!.cards[0]!.evidence), /held_draft/)
   const publicReview = { ...reviewFeedback('approved'), findings: [{ reviewer: 'human', excerpt: 'LGTM', updatedAt: '2026-12-11T03:00:00Z' }] }
   const view = buildPublicItemDecisionView({ ...item, state: 'open' }, 'org/repo', { ...emptyTrace, pipelineEvents: { events: [held], truncated: false }, prReviewFeedback: publicReview })
-  assert.equal(view.swimlanes[3]!.cards[0]!.status, 'done')
+  assert.equal(view.swimlanes[2]!.cards[0]!.status, 'done')
   assert.equal(view.evaluations[0]!.axes[3]!.score, 100)
   const newerBlock = buildPublicItemDecisionView(item, 'org/repo', { ...emptyTrace, pipelineEvents: { events: [event(3, 'changes_requested', '2026-12-11T04:00:00Z')], truncated: false }, prReviewFeedback: publicReview })
   assert.equal(newerBlock.evaluations[0]!.axes[3]!.score, null)
@@ -253,7 +254,7 @@ test('F3: incomplete review events cannot become full approval through their suc
     prReviewFeedback: { ...feedback, findings: [{ reviewer: 'correctness', excerpt: 'LGTM', updatedAt: '2026-12-11T02:00:00Z' }] },
   })
   assert.equal(view.evaluations[0]!.axes[3]!.score, null)
-  assert.equal(view.swimlanes[3]!.cards[0]!.status, 'blocked')
+  assert.equal(view.swimlanes[2]!.cards[0]!.status, 'blocked')
 })
 
 test('public decision view preserves issue-triage-label and issue-verify outcomes, and maintainer view emits role-specific AI-Native nextActions', () => {
@@ -274,10 +275,10 @@ test('public decision view preserves issue-triage-label and issue-verify outcome
     decisions: [],
   }
   const pub = buildPublicItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, 'gitcode')
-  assert.equal(pub.swimlanes[1]!.cards[0]!.title, '自动分类打标')
-  assert.match(pub.swimlanes[1]!.cards[0]!.summary, /kind\/bug/)
-  assert.equal(pub.swimlanes[2]!.cards[0]!.title, '有效性核验')
-  assert.match(pub.swimlanes[2]!.cards[0]!.summary, /超出本仓范围/)
+  assert.equal(pub.swimlanes[2]!.cards[0]!.title, '自动分类打标')
+  assert.match(pub.swimlanes[2]!.cards[0]!.summary, /kind\/bug/)
+  assert.equal(pub.swimlanes[1]!.cards[0]!.title, '有效性核验')
+  assert.match(pub.swimlanes[1]!.cards[0]!.summary, /超出本仓范围/)
 
   const full = buildFullItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, {}, undefined, 'gitcode')
   assert.equal(full.nextActions.length, 1)
@@ -546,4 +547,69 @@ test('dual-host same-slug ambiguity (400/MCP -32602), wrong-platform rejection (
   assert.equal(ghHost.hub.writeLeases.isTicketFrozen('pr#9'), false, 'GitCode PR #9 takeover must NOT freeze GitHub PR #9')
   assert.equal(ghHost.hub.writeLeases.takeoverStatus('pr#9'), undefined)
   assert.equal(ghHost.listActiveTakeovers?.().length, 0, 'GitCode takeover must NOT appear in GitHub active takeovers')
+})
+
+test('Issue and PR lanes follow topology sequence with exact event, cache, draft, decision and advisory placement', () => {
+  const issueTitles = ['Issue 准入查重', 'Issue 沙箱复现', 'Issue 分诊派单', 'Issue 辅助修复', '验收与交付闭环']
+  const prTitles = ['PR 准入查重', 'PR 评估调度', 'AI 代码检视', 'CI 智能编排', 'PR 合入验收与交付闭环']
+  const cases: { kind: 'issue' | 'pr'; plugins: string[][]; titles: string[]; subtitles: string[] }[] = [
+    { kind: 'issue', plugins: [['intake-guard', 'issue-check', 'intake-dedup', 'dsh-contributor-trust-gate'], ['issue-verify', 'sandbox-repro', 'auto-responder'], ['issue-triage-label', 'assign', 'set_labels'], ['assisted-fix', 'workflow-dispatch', 'code'], ['stale-lifecycle', 'close', 'merge']], titles: issueTitles, subtitles: ['社区准入', '沙箱复现', '分诊派单', '辅助修复', '事项闭环'] },
+    { kind: 'pr', plugins: [['intake-guard', 'pr-check', 'intake-dedup', 'security-check'], ['eval-dispatch', 'vit', 'dsh-contributor-trust-gate'], ['review', 'reviewer', 'pr_incremental_review'], ['ci-doctor', 'ci-orchestrator', 'pr_ci_diagnosis'], ['dsh-maintainer-triage', 'merge-acceptance', 'stale-lifecycle', 'close', 'merge']], titles: prTitles, subtitles: ['社区准入', '评估调度', '代码检视', 'CI 编排', '合入闭环'] },
+  ]
+  for (const { kind, plugins, titles, subtitles } of cases) {
+    const current: IndexedCommunityItem = { ...item, kind, state: 'open', stage: kind === 'pr' ? 'P1' : 'I1' }
+    const names = plugins.flat()
+    const trace: TargetDecisionTrace = {
+      pipelineEvents: { truncated: false, events: names.map((plugin, id) => ({ id, plugin, outcome: 'passed', blocked: false, savedWork: false, detail: '', createdAt: '2026-12-14T00:00:00Z' })) },
+      pluginCaches: names.map(plugin => ({ plugin, result: { summary: 'cached' }, updatedAt: '' })),
+      drafts: names.map(plugin => ({ draftId: plugin, actionId: plugin, plugin, scenarioId: plugin, kind: 'post_comment', status: 'pending', routedMaintainers: [], createdAt: '' })),
+      decisions: names.map(plugin => ({ id: plugin, source: 'runtime', plugin, scenarioId: plugin, trigger: plugin, verdict: 'allow_auto', allowed: true, reasonCode: 'allowed', gateChain: [], summary: '', recordedAt: '' })),
+    }
+    const full = buildFullItemDecisionView(current, 'org/repo', trace, {})
+    assert.deepEqual(full.swimlanes.map(l => l.title), titles)
+    assert.deepEqual(full.swimlanes.map(l => l.subtitle), subtitles)
+    const cacheOnly = buildFullItemDecisionView(current, 'org/repo', { ...trace, pipelineEvents: { events: [], truncated: false }, drafts: [], decisions: [] }, {})
+    for (const [lane, group] of plugins.entries()) {
+      for (const plugin of group) {
+        for (const id of [`event-${names.indexOf(plugin)}`, `draft-${plugin}`, `decision-${plugin}`]) {
+          assert.ok(full.swimlanes[lane]!.cards.some(c => c.id === id), `${kind}/${id} -> ${lane}`)
+        }
+        assert.ok(cacheOnly.swimlanes[lane]!.cards.some(c => c.id === `cache-${plugin}`), `${kind}/cache ${plugin}`)
+      }
+    }
+    assert.ok(full.swimlanes[kind === 'issue' ? 0 : 1]!.cards.some(c => c.id === 'trust'))
+    assert.ok(full.swimlanes[kind === 'issue' ? 2 : 4]!.cards.some(c => c.id === 'triage'))
+    if (kind === 'pr') {
+      const p0 = buildFullItemDecisionView({ ...current, stage: 'P0' }, 'org/repo', emptyTrace, {})
+      assert.ok(p0.swimlanes[0]!.cards.some(c => c.id === 'trust'))
+      const p2 = buildFullItemDecisionView({ ...current, stage: 'P2' }, 'org/repo', emptyTrace, {})
+      assert.ok(p2.swimlanes[1]!.cards.some(c => c.id === 'trust'))
+    }
+  }
+})
+
+test('every registered Issue/PR default plugin card follows its resolved canonical slot lane', () => {
+  const checked = new Set<string>()
+  for (const slot of Object.values(WORKFLOW_PLUGIN_SLOT_REGISTRY)) {
+    if (slot.workflow === 'client') continue
+    // Shared trust plugins are stage-dependent: use the stage of the slot under test.
+    const current: IndexedCommunityItem = { ...item, kind: slot.workflow, state: 'open', stage: slot.stages[0]! }
+    for (const plugin of slot.defaultPluginIds) {
+      const resolved = resolveWorkflowPluginSlot(plugin, { kind: current.kind, stage: current.stage })!
+      assert.equal(resolved.slotId, slot.slotId, `${plugin} resolves to ${slot.slotId}`)
+      const expectedLane = Math.min(slot.sequence - 1, 4)
+      const trace: TargetDecisionTrace = { ...emptyTrace,
+        pipelineEvents: { truncated: false, events: [{ id: 1, plugin, outcome: 'passed', blocked: false, savedWork: false, detail: '', createdAt: '' }] },
+        pluginCaches: [{ plugin, result: { summary: 'cached' }, updatedAt: '' }],
+      }
+      const view = buildFullItemDecisionView(current, 'org/repo', trace, {})
+      const lane = view.swimlanes.findIndex(l => l.cards.some(c => c.id === 'event-1'))
+      assert.equal(lane, expectedLane, `${slot.slotId}/${plugin}`)
+      assert.equal(view.swimlanes[lane]!.cards.find(c => c.id === 'event-1')!.slotId, resolved.slotId)
+      const cached = buildFullItemDecisionView(current, 'org/repo', { ...trace, pipelineEvents: { truncated: false, events: [] } }, {})
+      assert.ok(cached.swimlanes[expectedLane]!.cards.some(c => c.id === `cache-${plugin}`), plugin)
+      checked.add(plugin)
+    }
+  }
+  for (const plugin of ['auto-responder', 'dsh-sandbox-fixer', 'gate-rules-db', 'p8-sha-acceptance', 'delivery-closure']) assert.ok(checked.has(plugin))
 })

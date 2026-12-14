@@ -11,6 +11,7 @@ import {
   type CompiledBusinessRules,
   type CompiledServiceRules,
   type EgressMode,
+  type LOrgFloorSkillSpec,
   type PolicyAction,
   type ScenarioId,
 } from '../types/index.ts'
@@ -25,6 +26,8 @@ import { RepoPolicyParseError } from './repo-policy.ts'
 export interface LOrgLockedFloors {
   /** Plugins that cannot be disabled by any repository. */
   readonly floorPlugins: readonly string[]
+  /** Project-level baseline Skills (e.g. Issue/PR normalization) that repositories cannot remove, redirect, or downgrade. */
+  readonly floorSkillIds?: readonly string[]
   /** Upper bound on egress autonomy (`off < shadow < draft < auto`) across all scenarios. */
   readonly maxEgressMode?: EgressMode
   /** Upper bound on `service.ingress.guard.burst_limit_per_10m` (lower is stricter). */
@@ -53,6 +56,8 @@ export interface LOrgBaseline {
   }
   /** Safety-critical plugins that single repositories cannot turn off (monotonic floor). */
   readonly floorPlugins: readonly string[]
+  /** Project-level baseline workflow contract Skills (e.g. Issue/PR precheck normalization) locked across all repositories. */
+  readonly floorSkills?: readonly LOrgFloorSkillSpec[]
   readonly defaultPlugins: Readonly<Record<string, { readonly enabled: boolean; readonly config: Readonly<Record<string, unknown>> }>>
   readonly docOnlyExemptGlobs: readonly string[]
   readonly defaultRetroactiveForVerification: boolean
@@ -229,6 +234,25 @@ export const DEFAULT_BUSINESS_RULES_BASELINE: CompiledBusinessRules = Object.fre
   assets: Object.freeze([]),
 })
 
+export const DEFAULT_L_ORG_FLOOR_SKILLS: readonly LOrgFloorSkillSpec[] = Object.freeze([
+  Object.freeze({
+    id: 'issue-precheck-skill',
+    kind: 'skill',
+    defaultPath: '.community-workflow/skills/issue-precheck/SKILL.md',
+    appliesToPaths: Object.freeze(['**']),
+    stages: Object.freeze(['I0'] as const),
+    enforcement: 'enforced',
+  }),
+  Object.freeze({
+    id: 'pr-precheck-skill',
+    kind: 'skill',
+    defaultPath: '.community-workflow/skills/pr-precheck/SKILL.md',
+    appliesToPaths: Object.freeze(['**']),
+    stages: Object.freeze(['P0'] as const),
+    enforcement: 'enforced',
+  }),
+])
+
 export const DEFAULT_L_ORG_BASELINE: LOrgBaseline = Object.freeze({
   communityName: 'default-community',
   ownersFiles: Object.freeze(['OWNERS', 'MAINTAINERS']),
@@ -242,6 +266,7 @@ export const DEFAULT_L_ORG_BASELINE: LOrgBaseline = Object.freeze({
     strictCaseGitcodeId: true,
   }),
   floorPlugins: Object.freeze(['intake-guard']),
+  floorSkills: DEFAULT_L_ORG_FLOOR_SKILLS,
   defaultPlugins: Object.freeze({
     'intake-guard': Object.freeze({ enabled: true, config: Object.freeze({ burst_limit_per_10m: 5 }) }),
     'intake-dedup': Object.freeze({ enabled: true, config: Object.freeze({}) }),
@@ -272,6 +297,7 @@ export const DEFAULT_L_ORG_BASELINE: LOrgBaseline = Object.freeze({
   defaultCircuitCooldownMs: 24 * 60 * 60 * 1000,
   lockedFloors: Object.freeze({
     floorPlugins: Object.freeze(['intake-guard']),
+    floorSkillIds: Object.freeze(['issue-precheck-skill', 'pr-precheck-skill']),
     enforceGuardEnabled: true,
   }),
 })
@@ -316,6 +342,7 @@ export const CommunityPolicySchema = z
     locked_floors: z
       .object({
         floor_plugins: z.array(z.string().trim().min(1).max(80)).max(50).optional(),
+        floor_skills: z.array(z.string().trim().min(1).max(80)).max(50).optional(),
         max_egress_mode: z.enum(EGRESS_MODES).optional(),
         max_burst_limit_per_10m: z.number().int().min(1).max(1000).optional(),
         require_ci_for_merge: z.boolean().optional(),
@@ -376,6 +403,12 @@ export function buildLOrgBaselineFromCommunityPolicy(
     ...new Set([
       ...base.floorPlugins,
       ...(policy.locked_floors?.floor_plugins ?? []),
+    ]),
+  ]
+  const floorSkillIds = [
+    ...new Set([
+      ...(base.lockedFloors?.floorSkillIds ?? (base.floorSkills ?? []).map(s => s.id)),
+      ...(policy.locked_floors?.floor_skills ?? []),
     ]),
   ]
 
@@ -446,6 +479,7 @@ export function buildLOrgBaselineFromCommunityPolicy(
     defaultBatchDigestMinutes: svc?.egress?.attention?.batch_digest_minutes ?? base.defaultBatchDigestMinutes,
     lockedFloors: Object.freeze({
       floorPlugins: Object.freeze(floorPlugins),
+      ...(floorSkillIds.length > 0 ? { floorSkillIds: Object.freeze(floorSkillIds) } : {}),
       ...(policy.locked_floors?.max_egress_mode !== undefined
         ? { maxEgressMode: policy.locked_floors.max_egress_mode }
         : base.lockedFloors?.maxEgressMode !== undefined
@@ -619,6 +653,9 @@ export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
     },
     locked_floors: {
       floor_plugins: [...(org.lockedFloors?.floorPlugins ?? org.floorPlugins)],
+      ...((org.lockedFloors?.floorSkillIds ?? org.floorSkills?.map(s => s.id))?.length
+        ? { floor_skills: [...(org.lockedFloors?.floorSkillIds ?? org.floorSkills!.map(s => s.id))] }
+        : {}),
       ...(org.lockedFloors?.maxEgressMode !== undefined ? { max_egress_mode: org.lockedFloors.maxEgressMode } : {}),
       ...(org.lockedFloors?.maxBurstLimitPer10m !== undefined ? { max_burst_limit_per_10m: org.lockedFloors.maxBurstLimitPer10m } : {}),
       ...(org.lockedFloors?.requireCiForMerge !== undefined ? { require_ci_for_merge: org.lockedFloors.requireCiForMerge } : {}),

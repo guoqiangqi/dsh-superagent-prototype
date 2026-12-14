@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -922,4 +922,64 @@ repositories:
     expect(isRegisteredSigContributor(compiled, 'foreach_committer', '2026-12-20T00:00:00Z')).toBe(true)
     expect(compiled.admission.candidateCommitters.some(c => c.gitcodeId === 'bob_candidate' && c.mentor === 'eyehwan')).toBe(true)
   })
+})
+
+it('SA-COMP-08 inspects the real effectiveView declaration after call sites, including its final return fields', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'sa-effective-view-'))
+  const source = readFileSync(join(REAL_SUPERAGENT_ROOT, 'src/app/policy-engine-bridge.ts'), 'utf8')
+  try {
+    mkdirSync(join(tempRoot, 'src/app'), { recursive: true })
+    const file = join(tempRoot, 'src/app/policy-engine-bridge.ts')
+    // A credential in another method must not be mistaken for an effectiveView leak.
+    const callSite = '    return this.effectiveView()'
+    expect(source).toContain(callSite)
+    const safe = source.replace(callSite, "    const token = 'outside-view'\n" + callSite)
+    writeFileSync(file, safe)
+    expect(auditSuperagentCompliance(tempRoot).violations.filter(v => v.ruleId === 'SA-COMP-08')).toEqual([])
+    const field = '      pendingDraftCount: pendingDrafts.length,'
+    expect(source).toContain(field)
+    writeFileSync(file, safe.replace(field, field + "\n      token: 'synthetic-secret',"))
+    expect(auditSuperagentCompliance(tempRoot).violations.filter(v => v.ruleId === 'SA-COMP-08')).toEqual([
+      expect.objectContaining({ severity: 'error', file: 'src/app/policy-engine-bridge.ts', message: expect.stringContaining('credentials') }),
+    ])
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+it('SA-COMP-08 balances lexical method bodies regardless of indentation, annotation or template braces', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'sa-effective-lexical-'))
+  try {
+    mkdirSync(join(tempRoot, 'src/app'), { recursive: true })
+    const file = join(tempRoot, 'src/app/policy-engine-bridge.ts')
+    const cases = [
+      'class Bridge { effectiveView() { return { token: "fake" } } }',
+      'class Bridge {\n\tpublic effectiveView(\n operator?: string\n) { return { password: "fake" } }\n}',
+      'class Bridge { effectiveView(): { token: string } { return { token: "fake" } } }',
+      'class Bridge { effectiveView() { const label = `first\n  }\nlast`; return { token: "fake" } } }',
+      'class Bridge { effectiveView() { const label = `outer ${`inner }`}\n}\n`; return { apiKey: "fake" } } }',
+    ]
+    for (const source of cases) {
+      writeFileSync(file, source)
+      const violations = auditSuperagentCompliance(tempRoot).violations.filter(v => v.ruleId === 'SA-COMP-08')
+      expect(violations, source).toEqual([expect.objectContaining({ severity: 'error', message: expect.stringContaining('credentials') })])
+    }
+    writeFileSync(file, [
+      'class Bridge { other() {',
+      'this.effectiveView(); effectiveView();',
+      'const a = "effectiveView() { return { token: 1 } }";',
+      "const b = 'effectiveView() { return { password: 1 } }';",
+      'const c = `effectiveView() { return { secret: 1 } }`;',
+      '// effectiveView() { return { token: 1 } }',
+      '/* effectiveView() { return { apiKey: 1 } } */',
+      '} effectiveView() { return { safe: true } } }',
+    ].join('\n'))
+    expect(auditSuperagentCompliance(tempRoot).violations.filter(v => v.ruleId === 'SA-COMP-08')).toEqual([])
+    writeFileSync(file, 'class Bridge { effectiveView() { return { safe: true }')
+    expect(auditSuperagentCompliance(tempRoot).violations.filter(v => v.ruleId === 'SA-COMP-08')).toEqual([
+      expect.objectContaining({ severity: 'warning', message: expect.stringContaining('Could not extract') }),
+    ])
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
 })

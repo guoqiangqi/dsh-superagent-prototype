@@ -530,7 +530,12 @@ export class CommunityMcpGatewayService {
 
     const mountedSpecs = compiled.orchestration.skillsAndSpecs
       .filter(asset => changedPaths.length === 0 || changedPaths.some(p => matchesAnyGlob(asset.appliesToPaths, p)))
-      .map(asset => ({ id: asset.id, path: asset.repoRelativePath, enforcement: asset.enforcement }))
+      .map(asset => ({
+        id: asset.id,
+        path: asset.repoRelativePath,
+        enforcement: asset.enforcement,
+        ...(asset.lockedByProjectFloor ? { lockedByProjectFloor: true } : {}),
+      }))
 
     const collisions = detectSubmissionCollisions({
       repository: this.host.repository,
@@ -1388,9 +1393,10 @@ export class CommunityMcpGatewayService {
           if (targetCtx.changedPaths.length === 0) continue
           if (!targetCtx.changedPaths.every(p => matchesAnyGlob(obs.paths, p))) continue
 
-          // Strip all write actions and omit internal anti-spam contributor trust dossiers (`authorProfile`, `cannTrustAdvisory`)
-          const { cannTrustAdvisory: _omittedTrust, authorProfile: _omittedProfile, ...restCard } = card
+          // Strip all write actions and omit internal trust/triage dossiers (`authorProfile`, `cannTrustAdvisory`, `cannTriageAdvisory`)
+          const { cannTrustAdvisory: _omittedTrust, cannTriageAdvisory: _omittedTriage, authorProfile: _omittedProfile, ...restCard } = card
           void _omittedTrust
+          void _omittedTriage
           void _omittedProfile
           filtered.push({
             ...restCard,
@@ -1554,12 +1560,13 @@ export class CommunityMcpGatewayService {
     const acknowledgedNotificationIds = this.host.listAckedNotificationIds?.(viewer.login) ?? []
 
     const enrichedCards: MaintainerInboxCard[] = await Promise.all(quotaBoundedCards.map(async (card) => {
-      // Strictly strip internal developer profile & anti-spam dossiers from candidate observers & out_of_scope_readonly cards (`SA-COMP-05`)
+      // Strictly strip internal developer profile, trust & triage load dossiers from candidate observers & out_of_scope_readonly cards (`SA-COMP-05`)
       if (isCandidateObserver || card.scopeAccess === 'out_of_scope_readonly') {
-        if (!card.authorProfile && !card.cannTrustAdvisory) return card
-        const { authorProfile: _ap, cannTrustAdvisory: _ct, ...clean } = card
+        if (!card.authorProfile && !card.cannTrustAdvisory && !card.cannTriageAdvisory) return card
+        const { authorProfile: _ap, cannTrustAdvisory: _ct, cannTriageAdvisory: _tr, ...clean } = card
         void _ap
         void _ct
+        void _tr
         return clean
       }
       if (card.authorityStatus !== 'Hypothesis_Pending_Human_Decision' || !this.host.enrichDecisionCardProfiles) {
@@ -3061,8 +3068,24 @@ export class CommunityMcpGatewayService {
         `卡片 ${card.cardId} 尚未绑定明确的平台 Issue / PR 编号，保持只读，禁止回写远端线程。`,
       )
     }
-    const isPull = card.category === 'competing_pr_selection'
-    const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
+    const indexed = this.host.listIndexedItems()
+    const targetHint = parseCommunityTargetRef(card.goalTicketId ?? '')
+    const targets = card.targets ?? card.targetNumbers.map(number => ({
+      number,
+      kind: indexed.find(item => item.number === number && (!targetHint || item.kind === targetHint.kind))?.kind
+        ?? targetHint?.kind
+        ?? (card.category === 'competing_pr_selection' ? 'pr' : 'issue'),
+    }))
+    const primaryTarget = targets.find(target => target.number === primaryNum)
+    if (!primaryTarget) {
+      throw new GatewayDomainError(400, 'CARD_TARGET_UNBOUND', `卡片 ${card.cardId} 的类型化目标未包含主单 #${primaryNum}。`)
+    }
+    const isPull = primaryTarget.kind === 'pr'
+    const contexts = await Promise.all(targets.map(target => this.resolveTargetContext([target.number], target.kind === 'pr')))
+    const targetCtx = {
+      changedPaths: [...new Set(contexts.flatMap(context => context.changedPaths))],
+      goalTicketId: contexts.find(context => context.goalTicketId)?.goalTicketId,
+    }
     const ticketId = card.goalTicketId ?? targetCtx.goalTicketId
 
     this.assertAuthorizedForTargetScope(
@@ -3192,10 +3215,10 @@ export class CommunityMcpGatewayService {
           assignedOwnersForDecision = [effectiveAssignee, ...(coRev ? [coRev] : [])]
           platformNote = `已确认 PR #${primaryNum} 为主线候选稿，主审 @${effectiveAssignee}${coRev ? `，陪审 @${coRev}` : ''}${platformAssigneeNote ?? ''}。`
         } else if (params.action === 'batch_quarantine_confirm') {
-          await gatedForge.setLabels(primaryNum, 'needs-human-review', '', undefined, false)
+          await gatedForge.setLabels(primaryNum, 'needs-human-review', '', undefined, isPull)
           platformNote = `已确认维持 ${card.rawEventsCondensed} 笔异常洪峰投稿的 needs-human-review 隔离短路状态（保护下游评审与 NPU 门禁队列）。`
         } else if (params.action === 'grant_guard_override') {
-          await gatedForge.setLabels(primaryNum, 'guard-override', 'needs-human-review', undefined, false)
+          await gatedForge.setLabels(primaryNum, 'guard-override', 'needs-human-review', undefined, isPull)
           platformNote = `已添加 guard-override 显式放行标签并解除 #${primaryNum} 隔离。`
         }
       },
@@ -3221,6 +3244,8 @@ export class CommunityMcpGatewayService {
       )
     }
 
+    // A guard override writes only the primary target; related quarantined items remain pending.
+    const affectedTargets = params.action === 'grant_guard_override' ? [primaryTarget] : targets
     const decisionRecord = {
       decisionId: `DEC-${card.cardId}`,
       revision: 1,
@@ -3231,9 +3256,13 @@ export class CommunityMcpGatewayService {
           : card.category === 'flood_anomaly_batch'
             ? 'flood_quarantine' as const
             : 'triage_assignment' as const,
-      summary: `${card.title}（经 @${viewer.login} 拍板执行 ${params.action}）`,
+      summary: params.action === 'grant_guard_override'
+        ? `${primaryTarget.kind === 'pr' ? 'PR' : 'Issue'} #${primaryNum} 已解除隔离（经 @${viewer.login} 拍板执行 grant_guard_override）`
+        : `${card.title}（经 @${viewer.login} 拍板执行 ${params.action}）`,
       primaryNumber: primaryNum,
-      relatedNumbers: card.targetNumbers.slice(1),
+      targetKind: primaryTarget.kind,
+      targets: affectedTargets,
+      relatedNumbers: affectedTargets.filter(target => target !== primaryTarget).map(target => target.number),
       confirmedBy: viewer.login,
       confirmedAt: new Date().toISOString(),
       ...(assignedOwnersForDecision.length > 0 ? { assignedOwners: assignedOwnersForDecision } : {}),
@@ -3254,18 +3283,22 @@ export class CommunityMcpGatewayService {
             ? ['issue_root_cause_dedup']
             : []
     if (scenariosToClose.length > 0) {
-      this.host.reconcileDraftsAfterCardDecision?.({
-        targetNumbers: card.targetNumbers,
-        isPull,
-        scenarios: scenariosToClose,
-        operatorLogin: viewer.login,
-      })
+      for (const kind of ['issue', 'pr'] as const) {
+        const targetNumbers = affectedTargets.filter(target => target.kind === kind).map(target => target.number)
+        if (targetNumbers.length === 0) continue
+        this.host.reconcileDraftsAfterCardDecision?.({
+          targetNumbers,
+          isPull: kind === 'pr',
+          scenarios: scenariosToClose,
+          operatorLogin: viewer.login,
+        })
+      }
     }
 
     // Resolve any pending contributor appeals targeting this card's Issue/PR numbers
     const appealApproved = params.action === 'grant_guard_override' || params.action === 'keep_independent_decision'
     const matchingAppeals = (this.host.listAppeals?.('pending') ?? []).filter(
-      a => (a.kind === 'pr') === isPull && card.targetNumbers.includes(a.number),
+      a => affectedTargets.some(target => target.kind === a.kind && target.number === a.number),
     )
     for (const ap of matchingAppeals) {
       this.host.saveAppeal?.({

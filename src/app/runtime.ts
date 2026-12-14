@@ -388,7 +388,7 @@ export class Runtime extends Service implements SourceHost {
             if (mandate.scope && policyEngine.isTicketTakenOver(mandate.scope)) return false
             if (mandate.basis.via === 'delegation' && mandate.basis.task === 'code') {
               const role = policyEngine.resolveActorRole({ login: mandate.actor.id, isHuman: true })
-              if (role.role === 'admin' || role.role === 'maintainer' || role.role === 'committer') return true
+              return role.role === 'admin' || role.role === 'maintainer' || role.role === 'committer'
             }
             return base.revalidate(mandate)
           },

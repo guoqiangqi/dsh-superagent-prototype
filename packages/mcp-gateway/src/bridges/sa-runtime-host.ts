@@ -136,6 +136,8 @@ export interface TargetCollaborationSignals {
 }
 
 export interface ConfirmedDecisionRecord {
+  readonly targetKind?: 'issue' | 'pr'
+  readonly targets?: readonly { readonly kind: 'issue' | 'pr'; readonly number: number }[]
   readonly decisionId: string
   readonly revision: number
   readonly kind: 'root_cause_dedup' | 'competing_pr_selection' | 'triage_assignment' | 'flood_quarantine'

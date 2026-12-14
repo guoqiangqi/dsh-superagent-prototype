@@ -156,14 +156,20 @@ export class PolicyEngineCore implements PolicyEnginePort {
     this.defaultRefreshTimeoutMs = options.defaultRefreshTimeoutMs ?? 10_000
     this.enforcePanelOperatorAuth = options.enforcePanelOperatorAuth ?? false
 
-    // Hydrate persisted circuit records if store already has any
+    // Hydrate persisted circuit records if store already has any, preserving persisted cooldown duration
     for (const rec of this.stateStore.listCircuits()) {
+      const trippedMs = Date.parse(rec.trippedAt)
+      const cooldownUntilMs = Date.parse(rec.cooldownUntil)
+      const persistedCooldownMs = Number.isFinite(trippedMs) && Number.isFinite(cooldownUntilMs)
+        ? Math.max(0, cooldownUntilMs - trippedMs)
+        : undefined
       this.circuitBreaker.trip({
         targetKey: rec.targetKey,
         targetMode: rec.cappedMode,
         trippedBy: rec.trippedBy,
         reason: rec.reason,
         nowIso: rec.trippedAt,
+        ...(persistedCooldownMs !== undefined ? { cooldownMs: persistedCooldownMs } : {}),
       })
     }
 

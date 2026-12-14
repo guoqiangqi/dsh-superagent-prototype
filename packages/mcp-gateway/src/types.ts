@@ -134,7 +134,7 @@ export interface PrecheckSubmissionResult {
     readonly isDocOnlyExempt: boolean
     readonly requiredCiJobs: readonly string[]
     readonly requiredHardwareLabels: readonly string[]
-    readonly mountedSpecs: readonly { readonly id: string; readonly path: string; readonly enforcement: 'advisory' | 'enforced' }[]
+    readonly mountedSpecs: readonly { readonly id: string; readonly path: string; readonly enforcement: 'advisory' | 'enforced'; readonly lockedByProjectFloor?: boolean }[]
   }
   readonly collisions: readonly CollisionCandidate[]
   readonly codingAgentPromptHint: string
@@ -365,6 +365,8 @@ export interface MaintainerInboxCard {
   readonly savedNpuJobs: number
   readonly summary: string
   readonly targetNumbers: readonly number[]
+  /** Exact typed targets, including heterogeneous quarantine batches. */
+  readonly targets?: readonly { readonly kind: 'issue' | 'pr'; readonly number: number }[]
   readonly goalTicketId?: string
   readonly routedMaintainers: readonly string[]
   readonly pairedCoReviewers: readonly string[]

@@ -96,10 +96,10 @@ function hitRetroactiveChange(request: EgressActionRequest, live: LiveEgressCont
     if (matchedRetroRule) return true
   }
 
-  // 3. Orchestration domain hash change: only intercept if a matching `enforced` spec/skill applies
+  // 3. Orchestration domain hash change: only intercept if a matching mutable `enforced` spec/skill applies
   if (createdSnap.domains.orchestration !== latestSnap.domains.orchestration) {
     const matchedEnforcedSpec = live.latestCompiled.orchestration.skillsAndSpecs.some(asset => {
-      if (asset.enforcement !== 'enforced') return false
+      if (asset.lockedByProjectFloor || asset.enforcement !== 'enforced') return false
       if (changedPaths.length === 0) return true
       return changedPaths.some(p => matchesAnyGlob(asset.appliesToPaths, p))
     })

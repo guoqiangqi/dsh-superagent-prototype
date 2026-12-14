@@ -328,3 +328,50 @@ test('Guardrail 6: standard multi-repo MCP client handshake (resources/list, pro
   assert.match(promptText, new RegExp(`platform=${host.platform ?? 'atomgit'}`))
   assert.match(promptText, new RegExp(host.repository.replace('/', '\\/')))
 })
+
+test('Guardrail: SA-COMP-05 strips cannTriageAdvisory for candidate_committer inbox cards, preserves lockedByProjectFloor on precheck, and allows x-community-platform in CORS', async () => {
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({
+    repository: host.repository,
+    platform: host.platform,
+    allowDemoPersonas: true,
+  })
+  const svc = new CommunityMcpGatewayService({ host, auth })
+  const disp = new McpProtocolDispatcher(svc)
+
+  // 1. Candidate Committer (`TaoAnqi`) must NOT receive maintainer burnout/workload dossier (`cannTriageAdvisory`)
+  const inbox = await svc.getMaintainerInbox('demo-pat-TaoAnqi')
+  assert.ok(inbox.cards.length > 0, 'candidate committer should see paired read-only card(s)')
+  for (const card of inbox.cards) {
+    assert.equal(card.cannTrustAdvisory, undefined, 'candidate_committer must not see cannTrustAdvisory')
+    assert.equal(card.cannTriageAdvisory, undefined, 'candidate_committer must not see cannTriageAdvisory')
+    assert.equal(card.authorProfile, undefined, 'candidate_committer must not see authorProfile')
+  }
+
+  // 2. Precheck submission preserves `lockedByProjectFloor` on L-Org floor skills
+  const precheck = await svc.precheckSubmission('demo-pat-zhangyujia77', {
+    kind: 'pr',
+    title: 'feat(ops): add unit test coverage',
+    body: 'Fixes #100\nAdds tests for edge cases.',
+    changedPaths: ['ops/add.cc'],
+  })
+  const floorSpecs = precheck.matchedVerification.mountedSpecs.filter(s => s.lockedByProjectFloor)
+  assert.ok(floorSpecs.some(s => s.id === 'issue-precheck-skill' || s.id === 'pr-precheck-skill'))
+
+  // 3. CORS access-control-allow-headers includes x-community-platform
+  const handler = createGatewayRequestHandler({ service: svc, dispatcher: disp })
+  let capturedHeaders: Record<string, string> = {}
+  const fakeReq: any = {
+    method: 'OPTIONS',
+    url: '/gateway/api/whoami',
+    headers: { host: '127.0.0.1:3088', origin: 'http://127.0.0.1:3090' },
+    [Symbol.asyncIterator]: async function* () {},
+  }
+  const fakeRes: any = {
+    setHeader: (k: string, v: string) => { capturedHeaders[k.toLowerCase()] = v },
+    writeHead: () => {},
+    end: () => {},
+  }
+  await handler(fakeReq, fakeRes)
+  assert.match(capturedHeaders['access-control-allow-headers'] ?? '', /x-community-platform/i)
+})
