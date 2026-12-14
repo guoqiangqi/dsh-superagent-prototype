@@ -152,6 +152,25 @@ export interface ThirdPartyPluginManifest {
   readonly writesTo: readonly { readonly subStoreId: SharedAssetSubStoreId; readonly writeMode: SlotAssetWriteMode }[]
 }
 
+export type ThirdPartySlotExecutor<TInput = unknown, TOutput = unknown> = (
+  input: TInput,
+  context: {
+    readonly slotId: WorkflowPluginSlotId
+    readonly repoKey: string
+    readonly pluginId: string
+    readonly version: string
+  },
+) => Promise<TOutput> | TOutput
+
+export interface SlotExecutionResult<TOutput> {
+  readonly executorKind: 'third_party' | 'builtin_default'
+  readonly pluginId: string
+  readonly fallbackTriggered: boolean
+  readonly fallbackReason?: string
+  readonly durationMs: number
+  readonly output: TOutput
+}
+
 export interface SandboxReproExecutionInput {
   readonly repoKey: string
   readonly issueNumber: number
@@ -234,6 +253,7 @@ export type DeliveryClosureFeedbackResult =
 export class GovernanceSlotAdapters {
   private flags: GovernanceFeatureFlags
   private readonly thirdPartySlots = new Map<string, Map<string, ThirdPartyPluginManifest>>()
+  private readonly thirdPartyExecutors = new Map<string, ThirdPartySlotExecutor>()
 
   constructor(
     private readonly stateStore: SqlitePolicyStateStore,
@@ -248,7 +268,10 @@ export class GovernanceSlotAdapters {
 
   updateFeatureFlags(patch: Partial<GovernanceFeatureFlags>): GovernanceFeatureFlags {
     this.flags = resolveGovernanceFeatureFlags({ ...this.flags, ...patch })
-    if (!this.flags.thirdPartySlotManifestLoader) this.thirdPartySlots.clear()
+    if (!this.flags.thirdPartySlotManifestLoader) {
+      this.thirdPartySlots.clear()
+      this.thirdPartyExecutors.clear()
+    }
     return this.flags
   }
 
@@ -573,12 +596,122 @@ export class GovernanceSlotAdapters {
   }
 
   clearRepoPlugins(repoKey: string): void {
-    this.thirdPartySlots.delete(repoKey.trim().toLowerCase())
+    const key = repoKey.trim().toLowerCase()
+    this.thirdPartySlots.delete(key)
+    for (const execKey of [...this.thirdPartyExecutors.keys()]) {
+      if (execKey.startsWith(`${key}::`)) this.thirdPartyExecutors.delete(execKey)
+    }
   }
 
   listRegisteredThirdPartyPlugins(repos?: readonly string[]): readonly ThirdPartyPluginManifest[] {
     const keys = repos?.map(repo => repo.trim().toLowerCase()) ?? [...this.thirdPartySlots.keys()]
     return Object.freeze(keys.flatMap(key => [...(this.thirdPartySlots.get(key)?.values() ?? [])]))
+  }
+
+  /**
+   * Registers an executable runtime handler for an already validated third-party plugin manifest.
+   * Refuses unregistered manifests so L-Sys `requiresWriteToken=false` and asset safety checks can never be bypassed.
+   */
+  registerThirdPartySlotExecutor<TInput = unknown, TOutput = unknown>(input: {
+    readonly repoKey?: string
+    readonly slotId: WorkflowPluginSlotId
+    readonly pluginId: string
+    readonly executor: ThirdPartySlotExecutor<TInput, TOutput>
+  }): GatedAdapterDisabledResult | { readonly enabled: true; readonly skipped: false; readonly executorKey: string } {
+    if (!this.flags.thirdPartySlotManifestLoader) {
+      return this.disabled('thirdPartySlotManifestLoader', '第三方开放生态插件执行器动态绑定')
+    }
+    const key = (input.repoKey ?? '').trim().toLowerCase()
+    const manifest = this.thirdPartySlots.get(key)?.get(input.slotId)
+    if (!manifest || manifest.pluginId !== input.pluginId) {
+      throw new Error(`Third-party executor requires a pre-validated manifest for slot "${input.slotId}" and plugin "${input.pluginId}"`)
+    }
+    const executorKey = `${key}::${input.slotId}`
+    this.thirdPartyExecutors.set(executorKey, input.executor as ThirdPartySlotExecutor)
+    return { enabled: true, skipped: false, executorKey }
+  }
+
+  /**
+   * Executes a workflow slot via its registered third-party executor with bounded timeout and fault isolation,
+   * automatically falling back to the built-in default plugin if disabled, unregistered, timed out, or throwing.
+   */
+  async executeSlotWithFallback<TInput, TOutput>(input: {
+    readonly slotId: WorkflowPluginSlotId
+    readonly repoKey: string
+    readonly payload: TInput
+    readonly timeoutMs?: number
+    readonly builtinPluginId?: string
+    readonly fallback: () => Promise<TOutput> | TOutput
+  }): Promise<SlotExecutionResult<TOutput>> {
+    const started = Date.now()
+    const builtinId = input.builtinPluginId ?? `builtin:${input.slotId}`
+    const repoNorm = input.repoKey.trim().toLowerCase()
+    const manifest = this.flags.thirdPartySlotManifestLoader
+      ? (this.thirdPartySlots.get(repoNorm)?.get(input.slotId) ?? this.thirdPartySlots.get('')?.get(input.slotId))
+      : undefined
+    const executor = manifest
+      ? (this.thirdPartyExecutors.get(`${repoNorm}::${input.slotId}`) ?? this.thirdPartyExecutors.get(`::${input.slotId}`))
+      : undefined
+
+    if (!manifest || !executor) {
+      const output = await input.fallback()
+      return {
+        executorKind: 'builtin_default',
+        pluginId: builtinId,
+        fallbackTriggered: false,
+        durationMs: Math.max(0, Date.now() - started),
+        output,
+      }
+    }
+
+    const timeoutMs = Math.max(20, Math.min(30_000, input.timeoutMs ?? 5000))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const result = await Promise.race([
+        Promise.resolve(executor(input.payload, {
+          slotId: input.slotId,
+          repoKey: input.repoKey,
+          pluginId: manifest.pluginId,
+          version: manifest.version,
+        })),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Third-party slot plugin "${manifest.pluginId}" timed out after ${timeoutMs}ms`)), timeoutMs)
+        }),
+      ])
+      if (result === undefined) {
+        throw new Error(`Third-party slot plugin "${manifest.pluginId}" returned undefined`)
+      }
+      return {
+        executorKind: 'third_party',
+        pluginId: manifest.pluginId,
+        fallbackTriggered: false,
+        durationMs: Math.max(0, Date.now() - started),
+        output: result as TOutput,
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      try {
+        this.stateStore.saveAuditReceipt(input.repoKey, {
+          kind: 'third_party_slot_fallback',
+          receiptId: `3p-fallback:${repoNorm}:${input.slotId}:${manifest.pluginId}:${Date.now()}`,
+          slotId: input.slotId,
+          pluginId: manifest.pluginId,
+          version: manifest.version,
+          reason,
+        })
+      } catch { /* best-effort fallback audit */ }
+      const output = await input.fallback()
+      return {
+        executorKind: 'builtin_default',
+        pluginId: builtinId,
+        fallbackTriggered: true,
+        fallbackReason: reason,
+        durationMs: Math.max(0, Date.now() - started),
+        output,
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   /**

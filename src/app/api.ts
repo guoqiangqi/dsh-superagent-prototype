@@ -22,7 +22,10 @@ import type { StaleSweepSummary } from './community-dispatch.ts'
 import type { CommunityOverview, CommunityProjectStatus, CreateProjectInput, UpdateProjectInput } from './community-manager.ts'
 import type { PolicyAuditView, PolicyEffectiveView } from './policy-engine-bridge.ts'
 import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
-import type { PersistedCriterionCandidateRecord } from './policy-state-store.ts'
+import type {
+  PersistedCriterionCandidateRecord,
+  PersistedVerificationEvidenceRecord,
+} from './policy-state-store.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -93,6 +96,38 @@ export interface Api {
   'POST policy/criteria/propose': { body: { repoKey?: string; subStoreId: SharedAssetSubStoreId; slotId: WorkflowPluginSlotId; sourcePlugin: string; summary: string; scopePaths?: string[]; payload?: Record<string, unknown> }; response: { candidate: PersistedCriterionCandidateRecord } }
   'POST policy/criteria/:id/confirm': { body: { repoKey?: string; operatorLogin?: string }; response: { ok: boolean; candidate?: PersistedCriterionCandidateRecord; error?: string } }
   'POST policy/criteria/:id/reject': { body: { repoKey?: string; operatorLogin?: string }; response: { ok: boolean; error?: string } }
+  'GET policy/evidence': {
+    query?: { repoKey?: string; subStoreId?: SharedAssetSubStoreId; targetKind?: 'issue' | 'pr'; targetNumber?: number; commitSha?: string; limit?: number }
+    response: { items: readonly PersistedVerificationEvidenceRecord[] }
+  }
+  'POST policy/evidence/npu-receipt': {
+    body: {
+      evidenceId?: string
+      repoKey?: string
+      source?: 'github' | 'gitcode'
+      prNumber: number
+      commitSha: string
+      hardwareLabels: string[]
+      passed: boolean
+      executedJobs?: string[]
+      passedJobs?: string[]
+      pluginId?: string
+      summary?: string
+    }
+    response: { ok: true; evidence: PersistedVerificationEvidenceRecord }
+  }
+  'GET policy/delivery-feedback': {
+    query?: { repoKey?: string; consumerId?: string; onlyUnacked?: string; limit?: number }
+    response: {
+      consumerId: string
+      unackedCount: number
+      items: readonly (Readonly<Record<string, unknown>> & { readonly receiptId: string; readonly acked: boolean })[]
+    }
+  }
+  'POST policy/delivery-feedback/ack': {
+    body: { consumerId?: string; receiptIds: string[]; repoKey?: string }
+    response: { ok: true; consumerId: string; ackedCount: number }
+  }
   'POST policy/takeover': { body: { ticketId: string; action: 'start' | 'begin' | 'reconcile' | 'resume'; operatorLogin: string; reason?: string; timeoutMs?: number; pendingInFlightActions?: string[]; timedOut?: boolean }; response: { session: TakeoverSessionRecord } }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }

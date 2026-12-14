@@ -475,6 +475,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/profile-plugin-bridge.spec.ts` | Real Python profile adapters and per-platform store selection |
 | `tests/live-platform-permission.spec.ts` | Verify current platform permissions before delivery and draft approval |
 | `tests/panel-criterion-review.spec.tsx` | Criterion approval, rejection and read-only management UI |
+| `tests/production-stability.spec.ts` | Third-party slot fallback isolation, HMAC-signed NPU receipt ingestion API, idempotent profile feedback consumer, concurrency burst & LKG fault injection |
 | `tests/policy-engine-integration.spec.ts` | End-to-end integration of `@community-workflows/policy-engine` with `SqlitePolicyStateStore`, `PolicyEngineBridge`, `PolicyGatedForge` Gate ③, 4-role + Admin RBAC, `WorkflowDispatch`/`CommunityDispatch`, L1 ledgers, feature-flagged slot adapters, Eval-L1 circuits, and Policy Center HTTP APIs |
 | `tests/workflow.spec.ts` | Module owners, mention routing, who may ask, the context packed into a ticket, and the dispatcher that assigns, opens one ticket, and closes or merges |
 | `tests/forge-merged.spec.ts` | GitCode and GitHub merged metadata, timestamp-only merges, closed PRs, and two-state workflow compatibility |

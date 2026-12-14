@@ -205,7 +205,12 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 export type PromptsView = ReturnType<typeof promptsView>
 
 interface Input<K extends keyof Api> {
-  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; operator?: string
+  params: RouteParams<K>
+  query: Record<string, string>
+  body: (maxBytes?: number) => Promise<unknown>
+  operator?: string
+  rawBody?: () => Promise<Buffer>
+  headers?: IncomingMessage['headers']
 }
 type CommunityOnlyRoute = 'GET community/projects' | 'POST community/projects' | 'PATCH community/projects/:id' | 'DELETE community/projects/:id' | 'GET community/overview'
 type RepoRoute = Exclude<keyof Api, CommunityOnlyRoute>
@@ -715,6 +720,115 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST policy/criteria/:id/confirm': input => reviewCriterion(runtime.policyEngine, input, 'confirm'),
     'POST policy/criteria/:id/reject': input => reviewCriterion(runtime.policyEngine, input, 'reject'),
+    'GET policy/evidence': ({ query }) => {
+      const engine = runtime.policyEngine
+      if (!engine) return { items: [] }
+      const q = z.object({
+        repoKey: z.string().trim().min(1).max(200).optional(),
+        subStoreId: z.enum(Object.keys(SHARED_ASSET_SUB_STORE_REGISTRY) as SharedAssetSubStoreId[]).optional(),
+        targetKind: z.enum(['issue', 'pr']).optional(),
+        targetNumber: z.coerce.number().int().positive().optional(),
+        commitSha: z.string().trim().min(7).max(64).optional(),
+        limit: z.coerce.number().int().min(1).max(500).default(50),
+      }).parse(query)
+      return {
+        items: engine.listVerificationEvidence({
+          ...(q.repoKey ? { repoKey: boundRepo(engine, q.repoKey) } : {}),
+          ...(q.subStoreId ? { subStoreId: q.subStoreId } : {}),
+          ...(q.targetKind ? { targetKind: q.targetKind } : {}),
+          ...(q.targetNumber !== undefined ? { targetNumber: q.targetNumber } : {}),
+          ...(q.commitSha ? { commitSha: q.commitSha } : {}),
+          limit: q.limit,
+        }),
+      }
+    },
+    'POST policy/evidence/npu-receipt': async ({ body, rawBody, headers, operator }) => {
+      const engine = runtime.policyEngine
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      const hmacSecret = process.env.COMMUNITY_NPU_RECEIPT_HMAC_SECRET?.trim()
+      let raw: Buffer | undefined
+      if (hmacSecret) {
+        const sig = typeof headers?.['x-community-receipt-signature'] === 'string'
+          ? headers['x-community-receipt-signature'].trim()
+          : ''
+        raw = rawBody ? await rawBody() : Buffer.from(JSON.stringify(await body()), 'utf8')
+        const expected = `sha256=${createHmac('sha256', hmacSecret).update(raw).digest('hex')}`
+        if (!sig || !safeSecretEquals(expected, sig)) {
+          throw new RouteError(403, 'NPU 真机回执 HMAC-SHA256 签名校验失败')
+        }
+      } else if (!canManageFlags(engine, panelIdentity(operator))) {
+        throw new RouteError(403, '投递 NPU 真机回执需要项目运维权限或配置 COMMUNITY_NPU_RECEIPT_HMAC_SECRET 验签')
+      }
+      let parsedRaw: unknown
+      if (raw) {
+        try { parsedRaw = JSON.parse(raw.toString('utf8')) } catch { throw new RouteError(400, 'Invalid JSON body') }
+      } else {
+        parsedRaw = await body()
+      }
+      const req = z.object({
+        evidenceId: z.string().trim().min(1).max(200).optional(),
+        repoKey: z.string().trim().min(1).max(200).optional(),
+        source: z.enum(['github', 'gitcode']).optional(),
+        prNumber: z.number().int().positive(),
+        commitSha: z.string().trim().regex(/^[0-9a-f]{7,64}$/i, 'commitSha must be a 7-64 char hex git SHA'),
+        hardwareLabels: z.array(z.string().trim().min(1).max(80)).min(1).max(20),
+        passed: z.boolean(),
+        executedJobs: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+        passedJobs: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+        pluginId: z.string().trim().min(1).max(120).optional(),
+        summary: z.string().trim().min(1).max(600).optional(),
+      }).strict().parse(parsedRaw)
+      const repoKey = boundRepo(engine, req.repoKey ?? engine.effectiveView().repoKey)
+      const passedJobs = req.passedJobs ?? (req.passed ? (req.executedJobs ?? []) : [])
+      const evidence = engine.appendVerificationEvidence({
+        ...(req.evidenceId ? { evidenceId: req.evidenceId } : {}),
+        repoKey,
+        subStoreId: 'evidence.npu_hardware_receipt',
+        slotId: 'pr.ci-orchestrator',
+        targetKind: 'pr',
+        targetNumber: req.prNumber,
+        commitSha: req.commitSha,
+        pluginId: req.pluginId ?? 'ci-npu-runner',
+        summary: req.summary ?? `NPU 真机回执 (${req.hardwareLabels.join(', ')}) @ ${req.commitSha.slice(0, 12)}: ${req.passed ? 'passed' : 'failed'}`,
+        payload: {
+          ...(req.source ? { source: req.source } : {}),
+          passed: req.passed,
+          hardwareLabels: req.hardwareLabels,
+          ...(req.executedJobs ? { executedJobs: req.executedJobs } : {}),
+          ...(passedJobs.length ? { passedJobs } : {}),
+          verifiedByHmac: Boolean(hmacSecret),
+        },
+      })
+      return { ok: true as const, evidence }
+    },
+    'GET policy/delivery-feedback': ({ query }) => {
+      const engine = runtime.policyEngine
+      if (!engine) return { consumerId: query.consumerId || 'default-profile-consumer', unackedCount: 0, items: [] }
+      const q = z.object({
+        repoKey: z.string().trim().min(1).max(200).optional(),
+        consumerId: z.string().trim().min(1).max(120).optional(),
+        onlyUnacked: z.enum(['1', 'true', '0', 'false']).optional(),
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+      }).parse(query)
+      return engine.listDeliveryFeedback({
+        ...(q.repoKey ? { repoKey: boundRepo(engine, q.repoKey) } : {}),
+        ...(q.consumerId ? { consumerId: q.consumerId } : {}),
+        onlyUnacked: q.onlyUnacked === '1' || q.onlyUnacked === 'true',
+        limit: q.limit,
+      })
+    },
+    'POST policy/delivery-feedback/ack': async ({ body, operator }) => {
+      const engine = runtime.policyEngine
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      if (!canManageFlags(engine, panelIdentity(operator))) throw new RouteError(403, '需要项目运维权限以确认画像回灌消费')
+      const req = z.object({
+        consumerId: z.string().trim().min(1).max(120).optional(),
+        receiptIds: z.array(z.string().trim().min(1).max(240)).min(1).max(200),
+        repoKey: z.string().trim().min(1).max(200).optional(),
+      }).strict().parse(await body())
+      const repoKey = req.repoKey ? boundRepo(engine, req.repoKey) : undefined
+      return engine.ackDeliveryFeedback({ ...req, ...(repoKey ? { repoKey } : {}) })
+    },
     'POST policy/takeover': async ({ body, operator }) => {
       requirePolicyAccess('policy.takeover', operator)
       const req = z.object({
@@ -801,7 +915,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
         const { operator, body } = panelRequest(req, query)
-        json(res, 200, await route.run({ params: route.params as never, query, body, operator }))
+        let cachedRaw: Buffer | undefined
+        const rawBody = async (maxBytes = 1024 * 1024): Promise<Buffer> => {
+          if (cachedRaw !== undefined) return cachedRaw
+          cachedRaw = await readRawBody(req, maxBytes)
+          return cachedRaw
+        }
+        json(res, 200, await route.run({ params: route.params as never, query, body, operator, rawBody, headers: req.headers }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }
@@ -921,7 +1041,13 @@ export function registerCommunityHttp(
           json(res, 200, await manager.refreshAllBaselines())
           return
         }
-        json(res, 200, await route.run({ params: route.params as never, query, body, operator }))
+        let cachedRaw: Buffer | undefined
+        const rawBody = async (maxBytes = 1024 * 1024): Promise<Buffer> => {
+          if (cachedRaw !== undefined) return cachedRaw
+          cachedRaw = await readRawBody(req, maxBytes)
+          return cachedRaw
+        }
+        json(res, 200, await route.run({ params: route.params as never, query, body, operator, rawBody, headers: req.headers }))
       } catch (error) {
         if (error instanceof Error && /already exists|cannot be disabled|cannot be removed|not found/i.test(error.message)) {
           json(res, /not found/i.test(error.message) ? 404 : 400, { error: error.message }); return

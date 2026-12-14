@@ -516,7 +516,15 @@ export class PolicyEngineBridge {
             if (!forge) return undefined
             const isSynthetic = !ref || ref.startsWith('protected:') || ref.startsWith('panel:') || ref.startsWith('baseline:')
             const gitRef = isSynthetic ? undefined : ref
-            const content = await forge.readFile(path, gitRef).catch(() => undefined)
+            const content = path === '.community-workflow/policy.yaml'
+              ? await forge.readFile(path, gitRef).catch(error => {
+                const status = (error as { code?: number; status?: number } | null)?.code
+                  ?? (error as { status?: number } | null)?.status
+                const msg = error instanceof Error ? error.message : String(error)
+                if (status === 404 || /\b404\b|not found/i.test(msg)) return undefined
+                throw error
+              })
+              : await forge.readFile(path, gitRef).catch(() => undefined)
             if (refreshCtx && path === '.community-workflow/policy.yaml' && content !== undefined) {
               refreshCtx.fetchedYaml = content
             }
@@ -3837,6 +3845,48 @@ export class PolicyEngineBridge {
 
   listAckedNotificationIds(actorLogin: string, repoKey?: string): readonly string[] {
     return this.stateStore.listAckedNotificationIds(repoKey?.trim() ? [repoKey.trim()] : this.activeRepoKeys(), actorLogin)
+  }
+
+  /** Lists persisted `delivery_profile_feedback` receipts with per-consumer idempotent ack status for downstream profile engines. */
+  listDeliveryFeedback(filter?: {
+    readonly repoKey?: string
+    readonly consumerId?: string
+    readonly onlyUnacked?: boolean
+    readonly limit?: number
+  }): {
+    readonly consumerId: string
+    readonly unackedCount: number
+    readonly items: readonly (Readonly<Record<string, unknown>> & { readonly receiptId: string; readonly acked: boolean })[]
+  } {
+    const consumerId = filter?.consumerId?.trim() || 'default-profile-consumer'
+    const limit = Math.max(1, Math.min(200, filter?.limit ?? 50))
+    const repoKeys = filter?.repoKey?.trim() ? [filter.repoKey.trim()] : this.activeRepoKeys()
+    const ackedSet = new Set(this.stateStore.listAckedNotificationIds(repoKeys, `profile-consumer:${consumerId}`))
+    const rawReceipts = this.stateStore.listAuditReceipts<Record<string, unknown>>(repoKeys, Math.max(limit * 4, 200))
+    const allFeedback = rawReceipts
+      .filter(r => r && r.kind === 'delivery_profile_feedback' && typeof r.receiptId === 'string')
+      .map(r => Object.freeze({
+        ...r,
+        receiptId: String(r.receiptId),
+        acked: ackedSet.has(String(r.receiptId)),
+      }))
+    const unackedCount = allFeedback.filter(item => !item.acked).length
+    const items = (filter?.onlyUnacked ? allFeedback.filter(item => !item.acked) : allFeedback).slice(0, limit)
+    return { consumerId, unackedCount, items: Object.freeze(items) }
+  }
+
+  /** Records idempotent consumer acknowledgement for processed `delivery_profile_feedback` receipts. */
+  ackDeliveryFeedback(input: {
+    readonly consumerId?: string
+    readonly receiptIds: readonly string[]
+    readonly repoKey?: string
+  }): { readonly ok: true; readonly consumerId: string; readonly ackedCount: number } {
+    const consumerId = input.consumerId?.trim() || 'default-profile-consumer'
+    const ids = [...new Set(input.receiptIds.map(id => id.trim()).filter(Boolean))]
+    if (ids.length > 0) {
+      this.stateStore.ackNotifications(input.repoKey?.trim() || this.currentRepoKey(), `profile-consumer:${consumerId}`, ids)
+    }
+    return { ok: true, consumerId, ackedCount: ids.length }
   }
 
   listRetroactiveDiffs(limit = 30, targetRepoKey?: string): readonly RetroactivePolicyDiffRecord[] {
