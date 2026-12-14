@@ -391,7 +391,7 @@ export class GitcodeIdentityResolver {
     const nowMs = Date.now()
     const ttlMs = this.options.cacheTtlMs ?? 60_000
     const negTtlMs = this.options.negativeCacheTtlMs ?? 10_000
-    const tokenDigest = hashTokenForCache(token)
+    const tokenDigest = platform + ':' + hashTokenForCache(token)
     const negEntry = this.negativeTokenCache.get(tokenDigest)
     if (negEntry) {
       if (negEntry.expiresAtMs > nowMs) {
@@ -444,7 +444,7 @@ export class GitcodeIdentityResolver {
       }
 
       try {
-        if (strictPlatform === 'github' && !this.options.verifyPatWithApi) {
+        if (strictPlatform === 'github') {
           // Strict platform binding: a GitHub-hosted repository MUST authenticate strictly against GitHub
           // and NEVER accept a GitCode PAT (prevents cross-platform username spoofing).
           try {
@@ -462,7 +462,7 @@ export class GitcodeIdentityResolver {
         } else if (strictPlatform === 'gitcode') {
           // Strict platform binding: a GitCode-hosted repository MUST authenticate strictly against GitCode
           // and NEVER accept a GitHub PAT (prevents cross-platform username spoofing).
-          if (isExplicitGithubToken && !this.options.verifyPatWithApi) {
+          if (isExplicitGithubToken) {
             throw new GatewayAuthError(
               401,
               'INVALID_GITCODE_PAT',

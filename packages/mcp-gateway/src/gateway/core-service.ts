@@ -3106,9 +3106,19 @@ export class CommunityMcpGatewayService {
     let assignedOwnersForDecision: string[] = []
     let platformNote = ''
 
-    const recommendedAssignee = card.cannTriageAdvisory?.recommendedPrimary[0]?.handle
-      ?? card.routedMaintainers[0]
-      ?? viewer.login
+    // Only an existing, unambiguous route can be confirmed. Shadow rankings contain
+    // fallback-only (including overloaded) candidates and never authorize a write.
+    const routedAssignee = card.routedMaintainers.length === 1 ? card.routedMaintainers[0]?.trim() : undefined
+    const confirmingReviewer = params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer'
+    if (confirmingReviewer) {
+      const { admission } = this.host.hub.currentPolicy()
+      const strictCase = admission.sigRoster?.strictCaseGitcodeId ?? true
+      if (!routedAssignee
+        || card.pairedCoReviewers.some(login => matchesLogin(login, routedAssignee, strictCase))
+        || admission.candidateCommitters.some(c => matchesLogin(c.gitcodeId, routedAssignee, strictCase))) {
+        throw new GatewayDomainError(409, 'PRIMARY_REVIEWER_REQUIRED', '请先明确一名正式主审人，再确认选稿或陪审结对。当前未执行指派。')
+      }
+    }
 
     const postOrUpdateConfirmComment = async (targetNum: number, renderedBody: string, isPullTarget: boolean): Promise<void> => {
       const marker = `<!-- dsh-superagent-confirm:${card.cardId} -->`
@@ -3128,7 +3138,7 @@ export class CommunityMcpGatewayService {
       {
         actionId: `decision-${card.cardId}-${Date.now()}`,
         ...(ticketId ? { ticketId } : {}),
-        candidateMaintainers: [recommendedAssignee],
+        candidateMaintainers: card.routedMaintainers,
         mandate,
         readSet: {
           createdUnderSnapshot: mandate.pinnedSnapshot,
@@ -3169,37 +3179,22 @@ export class CommunityMcpGatewayService {
         } else if (params.action === 'keep_independent_decision') {
           await gatedForge.setLabels(primaryNum, 'dedup-override', '', undefined, false)
           platformNote = `已为 Issue #${primaryNum} 添加 dedup-override 豁免标签并保持各单独立跟踪。`
-        } else if (params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer') {
-          const coRev = card.pairedCoReviewers[0]
+        } else if (confirmingReviewer && routedAssignee) {
           const relatedPrs = card.targetNumbers.slice(1)
-          let effectiveAssignee = recommendedAssignee
-          let platformAssigneeNote: string | undefined
-          const isPrivilegeRejection = (err: unknown): boolean => {
-            const msg = err instanceof Error ? err.message : String(err)
-            return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
-          }
+          let assigned = false
           try {
-            await gatedForge.addAssignee(primaryNum, recommendedAssignee, true)
+            await gatedForge.addAssignee(primaryNum, routedAssignee, true)
+            assigned = true
           } catch (err) {
-            if (!isPrivilegeRejection(err)) throw err
-            if (viewer.login.toLowerCase() !== recommendedAssignee.toLowerCase()) {
-              try {
-                await gatedForge.addAssignee(primaryNum, viewer.login, true)
-                effectiveAssignee = viewer.login
-                platformAssigneeNote = `（原推荐 @${recommendedAssignee} 在当前仓库暂无平台指派权限，已自动改派当前确认维护者 @${viewer.login}）`
-              } catch (fallbackErr) {
-                if (!isPrivilegeRejection(fallbackErr)) throw fallbackErr
-                platformAssigneeNote = `（@${recommendedAssignee} 与 @${viewer.login} 在平台侧暂无 PR Assignee 仓库成员权限，已通过评论区明确主审人）`
-              }
-            } else {
-              platformAssigneeNote = `（@${recommendedAssignee} 在平台侧暂无 PR Assignee 仓库成员权限，已通过评论区明确主审人）`
-            }
+            const msg = err instanceof Error ? err.message : String(err)
+            if (!/matching operation privileges|not a collaborator|not assignable/i.test(msg)) throw err
           }
+          const coRev = assigned ? card.pairedCoReviewers[0] : undefined
           const rawPrBody = [
             '### PR 评审指派确认',
             `- **确认人**：@${viewer.login}`,
             `- **主线 PR**：#${primaryNum}`,
-            `- **主审人**：@${effectiveAssignee}`,
+            assigned ? `- **主审人**：@${routedAssignee}` : '- **主审人**：待人工指派',
             ...(coRev ? [`- **陪审人**：@${coRev}（观察期非计票）`] : []),
             ...(relatedPrs.length > 0 ? [`- **其他候选 PR**：${relatedPrs.map(n => `#${n}`).join('、')}（保留分析记录，建议认领相邻开放任务）`] : []),
             ...(params.note?.trim() ? [`- **说明**：${params.note.trim()}`] : []),
@@ -3212,8 +3207,12 @@ export class CommunityMcpGatewayService {
             throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
           }
           await postOrUpdateConfirmComment(primaryNum, rendered.renderedBody, true)
-          assignedOwnersForDecision = [effectiveAssignee, ...(coRev ? [coRev] : [])]
-          platformNote = `已确认 PR #${primaryNum} 为主线候选稿，主审 @${effectiveAssignee}${coRev ? `，陪审 @${coRev}` : ''}${platformAssigneeNote ?? ''}。`
+          if (assigned) {
+            assignedOwnersForDecision = [routedAssignee, ...(coRev ? [coRev] : [])]
+            platformNote = `已确认 PR #${primaryNum} 为主线候选稿，主审 @${routedAssignee}${coRev ? `，陪审 @${coRev}` : ''}。`
+          } else {
+            platformNote = `已确认 PR #${primaryNum} 为主线候选稿。@${routedAssignee} 暂无 PR Assignee 仓库成员权限，主审待人工指派。`
+          }
         } else if (params.action === 'batch_quarantine_confirm') {
           await gatedForge.setLabels(primaryNum, 'needs-human-review', '', undefined, isPull)
           platformNote = `已确认维持 ${card.rawEventsCondensed} 笔异常洪峰投稿的 needs-human-review 隔离短路状态（保护下游评审与 NPU 门禁队列）。`

@@ -243,6 +243,8 @@ locked_floors:
     bridge.startTakeover('ticket-99', 'admin-alice', 'human takeover')
     expect(bridge.isTicketTakenOver('ticket-99')).toBe(true)
     expect(bridge.stateStore.getWriteLease(lease.leaseId)?.revoked).toBe(true)
+    expect(() => bridge.resumeTakeover('ticket-99', 'admin-alice')).toThrow(/PENDING_RECONCILIATION/)
+    bridge.reconcileTakeover('ticket-99', { pendingInFlightActions: [] })
     bridge.resumeTakeover('ticket-99', 'admin-alice', 'done')
     expect(bridge.isTicketTakenOver('ticket-99')).toBe(false)
 
@@ -3239,6 +3241,54 @@ locked_floors:
     bridge.dispose()
     store.close()
   })
+  it('isolates same-number takeover sessions by platform, repository and target kind across MCP, leases and closure', async () => {
+    const dir = createTempDir(); dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const repo = 'cann/ops-nn'
+    const bridge = new PolicyEngineBridge({ store, getRepository: () => repo })
+    try {
+      const path = existsSync(new URL('../packages/mcp-gateway/src/index.ts', import.meta.url))
+        ? '../packages/mcp-gateway/src/index.ts'
+        : '../../packages/mcp-gateway/src/index.ts'
+      const { createSaPolicyEngineBridgeGatewayHost } = await import(new URL(path, import.meta.url).href)
+      const mount = (source: string, repository: string) => createSaPolicyEngineBridgeGatewayHost({
+        policyEngine: bridge, getRepository: () => repository, getPrimarySource: () => source, getForge: () => undefined,
+      })
+      const gh = mount('github', repo)
+      const gc = mount('gitcode', repo)
+      const peer = mount('github', 'cann/other')
+      const take = (ticketId: string, operatorLogin: string) => ({ ticketId, operatorLogin, operatorIsAuthorizedMaintainer: true })
+      const pr = take('pr#27', 'alice')
+      const issue = take('issue#27', 'bob')
+      gh.hub.writeLeases.initiateTakeover(pr)
+      expect(gh.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(true)
+      expect(gc.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(false)
+      expect(peer.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(false)
+      expect(gh.hub.writeLeases.isTicketFrozen(issue.ticketId)).toBe(false)
+      const lease = (source: string) => bridge.acquireWriteLease({
+        ticketId: 'community:' + source + ':pr:27:attempt', targetRef: 'main', expectedParentSha: 'head', holderActor: 'bot', repoKey: repo,
+      })
+      expect(() => lease('github')).toThrow(/TAKEN_OVER/)
+      const gcLease = lease('gitcode')
+      gh.hub.writeLeases.initiateTakeover(issue)
+      peer.hub.writeLeases.initiateTakeover(pr)
+      expect(bridge.stateStore.getWriteLease(gcLease.leaseId)?.revoked).toBe(false)
+      bridge.revokeWriteLease(gcLease.leaseId)
+      gc.hub.writeLeases.initiateTakeover(take(pr.ticketId, 'carol'))
+      expect(gc.hub.writeLeases.takeoverStatus(pr.ticketId)?.initiatedBy).toBe('carol')
+      expect(gh.listActiveTakeovers()).toHaveLength(2)
+      expect(gc.listActiveTakeovers()).toHaveLength(1)
+      expect(bridge.isTicketOrTargetTakenOver(undefined, 27, true, repo, 'github')).toBe(true)
+      bridge.reconcileClosedTarget({ source: 'github', repo, targetNumber: 27, isPull: true, state: 'merged' })
+      expect(gh.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(false)
+      expect(gh.hub.writeLeases.isTicketFrozen(issue.ticketId)).toBe(true)
+      expect(gc.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(true)
+      expect(peer.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(true)
+      gc.hub.writeLeases.resumeFromHandover(pr)
+      expect(gc.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(false)
+      expect(peer.hub.writeLeases.isTicketFrozen(pr.ticketId)).toBe(true)
+    } finally { bridge.dispose(); store.close() }
+  })
   it('serializes truly overlapping draft resolutions across MCP and Policy Center, releases claims on failure', async () => {
     const dir = createTempDir(); dirs.push(dir)
     const store = new Store(join(dir, 'orchestrator.sqlite'))
@@ -3258,9 +3308,22 @@ locked_floors:
       const mcpGatewaySpecifier: string = existsSync(new URL('../packages/mcp-gateway/src/index.ts', import.meta.url))
         ? '../packages/mcp-gateway/src/index.ts'
         : '../../packages/mcp-gateway/src/index.ts'
-      const { createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver }: any = await import(mcpGatewaySpecifier)
+      const { createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver }: any = await import(new URL(mcpGatewaySpecifier, import.meta.url).href)
       const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge, getRepository: () => 'cann/ops-nn', getPrimarySource: () => 'github', getForge: () => forge })
       const gateway = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: 'cann/ops-nn', verifyPatWithApi: async () => ({ login: 'maint-alice' }) }) })
+      const pendingLease = bridge.acquireWriteLease({
+        ticketId: 'community:github:pr:91:attempt', targetRef: 'main', expectedParentSha: 'before', holderActor: 'bot',
+      })
+      const begun = bridge.beginTakeover('community:pr:91', 'maint-alice', 'test', 'cann/ops-nn')
+      const recovered = host.hub.writeLeases.takeoverStatus('community:pr:91')
+      expect(recovered).toMatchObject({
+        state: 'taking_over', deadlineAt: begun.deadlineAt, pendingInFlightActions: [pendingLease.leaseId],
+      })
+      bridge.reconcileTakeover('community:pr:91', { timedOut: true })
+      expect(host.hub.writeLeases.takeoverStatus('community:pr:91')).toMatchObject({
+        state: 'handed_over', timedOutWithChecklist: true, pendingInFlightActions: [pendingLease.leaseId],
+      })
+      bridge.resumeTakeover('community:pr:91', 'maint-alice')
       const actionId = host.gatedForge.draftQueue.find((d: { payload?: { __draftId?: string }; actionId?: string }) => d.payload?.__draftId === draftId)?.actionId ?? draftId
       const one = gateway.reviewHeldDraft('test-token', { actionId, decision: 'approve' })
       await started
@@ -4521,6 +4584,9 @@ it('wires all configurable feature flags (OFF=zero impact, ON=active), 3-lane in
   const store = new Store(join(dir, 'orchestrator.sqlite'))
   let repoYaml = `
 version: 2
+service:
+  rbac:
+    maintainers: [maint-alice]
 business:
   slot_plugins:
     pr.code-review:
@@ -4555,7 +4621,7 @@ business:
       user: { login: 'ext-dev' },
       labels: [],
       assignees: [{ login: 'maint-alice' }],
-      head: { sha: 'sha-head-999' },
+      head: { sha: 'sha-head-999' }, baseRef: 'main', baseSha: 'base',
     }),
     merge: async (num, sha) => {
       mergedCalls.push({ number: num, sha })
@@ -4569,14 +4635,14 @@ business:
     },
   })
   const forges = new ForgeRegistry({ github: () => rawForge })
-  const recheckEvents: Array<{ repoKey: string; count: number }> = []
+  const recheckEvents: Array<{ repoKey: string; count: number; source?: string }> = []
   const bridge = new PolicyEngineBridge({
     store,
     getRepository: () => 'cann/ops-nn',
     getForges: () => forges,
     initialSourceMode: 'hybrid',
-    listOpenTargets: () => [{ targetKind: 'pr', targetNumber: 88, targetBranch: 'main', changedPaths: ['ops/matmul.cc'] }],
-    onRetroactiveRecheck: (plan) => { recheckEvents.push({ repoKey: plan.repoKey, count: plan.affectedTargets.length }) },
+    listOpenTargets: () => [{ source: 'gitcode', targetKind: 'pr', targetNumber: 88, targetBranch: 'main', changedPaths: ['ops/matmul.cc'] }],
+    onRetroactiveRecheck: (plan) => { recheckEvents.push({ repoKey: plan.repoKey, count: plan.affectedTargets.length, source: plan.affectedTargets[0]?.source }) },
     profilePluginExecutors: {
       evaluateContributorTrust: async ({ authorLogin }) => authorLogin === 'bad-spammer'
         ? { decision: 'intercept', redlineTriggered: true, summary: 'T4.4 redline' }
@@ -4643,6 +4709,33 @@ business:
       { ticketId: 'T-worker-1', sessionRole: 'worker' },
     )
     expect(pushDenied).toMatch(/WriteLease/)
+    const leaseInput = {
+      ticketId: 'T-worker-1', targetRef: 'refs/heads/feature-1', expectedParentSha: 'parent', holderActor: 'worker',
+    }
+    const workerLease = bridge.acquireWriteLease(leaseInput)
+    expect(() => bridge.acquireWriteLease({ ...leaseInput, targetRef: 'feature-1' })).toThrow(/CONFLICT/)
+    const guard = (ref: string, ticketId?: string) => bridge.evaluateToolGuard(
+      { name: 'bash', arguments: { command: `git push origin ${ref}` } }, { sessionRole: 'worker', ticketId },
+    )
+    expect(guard('feature-1', 'T-worker-1')).toBeUndefined()
+    expect(guard('feature-2', 'T-worker-1')).toMatch(/WriteLease/)
+    expect(guard('feature-1')).toMatch(/WriteLease/)
+    bridge.revokeWriteLease(workerLease.leaseId)
+    const merging = { ...leaseInput, ticketId: 'community:github:pr:99:attempt' }
+    const inflight = bridge.acquireWriteLease(merging)
+    const takeover = bridge.startTakeover('community:pr:99', 'maint-alice')
+    expect(bridge.stateStore.getWriteLease(inflight.leaseId)?.revoked).toBe(true)
+    expect(takeover.pendingInFlightActions).toEqual([inflight.leaseId])
+    expect(() => bridge.acquireWriteLease(merging)).toThrow(/TAKEN_OVER/)
+    expect(() => bridge.resumeTakeover('community:pr:99', 'maint-alice', '', 'other/repo')).toThrow()
+    expect(takeover.phase).toBe('taking_over')
+    bridge.reconcileTakeover('community:pr:99', { pendingInFlightActions: [] })
+    bridge.resumeTakeover('community:pr:99', 'maint-alice')
+    expect(() => bridge.reconcileTakeover('community:pr:99')).toThrow(/NOT_PENDING/)
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins(['another/repo'])).toHaveLength(0)
+    bridge.updateFeatureFlags({ thirdPartySlotManifestLoader: false })
+    expect(bridge.slotAdapters.listRegisteredThirdPartyPlugins()).toHaveLength(0)
+    bridge.updateFeatureFlags({ thirdPartySlotManifestLoader: true })
 
     // External profile plugin bridge works when ON
     const trustRes = await bridge.evaluateExternalContributorTrust({
@@ -4669,7 +4762,7 @@ business:
       commitSha: 'sha-head-999',
       pluginId: 'ci-npu-runner',
       summary: 'NPU A2 passed on sha-head-999',
-      payload: { hardwareLabels: ['npu:A2'], passed: true },
+      payload: { source: 'github', hardwareLabels: ['npu:A2'], passed: true, passedJobs: ['smoke-npu'] },
     })
     await (workflow as any).merge(rawForge, 88, 'maint-alice', 'Fixes #42', 't3', '@sa-bot merge', 'ext-dev', {
       number: 88, title: 'feat(ops): matmul', body: 'Fixes #42', state: 'open',
@@ -4683,7 +4776,7 @@ business:
     repoYaml = repoYaml.replace('required_ci_jobs: ["smoke-npu"]', 'required_ci_jobs: ["smoke-npu", "abi-compat"]')
     await bridge.refreshBaseline({ force: true })
     expect(recheckEvents.length).toBeGreaterThanOrEqual(1)
-    expect(recheckEvents.at(-1)?.count).toBe(1)
+    expect(recheckEvents.at(-1)).toMatchObject({ count: 1, source: 'gitcode' })
 
     // 4. Two-phase takeover (`taking_over` -> `handed_over` with checklist) & 3-lane PriorityIngressDispatcher
     const phase1 = bridge.beginTakeover('T-2phase', 'maint-alice', 'emergency')
@@ -4740,7 +4833,9 @@ business:
     expect((listPending.body.items as Array<{ candidateId: string }>).some(c => c.candidateId === cand.candidateId)).toBe(true)
     const deniedConfirm = await call('POST', `policy/criteria/${cand.candidateId}/confirm`, {}, 'ext-dev')
     expect(deniedConfirm.status).toBe(403)
-    const confirmed = await call('POST', `policy/criteria/${cand.candidateId}/confirm`, { operatorLogin: 'maint-alice' })
+    vi.stubEnv('COMMUNITY_PANEL_OPERATOR_LOGIN', 'maint-alice')
+    const confirmed = await call('POST', `policy/criteria/${cand.candidateId}/confirm`, { repoKey: cand.repoKey }, 'maint-alice')
+    vi.unstubAllEnvs()
     expect(confirmed.status).toBe(200)
     expect((confirmed.body.candidate as { status: string }).status).toBe('confirmed')
     const flagToggle = await call('POST', 'policy/feature-flags', { strictWriteLeaseGuard: false })

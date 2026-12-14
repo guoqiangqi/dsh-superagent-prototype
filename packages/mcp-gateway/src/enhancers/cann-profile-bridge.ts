@@ -14,6 +14,7 @@
  * - Internal trust scores/signals are ONLY surfaced in Maintainer-authenticated views, NEVER in public comments or Contributor endpoints (`SA-COMP-05`);
  * - Optional enhancer worker failures degrade gracefully (`undefined` or exact pinned fixture) and never block core collaboration service startup.
  */
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -617,6 +618,20 @@ function normalizeRepoSlug(repo: string): string {
   return (repo.includes(':') ? repo.split(':').slice(1).join(':') : repo).trim().toLowerCase()
 }
 
+// The input includes the platform, content, changed files, workload, roster and policy
+// revision. Keep only the digest in the TTL cache, not issue bodies or inline profiles.
+function cacheDigest(input: unknown): string {
+  return createHash('sha256').update(canonicalizeValue(input)).digest('hex')
+}
+
+function resolvePlatform(work: { readonly platform?: string; readonly repository: string }): string | undefined {
+  const prefix = work.repository.includes(':') ? work.repository.slice(0, work.repository.indexOf(':')).toLowerCase() : undefined
+  const platform = work.platform?.trim().toLowerCase() ?? prefix ?? 'gitcode'
+  if (!['github', 'gitcode', 'atomgit'].includes(platform)) return undefined
+  if (prefix && (prefix === 'github') !== (platform === 'github')) return undefined
+  return platform
+}
+
 function portableFallbackTrustAdvisory(
   repository: string,
   author: string,
@@ -698,6 +713,8 @@ export interface CannProfileEnhancerOptions {
   readonly maintainerTriageDir?: string
   readonly contributorStorePath?: string
   readonly maintainerStorePath?: string
+  readonly githubContributorStorePath?: string
+  readonly githubMaintainerStorePath?: string
   readonly pythonPath?: string
   readonly evaluatedAt?: string
   /** Dynamic clock for live production evaluations (defaults to ISO now when `liveMode: true`). */
@@ -719,7 +736,8 @@ export class CannProfileEnhancer {
   private readonly trustGateDir: string
   private readonly maintainerTriageDir: string
   private readonly contributorStorePath: string
-  private readonly explicitContributorStore: boolean
+  private readonly githubContributorStorePath: string
+  private readonly githubMaintainerStorePath: string
   private readonly maintainerStorePath: string
   private readonly pythonPath: string
   private readonly evaluatedAtOption?: string
@@ -738,23 +756,20 @@ export class CannProfileEnhancer {
     const liveMode = Boolean(options.liveMode)
     this.trustGateDir = options.trustGateDir ?? DEFAULT_TRUST_GATE_DIR
     this.maintainerTriageDir = options.maintainerTriageDir ?? DEFAULT_MAINTAINER_TRIAGE_DIR
-    const explicitStore = options.contributorStorePath ?? process.env.CANN_CONTRIBUTOR_STORE_PATH
-    this.explicitContributorStore = Boolean(explicitStore && explicitStore.trim())
-    this.contributorStorePath = explicitStore
-      ?? resolve(this.trustGateDir, 'data/cann_ops_nn-contributor-profiles.json')
-    const bundledSamplesCatlass = resolve(this.maintainerTriageDir, 'data/samples/cann_catlass-profiles.json')
-    const runtimeCatlass = resolve(this.maintainerTriageDir, '.runtime/cann_catlass-profiles.json')
-    const fallbackMock = resolve(this.maintainerTriageDir, 'data/mock-profile-store.json')
-    this.maintainerStorePath = options.maintainerStorePath
-      ?? process.env.CANN_MAINTAINER_STORE_PATH
-      ?? (existsSync(bundledSamplesCatlass)
-        ? bundledSamplesCatlass
-        : (existsSync(runtimeCatlass) ? runtimeCatlass : fallbackMock))
+    this.githubContributorStorePath = (options.githubContributorStorePath ?? process.env.CANN_GITHUB_CONTRIBUTOR_STORE_PATH ?? '').trim()
+    this.githubMaintainerStorePath = (options.githubMaintainerStorePath ?? process.env.CANN_GITHUB_MAINTAINER_STORE_PATH ?? '').trim()
+    // Only the offline demo may use packaged fixtures. Live requests need a configured
+    // platform-specific store or authoritative inline facts supplied by SuperAgent.
+    this.contributorStorePath = (options.contributorStorePath ?? process.env.CANN_CONTRIBUTOR_STORE_PATH
+      ?? (liveMode ? '' : resolve(this.trustGateDir, 'data/cann_ops_nn-contributor-profiles.json'))).trim()
+    this.maintainerStorePath = (options.maintainerStorePath ?? process.env.CANN_MAINTAINER_STORE_PATH
+      ?? (liveMode ? '' : ['data/samples/cann_catlass-profiles.json', '.runtime/cann_catlass-profiles.json', 'data/mock-profile-store.json']
+        .map(name => resolve(this.maintainerTriageDir, name)).find(name => existsSync(name)) ?? '')).trim()
     this.evaluatedAtOption = options.evaluatedAt
     this.pythonPath = resolveDefaultPythonPath(options.pythonPath)
     this.nowFn = options.now ?? (liveMode ? () => new Date().toISOString() : () => '2026-12-08T06:00:00Z')
     this.liveMode = liveMode
-    this.allowPortableSnapshots = options.allowPortableSnapshots ?? !liveMode
+    this.allowPortableSnapshots = !liveMode && (options.allowPortableSnapshots ?? true)
     this.timeoutMs = Math.max(500, Math.round(options.timeoutMs ?? (liveMode ? 3_000 : 15_000)))
     this.cacheTtlMs = Math.max(0, Math.round(options.cacheTtlMs ?? (liveMode ? 300_000 : 0)))
   }
@@ -774,6 +789,7 @@ export class CannProfileEnhancer {
     if (existingFlight) return existingFlight as Promise<T>
     const promise = compute().then((value) => {
       this.inFlight.delete(key)
+      if (value === undefined) return value
       if (this.cache.size >= 500) {
         const oldestKey = this.cache.keys().next().value
         if (oldestKey !== undefined) this.cache.delete(oldestKey)
@@ -837,25 +853,26 @@ export class CannProfileEnhancer {
     readonly inlineProfile?: Record<string, unknown>
     readonly cacheEpoch?: string
   }): Promise<CannTrustAdvisorySummary | undefined> {
-    const cacheKey = `trust:${workItem.repository.toLowerCase()}:${workItem.kind}:${workItem.number}:${workItem.author.toLowerCase()}:${workItem.cacheEpoch ?? ''}:${workItem.inlineProfile ? canonicalizeValue(workItem.inlineProfile) : ''}`
+    const platform = resolvePlatform(workItem)
+    if (!platform) return undefined
+    const cacheKey = 'trust:' + cacheDigest(workItem)
     return this.runCached(cacheKey, async () => {
       const evaluatedAt = this.currentEvaluatedAt()
       const fn = await this.loadTrustFn()
-      const canUseStore = existsSync(this.contributorStorePath)
-        && (this.explicitContributorStore || workItem.repository.toLowerCase() === 'cann/ops-nn' || !workItem.inlineProfile)
+      const storePath = platform === 'github' ? this.githubContributorStorePath : this.contributorStorePath
+      const canUseStore = Boolean(storePath && existsSync(storePath))
       const hasInline = Boolean(workItem.inlineProfile)
-      if (!fn || (!canUseStore && !hasInline)) {
-        return this.allowPortableSnapshots
-          ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
-          : undefined
-      }
+      const fallback = () => this.allowPortableSnapshots && platform !== 'github' && !hasInline
+        ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
+        : undefined
+      if (!fn || (!canUseStore && !hasInline)) return fallback()
 
       let raw: Record<string, any>
       try {
         raw = await fn({
           work_item: {
-            platform: workItem.platform ?? 'gitcode',
-            repository: workItem.repository,
+            platform,
+            repository: normalizeRepoSlug(workItem.repository),
             kind: workItem.kind,
             number: workItem.number,
             author: workItem.author,
@@ -864,15 +881,13 @@ export class CannProfileEnhancer {
             ...(workItem.labels ? { labels: [...workItem.labels] } : {}),
             ...(workItem.changedFiles ? { changed_files: [...workItem.changedFiles] } : {}),
           },
-          ...(canUseStore ? { store_path: this.contributorStorePath } : {}),
+          ...(canUseStore ? { store_path: resolve(storePath), require_repository_match: true } : {}),
           ...(hasInline ? { profile: workItem.inlineProfile } : {}),
           evaluated_at: evaluatedAt,
           llm_mode: 'deterministic',
         }, undefined, { pythonPath: this.pythonPath, timeoutMs: this.timeoutMs })
       } catch {
-        return this.allowPortableSnapshots
-          ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
-          : undefined
+        return fallback()
       }
 
       const rawSignals = Array.isArray(raw.anti_abuse?.signals)
@@ -889,9 +904,10 @@ export class CannProfileEnhancer {
         }))
 
       const archetype = String(raw.contributor_archetype ?? raw.trust_profile?.contributor_archetype ?? 'unknown')
-      const verdict = (raw.verdict === 'intercept' || raw.verdict === 'defer' || raw.verdict === 'admit')
-        ? raw.verdict
-        : 'admit'
+      const verdict = raw.verdict
+      if (!['intercept', 'defer', 'admit'].includes(verdict) || raw.authority !== 'Hypothesis'
+        || raw.egress_mode_recommended !== 'shadow'
+        || raw.trust_profile?.review_depth_policy !== 'determined_by_change_impact_only') return undefined
 
       const hasTrustProfile = raw.trust_profile !== null && typeof raw.trust_profile === 'object'
       const trustScore = hasTrustProfile && 'trust_score' in raw.trust_profile
@@ -986,7 +1002,9 @@ export class CannProfileEnhancer {
     }
     readonly cacheEpoch?: string
   }): Promise<CannTriageAdvisorySummary | undefined> {
-    const cacheKey = `triage:${params.workItem.repository.toLowerCase()}:${params.workItem.kind}:${params.workItem.number}:${params.workItem.author.toLowerCase()}:${params.cacheEpoch ?? ''}:${params.inlineRoster ? canonicalizeValue(params.inlineRoster.scope) : ''}`
+    const platform = resolvePlatform(params.workItem)
+    if (!platform) return undefined
+    const cacheKey = 'triage:' + cacheDigest(params)
     return this.runCached(cacheKey, async () => {
       const evaluatedAt = this.currentEvaluatedAt()
       const fallbackCtx = {
@@ -1001,7 +1019,7 @@ export class CannProfileEnhancer {
       }
 
       const input: Record<string, unknown> = {
-        work_item: projectTriageWorkItem(params.workItem),
+        work_item: projectTriageWorkItem({ ...params.workItem, platform }),
         evaluated_at: evaluatedAt,
         llm_mode: 'deterministic',
       }
@@ -1014,10 +1032,11 @@ export class CannProfileEnhancer {
         input.candidate_committers = [...params.inlineRoster.candidateCommitters]
         input.profiles = [...params.inlineRoster.profiles]
         input.strict_case_gitcode_id = true
-      } else if (existsSync(this.maintainerStorePath)) {
-        input.store_path = this.maintainerStorePath
       } else {
-        return undefined
+        const storePath = platform === 'github' ? this.githubMaintainerStorePath : this.maintainerStorePath
+        if (!storePath || !existsSync(storePath)) return undefined
+        input.store_path = resolve(storePath)
+        input.require_repository_match = true
       }
 
       let raw: Record<string, any>
@@ -1027,6 +1046,7 @@ export class CannProfileEnhancer {
         return this.allowPortableSnapshots ? portableFallbackTriageAdvisory(fallbackCtx) : undefined
       }
 
+      if (raw.authority !== 'Hypothesis' || raw.egress_mode_recommended !== 'shadow') return undefined
       const recommendedPrimary = Array.isArray(raw.recommended_list)
         ? raw.recommended_list.slice(0, 3).map((item: Record<string, any>) => {
           const flags = Array.isArray(item.flags)

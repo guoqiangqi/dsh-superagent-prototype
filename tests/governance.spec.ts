@@ -699,7 +699,7 @@ describe('CommunityManager multi-repo control plane', () => {
     const dispatch = new CommunityDispatch(fakeCtx, () => ({}) as never, corpus, () => SettingsSchema.parse({ ciDoctor: { enabled: true, autoRerunFlaky: true, maxReruns: 2 } }), new AbortController().signal, () => {}, undefined, forges)
     await dispatch.diagnoseCi(704, 'NPU device error 507001', 'github', true, 'Smoke (NPU)')
     expect(reruns).toBe(1)
-    expect(posted[0]).toContain('环境问题 / 设备/NPU异常')
+    expect(posted).toEqual([]) // Infrastructure retries stay silent on the PR thread.
     expect(corpus.communityInsights(7).byPlugin.find(p => p.plugin === 'ci-doctor')?.outcomes.flaky_infra).toBe(1)
 
     // Fail-open when gateRules throws

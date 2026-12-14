@@ -961,7 +961,7 @@ class ProfileStoreAdapter(ABC):
     """Read-only interface for loading repository scope and maintainer profiles."""
 
     @abstractmethod
-    def load_repository(self, repository: str) -> RepoContext:
+    def load_repository(self, repository: str, *, require_repository_match: bool = False) -> RepoContext:
         """Return scope, profiles, metadata, and known modules for one repository."""
 
 
@@ -993,7 +993,7 @@ class InlineProfileAdapter(ProfileStoreAdapter):
             if isinstance(k, str) and k.strip() and isinstance(vals, list)
         }
 
-    def load_repository(self, repository: str) -> RepoContext:
+    def load_repository(self, repository: str, *, require_repository_match: bool = False) -> RepoContext:
         profiles: dict[str, MaintainerProfile] = {}
         for idx, item in enumerate(self._profiles_raw):
             profile = MaintainerProfile.from_dict(item, index=idx)
@@ -1014,7 +1014,7 @@ class JsonFileProfileAdapter(ProfileStoreAdapter):
     def __init__(self, path: str | Path) -> None:
         self._path = _resolve_store_file(path)
 
-    def load_repository(self, repository: str) -> RepoContext:
+    def load_repository(self, repository: str, *, require_repository_match: bool = False) -> RepoContext:
         if not self._path.is_file():
             raise TriageError(
                 f"画像数据源文件不存在：{self._path}",
@@ -1053,9 +1053,15 @@ class JsonFileProfileAdapter(ProfileStoreAdapter):
                         repo_block = val
                         break
         else:
+            if require_repository_match:
+                declared = [value for value in (payload.get("repository"), coverage.get("repository")) if value is not None]
+                if not declared or any(str(value).strip().lower() != repository.lower() for value in declared):
+                    raise TriageError("画像库未绑定目标仓库。", code="store_error")
             repo_block = payload
 
         if not isinstance(repo_block, dict):
+            if require_repository_match:
+                raise TriageError("画像库未绑定目标仓库。", code="store_error")
             return RepoContext(
                 repository=repository,
                 scope=ScopeSpec(),
@@ -1186,7 +1192,7 @@ class SqliteProfileAdapter(ProfileStoreAdapter):
     def __init__(self, path: str | Path) -> None:
         self._path = _resolve_store_file(path)
 
-    def load_repository(self, repository: str) -> RepoContext:
+    def load_repository(self, repository: str, *, require_repository_match: bool = False) -> RepoContext:
         if not self._path.is_file():
             raise TriageError(
                 f"SQLite 画像库文件不存在：{self._path}",
@@ -1254,6 +1260,8 @@ class SqliteProfileAdapter(ProfileStoreAdapter):
                 (repository,),
             ).fetchone()
 
+            if require_repository_match and repo_row is None:
+                raise TriageError("画像库未绑定目标仓库。", code="store_error")
             known_modules: tuple[str, ...] = ()
             aliases: dict[str, tuple[str, ...]] = {}
             mod_paths: dict[str, tuple[str, ...]] = {}
@@ -1511,6 +1519,7 @@ def resolve_repo_context(
     repository: str,
     platform: str = "atomgit",
     store_path: str | None = None,
+    require_repository_match: bool = False,
     inline_scope: dict[str, Any] | None = None,
     inline_profiles: list[dict[str, Any]] | None = None,
     owners_text: str | None = None,
@@ -1550,7 +1559,7 @@ def resolve_repo_context(
     base_sha = ""
 
     if store_path:
-        base = _adapter_for_path(store_path).load_repository(repository)
+        base = _adapter_for_path(store_path).load_repository(repository, require_repository_match=require_repository_match)
         scope = base.scope
         scope_authoritative = base.scope_authoritative
         base_profiles_list = list(base.profiles.values())

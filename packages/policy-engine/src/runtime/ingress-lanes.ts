@@ -39,6 +39,7 @@ export interface PriorityIngressOptions {
   readonly publicEvalMaxQueueSize?: number
   readonly maxLogOnlyHistory?: number
   readonly now?: () => string
+  readonly onRecordOnly?: (record: LogOnlyRecord) => void
 }
 
 export class PriorityIngressDispatcher {
@@ -46,8 +47,13 @@ export class PriorityIngressDispatcher {
   private readonly publicEvalMax: number
   private readonly maxLogHistory: number
   private readonly nowFn: () => string
+  private readonly onRecordOnly?: PriorityIngressOptions['onRecordOnly']
 
   private readonly seenDeliveryIds = new Set<string>()
+  private readonly waiting = new Map<string, () => void>()
+  private running = 0
+  private readonly activeIds = new Set<string>()
+  private mode?: 'manual' | 'automatic'
   private readonly preemptQueue: QueuedIngressItem[] = []
   private readonly committedQueue: QueuedIngressItem[] = []
   /** Per-actor FIFO buckets + actor round-robin ring so one bulk bot/account cannot starve other contributors. */
@@ -61,6 +67,7 @@ export class PriorityIngressDispatcher {
     this.committedMax = options.committedMaxQueueSize ?? 128
     this.publicEvalMax = options.publicEvalMaxQueueSize ?? 64
     this.maxLogHistory = options.maxLogOnlyHistory ?? 500
+    this.onRecordOnly = options.onRecordOnly
     this.nowFn = options.now ?? (() => new Date().toISOString())
   }
 
@@ -88,7 +95,13 @@ export class PriorityIngressDispatcher {
     compiled: CompiledPolicy,
     rawInput: IngressEventInput,
   ): { readonly duplicate: boolean; readonly decision: IngressDecision } {
-    if (this.seenDeliveryIds.has(rawInput.deliveryId)) {
+    if (this.mode === 'automatic') throw new Error('Cannot mix manual and automatic ingress dispatch')
+    this.mode = 'manual'
+    return this.enqueue(compiled, rawInput)
+  }
+
+  private enqueue(compiled: CompiledPolicy, rawInput: IngressEventInput): { duplicate: boolean; decision: IngressDecision } {
+    if (this.seenDeliveryIds.has(rawInput.deliveryId) || this.activeIds.has(rawInput.deliveryId)) {
       return {
         duplicate: true,
         decision: {
@@ -123,14 +136,21 @@ export class PriorityIngressDispatcher {
     }
 
     this.seenDeliveryIds.add(rawInput.deliveryId)
+    // Keep a bounded recent delivery window, without evicting queued work.
+    if (this.seenDeliveryIds.size > 8192) {
+      for (const key of this.seenDeliveryIds) {
+        if (!this.waiting.has(key)) { this.seenDeliveryIds.delete(key); break }
+      }
+    }
 
-    if (decision.verdict !== 'allow') {
-      if (decision.verdict === 'log_only') {
+    const factOnly = decision.verdict === 'allow' && decision.persistFactOnly && this.mode === 'automatic'
+    if (decision.verdict !== 'allow' || factOnly) {
+      if (decision.verdict === 'log_only' || factOnly) {
         this.recordLogOnly({
           deliveryId: rawInput.deliveryId,
           object: rawInput.object,
           actorLogin: rawInput.actor.login,
-          reasonCode: decision.reasonCode,
+          reasonCode: decision.trace.reasonCode,
           recordedAt: this.nowFn(),
           trace: decision.trace,
         })
@@ -147,6 +167,7 @@ export class PriorityIngressDispatcher {
       enqueuedAt: this.nowFn(),
     })
 
+    this.activeIds.add(rawInput.deliveryId)
     if (decision.lane === 'preempt') {
       this.preemptQueue.push(item)
     } else if (decision.lane === 'committed') {
@@ -170,6 +191,13 @@ export class PriorityIngressDispatcher {
    * Dequeues the next highest-priority item strictly following `preempt > committed > public_eval (fair round-robin)`.
    */
   dequeueNext(): QueuedIngressItem | undefined {
+    if (this.mode === 'automatic') throw new Error('Cannot mix manual and automatic ingress dispatch')
+    const item = this.takeNext()
+    if (item) this.activeIds.delete(item.event.deliveryId)
+    return item
+  }
+
+  private takeNext(): QueuedIngressItem | undefined {
     if (this.preemptQueue.length > 0) {
       return this.preemptQueue.shift()
     }
@@ -195,6 +223,46 @@ export class PriorityIngressDispatcher {
     return undefined
   }
 
+  /**
+   * Execute the work that was actually dequeued. Runtime uses this API exclusively,
+   * while the submit/dequeue pair remains available to manually drained consumers.
+   */
+  async run(
+    compiled: CompiledPolicy, event: IngressEventInput, work: () => Promise<boolean>,
+  ): Promise<boolean> {
+    if (this.mode === 'manual') throw new Error('Cannot mix manual and automatic ingress dispatch')
+    this.mode = 'automatic'
+    const { decision } = this.enqueue(compiled, event)
+    if (decision.verdict === 'require_recheck') throw new Error(decision.reasonCode)
+    if (decision.verdict !== 'allow' || decision.persistFactOnly) return false
+    return new Promise<boolean>((resolve, reject) => {
+      this.waiting.set(event.deliveryId, () => {
+        this.running++
+        void Promise.resolve().then(work).finally(() => {
+          this.activeIds.delete(event.deliveryId)
+          this.running--
+          this.drainReady()
+        }).then(resolve, error => {
+          this.seenDeliveryIds.delete(event.deliveryId)
+          reject(error)
+        })
+      })
+      this.drainReady()
+    })
+  }
+
+  private drainReady(): void {
+    // Reserve capacity for explicit work even when slow public checks fill the pool.
+    while (this.running < (this.preemptQueue.length ? 6 : this.committedQueue.length ? 5 : 4)) {
+      const item = this.takeNext()
+      if (!item) return
+      const id = item.event.deliveryId
+      const start = this.waiting.get(id)
+      this.waiting.delete(id)
+      start?.()
+    }
+  }
+
   logOnlyRecords(): readonly LogOnlyRecord[] {
     return [...this.logOnlyRing]
   }
@@ -204,5 +272,10 @@ export class PriorityIngressDispatcher {
       this.logOnlyRing.shift()
     }
     this.logOnlyRing.push(Object.freeze(record))
+    try { this.onRecordOnly?.(record) }
+    catch (error) {
+      this.seenDeliveryIds.delete(record.deliveryId)
+      throw error
+    }
   }
 }

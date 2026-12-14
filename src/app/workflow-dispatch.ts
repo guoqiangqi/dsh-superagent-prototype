@@ -14,6 +14,7 @@ import { GithubForge } from '../hosting/github-forge.ts'
 import { resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
 import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
+import { isNonUrgentGoodFirstIssue, mergeWithGovernance, recordProfileShadow } from './governance-slot-adapters.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import type { Store } from './store.ts'
 
@@ -218,6 +219,24 @@ export class WorkflowDispatch {
         const egressState = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'pull', number })?.deliveryState
         if (!egressState || egressState === 'executed') {
           this.onTargetClosed?.(forge.source, forge.repository, number, true, 'closed', actor)
+          if (this.policyEngine?.getFeatureFlags().deliveryClosureAssetFeedback) {
+            try {
+              const feedback = this.policyEngine.slotAdapters.runDeliveryClosureFeedback({
+                repoKey: forge.repository, source: forge.source, prNumber: number, outcome: 'closed_rejected',
+                headSha: item.head?.sha, authorLogin: item.user.login, reviewerLogins: isAuthor ? [] : [actor],
+                confirmedByMaintainer: false, operatorLogin: actor,
+                linkedIssueNumbers: isAuthor ? [] : this.linked(item.body ?? ''),
+              })
+              if (feedback.enabled) {
+                for (const notice of feedback.linkedIssueNotices) {
+                  await forge.comment(notice.issueNumber, notice.summary, false).catch(() => {})
+                }
+              }
+            } catch { this.log(`delivery feedback for ${forge.source} #${number} unavailable`) }
+          }
+        } else {
+          this.progress(number, 'close_pending', { actor, trigger: trigger.id, said, reason: egressState }, source)
+          return
         }
         await this.reply(number, `已按 @${actor} 的要求关闭这条 PR。关联的 issue 不关闭。`, undefined, said, source, true)
         this.progress(number, 'rejected', { actor, trigger: trigger.id, said }, source)
@@ -236,6 +255,12 @@ export class WorkflowDispatch {
     const item = await forge.load(number, pull)
     if (item.state && item.state !== 'open') return []
     if (skipIfPrCheckFailed && pull && (item.labels ?? []).some(l => sameName(l.name, this.settings().prCheck.failedLabel))) return []
+    if (!pull && this.policyEngine?.getFeatureFlags().assistedFixAutoClaim && isNonUrgentGoodFirstIssue(item.labels.map(l => l.name))) {
+      const claim = this.policyEngine.slotAdapters.evaluateAssistedFixAutoClaim({
+        isGoodFirstIssue: true, hasHumanAssignee: item.assignees.length > 0, openedAtIso: item.updatedAt ?? '',
+      })
+      if (!claim.enabled || !claim.eligibleForAutoFix) return []
+    }
     const sha = item.head?.sha
     const account = this.account(forge)
     if (saved?.login && (!pull || saved.sha === sha)) return []
@@ -265,10 +290,11 @@ export class WorkflowDispatch {
     const nonAuthorChosen = pull && !existingResponsible.length
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
       : rawChosen
-    let chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
+    const chosen = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
     // Optional external maintainer-triage plugin (`dsh-maintainer-triage` v0.6.1) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
-    if (!existingResponsible.length && this.policyEngine && chosen.length > 0) {
+    if (!existingResponsible.length && this.policyEngine?.getFeatureFlags().externalProfilePlugins && chosen.length > 0) {
       const extTriage = await this.policyEngine.evaluateExternalMaintainerTriage({
+        platform: forge.source, number,
         repository: forge.repository,
         itemType: pull ? 'pr' : 'issue',
         authorLogin: item.user.login,
@@ -277,20 +303,25 @@ export class WorkflowDispatch {
         labels,
         candidateOwners: chosen,
       }).catch(() => undefined)
-      if (extTriage?.recommendedAssignees.length) {
-        const filteredRec = pull
-          ? extTriage.recommendedAssignees.filter(c => !sameName(c, item.user.login))
-          : [...extTriage.recommendedAssignees]
-        if (filteredRec.length > 0) chosen = filteredRec
+      if (extTriage) {
+        // The first rollout is shadow-only. No external recommendation may replace the OWNERS decision.
+        recordProfileShadow(this.policyEngine, forge, item, pull, {
+          plugin: 'maintainer-triage', evaluationSha256: extTriage.evaluationSha256,
+          agrees: chosen.length === extTriage.recommendedAssignees.length
+            && chosen.every(owner => extTriage.recommendedAssignees.includes(owner)),
+        })
       }
     }
     const assigned: string[] = []
+    let assignmentDeferred = false
     let lastAssignError = ''
     if (!saved?.login && chosen.length) {
       for (const candidate of chosen) {
         if (assignees.some(person => sameName(person.login, candidate))) { assigned.push(candidate); continue }
         try {
           await forge.addAssignee(number, candidate, pull)
+          const state = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: pull ? 'pull' : 'issue', number, scenarioId: 'reviewer_recommendation' })
+          if (state && state.deliveryState !== 'executed') { assignmentDeferred = true; continue }
           assigned.push(candidate)
         } catch (error) {
           lastAssignError = error instanceof Error ? error.message : String(error)
@@ -301,7 +332,7 @@ export class WorkflowDispatch {
     const login = saved?.login || assigned[0] || ''
     const mentions = assigned.map(person => `@${person}`).join(' ')
     const placeLabel = pull ? 'PR' : 'issue'
-    if (!saved) {
+    if (!saved && (!assignmentDeferred || assigned.length)) {
       const selfAssignRejected = pull
         && chosen.length > 0
         && chosen.every(candidate => sameName(candidate, item.user.login))
@@ -340,7 +371,7 @@ export class WorkflowDispatch {
         ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}),
         ...(!assigned.length && lastAssignError ? { reason: lastAssignError.slice(0, 200) } : {}),
       }, source)
-    } else if (assigned.length && !saved.login) {
+    } else if (saved && assigned.length && !saved.login) {
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',
         checkName: '分诊与负责人指派（workflow-triage）',
@@ -433,15 +464,18 @@ export class WorkflowDispatch {
       this.progress(number, 'refused', { reason: 'missing', actor, trigger, said }, forge.source)
       return
     }
+    const closed: number[] = []
     for (const target of targets) {
       await forge.closeIssue(target, 'not_planned')
       const egressState = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'issue', number: target })?.deliveryState
       if (!egressState || egressState === 'executed') {
+        closed.push(target)
         this.onTargetClosed?.(forge.source, forge.repository, target, false, 'closed', actor)
       }
     }
-    await this.reply(number, `已关闭 issue ${targets.map(item => `#${item}`).join('、')}。`, undefined, said, forge.source, place === 'pull')
-    this.progress(number, 'closed', { issues: targets.join(','), actor, trigger, said }, forge.source)
+    if (!closed.length) return
+    await this.reply(number, `已关闭 issue ${closed.map(item => `#${item}`).join('、')}。`, undefined, said, forge.source, place === 'pull')
+    this.progress(number, 'closed', { issues: closed.join(','), actor, trigger, said }, forge.source)
   }
   private async merge(forge: Forge, number: number, actor: string, body: string, trigger: string, said: string, author = '', item?: ForgeItem): Promise<void> {
     const prCheckCfg = this.settings().prCheck
@@ -458,116 +492,26 @@ export class WorkflowDispatch {
       this.progress(number, 'merge_blocked_review', { actor, trigger, said }, forge.source)
       return
     }
-    const requireCi = this.policyEngine ? this.policyEngine.businessRules().workflow.requireCiForMerge : this.settings().policy.workflow.requireCiForMerge
-    if (requireCi && forge.checkStatus) {
-      const ci = await forge.checkStatus(number).catch(() => ({ state: 'unknown' as const }))
-      if (ci.state === 'failure' || ci.state === 'pending') {
-        const reason = ci.state === 'failure'
-          ? `CI 检查未通过${ci.detail ? `（${ci.detail}）` : ''}，暂不合入。修复通过后再 @ 智能体合入。`
-          : `CI 检查仍在运行中${ci.detail ? `（${ci.detail}）` : ''}，请等待通过后再 @ 智能体合入。`
-        await this.reply(number, reason, undefined, said, forge.source, true)
-        this.progress(number, 'merge_blocked_ci', { state: ci.state, actor, trigger, said }, forge.source)
-        return
-      }
-    }
-    // Adapter #4 (`pr.merge-acceptance`, gated by `COMMUNITY_ENABLE_NPU_SHA_RECEIPT_GATE`, default OFF):
-    // when enabled, verifies Commit-SHA-bound physical NPU hardware receipt before merging.
-    if (this.policyEngine) {
-      const compiled = this.policyEngine.getCompiled(forge.repository)
-      const changedPaths = typeof forge.changedPaths === 'function'
-        ? await forge.changedPaths(number).catch(() => [] as string[])
-        : []
-      const reqHw = new Set<string>()
-      for (const rule of compiled.verification.rules) {
-        if (rule.requiredHardwareLabels.length === 0) continue
-        if (rule.paths.length === 0 || changedPaths.length === 0 || changedPaths.some(p => rule.paths.some(g => p.startsWith(g.replace(/\*+$/, ''))))) {
-          for (const hw of rule.requiredHardwareLabels) reqHw.add(hw)
-        }
-      }
-      const npuCheck = this.policyEngine.slotAdapters.verifyNpuShaHardwareReceipt({
-        repoKey: forge.repository,
-        prNumber: number,
-        headSha: item?.head?.sha ?? '',
-        requiredHardwareLabels: [...reqHw],
-      })
-      if (npuCheck.enabled && !npuCheck.passed) {
-        const missingDetail = npuCheck.missingHardwareLabels.length > 0
-          ? `missing hardware: ${npuCheck.missingHardwareLabels.join(', ')}`
-          : 'no passing SHA-bound receipt'
-        await this.reply(
-          number,
-          `PR 合入验收缺少匹配当前提交 \`${item?.head?.sha ?? 'unknown'}\` 的 NPU 真机测试回执（${missingDetail}），暂不合入。`,
-          undefined,
-          said,
-          forge.source,
-          true,
-        )
-        this.progress(number, 'merge_blocked_npu_receipt', { actor, trigger, said, reason: missingDetail }, forge.source)
-        return
-      }
-    }
-    let mergeLeaseId: string | undefined
-    if (this.policyEngine) {
-      try {
-        const compiled = this.policyEngine.getCompiled(forge.repository)
-        const lease = this.policyEngine.acquireWriteLease({
-          ticketId: `community:pr:${number}`,
-          targetRef: `refs/heads/${compiled.snapshot.targetBranch}`,
-          expectedParentSha: item?.head?.sha ?? 'head',
-          holderActor: actor,
-          repoKey: forge.repository,
-          isExternalContributorFork: false,
-          ttlMs: 5 * 60_000,
-        })
-        mergeLeaseId = lease.leaseId
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        await this.reply(number, `目标分支写租约校验未通过，暂不合入：${detail}`, undefined, said, forge.source, true)
-        this.progress(number, 'merge_blocked_lease', { actor, trigger, said, reason: detail.slice(0, 200) }, forge.source)
-        return
-      }
-    }
+    const linkedIssues = this.linked(body)
     let parsed
     try {
-      parsed = await forge.merge(number, item?.head?.sha)
+      parsed = await mergeWithGovernance(forge, this.policyEngine, number, actor, item?.head?.sha,
+        this.settings().policy.workflow.requireCiForMerge, linkedIssues)
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      this.log(`merge #${number} on ${forge.source} failed: ${detail}`)
-      await this.reply(number, `${forge.hostLabel} 拒绝合入这条 PR：${detail.slice(0, 300)}`, undefined, said, forge.source, true)
-      this.progress(number, 'merge_failed', { actor, trigger, said, reason: detail.slice(0, 200) }, forge.source)
+      this.log(`merge #${number} on ${forge.source} failed: ${error instanceof Error ? error.message : String(error)}`)
+      await this.reply(number, '暂时无法确认合入结果，请先在原帖核对当前状态。', undefined, said, forge.source, true)
+      this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source)
       return
-    } finally {
-      if (mergeLeaseId && this.policyEngine) {
-        this.policyEngine.revokeWriteLease(mergeLeaseId)
-      }
     }
-    if (parsed.unreadable) { await this.reply(number, `${forge.hostLabel} 没有返回合入结果。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said }, forge.source); return }
-    if (parsed.merged === false) { await this.reply(number, parsed.message || `${forge.hostLabel} 没有合入这条 PR。`, undefined, said, forge.source, true); this.progress(number, 'merge_failed', { actor, trigger, said, ...(parsed.message ? { reason: parsed.message.slice(0, 200) } : {}) }, forge.source); return }
+    if (parsed.unreadable || parsed.merged !== true) {
+      const reason = parsed.message || `${forge.hostLabel} 没有返回明确的合入成功结果。`
+      await this.reply(number, reason, undefined, said, forge.source, true)
+      this.progress(number, 'merge_failed', { actor, trigger, said, reason: reason.slice(0, 200) }, forge.source)
+      return
+    }
     if (author) this.onPullMerged?.(forge.source, number, author)
     this.onTargetClosed?.(forge.source, forge.repository, number, true, 'merged', actor)
-    const linkedIssues = this.linked(body)
-    // Adapter #5 (`pr.delivery-closure`, gated by `COMMUNITY_ENABLE_DELIVERY_ASSET_FEEDBACK`, default OFF):
-    // when enabled, commits confirmed criteria, records profile feedback & emits linked Issue delivery notices.
-    const issueNoticeByNumber = new Map<number, string>()
-    if (this.policyEngine) {
-      try {
-        const closure = this.policyEngine.slotAdapters.runDeliveryClosureFeedback({
-          repoKey: forge.repository,
-          prNumber: number,
-          outcome: 'merged',
-          authorLogin: author || 'external',
-          reviewerLogins: [actor],
-          confirmedByMaintainer: true,
-          operatorLogin: actor,
-          linkedIssueNumbers: linkedIssues,
-        })
-        if (closure.enabled) {
-          for (const notice of closure.linkedIssueNotices) {
-            issueNoticeByNumber.set(notice.issueNumber, notice.summary)
-          }
-        }
-      } catch { /* best-effort delivery closure feedback */ }
-    }
+    const issueNoticeByNumber = new Map(parsed.linkedIssueNotices?.map(notice => [notice.issueNumber, notice.summary]))
     const closed: number[] = []
     for (const issue of linkedIssues) {
       try {
@@ -576,13 +520,15 @@ export class WorkflowDispatch {
           await forge.comment(issue, closureSummary, false).catch(() => {})
         }
         await forge.closeIssue(issue, 'completed')
+        const state = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'issue', number: issue })?.deliveryState
+        if (state && state !== 'executed') continue
         closed.push(issue)
         this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', actor)
       } catch (error) {
         this.log(`close linked issue #${issue} after merging #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    const suffix = closed.length ? '关联的 issue 一并关闭。' : ''
+    const suffix = closed.length ? `已关闭关联 Issue ${closed.map(n => `#${n}`).join('、')}。` : ''
     try {
       await this.reply(number, `已按 @${actor} 的要求合入这条 PR。${suffix}`, undefined, said, forge.source, true)
     } catch (error) {
@@ -649,16 +595,20 @@ export class WorkflowDispatch {
       return
     }
     const added: string[] = []
+    let deferred = false
     let lastError = ''
     for (const login of names) {
       try {
         await forge.addAssignee(number, login, pull)
+        const state = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: pull ? 'pull' : 'issue', number, scenarioId: 'reviewer_recommendation' })
+        if (state && state.deliveryState !== 'executed') { deferred = true; continue }
         added.push(login)
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error)
         this.log(`add assignee ${login} on #${number} failed: ${lastError}`)
       }
     }
+    if (!added.length && deferred) return
     if (!added.length) {
       await this.reply(number, `${forge.hostLabel} 没有接受这次添加负责人。`, undefined, said, forge.source, pull)
       this.progress(number, 'assign_failed', { login: names.join(','), place: pull ? 'pull' : 'issue', actor, trigger, said, ...(lastError ? { reason: lastError.slice(0, 200) } : {}) }, forge.source)

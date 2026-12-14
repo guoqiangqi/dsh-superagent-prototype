@@ -12,6 +12,8 @@ import { parseOwnership } from '../plugins/review/owners.ts'
 import { parseModules, withoutModulesSection } from '../workflow/task.ts'
 import { gitcodePullNumber } from '../plugins/gitcode-watch/gitcode-pr.ts'
 import { implementHoldRelay } from './notices.ts'
+import { mergeWithGovernance } from './governance-slot-adapters.ts'
+import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import type { Store } from './store.ts'
 
 const DISCLOSURE = 'This is by an automated agent, not a human.'
@@ -111,7 +113,7 @@ export class IssueConfirmation {
    * Merges one pull request because an allowed person @mentioned the agent and asked for it.
    * This does not enable auto-merge. While the merge switch is on, the sender must be a maintainer.
    */
-  async mergePull(number: number, actor: string, source = 'github'): Promise<{ merged: true; sha?: string } | { refused: string }> {
+  async mergePull(number: number, actor: string, source = 'github', policy?: PolicyEngineBridge): Promise<{ merged: true; sha?: string } | { refused: string }> {
     const forge = this.forges.get(source)
     if (!forge) return { refused: `${source === 'gitcode' ? 'GitCode' : 'GitHub'} is not configured` }
     const key = this.mergeRecord(forge.source, number)
@@ -120,9 +122,10 @@ export class IssueConfirmation {
         const refusal = delegatedMerge(true, actor, await this.peopleOf(forge.source), this.store.get(key) !== undefined)
         if (refusal) return { refused: refusal }
       }
-      const parsed = await forge.merge(number)
+      const expectedHeadSha = policy ? (await forge.load(number, true)).head?.sha : undefined
+      const parsed = await mergeWithGovernance(forge, policy, number, actor, expectedHeadSha)
       if (parsed.unreadable) return { refused: `${forge.hostLabel} did not return a merge result` }
-      if (parsed.merged === false) return { refused: parsed.message || `${forge.hostLabel} did not merge the pull request` }
+      if (parsed.merged !== true) return { refused: parsed.message || `${forge.hostLabel} did not merge the pull request` }
       this.store.set(key, { number, at: new Date().toISOString() })
       try { await this.postOn(number, `应 @${actor} 的委托合入这条 PR。`, `<!-- dsh-superagent-delegated-merge:${number} -->`, forge.source, true) }
       catch (error) { this.log(`merge note for ${forge.hostLabel} #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }

@@ -11,11 +11,14 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
-import { POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
+import {
+  SHARED_ASSET_SUB_STORE_REGISTRY, WORKFLOW_PLUGIN_SLOT_REGISTRY, type SharedAssetSubStoreId, type WorkflowPluginSlotId,
+  resolveActorRole, POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
 import type { CommunityDispatch } from './community-dispatch.ts'
 import type { CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
+import { canReviewCriterionCandidate, isCriterionProposal, type PersistedCriterionCandidateRecord } from './policy-state-store.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -223,6 +226,84 @@ const SettingsBlockSchema = z.union([
 ])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
+// The 3082 panel is a single-user, loopback-only admin surface. Neither its editable display
+// name nor x-dsh-operator authenticates anyone. Only a host-provisioned identity can review.
+function panelIdentity(operator?: string): string | undefined {
+  const login = process.env.COMMUNITY_PANEL_OPERATOR_LOGIN?.trim() || undefined
+  if (operator && operator !== login) throw new RouteError(403, '请求身份与本机运维台绑定的账号不符')
+  return login
+}
+
+// Resolve once at both panel entry points, before a header, query or editable field can
+// impersonate a different operator. An unbound local panel retains its legacy owner mode.
+function panelRequest(req: IncomingMessage, query: Record<string, string>) {
+  const raw = req.headers['x-dsh-operator']
+  const header = typeof raw === 'string' ? raw.trim() || undefined : undefined
+  const bound = panelIdentity()
+  if (bound && (bound === 'owner' || (header && header !== bound) || (query.operator && query.operator !== bound))) {
+    throw new RouteError(403, '请求身份与本机运维台绑定的账号不符，owner 为本机保留身份')
+  }
+  return {
+    operator: bound ?? header,
+    bound,
+    body: async (maxBytes?: number) => {
+      const value = await readBody(req, maxBytes)
+      if (bound && value && typeof value === 'object' && 'operatorLogin' in value
+        && (typeof value.operatorLogin !== 'string' || value.operatorLogin.trim() !== bound)) {
+        throw new RouteError(403, '不能代其他账号执行运维操作')
+      }
+      return value
+    },
+  }
+}
+
+function canManageFlags(engine: PolicyEngineBridge, login?: string): boolean {
+  if (!login) return engine.checkPanelAccess('policy.edit.org').allowed
+  // A project-wide flag applies to every bound repository, not just the one being inspected.
+  const repos = engine.activeRepoKeys()
+  return repos.length > 0 && repos.every(repo => resolveActorRole(engine.getCompiled(repo), { login, isHuman: true }).role === 'admin')
+}
+
+function boundRepo(engine: PolicyEngineBridge, repoKey: string): string {
+  const bound = engine.activeRepoKeys().find(key => key.toLowerCase() === repoKey.toLowerCase())
+  if (!bound) throw new RouteError(403, '目标仓库未绑定至当前项目')
+  return bound
+}
+
+function mayReview(engine: PolicyEngineBridge, row: PersistedCriterionCandidateRecord, login?: string): boolean {
+  return !!login && canReviewCriterionCandidate(engine.getCompiled(boundRepo(engine, row.repoKey)), row, login)
+}
+
+const CriterionReview = z.object({
+  repoKey: z.string().trim().min(1).max(200).optional(),
+  operatorLogin: z.string().trim().min(1).max(120).optional(),
+}).strict()
+
+async function reviewCriterion(engine: PolicyEngineBridge | undefined,
+  { params, body, operator }: Input<'POST policy/criteria/:id/confirm'> | Input<'POST policy/criteria/:id/reject'>,
+  action: 'confirm' | 'reject',
+) {
+  if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+  const actor = panelIdentity(operator)
+  if (!actor) throw new RouteError(403, '请先在本机运维台绑定有审批权限的维护者账号')
+  const req = CriterionReview.parse(await body())
+  if (req.operatorLogin && req.operatorLogin !== actor) throw new RouteError(403, '不能代其他账号审批判据')
+  const row = engine.getCriterionCandidate(params.id)
+  if (!row || (req.repoKey && row.repoKey !== req.repoKey.toLowerCase())) throw new RouteError(404, '当前仓库没有此候选判据')
+  if (row.status !== 'pending') throw new RouteError(409, '候选判据已处理，请刷新列表')
+  const authorized = mayReview(engine, row, actor)
+  if (!authorized) throw new RouteError(403, '仅所属仓库及目录范围内的 Maintainer 或 Committer 可审批判据')
+  if (action === 'reject') {
+    if (!engine.rejectCriterionCandidate(row.candidateId, actor, undefined, row.repoKey)) throw new RouteError(409, '候选判据已处理')
+    return { ok: true }
+  }
+  const candidate = engine.confirmCriterionCandidate({
+    repoKey: row.repoKey, candidateId: row.candidateId, confirmedBy: actor, confirmedByMaintainer: authorized,
+  })
+  if (!candidate) throw new RouteError(409, '候选判据已处理')
+  return { ok: true, candidate }
+}
+
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -234,6 +315,15 @@ function routes(runtime: HttpHost): Routes {
   }
   return {
     'GET state': () => stateView(runtime),
+    'GET health': () => {
+      const entries = Object.entries(runtime.health)
+      return {
+        ready: runtime.health.runtime?.state === 'ready' && entries.every(([, h]) => h.state === 'ready'),
+        components: Object.fromEntries(entries.map(([name, h]) => [name, h.state])),
+        // Do not forward exception text, paths or credentials from upstream services.
+        errors: Object.fromEntries(entries.filter(([, h]) => h.state === 'error').map(([name, h]) => [name, h.code ?? 'error'])),
+      }
+    },
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem ?? runtime.gitcodeProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
@@ -291,6 +381,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params, operator }) => {
+      if (panelIdentity()) requirePolicyAccess('policy.takeover', operator)
       const id = ticket(params.id)
       if (runtime.policyEngine?.isTicketTakenOver(id)) {
         runtime.policyEngine.resumeTakeover(id, operator ?? 'panel-operator', 'Resumed via management panel retry')
@@ -298,14 +389,16 @@ function routes(runtime: HttpHost): Routes {
       runtime.engine.retryTicket(id)
       return { retried: true }
     },
-    'POST tickets/:id/stop': ({ params }) => {
+    'POST tickets/:id/stop': ({ params, operator }) => {
+      if (panelIdentity()) requirePolicyAccess('policy.takeover', operator)
       const id = ticket(params.id)
       runtime.engine.stopTicket(id)
-      runtime.policyEngine?.startTakeover(id, 'panel-operator', 'Stopped via management panel')
+      runtime.policyEngine?.startTakeover(id, operator ?? 'panel-operator', 'Stopped via management panel')
       return { stopped: true }
     },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
-    'PUT settings/:block': async ({ params, body }) => {
+    'PUT settings/:block': async ({ params, body, operator }) => {
+      if (panelIdentity()) requirePolicyAccess('policy.edit.repo', operator)
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
       if (!known) throw new RouteError(404, 'Source not found')
@@ -517,18 +610,21 @@ function routes(runtime: HttpHost): Routes {
       return { items: runtime.policyEngine.listDrafts(status, lim) }
     },
     'POST policy/drafts/:id/resolve': async ({ params, body, operator }) => {
-      requirePolicyAccess('policy.draft.resolve', operator)
+      const live = runtime.policyEngine?.getFeatureFlags().livePlatformPermissionCheck
+      if (!live) requirePolicyAccess('policy.draft.resolve', operator)
       const req = z.object({
         decision: z.enum(['approved', 'rejected']),
         operatorLogin: z.string().trim().min(1).max(120),
       }).parse(await body())
+      const actor = panelIdentity() ?? (live ? undefined : operator ?? req.operatorLogin)
+      if (!actor || (live && actor !== req.operatorLogin)) throw new RouteError(403, '草稿审批需要本机绑定的操作人账号')
       return await runtime.policyEngine!.resolveDraft({
         draftId: params.id,
         decision: req.decision,
-        operatorLogin: operator ?? req.operatorLogin,
+        operatorLogin: actor,
       })
     },
-    'GET policy/audit': ({ query }) => {
+    'GET policy/audit': ({ query, operator }) => {
       if (!runtime.policyEngine) {
         return {
           featureFlags: DEFAULT_GOVERNANCE_FEATURE_FLAGS,
@@ -562,85 +658,63 @@ function routes(runtime: HttpHost): Routes {
         }
       }
       const lim = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 30)) : 30
-      return runtime.policyEngine.auditView(lim)
+      const audit = runtime.policyEngine.auditView(lim)
+      const login = process.env.COMMUNITY_PANEL_OPERATOR_LOGIN?.trim() || undefined
+      const matches = !operator || operator === login
+      const canEditFeatureFlags = matches && canManageFlags(runtime.policyEngine, login)
+      const engine = runtime.policyEngine
+      const criterionCandidates = canEditFeatureFlags ? audit.criterionCandidates
+        : audit.criterionCandidates.filter(row => matches && mayReview(engine, row, login))
+      return { ...audit, canEditFeatureFlags, criterionCandidates }
     },
     'GET policy/feature-flags': () => {
       return { flags: runtime.policyEngine?.getFeatureFlags() ?? DEFAULT_GOVERNANCE_FEATURE_FLAGS }
     },
     'POST policy/feature-flags': async ({ body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
-      const req = z.object({
-        sandboxReproExecution: z.boolean().optional(),
-        assistedFixAutoClaim: z.boolean().optional(),
-        externalCiNpuOrchestrator: z.boolean().optional(),
-        npuShaHardwareReceiptGate: z.boolean().optional(),
-        deliveryClosureAssetFeedback: z.boolean().optional(),
-        thirdPartySlotManifestLoader: z.boolean().optional(),
-        retroactiveSpecRecheckDispatch: z.boolean().optional(),
-        externalProfilePlugins: z.boolean().optional(),
-        strictWriteLeaseGuard: z.boolean().optional(),
-        livePlatformPermissionCheck: z.boolean().optional(),
-      }).strict().parse(await body())
-      const flags = runtime.policyEngine!.updateFeatureFlags(req as Partial<GovernanceFeatureFlags>)
-      return { flags }
+      const engine = runtime.policyEngine
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      if (!canManageFlags(engine, panelIdentity(operator))) throw new RouteError(403, '需要当前项目运维权限')
+      const patch = z.partialRecord(z.enum(Object.keys(DEFAULT_GOVERNANCE_FEATURE_FLAGS)), z.boolean()).parse(await body())
+      if (!Object.keys(patch).length) throw new RouteError(400, '请提供要更新的开关')
+      return { flags: engine.updateFeatureFlags(patch as Partial<GovernanceFeatureFlags>) }
     },
-    'GET policy/criteria': ({ query }) => {
-      if (!runtime.policyEngine) return { items: [] }
-      const status = query.status === 'pending' || query.status === 'confirmed' || query.status === 'rejected'
-        ? query.status
-        : undefined
-      const limit = query.limit ? Math.min(200, Math.max(1, Number(query.limit) || 50)) : 50
-      return { items: runtime.policyEngine.listCriterionCandidates({ ...(status ? { status } : {}), limit }) }
+    'GET policy/criteria': ({ query, operator }) => {
+      const engine = runtime.policyEngine
+      if (!engine) return { items: [], reviewableIds: [] }
+      const login = panelIdentity(operator)
+      const { repoKey, status, limit } = z.object({
+        repoKey: z.string().trim().min(1).max(200).optional(),
+        status: z.enum(['pending', 'confirmed', 'rejected']).optional(),
+        limit: z.coerce.number().int().min(1).max(500).default(50),
+      }).parse(query)
+      const rows = engine.listCriterionCandidates({ repoKey: repoKey && boundRepo(engine, repoKey), status, limit })
+      const visible = rows.filter(row => mayReview(engine, row, login))
+      const items = canManageFlags(engine, login) ? rows : visible
+      const reviewableIds = visible.filter(row => row.status === 'pending').map(row => row.candidateId)
+      return { items, reviewerLogin: login, reviewableIds }
     },
     'POST policy/criteria/propose': async ({ body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
+      const engine = runtime.policyEngine
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      const login = panelIdentity(operator)
       const req = z.object({
         repoKey: z.string().trim().min(1).max(200).optional(),
-        subStoreId: z.string().trim().min(1).max(80),
-        slotId: z.string().trim().min(1).max(80),
+        subStoreId: z.enum(Object.keys(SHARED_ASSET_SUB_STORE_REGISTRY) as SharedAssetSubStoreId[]),
+        slotId: z.enum(Object.keys(WORKFLOW_PLUGIN_SLOT_REGISTRY) as WorkflowPluginSlotId[]),
         sourcePlugin: z.string().trim().min(1).max(120),
         summary: z.string().trim().min(1).max(600),
         scopePaths: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
         payload: z.record(z.string(), z.unknown()).optional(),
-      }).parse(await body())
-      const candidate = runtime.policyEngine!.proposeCriterionCandidate({
-        ...(req.repoKey ? { repoKey: req.repoKey } : {}),
-        subStoreId: req.subStoreId as never,
-        slotId: req.slotId as never,
-        sourcePlugin: req.sourcePlugin,
-        summary: req.summary,
-        ...(req.scopePaths ? { scopePaths: req.scopePaths } : {}),
-        ...(req.payload ? { payload: req.payload } : {}),
-      })
-      return { candidate }
+      }).strict().parse(await body())
+      const repoKey = boundRepo(engine, req.repoKey ?? engine.effectiveView().repoKey)
+      if (login && engine.resolveActorRole({ login, isHuman: true }, repoKey).role !== 'admin') {
+        throw new RouteError(403, '需要目标仓库运维权限')
+      }
+      if (!isCriterionProposal(req.slotId, req.subStoreId)) throw new RouteError(400, '该插槽无权向此子库提议判据')
+      return { candidate: engine.proposeCriterionCandidate({ ...req, repoKey }) }
     },
-    'POST policy/criteria/:id/confirm': async ({ params, body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
-      let raw: unknown = {}
-      try { raw = await body() } catch { raw = {} }
-      const req = z.object({
-        operatorLogin: z.string().trim().min(1).max(120).optional(),
-      }).parse(raw ?? {})
-      const actor = operator ?? req.operatorLogin ?? 'panel-admin'
-      const candidate = runtime.policyEngine!.confirmCriterionCandidate({
-        candidateId: params.id,
-        confirmedBy: actor,
-        confirmedByMaintainer: true,
-      })
-      if (!candidate) return { ok: false, error: `候选判据 ${params.id} 不存在` }
-      return { ok: true, candidate }
-    },
-    'POST policy/criteria/:id/reject': async ({ params, body, operator }) => {
-      requirePolicyAccess('policy.edit.repo', operator)
-      let raw: unknown = {}
-      try { raw = await body() } catch { raw = {} }
-      const req = z.object({
-        operatorLogin: z.string().trim().min(1).max(120).optional(),
-      }).parse(raw ?? {})
-      const actor = operator ?? req.operatorLogin ?? 'panel-admin'
-      const ok = runtime.policyEngine!.rejectCriterionCandidate(params.id, actor)
-      return ok ? { ok: true } : { ok: false, error: `候选判据 ${params.id} 不存在或已处理` }
-    },
+    'POST policy/criteria/:id/confirm': input => reviewCriterion(runtime.policyEngine, input, 'confirm'),
+    'POST policy/criteria/:id/reject': input => reviewCriterion(runtime.policyEngine, input, 'reject'),
     'POST policy/takeover': async ({ body, operator }) => {
       requirePolicyAccess('policy.takeover', operator)
       const req = z.object({
@@ -667,7 +741,10 @@ function routes(runtime: HttpHost): Routes {
             : runtime.policyEngine!.resumeTakeover(req.ticketId, actor, req.reason)
       return { session }
     },
-    'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
+    'POST policy-sync/:id': async ({ params, operator }) => {
+      if (panelIdentity()) requirePolicyAccess('policy.edit.repo', operator)
+      return { policy: await runtime.settings.sync(params.id) }
+    },
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
     'GET models': () => runtime.models(),
     'GET dedup/corpus': () => ({ items: runtime.dedup?.corpusStatus() ?? [] }),
@@ -723,10 +800,8 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        const operator = typeof req.headers['x-dsh-operator'] === 'string' && req.headers['x-dsh-operator'].trim()
-          ? req.headers['x-dsh-operator'].trim()
-          : undefined
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))
+        const { operator, body } = panelRequest(req, query)
+        json(res, 200, await route.run({ params: route.params as never, query, body, operator }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }
@@ -779,6 +854,20 @@ export function registerCommunityHttp(
         const method = req.method ?? 'GET'
         const segments = url.pathname.slice('/orchestrator/api/'.length).split('/')
         const query = Object.fromEntries(url.searchParams)
+        const { operator, body, bound } = panelRequest(req, query)
+
+        // Writes affecting the community require the bound operator's administrator
+        // grant on all running projects, not just the currently selected project.
+        const communityWrite = (segments[0] === 'community' && segments[1] === 'projects' && method !== 'GET')
+          || (segments[0] === 'policy' && ((segments[1] === 'community' && method === 'PUT')
+            || (segments[1] === 'refresh-all' && method === 'POST')))
+        if (bound && communityWrite) {
+          const projects = manager.listProjects().filter(project => project.running)
+          if (!projects.length || !projects.every(project => {
+            const engine = manager.resolveHost(project.id)?.policyEngine
+            return !!engine && canManageFlags(engine, bound)
+          })) throw new RouteError(403, '跨项目操作需要所有运行中项目的运维权限')
+        }
 
         // Community-wide multi-repo management routes
         if (segments[0] === 'community' && segments[1] === 'projects') {
@@ -786,11 +875,11 @@ export function registerCommunityHttp(
             json(res, 200, { items: manager.listProjects() }); return
           }
           if (method === 'POST' && segments.length === 2) {
-            const parsed = CreateProjectBody.parse(await readBody(req))
+            const parsed = CreateProjectBody.parse(await body())
             json(res, 200, await manager.createProject(parsed)); return
           }
           if (method === 'PATCH' && segments.length === 3) {
-            const parsed = UpdateProjectBody.parse(await readBody(req))
+            const parsed = UpdateProjectBody.parse(await body())
             json(res, 200, await manager.updateProject(decoded(segments[2]!), parsed)); return
           }
           if (method === 'DELETE' && segments.length === 3) {
@@ -811,9 +900,7 @@ export function registerCommunityHttp(
         const table = routes(host)
         const route = match(table, method, segments)
         if (!route) throw new RouteError(404, 'Unknown operation')
-        const operator = typeof req.headers['x-dsh-operator'] === 'string' && req.headers['x-dsh-operator'].trim()
-          ? req.headers['x-dsh-operator'].trim()
-          : undefined
+
         // Multi-repo community-level L-Org broadcast: updating `PUT policy/community` propagates across ALL managed repositories.
         if (method === 'PUT' && segments.length === 2 && segments[0] === 'policy' && segments[1] === 'community' && manager.broadcastCommunityPolicyYaml) {
           if (!host.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
@@ -822,7 +909,7 @@ export function registerCommunityHttp(
           const parsed = z.object({
             yaml: z.string().max(256 * 1024),
             expectedRevision: z.number().int().positive().optional(),
-          }).parse(await readBody(req))
+          }).parse(await body())
           json(res, 200, manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
           return
         }
@@ -834,7 +921,7 @@ export function registerCommunityHttp(
           json(res, 200, await manager.refreshAllBaselines())
           return
         }
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), operator }))
+        json(res, 200, await route.run({ params: route.params as never, query, body, operator }))
       } catch (error) {
         if (error instanceof Error && /already exists|cannot be disabled|cannot be removed|not found/i.test(error.message)) {
           json(res, /not found/i.test(error.message) ? 404 : 400, { error: error.message }); return

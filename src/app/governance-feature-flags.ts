@@ -9,7 +9,7 @@
 export interface GovernanceFeatureFlags {
   /** `issue.sandbox-repro`: zero-credential container sandbox reproduction + `good first issue` claim window. */
   readonly sandboxReproExecution: boolean
-  /** `issue.assisted-fix`: auto-claim unclaimed `good first issue` after claim window timeout. */
+  /** `issue.assisted-fix`: recheck unclaimed `good first issue` after the claim window and request authorization. */
   readonly assistedFixAutoClaim: boolean
   /** `pr.eval-dispatch` & `pr.ci-orchestrator`: external CI/NPU priority queue, job trimming & bounded flaky rerun. */
   readonly externalCiNpuOrchestrator: boolean

@@ -6,6 +6,11 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
   assertSlotAssetWriteSafety,
+  matchesAnyGlob,
+  matchesRosterLogin,
+  resolveActorRole,
+  resolveOwnersForFile,
+  WORKFLOW_PLUGIN_SLOT_REGISTRY,
   type CausalTraceRecord,
   type CircuitRecord,
   type CompiledPolicy,
@@ -136,6 +141,31 @@ export interface PersistedCriterionCandidateRecord {
   readonly confirmedBy?: string
   readonly confirmedAt?: string
   readonly createdAt: string
+}
+
+/** An operator's platform name alone is never proof of project or directory authority. */
+export function canReviewCriterionCandidate(
+  compiled: CompiledPolicy, candidate: PersistedCriterionCandidateRecord, login: string,
+): boolean {
+  if (compiled.snapshot.repoKey.toLowerCase() !== candidate.repoKey.toLowerCase()) return false
+  if (!login.trim() || !isCriterionProposal(candidate.slotId, candidate.subStoreId)) return false
+  const actor = resolveActorRole(compiled, { login, isHuman: true, changedPaths: candidate.scopePaths })
+  if (actor.role === 'maintainer') return true
+  if (actor.role !== 'committer') return false
+  if (actor.committerScope === 'repo_wide') return true
+  // A whole-repository rule, an ambiguous glob or even one unrelated path needs broader approval.
+  const owns = (owners: readonly string[]) => matchesRosterLogin(owners, login, compiled.service.rbac.strictCaseId)
+  return candidate.scopePaths.length > 0 && candidate.scopePaths.every(path => {
+    if (/[\\*?\[\]{}]/.test(path) || path.split('/').some(part => !part || part === '..' || part === '.')) return false
+    return owns(resolveOwnersForFile(path, compiled.admission.ownersMap).owners)
+      || compiled.modules.some(mod => owns(mod.owners) && matchesAnyGlob(mod.paths, path))
+  })
+}
+
+export function isCriterionProposal(slotId: WorkflowPluginSlotId, subStoreId: SharedAssetSubStoreId): boolean {
+  return Object.hasOwn(WORKFLOW_PLUGIN_SLOT_REGISTRY, slotId) && WORKFLOW_PLUGIN_SLOT_REGISTRY[slotId].writesTo.some(
+    entry => entry.subStoreId === subStoreId && entry.writeMode === 'propose_candidate_criterion',
+  )
 }
 
 /** Durable SQLite-backed implementation of `PolicyStateStore` with bounded retention per table. */
@@ -1197,16 +1227,13 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     const candidateId = input.candidateId?.trim() || `crit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const scopePaths = [...(input.scopePaths ?? [])]
     const payload = input.payload ?? {}
-    this.db.prepare(`
+    // A reviewer must approve exactly the content displayed. A revision requires a new candidate ID.
+    const inserted = this.db.prepare(`
       INSERT INTO policy_criterion_candidates (
         candidate_id, repo_key, sub_store_id, slot_id, source_plugin,
         scope_paths_json, summary, payload, status, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-      ON CONFLICT(candidate_id) DO UPDATE SET
-        scope_paths_json = excluded.scope_paths_json,
-        summary = excluded.summary,
-        payload = excluded.payload
-      WHERE policy_criterion_candidates.status = 'pending'
+      ON CONFLICT(candidate_id) DO NOTHING
     `).run(
       candidateId,
       normRepo,
@@ -1218,7 +1245,14 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
       JSON.stringify(payload),
       createdAt,
     )
-    this.trimTable('policy_criterion_candidates', 500)
+    if (inserted.changes === 0) throw new Error('Criterion candidate ID already exists')
+    // Untrusted proposals must never evict an approved decision, or another repository's pending queue.
+    this.db.prepare(`
+      DELETE FROM policy_criterion_candidates WHERE seq IN (
+        SELECT seq FROM policy_criterion_candidates
+        WHERE repo_key = ? AND status != 'confirmed' ORDER BY seq DESC LIMIT -1 OFFSET 500
+      )
+    `).run(normRepo)
     return Object.freeze({
       candidateId,
       repoKey: normRepo,
@@ -1233,61 +1267,52 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     })
   }
 
-  /**
-   * Promotes a pending candidate criterion to active (`status = 'confirmed'`) ONLY after explicit Maintainer/Committer confirmation.
-   */
+  getCriterionCandidate(candidateId: string): PersistedCriterionCandidateRecord | undefined {
+    return this.listCriterionCandidates({ candidateId, limit: 1 })[0]
+  }
+
+  /** A terminal decision is immutable, including its original human approver and timestamp. */
   confirmCriterionCandidate(input: {
     readonly candidateId: string
+    readonly repoKey?: string
     readonly confirmedBy: string
     readonly confirmedByMaintainer: boolean
     readonly confirmedAt?: string
   }): PersistedCriterionCandidateRecord | undefined {
-    const row = this.db.prepare(
-      'SELECT candidate_id, repo_key, sub_store_id, slot_id, source_plugin, scope_paths_json, summary, payload, status, created_at FROM policy_criterion_candidates WHERE candidate_id = ?',
-    ).get(input.candidateId) as {
-      candidate_id: string; repo_key: string; sub_store_id: SharedAssetSubStoreId; slot_id: WorkflowPluginSlotId
-      source_plugin: string; scope_paths_json: string; summary: string; payload: string; status: string; created_at: string
-    } | undefined
-    if (!row) return undefined
+    const row = this.getCriterionCandidate(input.candidateId)
+    if (!row || row.status !== 'pending' || (input.repoKey !== undefined && row.repoKey !== this.normalizeRepoKey(input.repoKey))) return undefined
+    if (!isCriterionProposal(row.slotId, row.subStoreId)) return undefined
     assertSlotAssetWriteSafety({
-      slotId: row.slot_id,
-      subStoreId: row.sub_store_id,
+      slotId: 'pr.delivery-closure',
+      subStoreId: row.subStoreId,
       writeMode: 'commit_confirmed_criterion',
-      confirmedByMaintainer: input.confirmedByMaintainer,
+      confirmedByMaintainer: input.confirmedByMaintainer && !!input.confirmedBy.trim(),
     })
     const confirmedAt = input.confirmedAt ?? new Date().toISOString()
-    this.db.prepare(`
+    const result = this.db.prepare(`
       UPDATE policy_criterion_candidates
       SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?
-      WHERE candidate_id = ?
-    `).run(input.confirmedBy, confirmedAt, input.candidateId)
-    return Object.freeze({
-      candidateId: row.candidate_id,
-      repoKey: row.repo_key,
-      subStoreId: row.sub_store_id,
-      slotId: row.slot_id,
-      sourcePlugin: row.source_plugin,
-      scopePaths: JSON.parse(row.scope_paths_json) as string[],
-      summary: row.summary,
-      payload: JSON.parse(row.payload) as Readonly<Record<string, unknown>>,
-      status: 'confirmed',
-      confirmedBy: input.confirmedBy,
-      confirmedAt,
-      createdAt: row.created_at,
-    })
+      WHERE candidate_id = ? AND repo_key = ? AND status = 'pending'
+    `).run(input.confirmedBy, confirmedAt, input.candidateId, row.repoKey)
+    if (!result.changes) return undefined
+    return Object.freeze({ ...row, status: 'confirmed', confirmedBy: input.confirmedBy, confirmedAt })
   }
 
-  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt: string = new Date().toISOString()): boolean {
+  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt: string = new Date().toISOString(), repoKey?: string): boolean {
+    if (!operatorLogin.trim()) return false
+    const target = repoKey ?? this.getCriterionCandidate(candidateId)?.repoKey
+    if (!target) return false
     const res = this.db.prepare(`
       UPDATE policy_criterion_candidates
       SET status = 'rejected', confirmed_by = ?, confirmed_at = ?
-      WHERE candidate_id = ? AND status = 'pending'
-    `).run(operatorLogin, rejectedAt, candidateId)
+      WHERE candidate_id = ? AND repo_key = ? AND status = 'pending'
+    `).run(operatorLogin, rejectedAt, candidateId, this.normalizeRepoKey(target))
     return Number(res.changes ?? 0) > 0
   }
 
   listCriterionCandidates(filter?: {
     readonly repoKey?: string | readonly string[]
+    readonly candidateId?: string
     readonly subStoreId?: SharedAssetSubStoreId
     readonly status?: 'pending' | 'confirmed' | 'rejected'
     readonly limit?: number
@@ -1296,6 +1321,7 @@ export class SqlitePolicyStateStore implements PolicyStateStore {
     const clauses: string[] = []
     const params: (string | number)[] = []
     if (repoFilter.clause) { clauses.push(repoFilter.clause); params.push(...repoFilter.params) }
+    if (filter?.candidateId !== undefined) { clauses.push('candidate_id = ?'); params.push(filter.candidateId) }
     if (filter?.subStoreId) { clauses.push('sub_store_id = ?'); params.push(filter.subStoreId) }
     if (filter?.status) { clauses.push('status = ?'); params.push(filter.status) }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''

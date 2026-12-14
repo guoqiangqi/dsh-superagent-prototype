@@ -38,6 +38,9 @@ export interface TakeoverSessionRecord {
   readonly repoKey: string
   readonly operatorLogin: string
   readonly phase: 'taking_over' | 'handed_over' | 'resumed'
+  readonly deadlineAt?: string
+  readonly pendingInFlightActions?: readonly string[]
+  readonly timedOut?: boolean
   readonly startedAt: string
   readonly updatedAt: string
   readonly reason?: string

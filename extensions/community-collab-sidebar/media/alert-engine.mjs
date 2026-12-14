@@ -51,10 +51,13 @@ function formatRepoWithPlatform(repo, platform) {
 
 /** Builds an `evaluateAlerts`-compatible snapshot from a `/gateway/api/workspace/summary` payload (`__all__` mode). */
 export function buildWorkspaceAlertSnapshot(summary = {}) {
+  const repoKey = item => item.platform && (summary.repositories ?? []).some(
+    r => r.repository.toLowerCase() === item.repository.toLowerCase() && r.platform && r.platform !== item.platform,
+  ) ? `${item.platform}:${item.repository}` : item.repository
   const cards = (summary.pendingItems ?? [])
     .filter(it => it.kind === 'decision_card' && it.scopeAccess !== 'out_of_scope_readonly')
     .map(it => ({
-      cardId: `${it.repository}:${it.id}`,
+      cardId: `${repoKey(it)}:${it.id}`,
       repository: it.repository,
       ...(it.platform ? { platform: it.platform } : {}),
       authorityStatus: 'Hypothesis_Pending_Human_Decision',
@@ -68,7 +71,7 @@ export function buildWorkspaceAlertSnapshot(summary = {}) {
     }))
   const items = (summary.notifications ?? []).map(n => ({
     ...n,
-    notificationId: `${n.repository}:${n.notificationId}`,
+    notificationId: `${repoKey(n)}:${n.notificationId}`,
     targetTab: 'all-notices',
   }))
   const acknowledgedIds = []
@@ -111,7 +114,7 @@ export function evaluateAlerts(previous = {}, { repository = '', platform = '', 
   // Deduplicate one target within this delivery (scoped per repository when aggregating `__all__`); keep all event IDs to prevent replay.
   const targetKey = (event) => {
     if (event.targetNumber == null) return event.id
-    const repoScope = repository === '__all__' && event.repository ? `${event.repository}:` : ''
+    const repoScope = repository === '__all__' && event.repository ? `${event.platform}:${event.repository}:` : ''
     return `${repoScope}${event.targetKind}:${event.targetNumber}`
   }
   const unique = new Map()

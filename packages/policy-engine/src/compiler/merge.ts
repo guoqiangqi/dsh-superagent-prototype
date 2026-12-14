@@ -19,7 +19,7 @@ import {
   type PolicyV2Input,
 } from '../schema/policy-v2.ts'
 import { SCENARIO_IDS } from '../schema/repo-policy.ts'
-import { WORKFLOW_PLUGIN_SLOT_REGISTRY } from '../schema/workflow-topology.ts'
+import { assertSlotPluginAssets, WORKFLOW_PLUGIN_SLOT_REGISTRY } from '../schema/workflow-topology.ts'
 import {
   EGRESS_MODE_RANK,
   POLICY_ACTIONS,
@@ -669,19 +669,15 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
         })
         continue
       }
+      const writesTo = entry.writes_to?.map(w => Object.freeze({ subStoreId: w.sub_store_id, writeMode: w.write_mode }))
+      assertSlotPluginAssets(slotId, entry.reads_from ?? [], writesTo ?? [])
       compiledSlotPlugins[slotId] = Object.freeze({
         slotId,
         pluginId: entry.plugin_id,
         version: entry.version,
         requiresWriteToken: false as const,
         ...(entry.reads_from ? { readsFrom: Object.freeze([...entry.reads_from]) } : {}),
-        ...(entry.writes_to
-          ? {
-              writesTo: Object.freeze(
-                entry.writes_to.map(w => Object.freeze({ subStoreId: w.sub_store_id, writeMode: w.write_mode })),
-              ),
-            }
-          : {}),
+        ...(writesTo ? { writesTo: Object.freeze(writesTo) } : {}),
       })
     }
   }

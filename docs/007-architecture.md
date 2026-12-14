@@ -470,6 +470,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
+| `tests/policy-criterion-review.spec.ts` | Repository-scoped criterion decisions, ownership checks and persistence |
+| `tests/governance-runtime.spec.ts` | Workflow dispatch, receipt validity, delivery and merge controls |
+| `tests/profile-plugin-bridge.spec.ts` | Real Python profile adapters and per-platform store selection |
+| `tests/live-platform-permission.spec.ts` | Verify current platform permissions before delivery and draft approval |
+| `tests/panel-criterion-review.spec.tsx` | Criterion approval, rejection and read-only management UI |
 | `tests/policy-engine-integration.spec.ts` | End-to-end integration of `@community-workflows/policy-engine` with `SqlitePolicyStateStore`, `PolicyEngineBridge`, `PolicyGatedForge` Gate ③, 4-role + Admin RBAC, `WorkflowDispatch`/`CommunityDispatch`, L1 ledgers, feature-flagged slot adapters, Eval-L1 circuits, and Policy Center HTTP APIs |
 | `tests/workflow.spec.ts` | Module owners, mention routing, who may ask, the context packed into a ticket, and the dispatcher that assigns, opens one ticket, and closes or merges |
 | `tests/forge-merged.spec.ts` | GitCode and GitHub merged metadata, timestamp-only merges, closed PRs, and two-state workflow compatibility |

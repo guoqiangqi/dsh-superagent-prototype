@@ -26,6 +26,7 @@
     "sqlite_contributor_store",
     "owners_sig_yaml"
   ],
+  "requiresWriteToken": false,
   "write_permissions": [],
   "output_authority": "Hypothesis",
   "default_egress_mode": "shadow",

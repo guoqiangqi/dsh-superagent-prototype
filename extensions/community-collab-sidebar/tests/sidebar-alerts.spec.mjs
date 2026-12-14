@@ -281,7 +281,7 @@ function domHarness({ hostState, savedState } = {}) {
   window.HTMLElement.prototype.scrollIntoView = function () { this.dataset.scrolled = 'true' }
   const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/gm, '')
     .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
-    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, openDecisionView, closeDecisionView, clearDecisionView, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels};'
+    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, openDecisionView, closeDecisionView, clearDecisionView, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels, syncLiveGatewayBanner};'
   vm.runInContext(source, dom.getInternalVMContext())
   Object.assign(window.app.state, { token: 'old-token', repo: context.repository, activeTab: 'precheck',
     viewer: { login: context.login, platform: context.platform, role: 'maintainer', capabilities: { canViewMaintainerInbox: true, canValidateRepoPolicyDraft: true } },
@@ -779,13 +779,17 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
         cannTrustAdvisory: {
           pluginId: 'dsh-community-contributor-trust-gate', pluginVersion: '0.2.1',
           authority: 'Hypothesis', egressMode: 'shadow', verdict: 'admit',
-          queuePriority: 'normal', compileGateRecommendation: 'standard_queue',
+          queuePriority: 'normal', compileGateRecommendation: 'standard_queue', reviewDepthPolicy: 'determined_by_change_impact_only',
           contributorArchetype: 'cold_start_newcomer', coldStartProtected: true, triggeredSignals: [],
         },
         cannTriageAdvisory: {
           pluginId: 'dsh-community-maintainer-triage', pluginVersion: '0.6.1',
           authority: 'Hypothesis', egressMode: 'shadow', rosterCommitSha: null,
-          recommendedPrimary: [{ handle: 'east_yang', tier: 'A', role: 'maintainer', mentorPaired: false, rationale: '核心维护者' }],
+          recommendedPrimary: [
+            { handle: 'east_yang', tier: 'A', role: 'maintainer', mentorPaired: false, rationale: '核心维护者' },
+            { handle: 'qianzehong', tier: 'C', role: 'committer', mentorPaired: false, rationale: '过载' },
+            { handle: 'TaoAnqi', tier: 'B', role: 'candidate_committer', mentorPaired: false, rationale: '非正式' },
+          ],
           coReviewers: [{ handle: 'TaoAnqi', mentor: 'east_yang', nonBinding: true, expiresAt: '2027-02-15' }],
           avoidedOverloaded: ['qianzehong'], executiveSummary: '推荐 @east_yang 主审',
         },
@@ -797,12 +801,17 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
     const triageBox = h.document.querySelector('[data-triage-card="card-l2"]')
     assert.ok(profBox, 'L1 + L2 author profile block should render')
     assert.match(profBox.textContent, /新人冷启动保护/)
-    assert.match(profBox.textContent, /L2 放行 \(ADMIT\)/)
+    assert.match(profBox.textContent, /L2 建议放行 \(ADMIT\)/)
+    assert.match(profBox.textContent, /检视深度仅由改动影响决定/)
     assert.match(profBox.textContent, /冷启动 N\/A/)
     assert.ok(triageBox, 'L2 maintainer triage block should render')
     assert.match(triageBox.textContent, /@east_yang/)
     assert.match(triageBox.textContent, /@TaoAnqi/)
-    assert.match(triageBox.textContent, /过载自动避让：@qianzehong/)
+    assert.match(triageBox.textContent, /建议避让过载人员：@qianzehong/)
+    assert.doesNotMatch(triageBox.querySelector('[data-primary-reviewers]').textContent, /qianzehong|TaoAnqi/)
+    h.app.state.maintainerInbox.cards[0].cannTriageAdvisory.recommendedPrimary.shift()
+    h.app.renderActiveTab()
+    assert.match(h.document.querySelector('[data-primary-reviewers]').textContent, /无合适的主审推荐/)
   } finally { h.dom.window.close() }
 })
 
@@ -1210,4 +1219,38 @@ test('CommunitySidebarProvider.probe forwards X-Community-Platform header on sin
   assert.equal(h.requests.at(-1).init.headers['X-Community-Platform'], 'gitcode')
   h.provider.dispose()
   deactivate()
+})
+
+test('same-slug platform survives restoration and all workspace navigation targets retain the platform', async () => {
+  const h = domHarness()
+  try {
+    const repos = ['gitcode', 'github'].map(platform => ({ id: platform + '-peer', repository: 'org/shared', platform }))
+    h.window.fetch = async url => ({ ok: true, json: async () => url.endsWith('/repos') ? { repositories: repos } : {} })
+    h.app.state.repo = 'github:org/shared'
+    h.app.state.token = 'gc-fixture'
+    h.app.state.tokensByPlatform = { github: 'gh-fixture', gitcode: 'gc-fixture' }
+    await h.app.syncLiveGatewayBanner()
+    assert.equal(h.app.state.repo, 'github:org/shared')
+    assert.equal(h.document.querySelector('#repoSelect').value, 'github:org/shared')
+    h.app.state.repo = '__all__'
+    h.app.state.workspaceSummary = {
+      totals: { repositoriesCount: 2, pendingDecisions: 2, openContributorItems: 0, unreadNotifications: 1, urgentNotifications: 1 },
+      repositories: repos.map(r => ({ ...r, role: 'maintainer', pendingDecisions: 1 })),
+      pendingItems: repos.map(r => ({ ...r, kind: 'decision_card', id: 'c', priority: 'P0', title: 'Issue', targetKind: 'issue', targetNumbers: [3] })),
+      notifications: repos.map(r => ({ ...r, notificationId: 'n', deliveryLevel: 'urgent_popup', title: '核验', targetKind: 'issue', targetNumber: 3 })),
+      acknowledgedByRepo: { 'gitcode:org/shared': ['n'], 'github:org/shared': [], 'org/shared': ['n'] },
+    }
+    h.app.state.activeTab = 'all-todos'
+    h.app.renderActiveTab()
+    const selectors = [...h.document.querySelectorAll('[data-open-decision]')].map(btn => btn.dataset.openDecisionRepo)
+    assert.deepEqual(selectors, ['gitcode:org/shared', 'github:org/shared'])
+    assert.ok(h.document.querySelector('[data-enter-repo="github:org/shared"]'))
+    h.app.state.activeTab = 'all-notices'
+    h.app.renderActiveTab()
+    assert.equal(h.document.querySelector('[data-cross-ack-id="n"]').dataset.crossAckRepo, 'github:org/shared')
+    const snapshot = buildWorkspaceAlertSnapshot(h.app.state.workspaceSummary)
+    assert.equal(new Set(snapshot.cards.map(c => c.cardId)).size, 2)
+    assert.equal(new Set(snapshot.items.map(n => n.notificationId)).size, 2)
+    assert.equal(countUnreadNotifications(snapshot.items, snapshot.acknowledgedIds), 1)
+  } finally { h.dom.window.close() }
 })

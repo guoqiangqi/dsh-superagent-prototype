@@ -1246,7 +1246,11 @@ export function createGatewayRequestHandler(
         if (draftMatch && method === 'POST') {
           const actionId = decodeURIComponent(draftMatch[1]!)
           const body = await readJsonBody(req)
-          const decision = body.decision === 'discard' ? 'discard' : 'approve'
+          const decision = body.decision
+          if (decision !== 'approve' && decision !== 'discard') {
+            sendJson(res, 400, { error: 'INVALID_DRAFT_DECISION' })
+            return
+          }
           const editedBody = typeof body.editedBody === 'string' ? body.editedBody : undefined
           const finalOutcome = typeof body.finalOutcome === 'string' && body.finalOutcome.trim() ? body.finalOutcome.trim() : undefined
           const addLabels = typeof body.addLabels === 'string' ? body.addLabels : undefined

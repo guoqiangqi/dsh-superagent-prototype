@@ -105,6 +105,7 @@ export interface SaForgeLike<
   comments(number: number, pull: boolean, signal?: AbortSignal): Promise<SaForgeCommentLike[]>
   changedPaths(number: number, signal?: AbortSignal): Promise<string[]>
   maintainers(file?: string, signal?: AbortSignal): Promise<string>
+  hasRepositoryWrite?(login: string, signal?: AbortSignal): Promise<boolean>
   comment(number: number, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void>
@@ -203,6 +204,7 @@ export interface PolicyGatedForgeOptions {
   readonly verifyLiveActorPermission?: (
     actorLogin: string,
     highRiskWrite: boolean,
+    target: { readonly op: unknown; readonly number?: number; readonly isPull?: boolean },
   ) => Promise<LivePermissionVerifyResult> | LivePermissionVerifyResult
   readonly isTicketFrozenOrTakenOver?: (ticketId?: string, targetNumber?: number, isPull?: boolean) => boolean
   readonly isWriteLeaseValid?: (leaseId: string) => boolean
@@ -356,6 +358,9 @@ export class PolicyGatedForge<
   }
   changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
     return this.inner.changedPaths(number, signal)
+  }
+  hasRepositoryWrite(login: string, signal?: AbortSignal): Promise<boolean> {
+    return this.inner.hasRepositoryWrite?.(login, signal) ?? Promise.resolve(false)
   }
   maintainers(file?: string, signal?: AbortSignal): Promise<string> {
     return this.inner.maintainers(file, signal)
@@ -568,7 +573,9 @@ export class PolicyGatedForge<
 
     const highRiskWrite = params.kind === 'push_branch' || params.kind === 'close_or_merge' || params.kind === 'sync_check_status'
     const liveActorPermission: LivePermissionVerifyResult = this.options.verifyLiveActorPermission
-      ? await this.options.verifyLiveActorPermission(mandate.actorLogin, highRiskWrite)
+      ? await this.options.verifyLiveActorPermission(mandate.actorLogin, highRiskWrite, {
+          op: params.payload.op, number: params.targetNumber, isPull: params.isPull,
+        })
       : { stillAuthorized: true, checkedAt: this.nowIso(), freshnessTtlMs: 0 }
 
     const ticketFrozen = this.options.isTicketFrozenOrTakenOver?.(scope?.ticketId, params.targetNumber, params.isPull) ?? false

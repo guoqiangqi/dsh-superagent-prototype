@@ -1,5 +1,6 @@
 /** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import { CorpusStore, type CommunityInsightsReport } from '../analysis/corpus.ts'
@@ -16,6 +17,7 @@ import { sameName } from '../infra/text.ts'
 import { allowedSender, type Settings } from '../policy.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
 import { parseModules, withoutModulesSection } from '../workflow/task.ts'
+import { isNonUrgentGoodFirstIssue, recordProfileShadow } from './governance-slot-adapters.ts'
 import { governanceRelay } from './notices.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
@@ -59,6 +61,8 @@ export class CommunityDispatch {
   private readonly docCache = new Map<string, { snippets: { path: string; excerpt: string }[]; at: number }>()
   private readonly rosterCache: ExternalFileCache
   private staleTimer?: ReturnType<typeof setInterval>
+  private readonly ciQueues = new Map<string, Promise<void>>()
+  onClaimWindowElapsed?: (number: number, source: ForgeSource) => Promise<void>
 
   constructor(
     private readonly ctx: Context,
@@ -133,7 +137,7 @@ export class CommunityDispatch {
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
       const labels = (item.labels ?? []).map(l => l.name.toLowerCase())
       const kind = pull ? 'pull' : 'issue'
-      const fingerprint = `${item.title}\n${item.body ?? ''}`
+      const fingerprint = JSON.stringify([item.user.login, item.title, item.body, item.head?.sha, this.policyEngine?.getFeatureFlags().externalProfilePlugins])
       const cached = this.corpus.getPluginCache<GuardDecision>(forge.source, forge.repository, 'intake-guard', kind, number)
       if (labels.includes('guard-override')) {
         const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
@@ -198,7 +202,7 @@ export class CommunityDispatch {
       }
       const isEdit = Boolean(cached)
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
-      let decision = plugin
+      const decision = plugin
         ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull, isEdit }, config).decision
         : (() => {
           const profile = touchDeveloperProfile(this.corpus, profileCtx, pull, Date.now(), !isEdit, !isEdit)
@@ -208,32 +212,22 @@ export class CommunityDispatch {
           return res
         })()
 
-      // Optional external profile plugin (`dsh-contributor-trust-gate` v0.3.0) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
-      // Only redline `intercept` escalates to quarantine; cold-start `N/A` and `defer` never falsely block valid newcomers.
-      if (!decision.blocked && !profileCtx.isMaintainerOrAllowed && this.policyEngine) {
+      // First-round profile plugins are shadow-only. A comparison must never quarantine a contributor.
+      if (!profileCtx.isMaintainerOrAllowed && !inTrusted && this.policyEngine?.getFeatureFlags().externalProfilePlugins) {
         const extTrust = await this.policyEngine.evaluateExternalContributorTrust({
+          platform: forge.source,
+          number,
           repository: forge.repository,
           itemType: pull ? 'pr' : 'issue',
           authorLogin: login,
           title: item.title,
           body: item.body ?? '',
         }).catch(() => undefined)
-        if (extTrust?.decision === 'intercept') {
-          decision = {
-            outcome: 'spam',
-            blocked: true,
-            quarantine: true,
-            reason: `external-trust-gate-redline: ${extTrust.summary}`,
-            comment: formatGovernanceReport({
-              heading: '准入安全风控：待维护者人工复核',
-              checkName: '准入安全风控（intake-guard）',
-              result: '已暂缓（待人工复核）',
-              summary: '当前提交触发了社区准入合规红线，已自动标记隔离并暂停下游自动评审与算力调度。',
-              nextStep: '如确属正常工程贡献，可由仓库维护者核验并添加 `guard-override` 标签后恢复处理。',
-              marker: GUARD_MARKER,
-            }),
-          }
-        }
+        if (extTrust) recordProfileShadow(this.policyEngine, forge, item, pull, {
+          plugin: 'trust-gate',
+          agrees: (extTrust.decision === 'intercept') === decision.blocked,
+          evaluationSha256: extTrust.evaluationSha256,
+        })
       }
 
       this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, decision)
@@ -466,7 +460,9 @@ export class CommunityDispatch {
 
   private async runIssueVerification(forge: Forge, current: CorpusItem, publishStandalone: boolean): Promise<IssueVerificationDraft | null> {
     const config = this.settings().autoResponder
-    const fingerprint = `${current.title}\n${current.body}\nattr=${config.sourceAttribution}\nsandbox=${config.sandboxVerify}:${config.sandboxCommand}`
+    const sandboxEnabled = config.sandboxVerify && this.policyEngine?.getFeatureFlags().sandboxReproExecution === true
+    const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, config.sourceAttribution,
+      sandboxEnabled, config.sandboxCommand])).digest('hex')
     const cached = this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return cached.result.draft ?? null
 
@@ -487,21 +483,28 @@ export class CommunityDispatch {
     }
 
     let sandbox: SandboxVerificationOutcome | undefined
-    if (config.sandboxVerify) {
+    const nonDefect = current.labels.some(label => /^(?:kind[/: -])?(?:question|docs?|feature|enhancement|duplicate|invalid)$/i.test(label))
+    const defect = current.labels.some(label => /(?:^|[/: -])(?:bug|defect|regression|crash|缺陷)$/i.test(label))
+      || /(?:\b(?:bug|defect|regression|crash|error|exception|traceback|failed|failure)\b|报错|缺陷|异常|失败|崩溃)/i.test(`${current.title}\n${current.body}`)
+    if (sandboxEnabled && this.policyEngine && !nonDefect && defect) {
       const cmd = config.sandboxCommand.trim()
       if (!cmd) {
         sandbox = { status: 'skipped' }
       } else {
-        const rawArgv = ['sh', '-lc', cmd]
-        const confinement = this.policyEngine
-          ? await this.policyEngine.confineSandboxCommand(rawArgv, { workspaceRoot: process.cwd(), mode: 'read-only', signal: this.signal })
-          : { argv: rawArgv, enforcement: 'env-sanitized' as const, denialSignatures: [], runnerFailureRules: [] }
+        const rawArgv = ['sh', '-c', cmd]
+        const confinement = await this.policyEngine.confineSandboxCommand(rawArgv, {
+          workspaceRoot: process.cwd(), mode: 'read-only', signal: this.signal,
+        })
         if (confinement.blockedReason) {
           sandbox = { status: 'error', output: confinement.blockedReason }
+        } else if (confinement.enforcement !== 'full' || !confinement.argv[0]) {
+          // Sanitizing process.env does not isolate files, credentials or the network.
+          sandbox = { status: 'skipped' }
         } else {
           const [execBin, ...execArgs] = confinement.argv
           try {
             const { stdout, stderr } = await execFileAsync(execBin ?? 'sh', execArgs, {
+              signal: this.signal,
               timeout: config.sandboxTimeoutSeconds * 1000,
               maxBuffer: 256 * 1024,
               env: sanitizedSandboxEnv(current.number),
@@ -514,8 +517,10 @@ export class CommunityDispatch {
             const out = redactSandboxOutput(`${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim() || e.message || '')
             if (e.killed) {
               sandbox = { status: 'error', output: `Command timed out after ${config.sandboxTimeoutSeconds}s` }
+            } else if (typeof e.code !== 'number' || exitCode === 126 || exitCode === 127) {
+              sandbox = { status: 'error', output: 'Sandbox runner unavailable or failed to start' }
             } else {
-              const kind = this.policyEngine?.classifySandboxFailure(exitCode, rawStderr, confinement) ?? 'reproduced'
+              const kind = this.policyEngine.classifySandboxFailure(exitCode, rawStderr, confinement)
               sandbox = kind === 'runner_failed'
                 ? { status: 'error', exitCode, output: `[sandbox runner failure] ${out}`.slice(0, 1200) }
                 : kind === 'sandbox_denied'
@@ -525,6 +530,25 @@ export class CommunityDispatch {
           }
         }
       }
+    }
+
+    // Record the runner's observed result independently of any model opinion or availability.
+    if (this.policyEngine?.getFeatureFlags().sandboxReproExecution
+      && (sandbox?.status === 'reproduced' || sandbox?.status === 'not_reproduced')) {
+      const { status, exitCode } = sandbox
+      await this.policyEngine.slotAdapters.runSandboxReproduction({
+        repoKey: forge.repository,
+        issueNumber: current.number,
+        runner: async () => ({
+          reproduced: status === 'reproduced',
+          summary: `Sandbox: ${status} (exit ${exitCode})`,
+          isGoodFirstIssue: isNonUrgentGoodFirstIssue(current.labels),
+          envSnapshot: {
+            source: forge.source, exitCode, enforcement: 'full',
+            commandSha256: createHash('sha256').update(config.sandboxCommand).digest('hex'),
+          },
+        }),
+      }).catch(() => this.log(`issue-verify ${forge.source} #${current.number}: sandbox evidence unavailable`))
     }
 
     const model = await resolveAnalysisModel(this.ctx, config.model, this.settings, this.log)
@@ -568,35 +592,6 @@ export class CommunityDispatch {
       savedWork: draft.verdict !== 'needs_more_info',
       detail: draft.summary,
     })
-    try {
-      this.policyEngine?.appendVerificationEvidence({
-        repoKey: forge.repository,
-        subStoreId: 'evidence.sandbox_reproduction',
-        slotId: 'issue.sandbox-repro',
-        targetKind: 'issue',
-        targetNumber: current.number,
-        pluginId: 'issue-verify',
-        summary: draft.summary,
-        payload: {
-          source: forge.source,
-          verdict: draft.verdict,
-          confidence: draft.confidence,
-        },
-      })
-      // Adapter #1 (`issue.sandbox-repro`, gated by `COMMUNITY_ENABLE_SANDBOX_REPRO`, default OFF):
-      // when enabled, runs the zero-credential sandbox repro contract & computes `good first issue` claim window.
-      if (this.policyEngine) {
-        await this.policyEngine.slotAdapters.runSandboxReproduction({
-          repoKey: forge.repository,
-          issueNumber: current.number,
-          runner: async () => ({
-            reproduced: sandbox?.status === 'reproduced' || draft.verdict === 'valid',
-            summary: draft.summary,
-            isGoodFirstIssue: current.labels.some(l => /good[- ]first[- ]issue/i.test(l)),
-          }),
-        })
-      }
-    } catch { /* best-effort L1 evidence ledger append */ }
     return draft
   }
 
@@ -746,15 +741,18 @@ export class CommunityDispatch {
    * 4. Pre-review PR specification gate & concurrent open-PR file conflict warning.
    * Uses persistent `plugin_cache` keyed by `(title, body, headSha, changedPaths)` so polling rounds never double-count unchanged PRs.
    */
-  async checkPull(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<PrCheckResult> {
+  async checkPull(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem, forceRecheck = false): Promise<PrCheckResult> {
     const config = this.settings().prCheck
-    const enabled = this.policyEngine ? this.policyEngine.businessRules().prCheck.enabled : config.enabled
-    if (!enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     const forge = this.forges.get(source)
-    if (!forge) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+    const unavailable = (): PrCheckResult => ({
+      passed: false, blocked: true, failures: ['未能完成 PR 前置检查，等待重新检查'], warnings: [], conflicts: [],
+    })
+    if (!forge) return unavailable()
+    const enabled = this.policyEngine ? this.policyEngine.businessRules(forge.repository).prCheck.enabled : config.enabled
+    if (!enabled) return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
     try {
       const item = preloaded ?? await forge.load(number, true, this.signal)
-      if (item.state !== 'open') return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+      if (item.state !== 'open') return unavailable()
       // Silently hold Draft PRs (no failure label/comment, but block premature triage & AI review until ready for review).
       if (item.draft) {
         return { passed: true, blocked: true, failures: [], warnings: [], conflicts: [] }
@@ -769,9 +767,11 @@ export class CommunityDispatch {
       const rawPaths = pullFiles?.length ? pullFiles.map(f => f.filename) : await forge.changedPaths(number, this.signal).catch(() => [])
       const paths = filterChangedPaths(rawPaths)
       const patches = pullFiles?.filter(f => paths.includes(f.filename)).map(f => ({ path: f.filename, ...(f.patch ? { patch: f.patch } : {}) }))
-      const fingerprint = `${item.title}\n${item.body ?? ''}\n${item.head?.sha ?? ''}\n${paths.join(',')}`
+      const flags = this.policyEngine?.getFeatureFlags()
+      const verification = (flags?.retroactiveSpecRecheckDispatch || flags?.externalCiNpuOrchestrator) ? this.policyEngine?.getCompiled(forge.repository).snapshot.domains.verification : ''
+      const fingerprint = JSON.stringify([item.title, item.body, item.head?.sha, item.baseRef, rawPaths, verification, flags?.externalCiNpuOrchestrator])
       const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
-      if (cached && cached.fingerprint === fingerprint) return cached.result
+      if (!forceRecheck && cached && cached.fingerprint === fingerprint) return cached.result
 
       if (config.conflictWarning) {
         await this.ensureCorpusFresh?.(forge.source).catch(() => {})
@@ -796,7 +796,7 @@ export class CommunityDispatch {
 
       // Adapter #3 (`pr.eval-dispatch`, gated by `COMMUNITY_ENABLE_EXTERNAL_CI_NPU`, default OFF):
       // when enabled, plans doc-only NPU exemption, required CI/hardware jobs & queue priority.
-      if (this.policyEngine) {
+      if (result.passed && !result.blocked && this.policyEngine?.getFeatureFlags().externalCiNpuOrchestrator) {
         try {
           const compiled = this.policyEngine.getCompiled(forge.repository)
           const mappedTier = profile?.trustTier === 'maintainer' || profile?.trustTier === 'trusted'
@@ -807,8 +807,9 @@ export class CommunityDispatch {
           const ciPlan = this.policyEngine.slotAdapters.planExternalCiNpuOrchestration({
             repoKey: forge.repository,
             prNumber: number,
-            targetBranch: compiled.snapshot.targetBranch,
-            changedPaths: paths,
+            targetBranch: item.baseRef || compiled.snapshot.targetBranch,
+            headSha: item.head?.sha,
+            changedPaths: rawPaths,
             compiled,
             contributorTrustTier: mappedTier,
           })
@@ -867,8 +868,8 @@ export class CommunityDispatch {
       }
       return result
     } catch (error) {
-      this.log(`pr-check ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
-      return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
+      this.log(`pr-check ${source} #${number} unavailable, holding for retry`)
+      return unavailable()
     }
   }
 
@@ -878,6 +879,18 @@ export class CommunityDispatch {
    * falling back seamlessly to built-in regex patterns. Persists rerun count & fingerprint in `plugin_cache`.
    */
   async diagnoseCi(number: number, summary: string, source: ForgeSource = 'github', isAgentPr = false, jobName?: string): Promise<void> {
+    // Serialize concurrent webhook deliveries for the same PR before reading the persisted retry count.
+    const key = `${source}:${number}`
+    const previous = this.ciQueues.get(key) ?? Promise.resolve()
+    const pending = previous.then(() => this.runCiDiagnosis(number, summary, source, isAgentPr, jobName))
+    this.ciQueues.set(key, pending)
+    try { await pending } finally {
+      if (this.ciQueues.get(key) === pending) this.ciQueues.delete(key)
+    }
+  }
+
+  private async runCiDiagnosis(number: number, summary: string, source: ForgeSource, isAgentPr: boolean, jobName?: string): Promise<void> {
+    if (this.signal.aborted || this.paused?.()) return
     const config = this.settings().ciDoctor
     const enabled = this.policyEngine ? this.policyEngine.businessRules().ciDoctor.enabled : config.enabled
     if (!enabled) return
@@ -885,11 +898,12 @@ export class CommunityDispatch {
     if (!forge) return
     try {
       const pr = await forge.load(number, true, this.signal)
-      const headSha = pr.head?.sha ?? 'unknown'
+      if (pr.state !== 'open' || !pr.head?.sha) return
+      const headSha = pr.head.sha
       // Enrich summary & jobName with real failing check annotations / Actions log excerpts when supported by the Forge.
       const fetchedLogs = forge.failedCheckLogs ? await forge.failedCheckLogs(number, this.signal).catch(() => undefined) : undefined
       const effectiveJobName = jobName || fetchedLogs?.jobName
-      const effectiveSummary = fetchedLogs?.detail ? `${summary.trim()}\n\n${fetchedLogs.detail}` : summary
+      const effectiveSummary = redactSandboxOutput(fetchedLogs?.detail ? `${summary.trim()}\n\n${fetchedLogs.detail}` : summary)
       const fingerprint = `${headSha}\n${effectiveJobName ?? ''}\n${effectiveSummary.trim()}`
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
@@ -941,9 +955,9 @@ export class CommunityDispatch {
       const diagnosis = plugin ? plugin.diagnose(diagInput) : diagnoseCiFailure(diagInput)
 
       let nextReruns = priorReruns
-      let boundedRerunAllowed = diagnosis.shouldRerun
+      let boundedRerunAllowed = diagnosis.shouldRerun && diagnosis.kind === 'flaky_infra' && priorReruns < 2
       // Adapter #3 (`pr.ci-orchestrator`, gated by `COMMUNITY_ENABLE_EXTERNAL_CI_NPU`, default OFF)
-      if (this.policyEngine) {
+      if (this.policyEngine?.getFeatureFlags().externalCiNpuOrchestrator) {
         try {
           const compiled = this.policyEngine.getCompiled(forge.repository)
           const changedPaths = typeof forge.changedPaths === 'function'
@@ -952,16 +966,15 @@ export class CommunityDispatch {
           const ciPlan = this.policyEngine.slotAdapters.planExternalCiNpuOrchestration({
             repoKey: forge.repository,
             prNumber: number,
-            targetBranch: compiled.snapshot.targetBranch,
+            targetBranch: pr.baseRef || compiled.snapshot.targetBranch,
+            headSha,
             changedPaths,
             compiled,
             failureCategory: diagnosis.kind,
             flakyRerunCount: priorReruns,
           })
-          if (ciPlan.enabled) {
-            boundedRerunAllowed = diagnosis.shouldRerun && ciPlan.allowBoundedFlakyRerun
-          }
-        } catch { /* best-effort external CI/NPU orchestration check */ }
+          boundedRerunAllowed &&= ciPlan.enabled && ciPlan.allowBoundedFlakyRerun
+        } catch { boundedRerunAllowed = false }
       }
       if (boundedRerunAllowed && forge.rerunFailedChecks) {
         const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
@@ -978,11 +991,13 @@ export class CommunityDispatch {
         suggestedFix: llmAdvice || diagnosis.gateHit?.description || diagnosis.summary,
         updatedAt: new Date().toISOString(),
       })
-      const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
-      await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
+      if (diagnosis.kind === 'code_failure') {
+        const comments = await forge.comments(number, true, this.signal).catch(() => [] as ForgeComment[])
+        await this.publishOnce(forge, number, true, comments, CI_DOCTOR_MARKER, diagnosis.comment)
+      }
 
       let wokeWorker = false
-      if (diagnosis.shouldWakeWorker) {
+      if (diagnosis.kind === 'code_failure' && diagnosis.shouldWakeWorker) {
         const healPayload = {
           kind: 'ci_doctor_self_heal',
           source,
@@ -1003,14 +1018,14 @@ export class CommunityDispatch {
       const detail = diagnosis.gateHit
         ? `[${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}] ${diagnosis.gateHit.description}`
         : diagnosis.summary
-      this.notifyMain({
+      if (diagnosis.kind === 'code_failure') this.notifyMain({
         source: forge.source, plugin: 'ci-doctor', place: 'pull', number,
         outcome: diagnosis.kind, blocked: false, detail,
         extra: { reran: nextReruns > priorReruns, wokeWorker, headSha },
       })
       this.corpus.recordEvent({
         source: forge.source, repo: forge.repository, plugin: 'ci-doctor', kind: 'pull',
-        number, outcome: diagnosis.kind, blocked: false, savedWork: diagnosis.shouldRerun || diagnosis.shouldWakeWorker || diagnosis.kind === 'eng_infra_fault',
+        number, outcome: diagnosis.kind, blocked: false, savedWork: nextReruns > priorReruns || wokeWorker,
         detail,
       })
       try {
@@ -1060,8 +1075,9 @@ export class CommunityDispatch {
   async sweepStale(nowMs = Date.now()): Promise<StaleSweepSummary> {
     const config = this.settings().stale
     const enabled = this.policyEngine ? this.policyEngine.businessRules().stale.enabled : config.enabled
-    if (!enabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
-    if (this.policyEngine) {
+    const claimsEnabled = this.policyEngine?.getFeatureFlags().assistedFixAutoClaim === true
+    if (!enabled && !claimsEnabled) return { scanned: 0, warned: 0, closed: 0, unstaled: 0 }
+    if (enabled && this.policyEngine) {
       const dec = this.policyEngine.decide(
         { trigger: 'schedule.stale', actorLogin: 'stale-bot', scenarioId: 'stale_lifecycle' },
         { targetLabel: 'stale-sweep' },
@@ -1078,6 +1094,9 @@ export class CommunityDispatch {
     let warned = 0
     let closed = 0
     let unstaled = 0
+    let invitations = 0
+    const eligibleLabels = (labels: readonly string[]) => isNonUrgentGoodFirstIssue(labels)
+      && !labels.some(l => sameName(l, checkFailedLabel) || sameName(l, this.settings().guard.quarantineLabel))
 
     for (const source of this.forges.available()) {
       const forge = this.forges.get(source)
@@ -1085,14 +1104,16 @@ export class CommunityDispatch {
       await this.ensureCorpusFresh?.(source).catch(() => {})
       const openItems = this.corpus.listOpen(forge.source, forge.repository)
       for (const item of openItems) {
-        if (this.signal.aborted || warned + closed >= config.maxActionsPerRun) break
+        if (this.signal.aborted || warned + closed + invitations >= config.maxActionsPerRun) break
         scanned += 1
         const kind = item.pull ? 'pull' : 'issue'
         const state = this.corpus.getStaleState(forge.source, forge.repository, kind, item.number)
+        const considerClaim = claimsEnabled && !item.pull && eligibleLabels(item.labels)
+        if (!enabled && !considerClaim) continue
         const decision = plugin
           ? plugin.evaluate({ item, ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs })
           : evaluateStale({ item, ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs })
-        if (decision.action === 'none') continue
+        if (decision.action === 'none' && !considerClaim) continue
 
         // Live verification before warning/closing/unstaling so recent human activity is honored immediately.
         const live = await forge.load(item.number, item.pull, this.signal).catch(() => undefined)
@@ -1111,9 +1132,29 @@ export class CommunityDispatch {
             nowMs,
           })
           : decision
-        if (effectiveDecision.action === 'none') continue
-
         const nowIso = new Date(nowMs).toISOString()
+        if (considerClaim && this.policyEngine && (this.tell || this.onClaimWindowElapsed) && live.updatedAt && eligibleLabels(liveLabels)
+          && (!enabled || effectiveDecision.action !== 'close')) {
+          const claim = this.policyEngine.slotAdapters.evaluateAssistedFixAutoClaim({
+            isGoodFirstIssue: true,
+            hasHumanAssignee: live.assignees.length > 0,
+            openedAtIso: live.updatedAt,
+            nowIso,
+          })
+          const previous = this.corpus.getPluginCache(forge.source, forge.repository, 'issue-assisted-fix', 'issue', item.number)
+          if (claim.enabled && claim.eligibleForAutoFix && previous?.fingerprint !== live.updatedAt) {
+            // Resume ordinary triage. Generating a patch still requires explicit maintainer authorization.
+            await this.onClaimWindowElapsed?.(item.number, forge.source)
+            this.tell?.(`assisted-fix:${forge.source}:${forge.repository}:${item.number}:${live.updatedAt}`, JSON.stringify({
+              source: forge.source, repo: forge.repository, kind: 'assisted_fix_candidate', number: item.number,
+              detail: claim.reason, note: '等待维护者明确授权，尚未自动认领或提交修复。',
+            }))
+            this.corpus.setPluginCache(forge.source, forge.repository, 'issue-assisted-fix', 'issue', item.number, live.updatedAt, { notifiedAt: nowIso })
+            invitations += 1
+          }
+        }
+        if (!enabled || effectiveDecision.action === 'none') continue
+
         if (effectiveDecision.action === 'unstale') {
           await forge.setLabels(item.number, '', config.staleLabel, this.signal, item.pull).catch(() => {})
           const nextLabels = liveLabels.filter(l => l.toLowerCase() !== config.staleLabel.toLowerCase())
@@ -1155,6 +1196,8 @@ export class CommunityDispatch {
           }
           if (item.pull) await forge.closePull(item.number, this.signal)
           else await forge.closeIssue(item.number, 'not_planned', this.signal)
+          const delivery = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: kind, number: item.number })
+          if (delivery && delivery.deliveryState !== 'executed') continue
           this.corpus.upsert(forge.source, forge.repository, [{ ...item, state: 'closed', updatedAt: nowIso }])
           this.corpus.setStaleState(forge.source, forge.repository, kind, item.number, { closedAt: nowIso })
           this.corpus.recordEvent({
@@ -1167,29 +1210,6 @@ export class CommunityDispatch {
           })
           closed += 1
         }
-        // Adapter #2 (`issue.assisted-fix`, gated by `COMMUNITY_ENABLE_ASSISTED_FIX_AUTO_CLAIM`, default OFF):
-        // evaluates unclaimed `good first issue` items whose claim window has expired.
-        if (!item.pull && this.policyEngine && item.labels.some(l => /good[- ]first[- ]issue/i.test(l))) {
-          try {
-            const claimRes = this.policyEngine.slotAdapters.evaluateAssistedFixAutoClaim({
-              isGoodFirstIssue: true,
-              hasHumanAssignee: Boolean(item.assignees && item.assignees.length > 0),
-              openedAtIso: item.updatedAt ?? new Date().toISOString(),
-              claimWindowHours: 24,
-            })
-            if (claimRes.enabled && claimRes.eligibleForAutoFix) {
-              this.notifyMain({
-                source: forge.source,
-                plugin: 'issue-assisted-fix',
-                place: 'issue',
-                number: item.number,
-                outcome: 'assisted_fix_auto_claim',
-                blocked: false,
-                detail: claimRes.reason,
-              })
-            }
-          } catch { /* best-effort assisted-fix claim evaluation */ }
-        }
       }
     }
     return { scanned, warned, closed, unstaled }
@@ -1200,7 +1220,7 @@ export class CommunityDispatch {
     if (this.staleTimer) return
     const intervalMs = Math.max(10, this.settings().stale.scanIntervalMinutes) * 60_000
     this.staleTimer = setInterval(() => {
-      if (this.signal.aborted || this.paused?.() || !this.settings().stale.enabled) return
+      if (this.signal.aborted || this.paused?.()) return
       void this.sweepStale().catch(err => this.log(`stale-lifecycle sweep failed: ${err instanceof Error ? err.message : String(err)}`))
     }, intervalMs)
     this.staleTimer.unref?.()

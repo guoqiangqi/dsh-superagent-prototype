@@ -6,10 +6,14 @@
  * Because all flags default to `false`, calling any adapter in default production mode
  * returns `{ enabled: false, skipped: true }` in O(1) without impacting the active main workflow.
  */
+import { createHash, randomUUID } from 'node:crypto'
+import type { Forge, ForgeItem, ForgeMerge } from '../hosting/forge.ts'
+import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import {
   WORKFLOW_PLUGIN_SLOT_REGISTRY,
-  assertSlotAssetWriteSafety,
+  assertSlotPluginAssets,
   matchesAnyGlob,
+  matchingVerificationRules,
   matchesTargetBranch,
   type CompiledPolicy,
   type PolicyScopeDiff,
@@ -27,6 +31,110 @@ import type {
   PersistedVerificationEvidenceRecord,
   SqlitePolicyStateStore,
 } from './policy-state-store.ts'
+
+export function isNonUrgentGoodFirstIssue(labels: readonly string[]): boolean {
+  return labels.some(label => /^good[- ]first[- ]issue$/i.test(label))
+    && !labels.some(label => /(?:^|[^a-z0-9])(?:p[01]|critical|urgent|security|duplicate|invalid)(?:$|[^a-z0-9])/i.test(label))
+}
+
+/** Keep first-round profile comparisons in the bounded, internal shadow ledger. Never publish scores or mutate the actual decision. */
+export function recordProfileShadow(
+  policy: PolicyEngineBridge, forge: Forge, item: ForgeItem, pull: boolean,
+  comparison: { plugin: 'trust-gate' | 'maintainer-triage'; agrees: boolean; evaluationSha256?: string },
+): void {
+  try {
+    const snapshot = policy.getCompiled(forge.repository).snapshot
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([item.user.login, item.title, item.body, item.head?.sha])).digest('hex')
+    policy.stateStore.appendShadow({
+      id: randomUUID(), repoKey: forge.repository,
+      actionId: [forge.source, forge.repository, pull ? 'pr' : 'issue', item.number, comparison.plugin, fingerprint].join(':'),
+      kind: comparison.plugin === 'trust-gate' ? 'set_labels' : 'assign_reviewer',
+      recordedAt: new Date().toISOString(),
+      trace: {
+        gate: 'G2_ORCHESTRATE', snapshotId: snapshot.snapshotId,
+        evaluatedDomainHash: snapshot.domains.orchestration, baselineCommitSha: snapshot.baselineCommitSha,
+        effectiveMode: 'shadow', ruleOrScenarioId: comparison.plugin, circuitTripped: false,
+        reasonCode: comparison.agrees ? 'PROFILE_SHADOW_AGREE' : 'PROFILE_SHADOW_DISAGREE',
+        ...(comparison.evaluationSha256 && /^[a-f0-9]{64}$/i.test(comparison.evaluationSha256) ? { diagnostics: [comparison.evaluationSha256] } : {}),
+      },
+    })
+  } catch { /* A failed shadow comparison must never change the built-in decision. */ }
+}
+
+/** Shared merge path for workflow mentions, delegated merges and approval of delayed Gate 3 drafts. */
+export async function mergeWithGovernance(
+  forge: Forge, policy: PolicyEngineBridge | undefined, number: number, actor: string,
+  expectedHeadSha?: string, requireCiWithoutPolicy = false, linkedIssueNumbers?: readonly number[],
+): Promise<ForgeMerge & { linkedIssueNotices?: readonly { issueNumber: number; summary: string }[] }> {
+  const compiled = policy?.getCompiled(forge.repository)
+  const requireCi = compiled?.business.workflow.requireCiForMerge ?? requireCiWithoutPolicy
+  if (requireCi) {
+    const ci = await forge.checkStatus?.(number).catch(() => undefined)
+    if (ci?.state !== 'success') {
+      const status = ci?.state === 'failure' ? 'CI 检查未通过' : ci?.state === 'pending' ? 'CI 检查仍在运行中' : '尚未取得有效的 CI 通过结果'
+      return { merged: false, message: `${status}${ci?.detail ? `（${ci.detail}）` : ''}，暂不合入。请在检查通过后重试。` }
+    }
+  }
+  if (!policy || !compiled) return forge.merge(number, expectedHeadSha)
+  if (!expectedHeadSha?.trim()) return { merged: false, message: '缺少已审核的提交版本，请重新发起合入。' }
+  const current = await forge.load(number, true)
+  if (current.state !== 'open' || current.draft || current.mergeable === false || current.head?.sha !== expectedHeadSha) {
+    return { merged: false, message: 'PR 状态或提交版本已经变化，请重新检查后再发起合入。' }
+  }
+  const refusal = policy.checkMergeReadiness(forge, number, current)
+  if (refusal) return { merged: false, message: refusal }
+  const flags = policy.getFeatureFlags()
+  if ((flags.strictWriteLeaseGuard || flags.npuShaHardwareReceiptGate) && (!current.baseRef?.trim() || !current.baseSha?.trim())) {
+    return { merged: false, message: '未能确认 PR 的目标分支及基线提交，暂不合入。' }
+  }
+  const branch = current.baseRef || compiled.snapshot.targetBranch
+  let npuVerification: 'passed' | 'not_required' | 'unchecked' = 'unchecked'
+  if (flags.npuShaHardwareReceiptGate) {
+    const paths = await forge.changedPaths(number).catch(() => [] as string[])
+    const required = new Map<string, Set<string>>()
+    for (const rule of matchingVerificationRules(compiled, branch, paths)) {
+      for (const label of rule.requiredHardwareLabels) {
+        const jobs = required.get(label) ?? new Set<string>()
+        for (const job of rule.requiredCiJobs) jobs.add(job)
+        required.set(label, jobs)
+      }
+    }
+    const check = policy.slotAdapters.verifyNpuShaHardwareReceipt({
+      repoKey: forge.repository, source: forge.source, prNumber: number, headSha: expectedHeadSha,
+      requiredHardwareLabels: [...required.keys()], requiredJobsByHardware: required,
+    })
+    if (!check.enabled || !check.passed) {
+      return { merged: false, message: `PR 合入验收缺少匹配当前提交 ${expectedHeadSha} 的 NPU 真机测试回执或必测用例通过记录，暂不合入。` }
+    }
+    npuVerification = required.size ? 'passed' : 'not_required'
+  }
+  // Distinct attempts even for the same PR must not hold simultaneous leases on one target ref.
+  const lease = policy.acquireWriteLease({
+    ticketId: `community:${forge.source}:pr:${number}:${randomUUID()}`,
+    targetRef: `refs/heads/${branch}`, expectedParentSha: current.baseSha || compiled.snapshot.baselineCommitSha,
+    holderActor: actor, repoKey: forge.repository, isExternalContributorFork: false, ttlMs: 5 * 60_000,
+  })
+  let result: ForgeMerge
+  try {
+    result = await forge.merge(number, expectedHeadSha)
+  } finally {
+    policy.revokeWriteLease(lease.leaseId)
+  }
+  if (result.merged === true && !result.unreadable && policy.getFeatureFlags().deliveryClosureAssetFeedback) {
+    try {
+      const feedback = policy.slotAdapters.runDeliveryClosureFeedback({
+        source: forge.source, repoKey: forge.repository, prNumber: number,
+        outcome: 'merged', headSha: expectedHeadSha, mergedSha: result.sha, authorLogin: current.user.login,
+        reviewerLogins: current.user.login === actor ? [] : [actor], operatorLogin: actor,
+        // Merge authorization alone is not consent to promote any criterion.
+        confirmedByMaintainer: false, linkedIssueNumbers, npuVerification,
+      })
+      if (feedback.enabled) return { ...result, linkedIssueNotices: feedback.linkedIssueNotices }
+    } catch { /* A local feedback failure cannot turn a completed host merge into a failed one. */ }
+  }
+  return result
+}
 
 export interface GatedAdapterDisabledResult {
   readonly enabled: false
@@ -125,7 +233,7 @@ export type DeliveryClosureFeedbackResult =
  */
 export class GovernanceSlotAdapters {
   private flags: GovernanceFeatureFlags
-  private readonly thirdPartySlots = new Map<string, ThirdPartyPluginManifest>()
+  private readonly thirdPartySlots = new Map<string, Map<string, ThirdPartyPluginManifest>>()
 
   constructor(
     private readonly stateStore: SqlitePolicyStateStore,
@@ -140,6 +248,7 @@ export class GovernanceSlotAdapters {
 
   updateFeatureFlags(patch: Partial<GovernanceFeatureFlags>): GovernanceFeatureFlags {
     this.flags = resolveGovernanceFeatureFlags({ ...this.flags, ...patch })
+    if (!this.flags.thirdPartySlotManifestLoader) this.thirdPartySlots.clear()
     return this.flags
   }
 
@@ -159,9 +268,8 @@ export class GovernanceSlotAdapters {
     if (!this.flags.sandboxReproExecution) {
       return this.disabled('sandboxReproExecution', 'Issue 沙箱动态复现')
     }
-    const outcome = input.runner
-      ? await input.runner()
-      : { reproduced: false, summary: '已启用沙箱复现开关，但未注入外部无凭据沙箱 Runner。' }
+    if (!input.runner) return { enabled: false, skipped: true, flag: 'sandboxReproExecution', reason: '未配置隔离沙箱 Runner，跳过复现。' }
+    const outcome = await input.runner()
     const evidence = this.stateStore.appendVerificationEvidence({
       repoKey: input.repoKey,
       subStoreId: 'evidence.sandbox_reproduction',
@@ -246,28 +354,14 @@ export class GovernanceSlotAdapters {
       return this.disabled('externalCiNpuOrchestrator', '外部 CI/NPU 队列调度与动态裁剪')
     }
     const paths = input.changedPaths
+    const rules = matchingVerificationRules(input.compiled, input.targetBranch, paths)
+    const jobs = new Set(rules.flatMap(rule => rule.requiredCiJobs))
+    const hw = new Set(rules.flatMap(rule => rule.requiredHardwareLabels))
+    const highRiskProtected = hw.size > 0
     const isDocOnlyExempt = paths.length > 0
       && input.compiled.business.workflow.requireCiForMerge !== true
+      && !jobs.size && !hw.size
       && paths.every(p => matchesAnyGlob(input.compiled.verification.docOnlyExemptGlobs, p))
-      && !input.compiled.verification.rules.some(rule =>
-        matchesTargetBranch(rule.targetBranches, input.targetBranch)
-        && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
-        && (rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))))
-
-    const jobs = new Set<string>()
-    const hw = new Set<string>()
-    let highRiskProtected = false
-    if (!isDocOnlyExempt) {
-      for (const rule of input.compiled.verification.rules) {
-        if (!matchesTargetBranch(rule.targetBranches, input.targetBranch)) continue
-        const matched = paths.length === 0 || rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))
-        if (matched) {
-          for (const j of rule.requiredCiJobs) jobs.add(j)
-          for (const h of rule.requiredHardwareLabels) hw.add(h)
-          if (rule.requiredHardwareLabels.length > 0) highRiskProtected = true
-        }
-      }
-    }
 
     const queuePriority: 'high' | 'standard' | 'low' = highRiskProtected
       ? 'high'
@@ -277,7 +371,7 @@ export class GovernanceSlotAdapters {
           ? 'low'
           : 'standard'
 
-    const maxFlakyReruns = Math.max(0, Math.min(3, input.maxFlakyReruns ?? 2))
+    const maxFlakyReruns = Math.max(0, Math.min(2, Math.floor(input.maxFlakyReruns ?? 2)))
     const usedReruns = Math.max(0, input.flakyRerunCount ?? 0)
     const allowBoundedFlakyRerun = input.failureCategory === 'flaky_infra' && usedReruns < maxFlakyReruns
 
@@ -324,6 +418,8 @@ export class GovernanceSlotAdapters {
     readonly prNumber: number
     readonly headSha: string
     readonly requiredHardwareLabels: readonly string[]
+    readonly source?: Forge['source']
+    readonly requiredJobsByHardware?: ReadonlyMap<string, ReadonlySet<string>>
   }): NpuShaHardwareReceiptCheckResult {
     if (!this.flags.npuShaHardwareReceiptGate) {
       return this.disabled('npuShaHardwareReceiptGate', 'PR 合入 Commit SHA 绑定 NPU 真机回执门禁')
@@ -341,31 +437,32 @@ export class GovernanceSlotAdapters {
         matchedEvidenceIds: [],
       }
     }
-    const receipts = this.stateStore.listVerificationEvidence({
+    const receipts = input.headSha.trim() ? this.stateStore.listVerificationEvidence({
       repoKey: input.repoKey,
       subStoreId: 'evidence.npu_hardware_receipt',
       targetKind: 'pr',
       targetNumber: input.prNumber,
       commitSha: input.headSha,
       limit: 50,
-    })
+    }) : []
     const matchedLabels = new Set<string>()
-    const matchedIds: string[] = []
-    for (const r of receipts) {
-      if (r.payload.passed !== true) continue
-      const labels = Array.isArray(r.payload.hardwareLabels)
-        ? r.payload.hardwareLabels.map(x => String(x).trim()).filter(Boolean)
-        : (typeof r.payload.hardwareLabel === 'string' ? [r.payload.hardwareLabel.trim()] : [])
-      let hit = false
-      for (const lbl of labels) {
-        if (required.some(req => req.toLowerCase() === lbl.toLowerCase())) {
-          matchedLabels.add(lbl)
-          hit = true
-        }
-      }
-      if (hit) matchedIds.push(r.evidenceId)
+    const matchedIds = new Set<string>()
+    for (const label of required) {
+      // Evidence is newest-first. A later failed or incomplete run invalidates a previous green receipt.
+      const receipt = receipts.find(r => {
+        if (input.source && r.payload.source !== input.source) return false
+        if (!r.commitSha || r.commitSha !== input.headSha || r.slotId !== 'pr.ci-orchestrator') return false
+        const labels = Array.isArray(r.payload.hardwareLabels) ? r.payload.hardwareLabels : [r.payload.hardwareLabel]
+        return labels.some(value => typeof value === 'string' && value.trim().toLowerCase() === label.toLowerCase())
+      })
+      if (receipt?.payload.passed !== true) continue
+      const requiredJobs = input.requiredJobsByHardware?.get(label)
+      const passedJobs = Array.isArray(receipt.payload.passedJobs) ? receipt.payload.passedJobs : []
+      if (requiredJobs && [...requiredJobs].some(job => !passedJobs.includes(job))) continue
+      matchedLabels.add(label)
+      matchedIds.add(receipt.evidenceId)
     }
-    const missing = required.filter(req => ![...matchedLabels].some(m => m.toLowerCase() === req.toLowerCase()))
+    const missing = required.filter(label => !matchedLabels.has(label))
     return {
       enabled: true,
       skipped: false,
@@ -374,7 +471,7 @@ export class GovernanceSlotAdapters {
       requiredHardwareLabels: required,
       matchedHardwareLabels: [...matchedLabels],
       missingHardwareLabels: missing,
-      matchedEvidenceIds: matchedIds,
+      matchedEvidenceIds: [...matchedIds],
     }
   }
 
@@ -389,6 +486,10 @@ export class GovernanceSlotAdapters {
     readonly reviewerLogins: readonly string[]
     readonly confirmedByMaintainer: boolean
     readonly operatorLogin: string
+    readonly source?: Forge['source']
+    readonly headSha?: string
+    readonly mergedSha?: string
+    readonly npuVerification?: 'passed' | 'not_required' | 'unchecked'
     readonly approvedCandidateIds?: readonly string[]
     readonly linkedIssueNumbers?: readonly number[]
   }): DeliveryClosureFeedbackResult {
@@ -400,29 +501,40 @@ export class GovernanceSlotAdapters {
       for (const id of input.approvedCandidateIds) {
         const res = this.stateStore.confirmCriterionCandidate({
           candidateId: id,
+          repoKey: input.repoKey,
           confirmedBy: input.operatorLogin,
           confirmedByMaintainer: true,
         })
         if (res) committed.push(res)
       }
     }
+    const profileFeedbackDelta = {
+      authorLogin: input.authorLogin,
+      reviewerLogins: [...new Set(input.reviewerLogins)],
+      outcome: input.outcome,
+    }
+    const receiptId = ['delivery', input.source, input.repoKey, input.prNumber, input.headSha, input.outcome].join(':')
+    this.stateStore.saveAuditReceipt(input.repoKey, {
+      kind: 'delivery_profile_feedback', receiptId, source: input.source,
+      repository: input.repoKey, prNumber: input.prNumber, headSha: input.headSha, mergedSha: input.mergedSha,
+      npuVerification: input.npuVerification, profileFeedbackDelta,
+    })
+    const pr = `PR ${input.source === 'gitcode' ? '!' : '#'}${input.prNumber}`
+    const verification = input.npuVerification === 'passed' ? '受审提交的 NPU 真机必测回执已核验通过。'
+      : input.npuVerification === 'not_required' ? '本次改动未命中 NPU 必测规则。' : '未核验 NPU 真机回执。'
     const linkedIssueNotices = (input.linkedIssueNumbers ?? [])
       .filter(n => Number.isInteger(n) && n > 0)
       .map(issueNumber => ({
         issueNumber,
         summary: input.outcome === 'merged'
-          ? `关联 PR #${input.prNumber} 已完成终审并合入主干，验收闭环已同步更新。`
-          : `关联 PR #${input.prNumber} 已关闭未合入，请评估是否需要重新认领或提交新修复。`,
+          ? `关联 ${pr} 已合入目标分支。${input.mergedSha ? `合入提交：\`${input.mergedSha}\`。` : ''}${input.headSha ? `受审提交：\`${input.headSha}\`。` : ''}${verification}详细验证结果请查看该 PR 的检查记录。`
+          : `关联 ${pr} 已关闭未合入，请评估是否需要重新认领或提交新修复。`,
       }))
     return {
       enabled: true,
       skipped: false,
       committedCriteria: committed,
-      profileFeedbackDelta: {
-        authorLogin: input.authorLogin,
-        reviewerLogins: [...new Set(input.reviewerLogins)],
-        outcome: input.outcome,
-      },
+      profileFeedbackDelta,
       linkedIssueNotices,
     }
   }
@@ -431,7 +543,7 @@ export class GovernanceSlotAdapters {
    * 6. Open Ecosystem Slot third-party `PluginManifest` validator & registry.
    * Enforces `openEcosystemSlot === true`, `requiresWriteToken === false`, and `assertSlotAssetWriteSafety`.
    */
-  registerThirdPartyPluginManifest(manifest: ThirdPartyPluginManifest):
+  registerThirdPartyPluginManifest(manifest: ThirdPartyPluginManifest, repoKey = ''):
     | GatedAdapterDisabledResult
     | { readonly enabled: true; readonly skipped: false; readonly registeredKey: string } {
     if (!this.flags.thirdPartySlotManifestLoader) {
@@ -447,21 +559,26 @@ export class GovernanceSlotAdapters {
     if (!slot.replaceableSlot || !slot.openEcosystemSlot) {
       throw new Error(`Slot "${manifest.slotId}" is locked as an L-Org project floor precheck Skill and does not allow third-party plugin replacement`)
     }
-    for (const w of manifest.writesTo) {
-      assertSlotAssetWriteSafety({
-        slotId: manifest.slotId,
-        subStoreId: w.subStoreId,
-        writeMode: w.writeMode,
-        confirmedByMaintainer: false,
-      })
-    }
+    assertSlotPluginAssets(manifest.slotId, manifest.readsFrom, manifest.writesTo)
     const registeredKey = `${manifest.slotId}:${manifest.pluginId}@${manifest.version}`
-    this.thirdPartySlots.set(registeredKey, Object.freeze(manifest))
+    const key = repoKey.trim().toLowerCase()
+    const slots = this.thirdPartySlots.get(key) ?? new Map<string, ThirdPartyPluginManifest>()
+    slots.set(manifest.slotId, Object.freeze({
+      ...manifest,
+      readsFrom: Object.freeze([...manifest.readsFrom]),
+      writesTo: Object.freeze(manifest.writesTo.map(w => Object.freeze({ ...w }))),
+    }))
+    this.thirdPartySlots.set(key, slots)
     return { enabled: true, skipped: false, registeredKey }
   }
 
-  listRegisteredThirdPartyPlugins(): readonly ThirdPartyPluginManifest[] {
-    return Object.freeze([...this.thirdPartySlots.values()])
+  clearRepoPlugins(repoKey: string): void {
+    this.thirdPartySlots.delete(repoKey.trim().toLowerCase())
+  }
+
+  listRegisteredThirdPartyPlugins(repos?: readonly string[]): readonly ThirdPartyPluginManifest[] {
+    const keys = repos?.map(repo => repo.trim().toLowerCase()) ?? [...this.thirdPartySlots.keys()]
+    return Object.freeze(keys.flatMap(key => [...(this.thirdPartySlots.get(key)?.values() ?? [])]))
   }
 
   /**
@@ -471,6 +588,7 @@ export class GovernanceSlotAdapters {
   planRetroactiveSpecRecheck(input: {
     readonly diffs: readonly PolicyScopeDiff[]
     readonly inFlightTargets: readonly {
+      readonly source?: 'github' | 'gitcode'
       readonly targetKind: 'issue' | 'pr'
       readonly targetNumber: number
       readonly targetBranch?: string
@@ -484,6 +602,7 @@ export class GovernanceSlotAdapters {
         readonly skipped: false
         readonly retroactiveDiffCount: number
         readonly matchedTargets: readonly {
+          readonly source?: 'github' | 'gitcode'
           readonly targetKind: 'issue' | 'pr'
           readonly targetNumber: number
           readonly matchedRuleIds: readonly string[]
@@ -493,7 +612,7 @@ export class GovernanceSlotAdapters {
       return this.disabled('retroactiveSpecRecheckDispatch', '反向重核路径 B 在途工单自动触发重检')
     }
     const retroDiffs = input.diffs.filter(d => d.retroactive)
-    const matchedTargets: Array<{ readonly targetKind: 'issue' | 'pr'; readonly targetNumber: number; readonly matchedRuleIds: readonly string[] }> = []
+    const matchedTargets: Array<{ readonly source?: 'github' | 'gitcode'; readonly targetKind: 'issue' | 'pr'; readonly targetNumber: number; readonly matchedRuleIds: readonly string[] }> = []
     for (const target of input.inFlightTargets) {
       const ruleIds: string[] = []
       for (const diff of retroDiffs) {
@@ -505,6 +624,8 @@ export class GovernanceSlotAdapters {
           || !target.changedPaths?.length
           || target.changedPaths.some(p => matchesAnyGlob(diff.scope.pathGlobs, p))
         if (!pathOk) continue
+        if (diff.scope.affectedStages.length && !diff.scope.affectedStages.some(stage =>
+          stage.startsWith(target.targetKind === 'issue' ? 'I' : 'P'))) continue
         const stageOk = !target.stage
           || diff.scope.affectedStages.length === 0
           || (diff.scope.affectedStages as readonly string[]).includes(target.stage)
@@ -513,6 +634,7 @@ export class GovernanceSlotAdapters {
       }
       if (ruleIds.length > 0) {
         matchedTargets.push({
+          ...(target.source ? { source: target.source } : {}),
           targetKind: target.targetKind,
           targetNumber: target.targetNumber,
           matchedRuleIds: [...new Set(ruleIds)],

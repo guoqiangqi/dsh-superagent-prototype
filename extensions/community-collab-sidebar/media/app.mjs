@@ -92,6 +92,14 @@ function savePlatformToken(platform, tok) {
   }
 }
 
+// Only ambiguous slugs need a prefix. Use the same selector in links, reads,
+// acknowledgements and persisted selections so a page reload cannot change hosts.
+function repoSelector({ repository, platform }) {
+  if (!repository || !platform || /^(github|gitcode):/i.test(repository)) return repository
+  const ambiguous = state.repositories.filter(r => r.repository.toLowerCase() === repository.toLowerCase()).length > 1
+  return ambiguous ? `${platform}:${repository}` : repository
+}
+
 function resolveRepoPlatformKey(repoName) {
   const raw = String(repoName || '').trim()
   if (!raw || raw === ALL_REPOS_VALUE) return ''
@@ -152,6 +160,7 @@ function resolveRepoPlatform(repoName, explicitPlatform = '') {
   if (direct && platformDisplayLabel(direct)) return direct
   const needle = String(repoName || '').trim().toLowerCase()
   if (needle && needle !== ALL_REPOS_VALUE) {
+    if (/^(github|gitcode):/.test(needle)) return needle.split(':')[0]
     const fromRepos = (state.repositories ?? []).find(r => String(r.repository || '').toLowerCase() === needle)
     if (fromRepos?.platform) return String(fromRepos.platform).toLowerCase()
     const fromWs = (state.workspaceSummary?.repositories ?? []).find(r => String(r.repository || '').toLowerCase() === needle)
@@ -276,6 +285,10 @@ function clearRepositoryView() {
   state.policyValidationResult = null
   state.threadModal = null
   state.viewer = null
+  for (const [id, text] of [['viewerDisplayName', '待核验'], ['viewerHandle', ''], ['viewerRolePill', '--'], ['viewerAvatar', '?']]) {
+    const el = document.getElementById(id)
+    if (el) el.textContent = text
+  }
   currentAlert = null
   editingAction = null
   awaitingHostState = false
@@ -666,6 +679,11 @@ async function refreshAll(options = {}) {
   const switchSeq = state.authSwitchSeq
   const superseded = () => requestSeq !== refreshSeq || switchSeq !== state.authSwitchSeq || candidateRepo !== state.repo
   try {
+    const platform = resolveRepoPlatformKey(candidateRepo)
+    const other = platform === 'github' ? 'gitcode' : 'github'
+    if (platform && !state.tokensByPlatform[platform] && candidateToken && candidateToken === state.tokensByPlatform[other]) {
+      throw Object.assign(new Error('当前仓库需要单独登录该托管平台。'), { status: 401 })
+    }
     // Multi-repo Aggregated Workspace mode (`__all__`)
     if (state.multiRepo && candidateRepo === ALL_REPOS_VALUE) {
       const [summary, personasRes] = await Promise.all([
@@ -968,7 +986,7 @@ function renderTabs() {
 function renderCrossRepoAlertBanner() {
   if (!state.multiRepo || state.repo === ALL_REPOS_VALUE || !state.workspaceSummary) return ''
   const others = (state.workspaceSummary.repositories ?? []).filter(
-    r => r.repository.toLowerCase() !== String(state.repo || '').toLowerCase(),
+    r => repoSelector(r).toLowerCase() !== String(state.repo || '').toLowerCase(),
   )
   const otherPending = others.reduce((s, r) => s + (r.pendingDecisions || 0) + (r.actionNeededContributorItems || 0), 0)
   const otherUnread = others.reduce((s, r) => s + (r.unreadNotifications || 0), 0)
@@ -1110,7 +1128,7 @@ function renderAllReposWorkspaceTab(container) {
     ${renderSectionHead('仓库', totals.repositoriesCount, `<button class="btn ghost compact icon-btn" type="button" id="btnRefreshAllRepos" title="刷新">${ICONS.refresh}</button>`)}
     <div class="repo-list">
       ${(ws.repositories ?? []).map(r => `
-        <button class="repo-item" type="button" data-enter-repo="${esc(r.repository)}" data-enter-tab="${r.role !== 'contributor' ? 'inbox' : 'my-work'}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">
+        <button class="repo-item" type="button" data-enter-repo="${esc(repoSelector(r))}" data-enter-tab="${r.role !== 'contributor' ? 'inbox' : 'my-work'}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">
           <span class="repo-item-left">
             ${ICONS.repo}
             ${renderPlatformBadge(resolveRepoPlatform(r.repository, r.platform))}
@@ -1154,8 +1172,8 @@ function renderAllReposWorkspaceTab(container) {
         ],
         summary: it.summary,
         actions: `
-          ${decisionButton(it.targetKind, firstTargetNum, it.repository)}
-          <button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(it.repository)}" data-enter-tab="${esc(targetTab)}">打开处理</button>
+          ${decisionButton(it.targetKind, firstTargetNum, it.repository, undefined, it.platform)}
+          <button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(it))}" data-enter-tab="${esc(targetTab)}">打开处理</button>
         `,
       })
     }).join('')}</div>`
@@ -1183,7 +1201,7 @@ function renderAllReposNotificationsTab(container) {
     return
   }
   const ackByRepo = ws.acknowledgedByRepo ?? {}
-  const isAcked = (n) => (ackByRepo[n.repository] ?? []).includes(n.notificationId)
+  const isAcked = (n) => (ackByRepo[repoSelector(n)] ?? []).includes(n.notificationId)
   const isSilent = (n) => n.deliveryLevel === 'silent'
   const allNotifications = ws.notifications ?? []
   const unreadByRepo = new Map()
@@ -1191,17 +1209,17 @@ function renderAllReposNotificationsTab(container) {
   for (const n of allNotifications) {
     if (!isSilent(n) && !isAcked(n)) {
       totalUnreadAll += 1
-      unreadByRepo.set(n.repository, (unreadByRepo.get(n.repository) ?? 0) + 1)
+      unreadByRepo.set(repoSelector(n), (unreadByRepo.get(repoSelector(n)) ?? 0) + 1)
     }
   }
 
-  const items = allNotifications.filter(n => !state.allReposRepoFilter || n.repository === state.allReposRepoFilter)
+  const items = allNotifications.filter(n => !state.allReposRepoFilter || repoSelector(n) === state.allReposRepoFilter)
   const unread = items.filter(n => !isSilent(n) && !isAcked(n))
   const urgent = unread.filter(noticeIsUrgent)
   const normal = unread.filter(n => !noticeIsUrgent(n))
   const read = items.filter(n => isSilent(n) || isAcked(n))
   const filterRepos = (ws.repositories ?? []).filter(r =>
-    allNotifications.some(n => n.repository === r.repository) || state.allReposRepoFilter === r.repository,
+    allNotifications.some(n => repoSelector(n) === repoSelector(r)) || state.allReposRepoFilter === repoSelector(r),
   )
   const showRepo = !state.allReposRepoFilter
 
@@ -1218,12 +1236,12 @@ function renderAllReposNotificationsTab(container) {
       ],
       summary: n.summary,
       actions: readFlag ? `
-        ${decisionButton(n.targetKind, n.targetNumber, n.repository)}
-        <button class="btn ghost compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">打开</button>
+        ${decisionButton(n.targetKind, n.targetNumber, n.repository, undefined, n.platform)}
+        <button class="btn ghost compact" type="button" data-enter-repo="${esc(repoSelector(n))}" data-enter-tab="notices">打开</button>
       ` : `
-        ${decisionButton(n.targetKind, n.targetNumber, n.repository)}
-        <button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(n.repository)}" data-enter-tab="notices">${tone === 'urgent' ? '立即处理' : '打开'}</button>
-        <button class="btn ghost compact" type="button" data-cross-ack-repo="${esc(n.repository)}" data-cross-ack-id="${esc(n.notificationId)}">${ICONS.check}已知晓</button>
+        ${decisionButton(n.targetKind, n.targetNumber, n.repository, undefined, n.platform)}
+        <button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(n))}" data-enter-tab="notices">${tone === 'urgent' ? '立即处理' : '打开'}</button>
+        <button class="btn ghost compact" type="button" data-cross-ack-repo="${esc(repoSelector(n))}" data-cross-ack-id="${esc(n.notificationId)}">${ICONS.check}已知晓</button>
       `,
     })
   }
@@ -1233,8 +1251,8 @@ function renderAllReposNotificationsTab(container) {
       <div class="segmented">
         <button type="button" class="seg-btn ${!state.allReposRepoFilter ? 'active' : ''}" data-cross-repo-filter="">全部<span class="seg-count">${esc(totalUnreadAll)}</span></button>
         ${filterRepos.map(r => {
-          const cnt = unreadByRepo.get(r.repository) ?? 0
-          return `<button type="button" class="seg-btn ${state.allReposRepoFilter === r.repository ? 'active' : ''}" data-cross-repo-filter="${esc(r.repository)}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">${renderPlatformBadge(resolveRepoPlatform(r.repository, r.platform))} ${esc(shortRepoName(r.repository))}${cnt > 0 ? `<span class="seg-count">${esc(cnt)}</span>` : ''}</button>`
+          const cnt = unreadByRepo.get(repoSelector(r)) ?? 0
+          return `<button type="button" class="seg-btn ${state.allReposRepoFilter === repoSelector(r) ? 'active' : ''}" data-cross-repo-filter="${esc(repoSelector(r))}" title="${esc(formatRepoWithPlatformText(r.repository, r.platform))}">${renderPlatformBadge(resolveRepoPlatform(r.repository, r.platform))} ${esc(shortRepoName(r.repository))}${cnt > 0 ? `<span class="seg-count">${esc(cnt)}</span>` : ''}</button>`
         }).join('')}
       </div>
       ${unread.length > 0 ? `<button type="button" class="btn ghost compact" id="btnMarkAllCrossRead">${ICONS.check}全部已读</button>` : ''}
@@ -1261,22 +1279,27 @@ function renderAllReposNotificationsTab(container) {
       if (!byRepo.has(repo)) byRepo.set(repo, [])
       byRepo.get(repo).push(id)
     }
+    const context = captureActionContext()
+    const failed = new Set()
     await Promise.all([...byRepo.entries()].map(([targetRepo, ids]) =>
       apiFetch('/gateway/api/notifications/ack', {
         method: 'POST',
         repoOverride: targetRepo,
         body: JSON.stringify({ notificationIds: ids }),
-      }).catch(() => {}),
+      }).catch(() => { failed.add(targetRepo) }),
     ))
+    if (!actionContextCurrent(context)) return
+    if (failed.size) showToast('部分仓库未能标记已读，请核对平台身份后重试。', true)
     if (state.workspaceSummary) {
       for (const { repo: targetRepo, id: nid } of pairs) {
+        if (failed.has(targetRepo)) continue
         const cur = state.workspaceSummary.acknowledgedByRepo[targetRepo] ?? []
         if (!cur.includes(nid)) {
           state.workspaceSummary.acknowledgedByRepo[targetRepo] = [...cur, nid]
           const matched = (state.workspaceSummary.notifications ?? []).find(
-            n => n.repository === targetRepo && n.notificationId === nid,
+            n => repoSelector(n) === targetRepo && n.notificationId === nid,
           )
-          const bucket = state.workspaceSummary.repositories.find(r => r.repository === targetRepo)
+          const bucket = state.workspaceSummary.repositories.find(r => repoSelector(r) === targetRepo)
           if (matched?.deliveryLevel !== 'silent') {
             if (bucket && bucket.unreadNotifications > 0) bucket.unreadNotifications -= 1
             if (state.workspaceSummary.totals.unreadNotifications > 0) state.workspaceSummary.totals.unreadNotifications -= 1
@@ -1294,7 +1317,7 @@ function renderAllReposNotificationsTab(container) {
     renderAllReposNotificationsTab(container)
   }
   container.querySelector('#btnMarkAllCrossRead')?.addEventListener('click', () => {
-    void ackCrossItems(unread.map(n => ({ repo: n.repository, id: n.notificationId })))
+    void ackCrossItems(unread.map(n => ({ repo: repoSelector(n), id: n.notificationId })))
   })
   container.querySelectorAll('[data-cross-ack-id]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1455,7 +1478,7 @@ function renderMaintainerInbox(container) {
       cardHtml += `<div class="notice-box amber" style="font-size:11.5px;padding:6px 9px;">${esc(card.counterExampleWarning)}</div>`
     }
 
-    // Unified Developer Profile (L1 SA realtime corpus + L2 CANN Contributor Trust Gate v0.2.1 shadow advisory)
+    // Unified Developer Profile (L1 SA realtime corpus + L2 CANN Contributor Trust Gate shadow advisory)
     if (card.authorProfile || card.cannTrustAdvisory) {
       const prof = card.authorProfile
       const adv = card.cannTrustAdvisory
@@ -1467,11 +1490,13 @@ function renderMaintainerInbox(container) {
       }
       const badgeInfo = prof ? (badgeMap[prof.guidanceBadge] ?? badgeMap.standard) : null
       const verdictMap = {
-        admit: { text: 'L2 放行 (ADMIT)', cls: 'decision' },
-        defer: { text: 'L2 降序暂缓 (DEFER)', cls: 'p1' },
-        intercept: { text: 'L2 高危拦截 (INTERCEPT)', cls: 'p0' },
+        admit: { text: 'L2 建议放行 (ADMIT)', cls: 'decision' },
+        defer: { text: 'L2 建议降序暂缓 (DEFER)', cls: 'p1' },
+        intercept: { text: 'L2 建议拦截 (INTERCEPT)', cls: 'p0' },
       }
       const vInfo = adv ? (verdictMap[adv.verdict] ?? { text: `L2 ${adv.verdict.toUpperCase()}`, cls: 'shadow' }) : null
+      const queue = { normal: '常规队列', expedite: '优先队列', lowest_defer: '降序暂缓', rejected_at_gate: '暂不入队' }
+      const compile = { standard_queue: '常规编译', prioritize_compile: '优先编译', hold_manual_review: '等待人工核验', block_compile: '阻止编译' }
       const riskParts = []
       if (prof?.recentRiskHits?.guardHits) riskParts.push(`风控 ${prof.recentRiskHits.guardHits}`)
       if (prof?.recentRiskHits?.duplicates) riskParts.push(`重复 ${prof.recentRiskHits.duplicates}`)
@@ -1497,7 +1522,7 @@ function renderMaintainerInbox(container) {
           ${prof ? `<div style="font-size:11.5px;color:var(--text-muted);">${esc(l1Meta)}${prof.guidanceText ? ` — ${esc(prof.guidanceText)}` : ''}</div>` : ''}
           ${adv ? `
             <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-              L2 建议：队列 <code>${esc(adv.queuePriority)}</code> · Compile 门禁 <code>${esc(adv.compileGateRecommendation)}</code>${adv.reviewDepthPolicy ? ` · 检视深度 <code>${esc(adv.reviewDepthPolicy)}</code>` : ''}${adv.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(adv.trustScore))}</strong>` : ''}${dimLine ? ` · ${esc(dimLine)}` : ''}
+              L2 建议（仅供参考）：${esc(queue[adv.queuePriority] ?? adv.queuePriority)} · ${esc(compile[adv.compileGateRecommendation] ?? adv.compileGateRecommendation)}${adv.reviewDepthPolicy === 'determined_by_change_impact_only' ? ' · 检视深度仅由改动影响决定' : ''}${adv.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(adv.trustScore))}</strong>` : ''}${dimLine ? ` · ${esc(dimLine)}` : ''}
             </div>
             ${adv.talentCultivation?.eligibleForCandidateCommitter && adv.talentCultivation.reason ? `
               <div style="font-size:11.5px;color:var(--ca-emerald, #22c55e);margin-top:3px;" data-talent-cultivation="${esc(card.cardId)}">
@@ -1534,16 +1559,18 @@ function renderMaintainerInbox(container) {
 
     if (card.cannTriageAdvisory) {
       const tr = card.cannTriageAdvisory
+      const primary = tr.recommendedPrimary.filter(p =>
+        ['A', 'B'].includes(p.tier) && ['maintainer', 'committer'].includes(p.role) && !tr.avoidedOverloaded.includes(p.handle))
       const rosterTag = tr.rosterCommitSha ? ` · @${tr.rosterCommitSha.slice(0, 8)}` : ''
       cardHtml += `
         <div class="sub-evidence" data-triage-card="${esc(card.cardId)}">
           <div class="sub-evidence-title">
             <span>L2 维护者分诊建议 (v${esc(tr.pluginVersion)}${esc(rosterTag)})</span>
-            <span class="tag shadow">egress: shadow</span>
+            <span class="tag shadow">仅供参考，不自动派单</span>
           </div>
-          ${tr.recommendedPrimary.length ? `<div>主审推荐：${tr.recommendedPrimary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}</div>` : ''}
-          ${tr.coReviewers.length ? `<div style="color:var(--ca-amber);">候补观察期陪审：${tr.coReviewers.map(c => `<strong>@${esc(c.handle)}</strong> (导师 @${esc(c.mentor)} · non_binding=true)`).join(', ')}</div>` : ''}
-          ${tr.avoidedOverloaded.length ? `<div style="color:var(--text-muted);">过载自动避让：@${esc(tr.avoidedOverloaded.join(', @'))}</div>` : ''}
+          <div data-primary-reviewers>${primary.length ? `主审推荐：${primary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}` : '无合适的主审推荐，请人工核对'}</div>
+          ${tr.coReviewers.length ? `<div style="color:var(--ca-amber);">候补观察期陪审：${tr.coReviewers.map(c => `<strong>@${esc(c.handle)}</strong> (导师 @${esc(c.mentor)} · 不独立计票)`).join(', ')}</div>` : ''}
+          ${tr.avoidedOverloaded.length ? `<div style="color:var(--text-muted);">建议避让过载人员：@${esc(tr.avoidedOverloaded.join(', @'))}</div>` : ''}
         </div>
       `
     }
@@ -2098,7 +2125,7 @@ function renderNotificationsTab(container) {
     const noticeRepo = n.repository || state.notificationsFeed?.repository || state.repo
     const noticePlatform = resolveRepoPlatform(noticeRepo, n.platform || state.notificationsFeed?.platform || state.viewer?.platform)
     const actions = `
-      ${decisionButton(n.targetKind, n.targetNumber, noticeRepo)}
+      ${decisionButton(n.targetKind, n.targetNumber, noticeRepo, undefined, noticePlatform)}
       ${n.localCodingAgentCommand ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-notice-send-agent="${esc(n.localCodingAgentCommand)}" data-pr-num="${esc(n.targetNumber ?? '')}">交给 Agent 修复</button>` : ''}
       ${targetRef ? `<button class="btn ${!n.localCodingAgentCommand && tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(n.notificationId)}">${ICONS.check}已知晓</button>` : ''}
@@ -2868,11 +2895,7 @@ function bindGlobalChrome() {
       // Fast single-repo PAT verification (~10ms) commits & persists the token immediately so
       // switching repositories while multi-repo workspace/summary loads never drops the PAT.
       const looksGithubPat = /^(?:gh[pousr]_|github_pat_)/i.test(val)
-      const formatVerifyTarget = (entry) => {
-        if (!entry) return ''
-        const ambiguous = state.repositories.filter(r => r.repository.toLowerCase() === entry.repository.toLowerCase()).length > 1
-        return (ambiguous && entry.platform) ? `${entry.platform}:${entry.repository}` : entry.repository
-      }
+      const formatVerifyTarget = repoSelector
       const verifyCandidates = []
       if (state.repo && state.repo !== ALL_REPOS_VALUE) {
         verifyCandidates.push(state.repo)
@@ -2915,7 +2938,7 @@ function bindGlobalChrome() {
         if (bodyEl && (!state.maintainerInbox && !state.contributorOverview && !state.workspaceSummary)) {
           bodyEl.innerHTML = `<div class="notice-box">已完成 @${esc(verifiedViewer?.login || '')} 身份校验，正在同步工作区数据…</div>`
         }
-        void refreshAll()
+        void refreshAll({ tokenOverride: resolveTokenForRepo(state.repo) })
         return
       }
       const res = await refreshAll({ rethrowOnError: true, tokenOverride: val })
@@ -3121,14 +3144,10 @@ async function syncLiveGatewayBanner() {
     if (state.multiRepo && repos.length > 0) {
       if (repoSelect) {
         repoSelect.style.display = 'inline-block'
-        if (state.repo === ALL_REPOS_VALUE) {
-          state.repo = ALL_REPOS_VALUE
-        } else if (state.repo && repos.some(r => r.repository.toLowerCase() === state.repo.toLowerCase() || r.id.toLowerCase() === state.repo.toLowerCase())) {
-          const matched = repos.find(r => r.repository.toLowerCase() === state.repo.toLowerCase() || r.id.toLowerCase() === state.repo.toLowerCase())
-          state.repo = matched.repository
-        } else {
-          state.repo = ALL_REPOS_VALUE
-        }
+        const selected = state.repo.toLowerCase()
+        const matched = repos.find(r => repoSelector(r).toLowerCase() === selected
+          || r.id?.toLowerCase() === selected || `${r.platform}:${r.repository}`.toLowerCase() === selected)
+        state.repo = matched ? repoSelector(matched) : ALL_REPOS_VALUE
         updateRepoSelectLabels()
       }
       if (repoBadge) repoBadge.style.display = 'none'
@@ -3184,8 +3203,9 @@ async function bootstrapInitialAuth() {
     if (patRow && !state.token) patRow.style.display = 'flex'
     return
   }
-  if (state.token) {
-    await refreshAll()
+  const restoredToken = resolveTokenForRepo(state.repo)
+  if (restoredToken) {
+    await refreshAll({ tokenOverride: restoredToken })
     return
   }
   try {
@@ -3259,7 +3279,7 @@ let decisionRenderer = null
 function decisionButton(kind, number, repository = '', label = '决策轨迹与依据', platform = '') {
   const num = Number(number)
   if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1) return ''
-  const targetRepo = String(repository || '').trim()
+  const targetRepo = repoSelector({ repository: String(repository || '').trim(), platform })
   const key = `${kind}:${num}`
   const repoAttr = targetRepo && targetRepo !== ALL_REPOS_VALUE ? ` data-open-decision-repo="${esc(targetRepo)}"` : ''
   return `<button class="btn compact decision-pill ${selectedDecision?.key === key && (!targetRepo || selectedDecision?.repository === targetRepo) ? 'decision-selected' : ''}" type="button" data-open-decision="${key}"${repoAttr}${platform ? ` data-open-decision-platform="${esc(platform)}"` : ''}>${esc(label)}</button>`

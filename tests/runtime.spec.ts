@@ -1853,3 +1853,44 @@ it('MCP decision trace reads terminal targets and keeps explicit source mounts i
     expect(trace.pluginCaches.map(c => c.plugin)).toEqual(['review'])
   } finally { corpus.close() }
 })
+
+it('serves the protected health and audit routes and restores durable state after the MCP listener restarts', async () => {
+  vi.stubEnv('COMMUNITY_MCP_PORT', '0')
+  vi.stubEnv('COMMUNITY_MCP_DEMO', '0')
+  try {
+    for (const first of [true, false]) {
+      await restart()
+      await runtime.ready
+      await vi.waitFor(() => {
+        const health = runtime.health['mcp-gateway']
+        expect(health?.state, health?.detail).toBe('ready')
+      }, { timeout: 12_000 })
+      const port = Number(runtime.health['mcp-gateway']!.detail.split(':').at(-1))
+      expect(port).toBeGreaterThan(0)
+      const response = await fetch(`http://127.0.0.1:${port}/gateway/api/health`, { signal: AbortSignal.timeout(5000) })
+      expect(response.status).toBe(200)
+      const status = await api('GET', 'health')
+      expect(status).toMatchObject({ status: 200, body: { components: { 'mcp-gateway': 'ready' } } })
+      const audit = await api('GET', 'policy/audit?limit=10')
+      expect(audit).toMatchObject({ status: 200, body: {
+        adoptionEdges: [], verificationEvidence: [], criterionCandidates: [], retroactiveDiffs: [],
+      } })
+      let denied = 0
+      await http({ method: 'GET', url: '/orchestrator/api/policy/audit', headers: { host: '127.0.0.1:3082' } },
+        { writeHead: (code: number) => { denied = code }, end: () => {} })
+      expect(denied).toBe(403)
+      const flags = runtime.policyEngine.getFeatureFlags()
+      expect(runtime.store.db.prepare('PRAGMA integrity_check').get()?.integrity_check).toBe('ok')
+      if (first) {
+        expect(Object.values(flags).every(value => value === false)).toBe(true)
+        runtime.policyEngine.beginTakeover('community:pr:27', 'local-maintainer')
+        runtime.policyEngine.updateFeatureFlags({ strictWriteLeaseGuard: true })
+      } else {
+        expect(flags.strictWriteLeaseGuard).toBe(true)
+        expect(runtime.policyEngine.isTicketTakenOver('community:pr:27')).toBe(true)
+      }
+    }
+  } finally {
+    vi.unstubAllEnvs()
+  }
+}, 35_000)

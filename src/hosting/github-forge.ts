@@ -7,6 +7,7 @@ import { reviewRepo, reviewWorktree } from '../plugins/review/claude.ts'
 import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { redactSandboxOutput } from '../plugins/auto-responder/verify.ts'
+import { confirmsRepositoryWrite } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
@@ -22,6 +23,7 @@ const ItemSchema = z.object({
   labels: z.array(z.object({ name: z.string() })).nullish(),
   assignees: z.array(Person).nullish(),
   head: z.object({ sha: z.string(), repo: z.object({ full_name: z.string().optional() }).nullish() }).optional(),
+  base: z.object({ ref: z.string().optional(), sha: z.string().optional() }).nullish(),
   maintainer_can_modify: z.boolean().optional(),
   pull_request: z.unknown().optional(),
   draft: z.boolean().optional(),
@@ -89,6 +91,8 @@ export class GithubForge implements Forge {
       labels: raw.labels ?? [],
       assignees: raw.assignees ?? [],
       ...raw.head ? { head: { sha: raw.head.sha } } : {},
+      ...raw.base?.ref ? { baseRef: raw.base.ref } : {},
+      ...raw.base?.sha ? { baseSha: raw.base.sha } : {},
       ...raw.head?.repo?.full_name ? { headRepo: raw.head.repo.full_name } : {},
       ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
       ...(pull || raw.pull_request ? { pullRequest: true } : {}),
@@ -114,6 +118,11 @@ export class GithubForge implements Forge {
   }
   async changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
     return (await this.call(signal).pages(z.object({ filename: z.string() }), `pulls/${number}/files?per_page=100`)).map(file => file.filename)
+  }
+  async hasRepositoryWrite(login: string, signal?: AbortSignal): Promise<boolean> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(login)) return false
+    const path = `collaborators/${encodeURIComponent(login)}/permission`
+    return confirmsRepositoryWrite(await this.call(signal).api(z.unknown(), path), login, this.source)
   }
   async maintainers(file = 'MAINTAINERS', signal?: AbortSignal): Promise<string> {
     return (await this.readFile(file, undefined, signal)) ?? ''
@@ -152,7 +161,9 @@ export class GithubForge implements Forge {
   }
   async closeIssue(number: number, reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
     try { await this.call(signal).patch(`issues/${number}`, { state: 'closed', state_reason: reason }) }
-    catch (error) { if (!(error instanceof CliError) || error.code !== 422) throw error }
+    catch (error) {
+      if (!(error instanceof CliError) || error.code !== 422 || (await this.load(number, false, signal)).state !== 'closed') throw error
+    }
   }
   async closePull(number: number, signal?: AbortSignal): Promise<void> {
     await this.call(signal).patch(`pulls/${number}`, { state: 'closed' })
@@ -176,11 +187,13 @@ export class GithubForge implements Forge {
     const sha = pr.head?.sha
     if (!sha) return { state: 'unknown' }
     const [runsRes, statusRes] = await Promise.all([
-      cmds.api(z.object({ check_runs: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable().optional() })).default([]) }), `commits/${sha}/check-runs?per_page=100`).catch(() => ({ check_runs: [] })),
-      cmds.api(z.object({ state: z.string().optional(), statuses: z.array(z.object({ context: z.string(), state: z.string() })).default([]) }), `commits/${sha}/status`).catch(() => ({ state: undefined, statuses: [] })),
+      cmds.api(z.object({ total_count: z.number().optional(), check_runs: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable().optional() })) }), `commits/${sha}/check-runs?per_page=100`).catch(() => undefined),
+      cmds.api(z.object({ total_count: z.number().optional(), state: z.string().optional(), statuses: z.array(z.object({ context: z.string(), state: z.string() })) }), `commits/${sha}/status?per_page=100`).catch(() => undefined),
     ])
+    if (!runsRes || !statusRes) return { state: 'unknown' }
     const runs = runsRes.check_runs
     const statuses = statusRes.statuses
+    if ((runsRes.total_count ?? 0) > runs.length || (statusRes.total_count ?? 0) > statuses.length) return { state: 'unknown' }
     if (!runs.length && !statuses.length) return { state: 'unknown' }
     const failedRuns = runs.filter(run => run.status === 'completed' && !['success', 'neutral', 'skipped'].includes((run.conclusion ?? '').toLowerCase()))
     const failedStatuses = statuses.filter(st => ['failure', 'error'].includes(st.state.toLowerCase()))
@@ -194,6 +207,8 @@ export class GithubForge implements Forge {
       const names = [...pendingRuns.map(run => run.name), ...pendingStatuses.map(st => st.context)].slice(0, 5)
       return { state: 'pending', detail: names.join(', ') }
     }
+    if (statuses.length && statusRes.state !== 'success') return { state: 'unknown' }
+    if (!runs.some(run => run.conclusion === 'success') && !statuses.some(st => st.state === 'success')) return { state: 'unknown' }
     return { state: 'success' }
   }
   async rerunFailedChecks(number: number, signal?: AbortSignal): Promise<boolean> {

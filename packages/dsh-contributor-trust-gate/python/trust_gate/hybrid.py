@@ -308,6 +308,7 @@ def evaluate_contributor_trust_gate(
         "profile",
         "profiles",
         "store_path",
+        "require_repository_match",
         "owners_text",
         "policy",
         "llm_mode",
@@ -327,6 +328,7 @@ def evaluate_contributor_trust_gate(
     ctx = resolve_contributor_context(
         work_item=work_item,
         store_path=task.get("store_path"),
+        require_repository_match=task.get("require_repository_match", False),
         inline_profile=task.get("profile"),
         inline_profiles=task.get("profiles"),
         owners_text=task.get("owners_text"),

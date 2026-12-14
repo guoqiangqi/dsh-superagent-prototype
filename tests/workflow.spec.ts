@@ -186,6 +186,8 @@ class Git {
   } as unknown as Commands
   private read(path: string): unknown {
     const clean = path.split('?')[0]!
+    if (/^commits\/[^/]+\/check-runs$/.test(clean)) return { check_runs: [{ name: 'unit', status: 'completed', conclusion: 'success' }] }
+    if (/^commits\/[^/]+\/status$/.test(clean)) return { state: 'success', statuses: [] }
     if (clean === 'contents/MAINTAINERS') { if (this.missing) throw new CliError('missing', 404); return this.maintainers }
     const item = /^(?:issues|pulls)\/(\d+)$/.exec(clean)
     if (item) return this.view(Number(item[1]))
@@ -878,7 +880,7 @@ describe('workflow dispatch', () => {
     expect(closedIssues).toEqual([])
     mergeMode = 'ok'
     await workflow.mention(mention('merge-ok', 61, 'boss', '@SunMao666 合入', true))
-    expect(replies.at(-1)).toContain('已按 @boss 的要求合入这条 PR。关联的 issue 一并关闭。')
+    expect(replies.at(-1)).toContain('已按 @boss 的要求合入这条 PR。已关闭关联 Issue #60。')
     expect(closedIssues).toEqual([60])
   })
 })

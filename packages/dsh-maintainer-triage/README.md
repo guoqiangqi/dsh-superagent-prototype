@@ -4,6 +4,10 @@
 
 配套指标体系与升保/国强对齐清单见：[维护者画像指标体系与数据对齐清单_v0.1.md](docs/维护者画像指标体系与数据对齐清单_v0.1.md)。
 
+## 接入 SuperAgent 主流程
+
+`COMMUNITY_ENABLE_PROFILE_PLUGINS` 默认关闭。启用后，GitCode 和 AtomGit 读取 `CANN_MAINTAINER_STORE_PATH`，GitHub 独立读取 `CANN_GITHUB_MAINTAINER_STORE_PATH`。请分别指定只读 JSON 或 SQLite 快照，按实际平台分库存放，仓库名须与目标单匹配。未配置或读取失败时沿用内置规则，不加载演示样本。主流程以确定性模式调用，只记录派审建议，不据此改派，观察期陪审不计放行票。
+
 ## 架构定位与安全边界
 
 - **所属层级**：v1.0 架构 **L4 无状态领域插件**（附静态清单 [plugin-manifest.json](plugin-manifest.json)）。

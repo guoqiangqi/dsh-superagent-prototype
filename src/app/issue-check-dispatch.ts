@@ -68,14 +68,14 @@ export class IssueCheckDispatch {
     }
   }
   /** Checks issue `number` on `source` unless the switch is off, the issue is closed, or the text is unchanged. */
-  async run(number: number, quiet = false, source: ForgeSource = 'github'): Promise<void> {
+  async run(number: number, quiet = false, source: ForgeSource = 'github', forceRecheck = false): Promise<void> {
     const config = this.settings().issueCheck
     const lockKey = `${source}:${number}`
     if (!config.enabled || this.running.has(lockKey)) return
     const forge = this.forges.get(source)
     if (!forge) return
     this.running.add(lockKey)
-    try { await this.once(forge, number, config) }
+    try { await this.once(forge, number, config, forceRecheck) }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`issue check ${source} #${number} failed: ${message}`)
@@ -83,10 +83,10 @@ export class IssueCheckDispatch {
     }
     finally { this.running.delete(lockKey) }
   }
-  private async once(forge: Forge, number: number, config: IssueCheckSettings): Promise<void> {
+  private async once(forge: Forge, number: number, config: IssueCheckSettings, forceRecheck: boolean): Promise<void> {
     const resultKey = this.resultFamily(forge.source)(String(number))
     const issue = await forge.load(number, false, this.signal)
-    const prior = this.store.get(resultKey)
+    const prior = forceRecheck ? undefined : this.store.get(resultKey)
     if (issue.pullRequest || issue.state !== 'open') {
       if (prior && !prior.fingerprint.startsWith(`${CHECK_REVISION}\n`)) this.store.set(resultKey, { ...prior, fingerprint: `${CHECK_REVISION}\n${prior.fingerprint}` })
       return

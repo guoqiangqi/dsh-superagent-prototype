@@ -633,6 +633,8 @@ export interface PluginManifest {
 }
 
 export interface ExecutionPlanInput {
+  /** Trusted host opt-in. A repository policy alone may not enable plugin substitution. */
+  readonly enableSlotOverrides?: boolean
   readonly ticketId: string
   readonly stage: WorkflowStage
   readonly targetBranch: string

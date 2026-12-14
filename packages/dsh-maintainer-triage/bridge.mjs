@@ -55,7 +55,7 @@ function inputStringArray(value, maxItems, maxItemBytes, path) {
 
 function validateInput(input) {
   inputObject(input, [
-    'work_item', 'scope', 'profiles', 'store_path', 'owners_text',
+    'work_item', 'scope', 'profiles', 'store_path', 'require_repository_match', 'owners_text',
     'sig_roster', 'candidate_committers', 'strict_case_gitcode_id',
     'known_modules', 'module_aliases', 'module_paths', 'policy', 'llm_mode', 'evaluated_at',
   ], 'Triage input')
@@ -84,6 +84,9 @@ function validateInput(input) {
   if (input.work_item.module_hints !== undefined) inputStringArray(input.work_item.module_hints, 50, 256, 'work_item.module_hints')
   if (input.work_item.changed_files !== undefined) inputStringArray(input.work_item.changed_files, 500, 1024, 'work_item.changed_files')
 
+  if (input.require_repository_match !== undefined && typeof input.require_repository_match !== 'boolean') {
+    inputError('require_repository_match must be a boolean')
+  }
   if (input.store_path != null) inputText(input.store_path, 4 * KiB, 'store_path')
   if (input.owners_text != null) inputText(input.owners_text, 128 * KiB, 'owners_text', true)
   if (input.evaluated_at != null) inputText(input.evaluated_at, 128, 'evaluated_at')

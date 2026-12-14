@@ -13,6 +13,8 @@ import type {
   PolicyDecisionResult,
   PolicySourceMode,
   PolicyValidationResult,
+  SharedAssetSubStoreId,
+  WorkflowPluginSlotId,
   TakeoverSessionRecord,
 } from '@community-workflows/policy-engine'
 import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/corpus.ts'
@@ -40,6 +42,11 @@ type Delivery = 'injected' | 'pending'
 
 export interface Api {
   'GET state': { response: StateView }
+  'GET health': { response: {
+    ready: boolean
+    components: Record<string, 'starting' | 'ready' | 'paused' | 'error'>
+    errors: Record<string, string>
+  } }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }
@@ -76,13 +83,16 @@ export interface Api {
   'POST policy/circuits/reset': { body: { targetKey: CircuitTargetKey; operatorLogin: string; auditReason: string; forceBeforeCooldown?: boolean }; response: { ok: boolean; errorCode?: 'UNAUTHORIZED' | 'COOLDOWN_ACTIVE' } }
   'GET policy/drafts': { query?: { status?: DraftQueueRecord['status']; limit?: number }; response: { items: readonly DraftQueueRecord[] } }
   'POST policy/drafts/:id/resolve': { body: { decision: 'approved' | 'rejected'; operatorLogin: string }; response: { ok: boolean; draft?: DraftQueueRecord; error?: string } }
-  'GET policy/audit': { query?: { limit?: number }; response: PolicyAuditView }
+  'GET policy/audit': { query?: { limit?: number }; response: PolicyAuditView & { canEditFeatureFlags?: boolean } }
   'GET policy/feature-flags': { response: { flags: GovernanceFeatureFlags } }
   'POST policy/feature-flags': { body: Partial<GovernanceFeatureFlags>; response: { flags: GovernanceFeatureFlags } }
-  'GET policy/criteria': { query?: { status?: 'pending' | 'confirmed' | 'rejected'; limit?: number }; response: { items: readonly PersistedCriterionCandidateRecord[] } }
-  'POST policy/criteria/propose': { body: { repoKey?: string; subStoreId: string; slotId: string; sourcePlugin: string; summary: string; scopePaths?: string[]; payload?: Record<string, unknown> }; response: { candidate: PersistedCriterionCandidateRecord } }
-  'POST policy/criteria/:id/confirm': { body: { operatorLogin?: string }; response: { ok: boolean; candidate?: PersistedCriterionCandidateRecord; error?: string } }
-  'POST policy/criteria/:id/reject': { body: { operatorLogin?: string }; response: { ok: boolean; error?: string } }
+  'GET policy/criteria': {
+    query?: { repoKey?: string; status?: 'pending' | 'confirmed' | 'rejected'; limit?: number }
+    response: { items: readonly PersistedCriterionCandidateRecord[]; reviewerLogin?: string; reviewableIds: readonly string[] }
+  }
+  'POST policy/criteria/propose': { body: { repoKey?: string; subStoreId: SharedAssetSubStoreId; slotId: WorkflowPluginSlotId; sourcePlugin: string; summary: string; scopePaths?: string[]; payload?: Record<string, unknown> }; response: { candidate: PersistedCriterionCandidateRecord } }
+  'POST policy/criteria/:id/confirm': { body: { repoKey?: string; operatorLogin?: string }; response: { ok: boolean; candidate?: PersistedCriterionCandidateRecord; error?: string } }
+  'POST policy/criteria/:id/reject': { body: { repoKey?: string; operatorLogin?: string }; response: { ok: boolean; error?: string } }
   'POST policy/takeover': { body: { ticketId: string; action: 'start' | 'begin' | 'reconcile' | 'resume'; operatorLogin: string; reason?: string; timeoutMs?: number; pendingInFlightActions?: string[]; timedOut?: boolean }; response: { session: TakeoverSessionRecord } }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }

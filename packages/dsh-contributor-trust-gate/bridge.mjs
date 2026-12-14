@@ -72,7 +72,7 @@ function inputStringArray(value, maxItems, maxItemBytes, path) {
 
 function validateInput(input) {
   inputObject(input, [
-    'work_item', 'profile', 'profiles', 'store_path', 'owners_text',
+    'work_item', 'profile', 'profiles', 'store_path', 'require_repository_match', 'owners_text',
     'policy', 'llm_mode', 'evaluated_at',
   ], 'Trust gate input')
 
@@ -109,6 +109,9 @@ function validateInput(input) {
     for (const p of input.profiles) {
       if (!record(p)) inputError('Each profile in profiles must be an object')
     }
+  }
+  if (input.require_repository_match !== undefined && typeof input.require_repository_match !== 'boolean') {
+    inputError('require_repository_match must be a boolean')
   }
   if (input.store_path != null) inputText(input.store_path, 4 * KiB, 'store_path')
   if (input.owners_text != null) inputText(input.owners_text, 128 * KiB, 'owners_text', true)

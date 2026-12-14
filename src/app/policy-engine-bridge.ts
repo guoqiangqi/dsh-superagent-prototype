@@ -3,6 +3,7 @@
  * into `dsh-superagent` as Cordis service `ctx.policyEngine`, backed by `SqlitePolicyStateStore` and `HealthBoard`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   buildPanelAccessSnapshot,
@@ -76,12 +77,12 @@ import {
   type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
 import { stringify as stringifyYaml } from 'yaml'
-import type { Forge, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
+import type { Forge, ForgeItem, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
 import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
-import { GovernanceSlotAdapters, type ThirdPartyPluginManifest } from './governance-slot-adapters.ts'
+import { GovernanceSlotAdapters, mergeWithGovernance, type ThirdPartyPluginManifest } from './governance-slot-adapters.ts'
 import {
   ExternalProfilePluginBridge,
   type ExternalMaintainerTriageResult,
@@ -275,9 +276,10 @@ export interface PolicyEngineBridgeOptions {
   readonly featureFlags?: Partial<GovernanceFeatureFlags>
   /** Optional provider of currently open Issue/PR targets for Reverse Re-check Path B planning. */
   readonly listOpenTargets?: (repoKey: string) => readonly {
+    readonly source?: ForgeSource
     readonly targetKind: 'issue' | 'pr'
     readonly targetNumber: number
-    readonly targetBranch: string
+    readonly targetBranch?: string
     readonly changedPaths: readonly string[]
   }[]
   /** Optional custom executors for external profile plugins (`dsh-contributor-trust-gate` / `dsh-maintainer-triage`). */
@@ -285,7 +287,8 @@ export interface PolicyEngineBridgeOptions {
   /** Optional callback notified when Path B retroactive recheck dispatch selects open targets. */
   readonly onRetroactiveRecheck?: (plan: {
     readonly repoKey: string
-    readonly affectedTargets: readonly { readonly targetKind: 'issue' | 'pr'; readonly targetNumber: number; readonly matchedRuleIds: readonly string[] }[]
+    readonly diffs: readonly PolicyScopeDiff[]
+    readonly affectedTargets: readonly { readonly source?: ForgeSource; readonly targetKind: 'issue' | 'pr'; readonly targetNumber: number; readonly matchedRuleIds: readonly string[] }[]
   }) => void
   /** Optional capacity override for Lane 3 public evaluation queue (`PriorityIngressDispatcher`). */
   readonly publicEvalMaxQueueSize?: number
@@ -391,7 +394,10 @@ export class PolicyEngineBridge {
   private readonly log: (message: string) => void
   private readonly decisionActionStorage = new AsyncLocalStorage<{ scenarioId?: string; actionKind?: string; plugin?: string }>()
   private readonly decisionTargetStorage = new AsyncLocalStorage<DecisionTargetBinding>()
-  private readonly scopeStorage = new AsyncLocalStorage<{ readonly scope: EgressExecutionScope; readonly authorSelfService?: boolean }>()
+  private readonly scopeStorage = new AsyncLocalStorage<{
+    readonly scope: EgressExecutionScope
+    readonly authorSelfService?: { readonly number?: number; readonly isPull?: boolean }
+  }>()
   private readonly refreshContextStorage = new AsyncLocalStorage<{ readonly repoKey: string; fetchedYaml?: string }>()
   private readonly sigRosterLoaders = new Map<string, ForgeCommunityRosterLoader>()
   private readonly evalHistory = new Map<ScenarioId, boolean[]>()
@@ -411,6 +417,7 @@ export class PolicyEngineBridge {
   private readonly gatedForgeCache = new WeakMap<Forge, PolicyGatedForge>()
   private readonly rawForgeBySource = new Map<ForgeSource, Forge>()
   /** O(1) fast-path cache of active takeover ticket IDs so non-takeover Gate ③ writes pay zero SQLite overhead. */
+  private readonly settlementTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly activeTakeoverTickets = new Set<string>()
   private readonly takeoverListeners = new Set<(ticketId: string, record: TakeoverSessionRecord) => void>()
   /** Short-lived map of recent Gate ③ egress verdicts keyed by `${source}:${place}:${number}:${scenario}` and `${source}:${place}:${number}`. */
@@ -442,9 +449,16 @@ export class PolicyEngineBridge {
       committedMaxQueueSize: 256,
       publicEvalMaxQueueSize: lane3Cap,
       maxLogOnlyHistory: 500,
+      onRecordOnly: record => {
+        this.stateStore.saveAuditReceipt(record.object.repo, {
+          ...record, kind: 'policy_ingress_record_only', createdAt: record.recordedAt,
+        })
+      },
     })
     for (const tid of this.stateStore.listActiveTakeoverTicketIds()) {
       this.activeTakeoverTickets.add(tid)
+      const pending = this.stateStore.getTakeoverSession(tid)
+      if (pending?.phase === 'taking_over') this.scheduleSettlement(pending)
     }
     this.deduplicatePendingDrafts()
 
@@ -650,12 +664,14 @@ export class PolicyEngineBridge {
         ? execution.arguments
         : JSON.stringify(execution.arguments ?? '')
       if (/\b(?:git|gitcode)\s+push\b/i.test(cmdText)) {
-        const activeLeases = this.stateStore.listActiveWriteLeases(repoKey)
+        // Only a single explicit destination can be authorized against a single lease.
+        const args = execution.arguments as { command?: unknown } | undefined
+        const command = typeof args === 'string' ? String(args) : typeof args?.command === 'string' ? args.command : ''
+        const push = /^(?:git|gitcode)\s+push\s+origin\s+(?:[\w./-]+:)?(?:refs\/heads\/)?([\w./-]+)$/.exec(command.trim())
         const nowMs = Date.now()
-        const hasValidLease = activeLeases.some(l =>
-          !l.revoked
-          && Date.parse(l.expiresAt) > nowMs
-          && (!opts.ticketId || l.ticketId === opts.ticketId),
+        const hasValidLease = push && opts.ticketId && !takenOver && this.stateStore.listActiveWriteLeases(repoKey).some(l =>
+          !l.revoked && Date.parse(l.expiresAt) > nowMs && l.ticketId === opts.ticketId
+          && l.targetRef.replace(/^refs\/heads\//, '') === push[1],
         )
         if (!hasValidLease) {
           return `Blocked by L-Sys WriteLease guard (strictWriteLeaseGuard=true): worker branch push requires an active non-revoked WriteLease on ${repoKey}.`
@@ -1288,6 +1304,20 @@ export class PolicyEngineBridge {
     return this.service.getBusinessRules(repoKey?.trim() || this.currentRepoKey())
   }
 
+  /** Re-check local review and live PR labels even when approving a delayed merge draft. */
+  checkMergeReadiness(forge: Forge, number: number, item: ForgeItem): string | undefined {
+    const failedLabel = this.store.settings().prCheck.failedLabel
+    if (this.businessRules(forge.repository).prCheck.enabled && item.labels.some(label => label.name.toLowerCase() === failedLabel.toLowerCase())) {
+      return 'PR 前置规范检查未通过，暂不合入。'
+    }
+    const key = forge.source === 'gitcode' ? KV.gitcode.reviewStatus(String(number)) : KV.review.status(String(number))
+    const status = this.store.get(key)
+    if (status?.state === 'running' && (!status.head || status.head === item.head?.sha)) {
+      return '多专家代码评审仍在运行中，请等待评审完成后再发起合入。'
+    }
+    return undefined
+  }
+
   resolveActorRole(input: ActorRoleInput, repoKey?: string): ActorRoleResolution {
     return this.service.resolveActorRole(input, repoKey?.trim() || this.currentRepoKey())
   }
@@ -1335,7 +1365,12 @@ export class PolicyEngineBridge {
   }
 
   resolveExecutionPlan(manifests: ReadonlyMap<string, PluginManifest>, input: ExecutionPlanInput, repoKey?: string): ExecutionPlan {
-    return this.service.resolveExecutionPlan(manifests, input, repoKey?.trim() || this.currentRepoKey())
+    const repo = repoKey?.trim() || this.currentRepoKey()
+    const enabled = this.getFeatureFlags().thirdPartySlotManifestLoader
+    const overrides = Object.values(this.getCompiled(repo).orchestration.slotPlugins ?? {})
+    const available = enabled || !overrides.length ? manifests : new Map([...manifests].filter(([, m]) =>
+      !overrides.some(slot => slot.pluginId === m.pluginId && slot.slotId === m.slotId)))
+    return this.service.resolveExecutionPlan(available, { ...input, enableSlotOverrides: enabled }, repo)
   }
 
   onPolicyChanged(listener: (event: PolicyChangeEvent) => void): () => void {
@@ -1432,7 +1467,7 @@ export class PolicyEngineBridge {
       ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
       ...(opts.changedPaths ? { changedPaths: opts.changedPaths } : {}),
     }
-    return this.scopeStorage.run({ scope, ...(opts.authorSelfService ? { authorSelfService: true } : {}) }, fn)
+    return this.scopeStorage.run({ scope, ...(opts.authorSelfService ? { authorSelfService: { number: opts.targetNumber, isPull: opts.isPull } } : {}) }, fn)
   }
 
   /**
@@ -1444,7 +1479,7 @@ export class PolicyEngineBridge {
     this.rawForgeBySource.set(forge.source, forge)
     const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
     const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers) {
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers && !this.getFeatureFlags().livePlatformPermissionCheck) {
       return forge
     }
     const cached = this.gatedForgeCache.get(forge)
@@ -1472,7 +1507,7 @@ export class PolicyEngineBridge {
         }
       },
       circuitBreaker: this.service.getCircuitBreaker(),
-      verifyLiveActorPermission: async (actorLogin, highRiskWrite) => {
+      verifyLiveActorPermission: async (actorLogin, highRiskWrite, target) => {
         const now = new Date().toISOString()
         if (!highRiskWrite && (actorLogin === 'agent:proactive' || actorLogin === 'dsh-proactive-agent' || (Boolean(forge.login) && actorLogin === forge.login))) {
           return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
@@ -1484,30 +1519,24 @@ export class PolicyEngineBridge {
         if (!highRiskWrite) {
           return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
         }
-        const activeCtx = bridge.scopeStorage.getStore()
-        if (activeCtx?.authorSelfService) {
-          return { stillAuthorized: true, checkedAt: now, freshnessTtlMs: 0 }
+        const self = bridge.scopeStorage.getStore()?.authorSelfService
+        const checkLive = this.getFeatureFlags().livePlatformPermissionCheck
+        let stillAuthorized = false
+        if (self) {
+          // Self-service closes are authorized by live authorship, never by a repository write grant.
+          const closeOp = self.isPull ? 'closePull' : 'closeIssue'
+          const matches = self.number !== undefined && self.number === target.number
+            && !!self.isPull === !!target.isPull && target.op === closeOp
+          if (matches && checkLive) {
+            const item = await forge.load(self.number!, !!self.isPull).catch(() => undefined)
+            stillAuthorized = item?.number === self.number && item?.user.login === actorLogin
+          } else stillAuthorized = matches
+        } else {
+          const { role } = this.resolveActorRole({ login: actorLogin, isHuman: true }, repoKey)
+          const permitted = role === 'admin' || role === 'maintainer' || role === 'committer'
+          stillAuthorized = permitted && (!checkLive || await this.hasLiveWritePermission(forge, actorLogin))
         }
-        const res = this.resolveActorRole({ login: actorLogin, isHuman: true }, repoKey)
-        let stillAuthorized = res.role === 'admin' || res.role === 'maintainer' || res.role === 'committer'
-        if (stillAuthorized && this.slotAdapters.getFeatureFlags().livePlatformPermissionCheck && typeof forge.maintainers === 'function') {
-          try {
-            const ownersFiles = this.getCompiled(repoKey).admission.ownersFiles
-            const liveTexts = await Promise.all(
-              ownersFiles.slice(0, 2).map(path => forge.maintainers(path).catch(() => undefined)),
-            )
-            const nonEmpty = liveTexts.filter((t): t is string => Boolean(t && t.trim()))
-            if (nonEmpty.length > 0 && res.role !== 'admin') {
-              const mentioned = nonEmpty.some(txt => new RegExp(`\\b${actorLogin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(txt))
-              if (!mentioned) stillAuthorized = false
-            }
-          } catch { /* best-effort live platform check */ }
-        }
-        return {
-          stillAuthorized,
-          checkedAt: now,
-          freshnessTtlMs: 0,
-        }
+        return { stillAuthorized, checkedAt: new Date().toISOString(), freshnessTtlMs: 0 }
       },
       getAuthorizedRepoCollaborators: () => {
         const compiled = this.getCompiled(repoKey)
@@ -2326,6 +2355,7 @@ export class PolicyEngineBridge {
     } catch { /* best-effort Path B audit receipt */ }
     if (retroactiveCount > 0) {
       this.log(`policy-engine: Path B detected ${retroactiveCount} retroactive rule change(s) on ${repoKey} (auto-dispatch=${String(this.slotAdapters.getFeatureFlags().retroactiveSpecRecheckDispatch)})`)
+      if (!this.getFeatureFlags().retroactiveSpecRecheckDispatch) return
       const openTargets = this.listOpenTargets?.(repoKey) ?? []
       const plan = this.slotAdapters.planRetroactiveSpecRecheck({
         diffs,
@@ -2344,15 +2374,16 @@ export class PolicyEngineBridge {
           })
         } catch { /* best-effort Path B recheck plan receipt */ }
         try {
-          this.onRetroactiveRecheck?.({ repoKey, affectedTargets: plan.matchedTargets })
-        } catch { /* best-effort Path B recheck listener */ }
+          this.onRetroactiveRecheck?.({ repoKey, diffs, affectedTargets: plan.matchedTargets })
+        } catch { this.log('policy-engine: failed to dispatch Path B recheck for ' + repoKey) }
       }
     }
-    this.syncCompiledSlotPlugins(nextCompiled)
   }
 
   /** Synchronizes optional `L-Repo` `slot_plugins` overrides through `GovernanceSlotAdapters.registerThirdPartyPluginManifest` (no-op when `thirdPartySlotManifestLoader` is OFF). */
   syncCompiledSlotPlugins(compiled: CompiledPolicy): void {
+    const repoKey = compiled.snapshot.repoKey
+    this.slotAdapters.clearRepoPlugins(repoKey)
     const slotPlugins = compiled.orchestration.slotPlugins
     if (!slotPlugins) return
     for (const override of Object.values(slotPlugins)) {
@@ -2364,7 +2395,7 @@ export class PolicyEngineBridge {
           requiresWriteToken: override.requiresWriteToken,
           readsFrom: override.readsFrom ?? [],
           writesTo: override.writesTo ?? [],
-        })
+        }, repoKey)
       } catch (err) {
         this.log(`policy-engine: slot plugin registration rejected for ${override.slotId} (${override.pluginId}@${override.version}): ${err instanceof Error ? err.message : String(err)}`)
       }
@@ -2517,7 +2548,7 @@ export class PolicyEngineBridge {
     const decisions = this.stateStore.listDecisionsForTarget(source, repoKey, kind, number, ticketId)
       .map(({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }) =>
         ({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }))
-    const session = [ticketId, `community:${kind}:${number}`].filter((id): id is string => Boolean(id))
+    const session = [ticketId, ...this.targetTakeoverKeys(source, repoKey, kind, number)].filter((id): id is string => Boolean(id))
       .map(id => this.stateStore.getTakeoverSession(id)).find(t => t?.repoKey === repoKey && t.phase !== 'resumed')
     return { drafts, decisions, ...(session ? { takeover: { active: true as const, takenOverBy: session.operatorLogin,
       reason: session.reason ?? '', startedAt: session.startedAt } } : {}) }
@@ -2540,7 +2571,7 @@ export class PolicyEngineBridge {
   }): RelayEgressState | undefined {
     const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
     const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers) {
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers && !this.getFeatureFlags().livePlatformPermissionCheck) {
       return undefined
     }
     const nowMs = Date.now()
@@ -2585,6 +2616,30 @@ export class PolicyEngineBridge {
     return undefined
   }
 
+  /** A missing provider, unreadable permission or platform error never becomes a live grant. */
+  private async hasLiveWritePermission(forge: Forge, login: string): Promise<boolean> {
+    try {
+      return await forge.hasRepositoryWrite?.(login) === true
+    } catch {
+      return false
+    }
+  }
+
+  /** Use only a current binding for this draft. Legacy drafts without a source need one unambiguous match. */
+  private resolveDraftForge(repoKey: string, source?: ForgeSource): Forge | undefined {
+    const registry = this.getForges?.()
+    const sources: readonly ForgeSource[] = source ? [source] : ['github', 'gitcode']
+    const matches: Forge[] = []
+    for (const id of sources) {
+      const current = this.getForges ? registry?.get(id) : this.rawForgeBySource.get(id)
+      if (!current || current.source !== id || current.repository.trim().toLowerCase() !== repoKey.trim().toLowerCase()) continue
+      const raw = this.rawForgeBySource.get(id)
+      // Unwrap only the current provider's exact decorator, never a stale cached token for that platform.
+      matches.push(raw && this.gatedForgeCache.get(raw) === (current as unknown) ? raw : current)
+    }
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
   async resolveDraft(input: {
     readonly draftId: string
     readonly decision: 'approved' | 'rejected'
@@ -2593,17 +2648,18 @@ export class PolicyEngineBridge {
     readonly override?: DraftDecisionOverride
     readonly cascadeSiblings?: boolean
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }> {
+    const repoKeys = this.activeRepoKeys()
+    const allPending = this.stateStore.listDrafts({ repoKey: repoKeys, status: 'pending', limit: -1 })
+    const existing = allPending.find(d => d.draftId === input.draftId)
+      ?? this.stateStore.listDrafts({ repoKey: repoKeys, limit: -1 }).find(d => d.draftId === input.draftId)
+    if (!existing) return { ok: false, error: 'Draft not found' }
     const auth = this.authorizeAction({
       actor: { login: input.operatorLogin, isHuman: true },
       action: 'governance.draft_approve',
-    })
+    }, { repoKey: existing.repoKey })
     if (!auth.allowed) {
       return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
     }
-    const allPending = this.stateStore.listDrafts({ repoKey: this.activeRepoKeys(), status: 'pending', limit: 200 })
-    const existing = allPending.find(d => d.draftId === input.draftId)
-      ?? this.stateStore.listDrafts({ repoKey: this.activeRepoKeys() }).find(d => d.draftId === input.draftId)
-    if (!existing) return { ok: false, error: 'Draft not found' }
     const lockKey = `${existing.repoKey}:${existing.payload.source ?? ''}:${existing.draftId}`
     const handled = (operator: string | undefined, at: string | undefined, decision: string) => ({
       ok: false, code: 'DRAFT_ALREADY_HANDLED',
@@ -2622,6 +2678,7 @@ export class PolicyEngineBridge {
       const explicitSource = existing.payload.source === 'gitcode' || existing.payload.source === 'github'
         ? (existing.payload.source as ForgeSource)
         : undefined
+      if (existing.payload.source !== undefined && !explicitSource) return { ok: false, error: 'Unsupported draft source' }
       const op = typeof existing.payload.op === 'string' ? existing.payload.op : undefined
       const rawTarget = existing.payload.targetNumber ?? existing.payload.number
       const targetNumber = typeof rawTarget === 'number'
@@ -2643,7 +2700,7 @@ export class PolicyEngineBridge {
           if (other.draftId === existing.draftId || other.status !== 'pending') return false
           if (other.repoKey !== existing.repoKey || other.scenarioId !== existing.scenarioId) return false
           const otherSource = other.payload.source === 'gitcode' || other.payload.source === 'github' ? other.payload.source : undefined
-          if (explicitSource && otherSource && otherSource !== explicitSource) return false
+          if (otherSource !== explicitSource || other.payload.source !== existing.payload.source) return false
           const otherRawTarget = other.payload.targetNumber ?? other.payload.number
           const otherTarget = typeof otherRawTarget === 'number'
             ? otherRawTarget
@@ -2670,19 +2727,34 @@ export class PolicyEngineBridge {
         claims.push(key)
       }
 
-      const warmed = explicitSource
-        ? (this.getForges?.()?.get(explicitSource) ?? this.primaryForge())
-        : this.primaryForge()
-      const forge = (explicitSource ? this.rawForgeBySource.get(explicitSource) : undefined)
-        ?? (warmed ? this.rawForgeBySource.get(warmed.source) : undefined)
-        ?? warmed
+      const forge = this.resolveDraftForge(existing.repoKey, explicitSource)
+      const isRejectedBlockingDraft = input.decision === 'rejected' && (
+        existing.scenarioId === 'intake_coarse_screening'
+        || existing.scenarioId === 'issue_root_cause_dedup'
+        || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
+      )
+      // A rejected blocking draft or a private override can resume the workflow
+      // without a direct platform write. Re-check those transitions before changing state.
+      const willPublish = input.decision === 'approved' && !skipPublicWrite
+      const affectsWorkflow = willPublish || isRejectedBlockingDraft || isFlipUnblock
+      const isFrozen = () => [existing, ...cascadingDrafts].some(draft =>
+        this.isTicketOrTargetTakenOver(draft.ticketId, targetNumber, isPull, draft.repoKey, explicitSource ?? forge?.source))
+      const frozen = { ok: false, code: 'TAKEOVER_ACTIVE', error: '该事项已由人工接管，草稿仍待审。' } as const
+      if (affectsWorkflow && isFrozen()) return frozen
+      if (this.getFeatureFlags().livePlatformPermissionCheck && affectsWorkflow) {
+        if (!forge || !await this.hasLiveWritePermission(forge, input.operatorLogin)) {
+          return { ok: false, code: 'LIVE_PERMISSION_UNVERIFIED', error: '无法确认审批人在目标仓库的当前写权限，草稿仍待审。' }
+        }
+        // Permission reads are asynchronous. A takeover may have started during the request.
+        if (isFrozen()) return frozen
+      }
 
       let deliveredAddLabels: readonly string[] | undefined
       let deliveredRemoveLabels: readonly string[] | undefined
       let deliveredOp = op ?? existing.kind
       let deliveryNote: string | undefined
 
-      if (input.decision === 'approved' && !skipPublicWrite) {
+      if (willPublish) {
         const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body
         if (!forge) {
           return { ok: false, error: 'Cannot deliver approved draft: missing forge' }
@@ -2720,6 +2792,7 @@ export class PolicyEngineBridge {
             }
             // If maintainer explicitly supplied custom public feedback text while flipping, post it too.
             if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+              if (isFrozen()) return frozen
               await forge.comment(targetNumber, input.editedBody.trim(), isPull)
             }
           } else if (op === 'updateComment') {
@@ -2751,6 +2824,7 @@ export class PolicyEngineBridge {
               ...(mergedReviewBody ? { body: mergedReviewBody } : {}),
             } as Parameters<Forge['publishReview']>[2]
             const files = await forge.pullFiles(targetNumber!)
+            if (isFrozen()) return frozen
             await forge.publishReview(targetNumber!, headSha, effectivePost, files)
           } else if (op === 'comment' || (!op && existing.kind === 'post_comment')) {
             if (typeof effectiveBody !== 'string') {
@@ -2761,6 +2835,7 @@ export class PolicyEngineBridge {
             const overrideAdd = input.override?.addLabels?.trim()
             const overrideRemove = input.override?.removeLabels?.trim()
             if (targetNumber !== undefined && (overrideAdd || overrideRemove)) {
+              if (isFrozen()) return frozen
               await forge.setLabels(targetNumber, overrideAdd ?? '', overrideRemove ?? '', undefined, isPull)
               deliveredAddLabels = splitLabels(overrideAdd)
               deliveredRemoveLabels = splitLabels(overrideRemove)
@@ -2771,14 +2846,17 @@ export class PolicyEngineBridge {
                   const add = typeof sib.payload.add === 'string' ? sib.payload.add : ''
                   const remove = typeof sib.payload.remove === 'string' ? sib.payload.remove : ''
                   if (add || remove) {
+                    if (isFrozen()) return frozen
                     await forge.setLabels(targetNumber, add, remove, undefined, isPull)
                     deliveredAddLabels = splitLabels(add)
                     deliveredRemoveLabels = splitLabels(remove)
                   }
                 } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
                   const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
+                  if (isFrozen()) return frozen
                   await forge.closeIssue(targetNumber, reason)
                 } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
+                  if (isFrozen()) return frozen
                   await forge.closePull(targetNumber)
                 }
               }
@@ -2794,6 +2872,7 @@ export class PolicyEngineBridge {
             deliveredAddLabels = splitLabels(add)
             deliveredRemoveLabels = splitLabels(remove)
             if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+              if (isFrozen()) return frozen
               await forge.comment(targetNumber!, input.editedBody.trim(), isPull)
             }
           } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
@@ -2813,6 +2892,7 @@ export class PolicyEngineBridge {
               let assignedFallback = false
               if (fallbackLogin && fallbackLogin.toLowerCase() !== targetLogin.toLowerCase() && fallbackLogin !== 'admin') {
                 try {
+                  if (isFrozen()) return frozen
                   await forge.addAssignee(targetNumber!, fallbackLogin, isPull)
                   assignedFallback = true
                 } catch (fallbackErr) {
@@ -2835,8 +2915,8 @@ export class PolicyEngineBridge {
             await forge.closePull(targetNumber!)
           } else if (op === 'merge') {
             const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
-            const mergeRes = await forge.merge(targetNumber!, expectedHeadSha)
-            if (mergeRes.unreadable || mergeRes.merged === false) {
+            const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha)
+            if (mergeRes.unreadable || mergeRes.merged !== true) {
               return { ok: false, error: `Draft merge delivery failed: ${mergeRes.message || 'host did not merge pull request'}` }
             }
           } else {
@@ -2894,11 +2974,6 @@ export class PolicyEngineBridge {
       }
 
       // Determine whether this resolution unblocks a blocking gate so Runtime can immediately advance downstream stages.
-      const isRejectedBlockingDraft = input.decision === 'rejected' && (
-        existing.scenarioId === 'intake_coarse_screening'
-        || existing.scenarioId === 'issue_root_cause_dedup'
-        || (existing.scenarioId === 'issue_missing_info' && !String(existing.payload.add ?? '').includes('passed'))
-      )
       const publishedPrPass = input.decision === 'approved' && !skipPublicWrite
         && outcome === 'publish' && isPull && existing.scenarioId === 'intake_coarse_screening'
         && Boolean(deliveredAddLabels?.includes('pr-check-passed'))
@@ -3015,10 +3090,11 @@ export class PolicyEngineBridge {
     const releasedTakeoverKeys: string[] = []
     const kind = input.isPull ? 'pr' : 'issue'
     const reason = `目标 ${input.isPull ? 'PR' : 'Issue'} #${input.targetNumber} 已${input.state === 'merged' ? '合入' : '关闭'}，自动解除人工接管冻结`
-    const targetKey = `community:${kind}:${input.targetNumber}`
-    if (this.activeTakeoverTickets.has(targetKey) || this.stateStore.isTicketTakenOver(targetKey)) {
+    for (const targetKey of this.targetTakeoverKeys(input.source, expectedRepo, kind, input.targetNumber)) {
+      if (!this.stateStore.isTicketTakenOver(targetKey)) continue
       const targetRec = this.stateStore.getTakeoverSession(targetKey)
       if (this.takeoverBelongsToRepo(targetRec, expectedRepo)) {
+        if (targetRec?.phase === 'taking_over') this.reconcileTakeover(targetKey, { operatorLogin: actor, reason })
         this.resumeTakeover(targetKey, actor, reason, expectedRepo || undefined)
         releasedTakeoverKeys.push(targetKey)
       }
@@ -3027,6 +3103,9 @@ export class PolicyEngineBridge {
       if (ticket.ended) continue
       if (!this.ticketMatchesTarget(ticket, input.targetNumber, input.isPull, input.source)) continue
       if (this.activeTakeoverTickets.has(ticket.id) || this.stateStore.isTicketTakenOver(ticket.id)) {
+        const current = this.stateStore.getTakeoverSession(ticket.id)
+        if (!this.takeoverBelongsToRepo(current, expectedRepo)) continue
+        if (current?.phase === 'taking_over') this.reconcileTakeover(ticket.id, { operatorLogin: actor, reason })
         this.resumeTakeover(ticket.id, actor, reason, expectedRepo || undefined)
         releasedTakeoverKeys.push(ticket.id)
       }
@@ -3136,6 +3215,19 @@ export class PolicyEngineBridge {
     }
   }
 
+  /** Target IDs live in one SQLite keyspace across every connected source and repository. */
+  takeoverTargetKey(source: ForgeSource, repoKey: string, kind: 'issue' | 'pr', number: number): string {
+    return `community:${source}:${encodeURIComponent(repoKey.trim().toLowerCase())}:${kind}:${number}`
+  }
+
+  private targetTakeoverKeys(source: string | undefined, repoKey: string | undefined, kind: 'issue' | 'pr', number: number): string[] {
+    const keys = [`community:${kind}:${number}`]
+    if (source === 'github' || source === 'gitcode') {
+      keys.unshift(this.takeoverTargetKey(source, repoKey || this.currentRepoKey(), kind, number))
+    }
+    return keys
+  }
+
   private takeoverBelongsToRepo(
     rec: Pick<TakeoverSessionRecord, 'repoKey'> | undefined,
     expectedRepo?: string,
@@ -3197,7 +3289,13 @@ export class PolicyEngineBridge {
     return false
   }
 
-  private isTicketOrTargetTakenOver(
+  activeTargetTicketIds(number: number, pull: boolean, source: ForgeSource): string[] {
+    return this.store.tickets.open()
+      .filter(t => !t.ended && this.ticketMatchesTarget(t, number, pull, source))
+      .map(t => t.id)
+  }
+
+  isTicketOrTargetTakenOver(
     ticketId?: string,
     targetNumber?: number,
     isPull?: boolean,
@@ -3212,8 +3310,8 @@ export class PolicyEngineBridge {
     if (typeof targetNumber === 'number' && targetNumber > 0) {
       // Community-native target-keyed takeover (`community:issue:<N>` / `community:pr:<N>`)
       // freezes Gate ③ writes on that Issue/PR even when no internal SA worker ticket exists.
-      const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
-      if (this.activeTakeoverTickets.has(targetKey) && this.stateStore.isTicketTakenOver(targetKey)) {
+      for (const targetKey of this.targetTakeoverKeys(expectedSource, expectedRepo, isPull ? 'pr' : 'issue', targetNumber)) {
+        if (!this.activeTakeoverTickets.has(targetKey) || !this.stateStore.isTicketTakenOver(targetKey)) continue
         const rec = this.stateStore.getTakeoverSession(targetKey)
         if (this.takeoverBelongsToRepo(rec, expectedRepo)) return true
       }
@@ -3221,7 +3319,8 @@ export class PolicyEngineBridge {
         if (ticket.ended) continue
         if (!this.activeTakeoverTickets.has(ticket.id)) continue
         if (!this.ticketMatchesTarget(ticket, targetNumber, Boolean(isPull), expectedSource)) continue
-        if (this.stateStore.isTicketTakenOver(ticket.id)) return true
+        if (this.stateStore.isTicketTakenOver(ticket.id)
+          && this.takeoverBelongsToRepo(this.stateStore.getTakeoverSession(ticket.id), expectedRepo)) return true
       }
     }
     return false
@@ -3242,6 +3341,24 @@ export class PolicyEngineBridge {
     }
   }
 
+  private scheduleSettlement(session: TakeoverSessionRecord): void {
+    const { ticketId, startedAt } = session
+    clearTimeout(this.settlementTimers.get(ticketId))
+    const remaining = Date.parse(session.deadlineAt ?? startedAt) - Date.now()
+    const timer = setTimeout(() => {
+      this.settlementTimers.delete(ticketId)
+      try {
+        const current = this.stateStore.getTakeoverSession(ticketId)
+        if (current?.phase !== 'taking_over' || current.startedAt !== startedAt) return
+        this.reconcileTakeover(ticketId, { timedOut: true })
+      } catch {
+        this.log('policy-engine: takeover settlement failed, writes remain frozen')
+      }
+    }, Math.max(0, remaining))
+    timer.unref()
+    this.settlementTimers.set(ticketId, timer)
+  }
+
   /** Begins Phase 1 (`taking_over`) of two-phase human takeover: revokes all touched `(repo, ref)` WriteLeases and freezes outbound writes pending reconciliation. */
   beginTakeover(
     ticketId: string,
@@ -3250,38 +3367,44 @@ export class PolicyEngineBridge {
     repoKey?: string,
     timeoutMs = 15_000,
   ): TakeoverSessionRecord & { readonly deadlineAt: string } {
-    const resolvedRepoKey = repoKey?.trim() || this.currentRepoKey()
+    const worker = !repoKey && !ticketId.startsWith('community:') ? this.store.tickets.get(ticketId) : undefined
+    const workerSource = worker?.channels.find(c => c.source === 'github' || c.source === 'gitcode')?.source
+    const workerRepo = workerSource === 'github' || workerSource === 'gitcode' ? this.getForges?.()?.get(workerSource)?.repository : undefined
+    const resolvedRepoKey = repoKey?.trim() || workerRepo || this.currentRepoKey()
     const nowMs = Date.now()
     const nowIso = new Date(nowMs).toISOString()
+    if (!Number.isFinite(timeoutMs) || timeoutMs > 2_147_483_647) throw new Error('INVALID_TAKEOVER_TIMEOUT')
+    const existing = this.stateStore.getTakeoverSession(ticketId)
+    if (existing && existing.phase !== 'resumed' && !this.takeoverBelongsToRepo(existing, resolvedRepoKey)) {
+      throw new Error('TAKEOVER_REPOSITORY_CONFLICT')
+    }
+    if (existing?.phase === 'taking_over' && existing.deadlineAt) return { ...existing, deadlineAt: existing.deadlineAt }
     const deadlineAt = new Date(nowMs + Math.max(1000, timeoutMs)).toISOString()
-    const takingOver: TakeoverSessionRecord & { readonly deadlineAt: string } = Object.freeze({
-      ticketId,
-      repoKey: resolvedRepoKey,
-      operatorLogin,
-      phase: 'taking_over' as const,
-      startedAt: nowIso,
-      updatedAt: nowIso,
-      deadlineAt,
-      ...(reason ? { reason } : {}),
+    const takingOver = this.withWriteLock(() => {
+      const activeLeases = this.stateStore.listActiveWriteLeases(resolvedRepoKey)
+      const affected = activeLeases.filter(lease => {
+        if (lease.ticketId === ticketId) return true
+        const attempt = /^community:(github|gitcode):(pr|issue):(\d+):.+$/.exec(lease.ticketId)
+        return attempt && this.targetTakeoverKeys(attempt[1], resolvedRepoKey, attempt[2] === 'pr' ? 'pr' : 'issue', Number(attempt[3])).includes(ticketId)
+      })
+      const pending = affected.filter(l => Date.parse(l.expiresAt) > nowMs).map(l => l.leaseId)
+      const takingOver: TakeoverSessionRecord & { readonly deadlineAt: string } = Object.freeze({
+        ticketId,
+        repoKey: resolvedRepoKey,
+        operatorLogin,
+        phase: 'taking_over' as const,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        deadlineAt,
+        ...(pending.length ? { pendingInFlightActions: Object.freeze(pending) } : {}),
+        ...(reason ? { reason } : {}),
+      })
+      this.stateStore.saveTakeoverSession(takingOver)
+      for (const lease of affected) this.stateStore.revokeWriteLease(lease.leaseId)
+      return takingOver
     })
-    this.stateStore.saveTakeoverSession(takingOver)
     this.activeTakeoverTickets.add(ticketId)
-    // Atomically revoke any active write leases bound to this ticket AND any shared `(repo, targetRef)` leases touched by it
-    const activeLeases = this.stateStore.listActiveWriteLeases(resolvedRepoKey)
-    const touchedRefs = new Set<string>()
-    for (const lease of activeLeases) {
-      if (lease.ticketId === ticketId) {
-        touchedRefs.add(lease.targetRef)
-        this.stateStore.revokeWriteLease(lease.leaseId)
-      }
-    }
-    if (touchedRefs.size > 0) {
-      for (const lease of activeLeases) {
-        if (lease.ticketId !== ticketId && touchedRefs.has(lease.targetRef)) {
-          this.stateStore.revokeWriteLease(lease.leaseId)
-        }
-      }
-    }
+    this.scheduleSettlement(takingOver)
     this.notifyTakeover(ticketId, takingOver)
     return takingOver
   }
@@ -3300,19 +3423,26 @@ export class PolicyEngineBridge {
     const existing = this.stateStore.getTakeoverSession(ticketId)
     const resolvedRepoKey = options?.repoKey?.trim() || existing?.repoKey || this.currentRepoKey()
     const nowIso = new Date().toISOString()
-    const pending = options?.pendingInFlightActions?.length ? Object.freeze([...options.pendingInFlightActions]) : undefined
+    if (existing?.phase !== 'taking_over' || !this.takeoverBelongsToRepo(existing, resolvedRepoKey)) {
+      throw new Error('TAKEOVER_NOT_PENDING')
+    }
+    const actions = options?.pendingInFlightActions ?? existing.pendingInFlightActions
+    const pending = actions?.length ? Object.freeze([...actions]) : undefined
     const record: TakeoverSessionRecord & { readonly pendingInFlightActions?: readonly string[]; readonly timedOut?: boolean } = Object.freeze({
       ticketId,
       repoKey: resolvedRepoKey,
       operatorLogin: options?.operatorLogin ?? existing?.operatorLogin ?? 'maintainer',
       phase: 'handed_over' as const,
-      startedAt: existing?.startedAt ?? nowIso,
+      deadlineAt: existing.deadlineAt,
+      startedAt: existing.startedAt,
       updatedAt: nowIso,
       ...(options?.reason ?? existing?.reason ? { reason: options?.reason ?? existing?.reason } : {}),
       ...(pending ? { pendingInFlightActions: pending } : {}),
       ...(options?.timedOut ? { timedOut: true } : {}),
     })
     this.stateStore.saveTakeoverSession(record)
+    clearTimeout(this.settlementTimers.get(ticketId))
+    this.settlementTimers.delete(ticketId)
     this.activeTakeoverTickets.add(ticketId)
     this.notifyTakeover(ticketId, record)
     return record
@@ -3330,7 +3460,7 @@ export class PolicyEngineBridge {
     opts?: { readonly twoPhase?: boolean; readonly timeoutMs?: number },
   ): TakeoverSessionRecord {
     const phase1 = this.beginTakeover(ticketId, operatorLogin, reason, repoKey, opts?.timeoutMs)
-    if (opts?.twoPhase) return phase1
+    if (opts?.twoPhase || phase1.pendingInFlightActions?.length) return phase1
     return this.reconcileTakeover(ticketId, { operatorLogin, reason, repoKey: phase1.repoKey })
   }
 
@@ -3347,9 +3477,17 @@ export class PolicyEngineBridge {
       updatedAt: nowIso,
       ...(reason ? { reason } : {}),
     })
-    this.stateStore.saveTakeoverSession(record)
+    if (existing?.phase === 'taking_over') throw new Error('TAKEOVER_PENDING_RECONCILIATION')
+    if (!existing || existing.phase === 'resumed' || !this.takeoverBelongsToRepo(existing, resolvedRepoKey)) {
+      throw new Error('TAKEOVER_NOT_ACTIVE')
+    }
+    this.withWriteLock(() => {
+      this.stateStore.saveTakeoverSession(record)
+      this.stateStore.incrementTakeoverGeneration(ticketId, resolvedRepoKey)
+    })
+    clearTimeout(this.settlementTimers.get(ticketId))
+    this.settlementTimers.delete(ticketId)
     this.activeTakeoverTickets.delete(ticketId)
-    this.stateStore.incrementTakeoverGeneration(ticketId, resolvedRepoKey)
     this.notifyTakeover(ticketId, record)
     return record
   }
@@ -3364,11 +3502,12 @@ export class PolicyEngineBridge {
     const ticket = this.store.tickets.get(ticketId)
     if (!ticket) return false
     for (const activeKey of this.activeTakeoverTickets) {
-      const m = /^community:(issue|pr):(\d+)$/i.exec(activeKey)
+      const m = /^community:(?:(github|gitcode):([^:]+):)?(issue|pr):(\d+)$/.exec(activeKey)
       if (!m) continue
-      const num = Number(m[2])
-      const isPull = m[1]!.toLowerCase() === 'pr'
-      if (this.ticketMatchesTarget(ticket, num, isPull) && this.stateStore.isTicketTakenOver(activeKey)) {
+      const source = m[1] === 'github' || m[1] === 'gitcode' ? m[1] : undefined
+      const repo = source ? this.getForges?.()?.get(source)?.repository : undefined
+      if (repo && !this.takeoverBelongsToRepo(this.stateStore.getTakeoverSession(activeKey), repo)) continue
+      if (this.ticketMatchesTarget(ticket, Number(m[4]), m[3] === 'pr', source) && this.stateStore.isTicketTakenOver(activeKey)) {
         return true
       }
     }
@@ -3377,6 +3516,20 @@ export class PolicyEngineBridge {
 
   listActiveTakeoverTicketIds(): readonly string[] {
     return [...this.activeTakeoverTickets]
+  }
+
+  private withWriteLock<T>(fn: () => T): T {
+    const db = this.store.db
+    if (db.isTransaction) return fn()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   acquireWriteLease(input: {
@@ -3392,28 +3545,44 @@ export class PolicyEngineBridge {
       throw new Error(`L-Sys violation: external contributor fork ref "${input.targetRef}" cannot acquire a WriteLease`)
     }
     const resolvedRepo = input.repoKey?.trim() || this.currentRepoKey()
-    const nowMs = Date.now()
-    // Enforce `(repoKey, targetRef)` exclusivity across active non-expired leases
-    for (const active of this.stateStore.listActiveWriteLeases(resolvedRepo)) {
-      if (active.targetRef !== input.targetRef) continue
-      if (Date.parse(active.expiresAt) <= nowMs) continue
-      if (active.ticketId !== input.ticketId) {
+    const ttl = input.ttlMs ?? 30 * 60_000
+    if (!input.ticketId.trim() || !input.expectedParentSha.trim() || !input.holderActor.trim()
+      || !Number.isSafeInteger(ttl) || ttl <= 0 || !input.targetRef.trim() || input.targetRef !== input.targetRef.trim()) {
+      throw new Error('INVALID_WRITE_LEASE')
+    }
+    return this.withWriteLock(() => {
+      const nowMs = Date.now()
+      const target = /^community:(?:(github|gitcode):)?(pr|issue):(\d+)(?::.+)?$/.exec(input.ticketId)
+      const frozen = target
+        ? this.targetTakeoverKeys(target[1], resolvedRepo, target[2] === 'pr' ? 'pr' : 'issue', Number(target[3])).some(key => {
+          const scope = this.stateStore.getTakeoverSession(key)
+          return scope && scope.phase !== 'resumed' && this.takeoverBelongsToRepo(scope, resolvedRepo)
+        })
+        : this.isTicketTakenOver(input.ticketId)
+      if (frozen) {
+        throw new Error('WRITE_LEASE_TAKEN_OVER')
+      }
+      const ref = input.targetRef.replace(/^refs\/heads\//, '')
+      if (!ref) throw new Error('INVALID_WRITE_LEASE')
+      for (const active of this.stateStore.listActiveWriteLeases(resolvedRepo)) {
+        if (active.targetRef.replace(/^refs\/heads\//, '') !== ref) continue
+        if (Date.parse(active.expiresAt) <= nowMs) continue
         throw new Error(`WRITE_LEASE_CONFLICT: active lease "${active.leaseId}" already holds ${resolvedRepo}:${input.targetRef} for ticket ${active.ticketId}`)
       }
-    }
-    const lease: WriteLeaseRecord = Object.freeze({
-      leaseId: `lease_${input.ticketId}_${nowMs}`,
-      repoKey: resolvedRepo,
-      ticketId: input.ticketId,
-      targetRef: input.targetRef,
-      expectedParentSha: input.expectedParentSha,
-      holderActor: input.holderActor,
-      acquiredAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + (input.ttlMs ?? 30 * 60_000)).toISOString(),
-      revoked: false,
+      const lease: WriteLeaseRecord = Object.freeze({
+        leaseId: `lease_${randomUUID()}`,
+        repoKey: resolvedRepo,
+        ticketId: input.ticketId,
+        targetRef: input.targetRef,
+        expectedParentSha: input.expectedParentSha,
+        holderActor: input.holderActor,
+        acquiredAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + (input.ttlMs ?? 30 * 60_000)).toISOString(),
+        revoked: false,
+      })
+      this.stateStore.saveWriteLease(lease)
+      return lease
     })
-    this.stateStore.saveWriteLease(lease)
-    return lease
   }
 
   revokeWriteLease(leaseId: string): void {
@@ -3462,11 +3631,16 @@ export class PolicyEngineBridge {
   }
 
   updateFeatureFlags(patch: Partial<GovernanceFeatureFlags>): GovernanceFeatureFlags {
+    // Never pin unrelated environment defaults when one switch is changed.
+    const saved = this.store.get(KV.policyEngine.featureFlags)
+    const flags = this.slotAdapters.getFeatureFlags()
+    for (const [key, value] of Object.entries(patch)) {
+      if (!Object.hasOwn(flags, key) || typeof value !== 'boolean') throw new Error('Invalid governance feature flag: ' + key)
+    }
+    this.store.set(KV.policyEngine.featureFlags, { ...saved, ...patch })
     const next = this.slotAdapters.updateFeatureFlags(patch)
-    this.store.set(KV.policyEngine.featureFlags, { ...next })
-    // Re-sync L-Repo slot_plugins when thirdPartySlotManifestLoader is enabled
-    if (next.thirdPartySlotManifestLoader) {
-      this.syncCompiledSlotPlugins(this.getCompiled())
+    if (next.thirdPartySlotManifestLoader && !flags.thirdPartySlotManifestLoader) {
+      for (const repoKey of this.activeRepoKeys()) this.syncCompiledSlotPlugins(this.getCompiled(repoKey))
     }
     return next
   }
@@ -3484,6 +3658,8 @@ export class PolicyEngineBridge {
   async evaluateExternalContributorTrust(input: {
     readonly repository: string
     readonly itemType: 'issue' | 'pr'
+    readonly number?: number
+    readonly platform?: string
     readonly authorLogin: string
     readonly title: string
     readonly body: string
@@ -3497,6 +3673,8 @@ export class PolicyEngineBridge {
   async evaluateExternalMaintainerTriage(input: {
     readonly repository: string
     readonly itemType: 'issue' | 'pr'
+    readonly number?: number
+    readonly platform?: string
     readonly authorLogin: string
     readonly title: string
     readonly changedPaths: readonly string[]
@@ -3599,7 +3777,12 @@ export class PolicyEngineBridge {
     })
   }
 
+  getCriterionCandidate(candidateId: string): PersistedCriterionCandidateRecord | undefined {
+    return this.stateStore.getCriterionCandidate(candidateId)
+  }
+
   confirmCriterionCandidate(input: {
+    readonly repoKey?: string
     readonly candidateId: string
     readonly confirmedBy: string
     readonly confirmedByMaintainer: boolean
@@ -3608,8 +3791,8 @@ export class PolicyEngineBridge {
     return this.stateStore.confirmCriterionCandidate(input)
   }
 
-  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt?: string): boolean {
-    return this.stateStore.rejectCriterionCandidate(candidateId, operatorLogin, rejectedAt)
+  rejectCriterionCandidate(candidateId: string, operatorLogin: string, rejectedAt?: string, repoKey?: string): boolean {
+    return this.stateStore.rejectCriterionCandidate(candidateId, operatorLogin, rejectedAt, repoKey)
   }
 
   listCriterionCandidates(filter?: {
@@ -3692,12 +3875,14 @@ export class PolicyEngineBridge {
       verificationEvidence: this.stateStore.listVerificationEvidence({ repoKey: repoKeys, limit }),
       criterionCandidates: this.stateStore.listCriterionCandidates({ repoKey: repoKeys, limit }),
       retroactiveDiffs: this.listRetroactiveDiffs(limit, targetRepoKey),
-      registeredSlotPlugins: this.slotAdapters.listRegisteredThirdPartyPlugins(),
+      registeredSlotPlugins: this.slotAdapters.listRegisteredThirdPartyPlugins(repoKeys),
       ingress: this.ingressDispatcher.stats(),
     }
   }
 
   dispose(): void {
+    for (const timer of this.settlementTimers.values()) clearTimeout(timer)
+    this.settlementTimers.clear()
     for (const dispose of this.bridgeDisposers.splice(0).reverse()) {
       try { dispose() } catch { /* ignore teardown errors */ }
     }

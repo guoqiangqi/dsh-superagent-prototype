@@ -107,6 +107,7 @@ export interface SaPolicyEngineBridgeLike {
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
   startTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
   resumeTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
+  takeoverTargetKey?(source: 'github' | 'gitcode', repoKey: string, kind: 'issue' | 'pr', number: number): string
   isTicketTakenOver(ticketId: string): boolean
   auditView?(limit?: number, targetRepoKey?: string): {
     readonly activeLeases: readonly WriteLeaseRecord[]
@@ -899,11 +900,19 @@ export function createSaPolicyEngineBridgeGatewayHost(
     return (rec.phase === 'taking_over' || rec.phase === 'handed_over') && takeoverMatchesActiveRepo(rec)
   }
 
+  // Existing installations may still have a target-only key. Never drop its active freeze.
+  const targetKeys = (kind: 'issue' | 'pr', number: number): string[] => {
+    const legacy = `community:${kind}:${number}`
+    const source = resolveHostPlatform() === 'github' ? 'github' : 'gitcode'
+    const scoped = options.policyEngine.takeoverTargetKey?.(source, options.getRepository(), kind, number)
+    return scoped ? [scoped, legacy] : [legacy]
+  }
+
   const isAnyBoundTicketTakenOver = (ticketId?: string, targetNumber?: number, isPull?: boolean): boolean => {
     if (ticketId) {
       const parsed = parseCommunityTargetRef(ticketId)
       if (parsed) {
-        if (isStoreKeyTakenOverForActiveRepo(parsed.storeKey)) return true
+        if (targetKeys(parsed.kind, parsed.number).some(isStoreKeyTakenOverForActiveRepo)) return true
         if (findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr').some(t => isStoreKeyTakenOverForActiveRepo(t.id))) {
           return true
         }
@@ -912,8 +921,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
     }
     if (typeof targetNumber === 'number' && targetNumber > 0) {
-      const targetKey = `community:${isPull ? 'pr' : 'issue'}:${targetNumber}`
-      if (isStoreKeyTakenOverForActiveRepo(targetKey)) return true
+      if (targetKeys(isPull ? 'pr' : 'issue', targetNumber).some(isStoreKeyTakenOverForActiveRepo)) return true
       if (findBoundOpenSaTickets(targetNumber, Boolean(isPull)).some(t => isStoreKeyTakenOverForActiveRepo(t.id))) {
         return true
       }
@@ -977,7 +985,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
       takeoverStatus: (ticketId: string): TakeoverSession | undefined => {
         const parsed = parseCommunityTargetRef(ticketId)
         if (parsed) {
-          let rec = options.policyEngine.stateStore.getTakeoverSession(parsed.storeKey)
+          const key = targetKeys(parsed.kind, parsed.number).find(isStoreKeyTakenOverForActiveRepo)
+          let rec = key ? options.policyEngine.stateStore.getTakeoverSession(key) : undefined
           if (!rec || (rec.phase !== 'taking_over' && rec.phase !== 'handed_over') || !takeoverMatchesActiveRepo(rec)) {
             rec = undefined
             for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
@@ -996,12 +1005,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
             state: rec.phase,
             initiatedBy: rec.operatorLogin,
             initiatedAt: rec.startedAt,
-            deadlineAt: rec.updatedAt,
+            deadlineAt: rec.deadlineAt ?? rec.updatedAt,
             revokedLeaseIds: [],
-            pendingInFlightActions: [],
-            timedOutWithChecklist: false,
-            generation: options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, options.getRepository().trim() || undefined)
-              ?? ticketGenerations.get(parsed.storeKey)
+            pendingInFlightActions: rec.pendingInFlightActions ?? [],
+            timedOutWithChecklist: rec.timedOut === true,
+            generation: options.policyEngine.getTakeoverGeneration?.(rec.ticketId, options.getRepository().trim() || undefined)
+              ?? ticketGenerations.get(rec.ticketId)
               ?? 1,
           }
         }
@@ -1014,10 +1023,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
           state: rec.phase,
           initiatedBy: rec.operatorLogin,
           initiatedAt: rec.startedAt,
-          deadlineAt: rec.updatedAt,
+          deadlineAt: rec.deadlineAt ?? rec.updatedAt,
           revokedLeaseIds: [],
-          pendingInFlightActions: [],
-          timedOutWithChecklist: false,
+          pendingInFlightActions: rec.pendingInFlightActions ?? [],
+          timedOutWithChecklist: rec.timedOut === true,
           generation: options.policyEngine.getTakeoverGeneration?.(ticketId, options.getRepository().trim() || undefined) ?? ticketGenerations.get(ticketId) ?? 1,
         }
       },
@@ -1030,28 +1039,31 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const activeLeases = options.policyEngine.auditView?.(undefined, options.getRepository().trim() || undefined).activeLeases ?? []
         if (parsed) {
           const boundSaTickets = findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')
-          const matchIds = new Set<string>([parsed.storeKey, ...boundSaTickets.map(t => t.id)])
+          const storeKey = targetKeys(parsed.kind, parsed.number)[0]!
+          const matchIds = new Set<string>([storeKey, ...boundSaTickets.map(t => t.id)])
+          const source = resolveHostPlatform() === 'github' ? 'github' : 'gitcode'
           const revokedLeaseIds = activeLeases
-            .filter(l => matchIds.has(l.ticketId) && !l.revoked)
+            .filter(l => !l.revoked && (matchIds.has(l.ticketId)
+              || l.ticketId.startsWith(`community:${source}:${parsed.kind}:${parsed.number}:`)))
             .map(l => l.leaseId)
           // Persist target-keyed community takeover AND silently freeze/cancel all bound internal SA worker tickets
           const repoScope = options.getRepository().trim() || undefined
-          const rec = options.policyEngine.startTakeover(parsed.storeKey, input.operatorLogin, undefined, repoScope)
+          const rec = options.policyEngine.startTakeover(storeKey, input.operatorLogin, undefined, repoScope)
           for (const saTicket of boundSaTickets) {
             options.policyEngine.startTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
           }
-          const gen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, repoScope)
-            ?? ticketGenerations.get(parsed.storeKey)
+          const gen = options.policyEngine.getTakeoverGeneration?.(storeKey, repoScope)
+            ?? ticketGenerations.get(storeKey)
             ?? 1
           return {
             ticketId: parsed.canonicalId,
             state: rec.phase === 'taking_over' ? 'taking_over' : 'handed_over',
             initiatedBy: rec.operatorLogin,
             initiatedAt: rec.startedAt,
-            deadlineAt: rec.updatedAt,
+            deadlineAt: rec.deadlineAt ?? rec.updatedAt,
             revokedLeaseIds,
-            pendingInFlightActions: [],
-            timedOutWithChecklist: false,
+            pendingInFlightActions: rec.pendingInFlightActions ?? [],
+            timedOutWithChecklist: rec.timedOut === true,
             generation: gen,
           }
         }
@@ -1065,10 +1077,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
           state: rec.phase === 'taking_over' ? 'taking_over' : 'handed_over',
           initiatedBy: rec.operatorLogin,
           initiatedAt: rec.startedAt,
-          deadlineAt: rec.updatedAt,
+          deadlineAt: rec.deadlineAt ?? rec.updatedAt,
           revokedLeaseIds,
-          pendingInFlightActions: [],
-          timedOutWithChecklist: false,
+          pendingInFlightActions: rec.pendingInFlightActions ?? [],
+          timedOutWithChecklist: rec.timedOut === true,
           generation: gen,
         }
       },
@@ -1080,15 +1092,19 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const parsed = parseCommunityTargetRef(input.ticketId)
         if (parsed) {
           const repoScope = options.getRepository().trim() || undefined
-          options.policyEngine.resumeTakeover(parsed.storeKey, input.operatorLogin, undefined, repoScope)
+          const keys = targetKeys(parsed.kind, parsed.number).filter(isStoreKeyTakenOverForActiveRepo)
+          const storeKey = keys[0] ?? targetKeys(parsed.kind, parsed.number)[0]!
+          for (const key of keys) {
+            options.policyEngine.resumeTakeover(key, input.operatorLogin, undefined, repoScope)
+          }
           for (const saTicket of findBoundOpenSaTickets(parsed.number, parsed.kind === 'pr')) {
             if (options.policyEngine.stateStore.isTicketTakenOver(saTicket.id)) {
               options.policyEngine.resumeTakeover(saTicket.id, input.operatorLogin, undefined, repoScope)
             }
           }
-          const persistedGen = options.policyEngine.getTakeoverGeneration?.(parsed.storeKey, repoScope)
-          const nextGen = persistedGen ?? ((ticketGenerations.get(parsed.storeKey) ?? 1) + 1)
-          ticketGenerations.set(parsed.storeKey, nextGen)
+          const persistedGen = options.policyEngine.getTakeoverGeneration?.(storeKey, repoScope)
+          const nextGen = persistedGen ?? ((ticketGenerations.get(storeKey) ?? 1) + 1)
+          ticketGenerations.set(storeKey, nextGen)
           if (ticketGenerations.size > 1_000) {
             const oldest = ticketGenerations.keys().next().value
             if (oldest !== undefined) ticketGenerations.delete(oldest)
@@ -1255,7 +1271,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const openSaTickets = (options.runtime?.store.tickets.open() ?? []).filter(t => !t.ended && ticketMatchesActiveSource(t))
     const byPublicId = new Map<string, TakeoverSession>()
     for (const rawId of rawIds) {
-      const parsed = parseCommunityTargetRef(rawId)
+      const scoped = /^community:(github|gitcode):[^:]+:(issue|pr):(\d+)$/.exec(rawId)
+      if (scoped && !targetKeys(scoped[2] === 'pr' ? 'pr' : 'issue', Number(scoped[3])).includes(rawId)) continue
+      const parsed = parseCommunityTargetRef(scoped ? `${scoped[2]}#${scoped[3]}` : rawId)
       if (parsed) {
         if (isTargetKnownClosed(parsed.kind, parsed.number)) continue
         const session = hubProjection.writeLeases.takeoverStatus(parsed.canonicalId)

@@ -4,6 +4,10 @@
 
 配套指标体系、实仓取证与跨角色对齐清单见：[贡献者可信画像与准入拦截指标对齐清单_v0.1.md](docs/贡献者可信画像与准入拦截指标对齐清单_v0.1.md)；团队交付包安装与 SA 接入速查见：[BUNDLE_GUIDE.md](BUNDLE_GUIDE.md)。
 
+## 接入 SuperAgent 主流程
+
+`COMMUNITY_ENABLE_PROFILE_PLUGINS` 默认关闭。启用后，GitCode 和 AtomGit 读取 `CANN_CONTRIBUTOR_STORE_PATH`，GitHub 独立读取 `CANN_GITHUB_CONTRIBUTOR_STORE_PATH`。请分别指定只读 JSON 或 SQLite 快照，按实际平台分库存放，仓库名须与目标单匹配。未配置或读取失败时沿用内置规则，不加载演示样本。主流程以确定性模式调用，只记录准入建议，不据此执行隔离或放宽检视。
+
 ## 架构定位与安全边界
 
 - **所属层级**：v1.0 架构 **L4 无状态领域插件**（静态契约清单见 [plugin-manifest.json](plugin-manifest.json)，标准插槽绑定 `issue.intake-dedup`、`pr.intake-dedup`、`pr.eval-dispatch`）。

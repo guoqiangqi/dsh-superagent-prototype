@@ -571,6 +571,7 @@ def recommend_assignees(
         repository=work_item.repository,
         platform=work_item.platform,
         store_path=payload.get("store_path"),
+        require_repository_match=payload.get("require_repository_match", False),
         inline_scope=payload.get("scope"),
         inline_profiles=payload.get("profiles"),
         owners_text=payload.get("owners_text"),

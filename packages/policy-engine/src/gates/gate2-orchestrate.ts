@@ -19,6 +19,13 @@ function uniqueStrings(items: readonly string[]): readonly string[] {
   return Object.freeze([...new Set(items)])
 }
 
+// The planning and acceptance paths must agree. An unknown diff cannot waive a required job.
+export function matchingVerificationRules(compiled: CompiledPolicy, branch: string, paths: readonly string[]) {
+  return compiled.verification.rules.filter(rule =>
+    matchesTargetBranch(rule.targetBranches, branch)
+    && (!paths.length || !rule.paths.length || paths.some(path => matchesAnyGlob(rule.paths, path))))
+}
+
 export const resolveExecutionPlan: ResolveExecutionPlanFn = (
   compiled: CompiledPolicy,
   manifests: ReadonlyMap<string, PluginManifest>,
@@ -67,6 +74,19 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
       explicitSlotId: manifest.slotId,
     })
 
+    const binding = resolvedSlot && compiled.orchestration.slotPlugins?.[resolvedSlot.slotId]
+    // Only select a replacement that the host actually supplied for this slot, version and stage.
+    // Keep the built-in fallback when the replacement is absent or disabled. Floors always run.
+    if (binding && !isFloor && input.enableSlotOverrides) {
+      const selected = validatedManifests.find(m => m.slotId === binding.slotId
+        && m.pluginId === binding.pluginId && m.version === binding.version
+        && m.triggersOnStages.includes(input.stage)
+        && compiled.orchestration.plugins[m.pluginId]?.enabled !== false
+        && resolveEffectiveEgressMode(m.scenarioId ? compiled.egress.scenarios[m.scenarioId] : 'auto',
+          input.circuitState, m.scenarioId, m.pluginId).effectiveMode !== 'off')
+      if (selected ? selected !== manifest : !resolvedSlot!.defaultPluginIds.includes(manifest.pluginId)) continue
+    }
+
     runnablePlugins.push(
       Object.freeze({
         pluginId: manifest.pluginId,
@@ -88,20 +108,13 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
   })
 
   // 4. Resolve verification matrix (required CI jobs, NPU hardware tags, doc-only exemption)
-  const isDocOnlyExempt =
-    input.changedPaths.length > 0
+  // An explicit empty changeset has no files to schedule. Live adapters conservatively
+  // apply all branch rules if the platform cannot establish the changed file list.
+  const matchedRules = input.changedPaths.length ? matchingVerificationRules(compiled, input.targetBranch, input.changedPaths) : []
+  const isDocOnlyExempt = input.changedPaths.length > 0
     && compiled.business.workflow.requireCiForMerge !== true
-    && input.changedPaths.every(filePath => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, filePath))
-    && !compiled.verification.rules.some(rule =>
-      matchesTargetBranch(rule.targetBranches, input.targetBranch)
-      && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
-      && (rule.paths.length === 0 || input.changedPaths.some(path => matchesAnyGlob(rule.paths, path))))
-
-  const matchedRules = compiled.verification.rules.filter(rule => {
-    if (!matchesTargetBranch(rule.targetBranches, input.targetBranch)) return false
-    if (input.changedPaths.length === 0) return false
-    return rule.paths.length === 0 || input.changedPaths.some(filePath => matchesAnyGlob(rule.paths, filePath))
-  })
+    && input.changedPaths.every(path => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, path))
+    && !matchedRules.some(rule => rule.requiredCiJobs.length || rule.requiredHardwareLabels.length)
 
   return Object.freeze({
     runnablePlugins: Object.freeze(runnablePlugins),

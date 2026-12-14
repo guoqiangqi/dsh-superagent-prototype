@@ -536,4 +536,29 @@ export function assertSlotAssetWriteSafety(input: {
       `Verification evidence sub-store "${input.subStoreId}" only accepts objective machine fact appends (auto_append_fact)`,
     )
   }
+  const slot = WORKFLOW_PLUGIN_SLOT_REGISTRY[input.slotId]
+  if (!slot?.writesTo?.some(w => w.subStoreId === input.subStoreId && w.writeMode === input.writeMode)) {
+    throw new PolicyInvariantError('SLOT_ASSET_WRITE_DENIED',
+      `Slot "${input.slotId}" cannot use "${input.writeMode}" on "${input.subStoreId}"`)
+  }
+}
+
+/** A replacement inherits at most its slot's permissions, never those of the orchestration host. */
+export function assertSlotPluginAssets(
+  slotId: WorkflowPluginSlotId,
+  reads: readonly SharedAssetSubStoreId[],
+  writes: readonly { readonly subStoreId: SharedAssetSubStoreId; readonly writeMode: SlotAssetWriteMode }[],
+): void {
+  const slot = WORKFLOW_PLUGIN_SLOT_REGISTRY[slotId]
+  for (const subStoreId of reads) {
+    if (!slot?.readsFrom?.includes(subStoreId)) {
+      throw new PolicyInvariantError('SLOT_ASSET_READ_DENIED', `Slot "${slotId}" cannot read "${subStoreId}"`)
+    }
+  }
+  for (const { subStoreId, writeMode } of writes) {
+    assertSlotAssetWriteSafety({ slotId, subStoreId, writeMode, confirmedByMaintainer: false })
+    if (writeMode === 'record_profile_feedback') {
+      throw new PolicyInvariantError('SLOT_DIRECT_PROFILE_WRITE_DENIED', 'Only the host may record confirmed profile feedback')
+    }
+  }
 }

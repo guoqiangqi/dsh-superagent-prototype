@@ -620,6 +620,7 @@ def parse_sig_readme_maintainers(readme_text: str) -> list[str]:
 def _load_json_store(
     path: Path,
     repository: str,
+    require_repository_match: bool = False,
 ) -> tuple[dict[str, ContributorProfile], str | None, dict[str, Any], dict[str, set[str]]]:
     if not path.is_file():
         raise TrustGateError(f"未找到贡献者画像库文件：{path}", code="store_not_found")
@@ -675,6 +676,8 @@ def _load_json_store(
                 repo_block = payload
                 repo_bound = False
 
+    if require_repository_match and not repo_bound:
+        raise TrustGateError("画像库未绑定目标仓库。", code="store_invalid")
     raw_profiles = repo_block.get("profiles") or []
     if not isinstance(raw_profiles, list):
         raise TrustGateError("画像库 profiles 字段须为数组。", code="store_invalid")
@@ -691,6 +694,7 @@ def _load_json_store(
 def _load_sqlite_store(
     path: Path,
     repository: str,
+    require_repository_match: bool = False,
 ) -> tuple[dict[str, ContributorProfile], str | None, dict[str, Any], dict[str, set[str]]]:
     if not path.is_file():
         raise TrustGateError(f"未找到 SQLite 贡献者画像库文件：{path}", code="store_not_found")
@@ -714,6 +718,8 @@ def _load_sqlite_store(
             "SELECT profile_json FROM contributor_profiles WHERE LOWER(repository) = LOWER(?)",
             (repository,),
         ).fetchall()
+        if require_repository_match and not rows and str(coverage.get("repository", "")).lower() != repository.lower():
+            raise TrustGateError("画像库未绑定目标仓库。", code="store_invalid")
         profiles_map: dict[str, ContributorProfile] = {}
         for r in rows:
             prof = ContributorProfile.from_dict(json.loads(r["profile_json"]))
@@ -772,6 +778,7 @@ def resolve_contributor_context(
     *,
     work_item: WorkItem,
     store_path: str | None,
+    require_repository_match: bool = False,
     inline_profile: dict[str, Any] | None,
     inline_profiles: list[dict[str, Any]] | None,
     owners_text: str | None,
@@ -793,9 +800,9 @@ def resolve_contributor_context(
         raw_path = Path(store_path).expanduser()
         resolved_path = raw_path if raw_path.is_absolute() else (PLUGIN_ROOT / raw_path).resolve()
         if resolved_path.suffix.lower() in (".sqlite", ".db", ".sqlite3"):
-            profiles_map, synced_at, coverage, raw_cov_sets = _load_sqlite_store(resolved_path, work_item.repository)
+            profiles_map, synced_at, coverage, raw_cov_sets = _load_sqlite_store(resolved_path, work_item.repository, require_repository_match)
         else:
-            profiles_map, synced_at, coverage, raw_cov_sets = _load_json_store(resolved_path, work_item.repository)
+            profiles_map, synced_at, coverage, raw_cov_sets = _load_json_store(resolved_path, work_item.repository, require_repository_match)
         has_store = True
 
     author_key = work_item.author.lower()

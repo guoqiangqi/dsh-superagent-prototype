@@ -7,6 +7,7 @@ import type { ReviewFile } from '../plugins/review/registry.ts'
 import { unwrapTwinProvenance } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
+import { confirmsRepositoryWrite } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
@@ -23,6 +24,7 @@ interface RawItem {
   assignee?: Person | null
   assignees?: Person[] | null
   head?: { sha?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
+  base?: { ref?: string; sha?: string } | null
   maintainer_can_modify?: boolean
   pipeline_status?: string | null
   draft?: boolean
@@ -80,6 +82,8 @@ function itemOf(raw: RawItem, number: number, pull: boolean, agentLogin?: string
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
     ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
+    ...raw.base?.ref ? { baseRef: raw.base.ref } : {},
+    ...raw.base?.sha ? { baseSha: raw.base.sha } : {},
     ...(raw.head?.repo?.full_name || raw.head?.repo?.path_with_namespace ? { headRepo: raw.head.repo.full_name || raw.head.repo.path_with_namespace } : {}),
     ...raw.maintainer_can_modify !== undefined ? { maintainerCanModify: raw.maintainer_can_modify } : {},
     ...pull ? { pullRequest: true } : {},
@@ -169,6 +173,11 @@ export class GitcodeForge implements Forge {
       return name ? [name] : []
     })
   }
+  async hasRepositoryWrite(login: string, signal?: AbortSignal): Promise<boolean> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(login)) return false
+    const path = `collaborators/${encodeURIComponent(login)}/permission`
+    return confirmsRepositoryWrite(await this.client.get<unknown>(path, signal), login, this.source)
+  }
   async maintainers(file = 'MAINTAINERS', signal?: AbortSignal): Promise<string> {
     return (await this.readFile(file, undefined, signal)) ?? ''
   }
@@ -222,7 +231,10 @@ export class GitcodeForge implements Forge {
       const item = await this.load(number, false, signal)
       if (item.state === 'closed') return
       await this.client.form('PATCH', `issues/${number}`, { title: item.title, state: 'close' }, signal)
-    } catch (error) { if (!(error instanceof GitcodeError) || (error.status !== 422 && error.status !== 400)) throw error }
+    } catch (error) {
+      if (!(error instanceof GitcodeError) || (error.status !== 422 && error.status !== 400)
+        || (await this.load(number, false, signal)).state !== 'closed') throw error
+    }
   }
   async closePull(number: number, signal?: AbortSignal): Promise<void> {
     await this.client.json('PATCH', `pulls/${number}`, { state: 'closed' }, signal)
@@ -230,7 +242,8 @@ export class GitcodeForge implements Forge {
   async merge(number: number, expectedHeadSha?: string, signal?: AbortSignal): Promise<ForgeMerge> {
     if (expectedHeadSha) {
       const current = await this.load(number, true, signal)
-      if (current.head?.sha && current.head.sha !== expectedHeadSha) {
+      if (!current.head?.sha) return { merged: false, message: '无法确认当前 PR 的提交版本，请刷新后重试。' }
+      if (current.head.sha !== expectedHeadSha) {
         return { merged: false, message: `Head commit moved to ${current.head.sha}; retry on the new commit.` }
       }
     }
@@ -255,11 +268,14 @@ export class GitcodeForge implements Forge {
     return { state: 'unknown', detail: status }
   }
   async failedCheckLogs(number: number, signal?: AbortSignal): Promise<{ jobName?: string; detail: string } | undefined> {
-    // Prefer latest CI / robot failure summary from PR comments (AtomGit / GitCode `cann-robot` posts structured gate tables)
+    // Never let third-party comments alone trigger automatic retries.
+    const status = await this.checkStatus(number, signal).catch(() => ({ state: 'unknown' as const }))
+    if (status.state !== 'failure') return undefined
     const comments = await this.comments(number, true, signal).catch(() => [] as ForgeComment[])
     for (let i = comments.length - 1; i >= 0; i--) {
+      if (comments[i]?.actor.toLowerCase() !== 'cann-robot') continue
       const text = comments[i]?.text ?? ''
-      if (/(?:FAILURE|FAILED|compile_failed|gate|pipeline.*fail|编译失败|门禁失败)/i.test(text)) {
+      if (/(?:FAILURE|FAILED|compile_failed|pipeline.*fail|编译失败|门禁失败)/i.test(text)) {
         const jobMatch = /(?:job|任务|检查项)[:：\s`|]+([A-Za-z0-9_./() -]{2,80})/i.exec(text)
         return {
           ...(jobMatch?.[1]?.trim() ? { jobName: jobMatch[1].trim() } : {}),
@@ -267,11 +283,7 @@ export class GitcodeForge implements Forge {
         }
       }
     }
-    const status = await this.checkStatus(number, signal).catch(() => ({ state: 'unknown' as const }))
-    if (status.state === 'failure') {
-      return { jobName: 'gitcode-pipeline', detail: status.detail ?? 'GitCode pipeline failed' }
-    }
-    return undefined
+    return { jobName: 'gitcode-pipeline', detail: status.detail ?? 'GitCode pipeline failed' }
   }
   async rerunFailedChecks(number: number, signal?: AbortSignal): Promise<boolean> {
     // Attempt native GitCode pipeline retry endpoint first; fail open cleanly if host does not expose it

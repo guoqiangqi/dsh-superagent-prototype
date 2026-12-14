@@ -8,7 +8,7 @@
  *   - Layer 2: 4 Service Control Objects / 5 Governance Workflow Stages
  *   - Layer 3: 5-column comparison matrix (`Rule | Platform Red-Line | Community Floor & Fallback (Manager) | Repo Policy (YAML) | Effective`)
  */
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { formatProjectDisplayName, formatProjectOptionLabel, formatProjectRepos, formatRepoWithPlatform, getActiveProject, setActiveProject } from './api.ts'
 import {
@@ -26,6 +26,7 @@ import { useOptionalSettings } from './settings-kit.tsx'
 
 type EffectiveData = ApiResponse<'GET policy/effective'>
 type AuditData = ApiResponse<'GET policy/audit'>
+type CriterionQueue = ApiResponse<'GET policy/criteria'>
 type ValidateData = ApiResponse<'POST policy/validate'>
 type RbacSimData = ApiResponse<'POST policy/simulate-rbac'>
 type ProjectRow = ApiResponse<'GET community/projects'>['items'][number]
@@ -406,6 +407,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   const [effective, setEffective] = useState<EffectiveData>()
   const [audit, setAudit] = useState<AuditData>()
+  const [criteria, setCriteria] = useState<CriterionQueue>()
+  const requestId = useRef(0)
   const [projects, setProjects] = useState<ProjectRow[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -499,6 +502,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const [simQuarantined, setSimQuarantined] = useState(false)
   const [simResult, setSimResult] = useState<RbacSimData>()
 
+  const boundOperator = criteria?.reviewerLogin ?? (effective?.access && !effective.access.owner ? effective.access.principal : undefined)
+  const panelOperator = boundOperator || operatorLogin.trim() || 'panel-admin'
+
   const updateOperatorLogin = (val: string) => {
     setOperatorLogin(val)
     try { localStorage.setItem(OPERATOR_STORAGE_KEY, val) } catch { /* ignore */ }
@@ -588,20 +594,27 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     const proj = targetProject ?? inspectedProject
     const lim = limitOverride ?? auditLimit
     const repoArg = targetRepoKey !== undefined ? targetRepoKey : inspectedRepoKey
+    const request = ++requestId.current
     setError('')
     try {
-      const [eff, aud, list] = await Promise.all([
+      const [eff, aud, list, pending] = await Promise.all([
         call('GET policy/effective', { project: proj, ...(repoArg ? { query: { repo: repoArg } } : {}) }),
         call('GET policy/audit', { query: { limit: lim }, project: proj }),
         call('GET community/projects').catch(() => ({ items: [] as ProjectRow[] })),
+        call('GET policy/criteria', { query: { status: 'pending', limit: 500, repoKey: repoArg }, project: proj }),
       ])
+      if (request !== requestId.current) return
       setEffective(eff)
       setAudit(aud)
+      setCriteria(pending)
       setProjects(list.items)
       hydrateForms(eff)
       setCandidateYaml(eff.repoPolicy?.rawYaml || eff.effectiveYaml)
       setCommunityYaml(eff.communityYaml)
     } catch (err) {
+      if (request !== requestId.current) return
+      setCriteria(undefined)
+      setAudit(undefined)
       setError(err instanceof Error ? err.message : String(err))
     }
   }, [call, inspectedProject, inspectedRepoKey, auditLimit])
@@ -614,6 +627,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     if (savedOrgSnapshot && JSON.stringify(orgForm) !== savedOrgSnapshot) {
       if (!window.confirm('当前社区策略表单有未保存修改，切换仓库将放弃这些修改，确认继续？')) return
     }
+    ++requestId.current
+    setCriteria(undefined)
+    setAudit(undefined)
     setInspectedProject(projectId)
     setInspectedRepoKey(repoKey)
     setValidation(undefined)
@@ -703,7 +719,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         project: inspectedProject,
         body: {
           patch,
-          operatorLogin: operatorLogin.trim() || 'panel-admin',
+          operatorLogin: panelOperator,
           ...(effective ? { expectedRevision: effective.revision } : {}),
         },
       })
@@ -763,7 +779,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         project: inspectedProject,
         body: {
           yaml: candidateYaml,
-          operatorLogin: operatorLogin.trim() || 'panel-admin',
+          operatorLogin: panelOperator,
           ...(effective ? { expectedRevision: effective.revision } : {}),
         },
       })
@@ -796,7 +812,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   }
 
   const resetCircuit = async (targetKey: string) => {
-    const op = operatorLogin.trim() || 'panel-admin'
+    const op = panelOperator
     const reason = resetReason.trim() || 'Reset via Policy Center'
     if (forceResetCooldown && !window.confirm(`确认跳过冷却期强制恢复「${targetKey}」？`)) return
     setBusy(true); setError(''); setNotice('')
@@ -847,7 +863,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   }
 
   const resolveDraft = async (draftId: string, decision: 'approved' | 'rejected') => {
-    const op = operatorLogin.trim() || 'panel-admin'
+    const op = audit?.featureFlags.livePlatformPermissionCheck ? boundOperator : panelOperator
+    if (!op) { setError('请先绑定本机操作人账号'); return }
     setBusy(true); setError(''); setNotice('')
     try {
       const res = await call('POST policy/drafts/:id/resolve', {
@@ -862,13 +879,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     } finally { setBusy(false) }
   }
 
-  const handleCriterion = async (candidateId: string, action: 'confirm' | 'reject') => {
-    const op = operatorLogin.trim() || 'panel-admin'
+  const handleCriterion = async ({ candidateId, repoKey }: CriterionQueue['items'][number], action: 'confirm' | 'reject') => {
+    if (!criteria?.reviewableIds.includes(candidateId)) return
     setBusy(true); setError(''); setNotice('')
     try {
       const res = action === 'confirm'
-        ? await call('POST policy/criteria/:id/confirm', { project: inspectedProject, id: candidateId, body: { operatorLogin: op } })
-        : await call('POST policy/criteria/:id/reject', { project: inspectedProject, id: candidateId, body: { operatorLogin: op } })
+        ? await call('POST policy/criteria/:id/confirm', { project: inspectedProject, id: candidateId, body: { repoKey } })
+        : await call('POST policy/criteria/:id/reject', { project: inspectedProject, id: candidateId, body: { repoKey } })
       if (!res.ok) setError(res.error ?? '候选判据处理失败')
       else { setNotice(`候选判据 ${candidateId}：${action === 'confirm' ? '已由维护者确认晋升入工程判据库' : '已驳回'}`); await reload(inspectedProject) }
     } catch (err) {
@@ -877,18 +894,20 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   }
 
   const toggleFeatureFlag = async (key: string, nextVal: boolean) => {
+    if (!audit?.canEditFeatureFlags || !window.confirm(`确认${nextVal ? '开启' : '关闭'} ${key}？将影响当前项目全部绑定仓库，并在重启后保留。`)) return
     setBusy(true); setError(''); setNotice('')
     try {
-      await call('POST policy/feature-flags', { project: inspectedProject, body: { [key]: nextVal } as Record<string, boolean> })
-      setNotice(`特性开关 ${key} 已切换为 ${nextVal ? '开启' : '关闭（零副作用）'}`)
+      await call('POST policy/feature-flags', { project: inspectedProject, body: { [key]: nextVal } })
+      setNotice(`特性开关 ${key} 已切换为 ${nextVal ? '开启' : '关闭'}`)
       await reload(inspectedProject)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
   }
 
-  const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending') ?? []
-  const pendingCriteria = audit?.criterionCandidates.filter(c => c.status === 'pending') ?? []
+  const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending' && d.repoKey.toLowerCase() === effective?.repoKey.toLowerCase()) ?? []
+  const pendingCriteria = criteria?.items.filter(c => c.repoKey.toLowerCase() === effective?.repoKey.toLowerCase()) ?? []
+  const reviewableIds = new Set(criteria?.reviewableIds)
   const isStrict = effective?.sourceMode === 'repo-strict'
   const isGitOpsMode = effective?.sourceMode !== 'sa-panel'
   const activeRepoLabel = formatPolicyRepo(effective?.repoKey) || effective?.repoKey || inspectedProject
@@ -2377,7 +2396,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           {t('policyCenterDecisionTabSim')}
         </button>
         <button type="button" className={`dt-pill${decisionSubTab === 'runtime' ? ' dt-pill-active' : ''}`} onClick={() => setDecisionSubTab('runtime')}>
-          {t('policyCenterTabRuntime')}{pendingDrafts.length > 0 ? ` (${pendingDrafts.length})` : ''}
+          {t('policyCenterTabRuntime')}{pendingDrafts.length + pendingCriteria.length > 0 ? ` (${pendingDrafts.length + pendingCriteria.length})` : ''}
         </button>
       </div>
 
@@ -2573,7 +2592,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <option value="off">完全关闭</option>
           </select>
           <input type="text" placeholder="熔断原因（必填）" value={tripReason} onChange={e => setTripReason(e.target.value)} />
-          <input type="text" placeholder="操作人账号（自动记忆）" value={operatorLogin} onChange={e => updateOperatorLogin(e.target.value)} />
+          <input type="text" placeholder="操作人账号（自动记忆）" value={boundOperator ?? operatorLogin} disabled={!!boundOperator} onChange={e => updateOperatorLogin(e.target.value)} />
           <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canTripCircuit || !tripReason.trim()} onClick={tripCircuit}>
             {t('policyCenterTripCircuit')}
           </button>
@@ -2624,7 +2643,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         </div>}
         {pendingCriteria.length > 0 && <div className="dt-section">
           <h4 className="dt-section-title">待审批候选判据（工程判据库防投毒闸门 · {pendingCriteria.length} 条）</h4>
-          <p className="dt-hint">领域插件仅产出待审候选提议（Hypothesis），必须经 Maintainer / Committer 人工确认后方可晋升入工程判据库生效。</p>
+          <p className="dt-hint">{criteria?.reviewerLogin
+            ? `本机绑定账号 @${criteria.reviewerLogin}，仅可审批有维护权限的仓库和目录。请核对适用范围和判据内容。`
+            : '当前仅供查看。请在单人运维台启动前通过 COMMUNITY_PANEL_OPERATOR_LOGIN 绑定维护者账号。'}</p>
           <div className="dt-section">
             {pendingCriteria.map(c => (
               <div key={c.candidateId} className="dt-policy-draft-card">
@@ -2632,27 +2653,33 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
                   <div className="dt-actions">
                     <span className="dt-tag" data-tone="info">{c.subStoreId}</span>
                     <strong>{c.sourcePlugin}</strong>
+                    <span>{c.repoKey}</span>
                     <span className="dt-tag" data-tone="neutral">{c.slotId}</span>
                   </div>
                   <div className="dt-actions">
-                    <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !canEditRepo} onClick={() => void handleCriterion(c.candidateId, 'confirm')}>确认入库</button>
-                    <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={() => void handleCriterion(c.candidateId, 'reject')}>驳回</button>
+                    <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !reviewableIds.has(c.candidateId)} onClick={() => void handleCriterion(c, 'confirm')}>确认入库</button>
+                    <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !reviewableIds.has(c.candidateId)} onClick={() => void handleCriterion(c, 'reject')}>驳回</button>
                   </div>
                 </div>
                 <p className="dt-hint">{c.summary}</p>
+                <p className="dt-hint">适用范围　{c.scopePaths.join('、') || '整个仓库'}</p>
+                {Object.keys(c.payload).length > 0 && <details>
+                  <summary>查看判据内容</summary>
+                  <pre>{JSON.stringify(c.payload, null, 2)}</pre>
+                </details>}
               </div>
             ))}
           </div>
         </div>}
         {audit?.featureFlags && <div className="dt-section">
-          <h4 className="dt-section-title">外部环境与高影响适配特性开关（默认关闭，关闭零副作用）</h4>
-          <p className="dt-hint">支持按环境或本运维台实时启停外部沙箱、NPU CI/回执门禁、第三方插槽加载、双画像插件与严格写租约守卫。</p>
+          <h4 className="dt-section-title">外部环境与高影响特性开关</h4>
+          <p className="dt-hint">更改会影响当前项目的全部绑定仓库，重启后保留。开启外部能力前请核实所需环境已就绪。</p>
           <ul className="dt-list">
             {Object.entries(audit.featureFlags).map(([flagKey, enabled]) => (
               <li key={flagKey} className="dt-row">
                 <span><code>{flagKey}</code></span>
-                <span className="dt-tag" data-tone={enabled ? 'ok' : 'neutral'}>{enabled ? '已开启' : '默认关闭'}</span>
-                <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={() => void toggleFeatureFlag(flagKey, !enabled)}>
+                <span className="dt-tag" data-tone={enabled ? 'ok' : 'neutral'}>{enabled ? '已开启' : '已关闭'}</span>
+                <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !audit.canEditFeatureFlags} onClick={() => void toggleFeatureFlag(flagKey, !enabled)}>
                   {enabled ? '关闭' : '开启'}
                 </button>
               </li>

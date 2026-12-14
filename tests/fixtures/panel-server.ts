@@ -94,6 +94,9 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
+  criteria?: ApiResponse<'GET policy/criteria'>
+  canEditFeatureFlags?: boolean
+  flags?: ApiResponse<'GET policy/feature-flags'>['flags']
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -311,6 +314,7 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
+  'GET health': { answer: () => ({ ready: true, components: { runtime: 'ready' }, errors: {} }) },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''
@@ -496,7 +500,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET policy/drafts': { query: ['status', 'limit'], answer: () => ({ items: [] }) },
   'POST policy/drafts/:id/resolve': { body: true, answer: () => ({ ok: true }) },
   'GET policy/audit': { query: ['limit'], answer: () => ({
-    featureFlags: DEFAULT_GOVERNANCE_FEATURE_FLAGS,
+    featureFlags: server.flags ?? DEFAULT_GOVERNANCE_FEATURE_FLAGS,
+    canEditFeatureFlags: server.canEditFeatureFlags ?? false,
     adoptionEdges: [],
     verificationEvidence: [],
     criterionCandidates: [],
@@ -537,12 +542,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     registeredSlotPlugins: [],
     ingress: { preemptQueued: 0, committedQueued: 0, publicEvalQueued: 0, committedFull: false, publicEvalQuotaExhausted: false, logOnlyCount: 0 },
   }) },
-  'GET policy/feature-flags': { answer: () => ({ flags: DEFAULT_GOVERNANCE_FEATURE_FLAGS }) },
-  'POST policy/feature-flags': { body: true, answer: ({ body }) => ({ flags: { ...DEFAULT_GOVERNANCE_FEATURE_FLAGS, ...(body as Record<string, boolean>) } }) },
-  'GET policy/criteria': { query: ['status', 'limit'], answer: () => ({ items: [] }) },
+  'GET policy/feature-flags': { answer: () => ({ flags: server.flags ?? DEFAULT_GOVERNANCE_FEATURE_FLAGS }) },
+  'POST policy/feature-flags': { body: true, answer: ({ body }) => {
+    server.flags = { ...DEFAULT_GOVERNANCE_FEATURE_FLAGS, ...server.flags, ...body }
+    return { flags: server.flags }
+  } },
+  'GET policy/criteria': { query: ['repoKey', 'status', 'limit'], answer: () => server.criteria ?? { items: [], reviewableIds: [] } },
   'POST policy/criteria/propose': { body: true, answer: () => ({ candidate: { candidateId: 'cand_1', repoKey: 'owner/repo', subStoreId: 'criterion.code_review_rule', slotId: 'pr.code-review', sourcePlugin: 'review', scopePaths: [], summary: 'sample', payload: {}, status: 'pending', createdAt: '2026-12-14T00:00:00Z' } }) },
-  'POST policy/criteria/:id/confirm': { body: true, answer: () => ({ ok: true }) },
-  'POST policy/criteria/:id/reject': { body: true, answer: () => ({ ok: true }) },
+  'POST policy/criteria/:id/confirm': { body: true, answer: ({ params }) => decideCriterion(params.id) },
+  'POST policy/criteria/:id/reject': { body: true, answer: ({ params }) => decideCriterion(params.id) },
   'POST policy/takeover': { body: true, answer: () => ({ session: { ticketId: 't1', repoKey: 'owner/repo', operatorLogin: 'alice', phase: 'handed_over', startedAt: '2026-12-08T00:00:00Z', updatedAt: '2026-12-08T00:00:00Z' } }) },
   'POST policy-sync/:id': { answer: ({ params }) => ({ policy: server.settings.policy.sources[params.id] }) },
   'POST setup/check': { answer: () => ({ restarting: true }) },
@@ -588,6 +596,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },
+}
+
+function decideCriterion(id: string) {
+  const queue = server.criteria
+  if (!queue?.reviewableIds.includes(id)) return { ok: false }
+  server.criteria = { ...queue, items: queue.items.filter(item => item.candidateId !== id), reviewableIds: queue.reviewableIds.filter(key => key !== id) }
+  return { ok: true }
 }
 
 function match(method: string, segments: string[]) {

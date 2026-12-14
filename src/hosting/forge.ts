@@ -5,6 +5,15 @@ import type { ReviewFile } from '../plugins/review/registry.ts'
 
 export type ForgeSource = 'github' | 'gitcode'
 
+/** A live collaborator response must name the exact actor and grant at least repository write access. */
+export function confirmsRepositoryWrite(response: unknown, login: string, source: ForgeSource): boolean {
+  if (!response || typeof response !== 'object') return false
+  const { user, permission } = response as { user?: { login?: unknown }; permission?: unknown }
+  if (typeof user?.login !== 'string' || typeof permission !== 'string') return false
+  const sameActor = source === 'github' ? user.login.toLowerCase() === login.toLowerCase() : user.login === login
+  return sameActor && ['admin', 'maintain', 'write', 'push'].includes(permission)
+}
+
 /** Normalized failure classification across code hosting providers. */
 export type ForgeCode =
   | 'not-found'
@@ -31,6 +40,9 @@ export interface ForgeItem {
   labels: { name: string }[]
   assignees: { login: string }[]
   head?: { sha: string }
+  /** Target branch and its tip, distinct from the contributor's head commit. */
+  baseRef?: string
+  baseSha?: string
   /** Full name (`owner/repo`) of a pull request's head repository, when known. */
   headRepo?: string
   /** Whether maintainers may push to an external fork pull request branch. */
@@ -123,6 +135,8 @@ export interface Forge {
   comments(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeComment[]>
   changedPaths(number: number, signal?: AbortSignal): Promise<string[]>
   maintainers(file?: string, signal?: AbortSignal): Promise<string>
+  /** Uncached, repository-scoped platform check. An unavailable provider cannot authorize writes. */
+  hasRepositoryWrite?(login: string, signal?: AbortSignal): Promise<boolean>
   comment(number: number, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
   addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void>

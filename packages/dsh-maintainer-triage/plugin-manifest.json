@@ -24,6 +24,7 @@
     "owners_sig_yaml",
     "community_sig_roster"
   ],
+  "requiresWriteToken": false,
   "write_permissions": [],
   "output_authority": "Hypothesis",
   "default_egress_mode": "shadow",

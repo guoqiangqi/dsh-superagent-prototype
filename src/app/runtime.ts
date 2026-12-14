@@ -171,6 +171,7 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const rosterCache = new ExternalFileCache(180_000)
       let forgesRef: ForgeRegistry | undefined
+      let recheckTail = Promise.resolve()
       let resumeAfterDraftUnblock: ((ev: DraftResolutionEvent) => void) | undefined
       const policyEngine = this.policyEngine = new PolicyEngineBridge({
         ctx,
@@ -197,18 +198,64 @@ export class Runtime extends Service implements SourceHost {
         },
         listOpenTargets: (repoKey) => {
           const targetBranch = policyEngine?.getCompiled(repoKey).snapshot.targetBranch ?? 'main'
-          const results: Array<{ targetKind: 'issue' | 'pr'; targetNumber: number; targetBranch: string; changedPaths: string[] }> = []
+          const results: Array<{ source: 'github' | 'gitcode'; targetKind: 'issue' | 'pr'; targetNumber: number; targetBranch?: string; changedPaths: string[] }> = []
           for (const src of ['github', 'gitcode'] as const) {
-            for (const item of corpus.listOpen(src, repoKey, undefined, 200)) {
+            for (const item of corpus.listOpen(src, repoKey, undefined, -1)) {
               results.push({
+                source: src,
                 targetKind: item.pull ? 'pr' : 'issue',
                 targetNumber: item.number,
-                targetBranch,
-                changedPaths: [...(item.changedPaths ?? [])],
+                // The corpus does not persist a PR's base ref. Resolve it from the forge below.
+                targetBranch: item.pull ? undefined : targetBranch,
+                changedPaths: item.pull ? [] : [...(item.changedPaths ?? [])],
               })
             }
           }
           return results
+        },
+        onRetroactiveRecheck: plan => {
+          // Refresh callbacks can arrive while a previous baseline is still being checked.
+          // Serialize these batches, never route an ambiguous item to the primary forge.
+          recheckTail = recheckTail.then(async () => {
+            for (const target of plan.affectedTargets) {
+              if (this.lifetime.aborted || this.paused() || !policyEngine.getFeatureFlags().retroactiveSpecRecheckDispatch) break
+              const { source, targetNumber: number, targetKind } = target
+              if (!source) continue
+              const forge = forges.get(source)
+              if (!forge || forge.repository.toLowerCase() !== plan.repoKey.toLowerCase()) continue
+              const pull = targetKind === 'pr'
+              if (policyEngine.isTicketOrTargetTakenOver(undefined, number, pull, plan.repoKey, source)) continue
+              try {
+                this.itemCache.delete(`${source}:${pull ? 'pull' : 'issue'}:${number}`)
+                const item = await loadCachedItem(number, pull, source)
+                if (!item || item.state !== 'open' || this.lifetime.aborted) continue
+                let matchedRuleIds = target.matchedRuleIds
+                if (pull) {
+                  const paths = await forge.changedPaths(number, this.lifetime).catch(() => [])
+                  const current = policyEngine.slotAdapters.planRetroactiveSpecRecheck({
+                    diffs: plan.diffs, inFlightTargets: [{ ...target, targetBranch: item.baseRef, changedPaths: paths }],
+                  })
+                  if (!current.enabled || !current.matchedTargets.length) continue
+                  matchedRuleIds = current.matchedTargets[0]!.matchedRuleIds
+                }
+                const admitted = await runGate(number, source, pull, item, async () => {
+                  if (policyEngine.isTicketOrTargetTakenOver(undefined, number, pull, plan.repoKey, source)) return false
+                  if ((await community.guardItem(number, pull, source, item)).blocked) return false
+                  if ((await dedup.run(number, pull, source, item)).blocked) return false
+                  if (pull) await community.checkPull(number, source, item, true)
+                  else await checks.run(number, false, source, true)
+                  return true
+                })
+                policyEngine.saveAuditReceipt({
+                  kind: 'policy_recheck_dispatch', source, targetKind, targetNumber: number,
+                  matchedRuleIds, admitted,
+                }, plan.repoKey)
+              } catch (error) {
+                log(`policy recheck failed for ${source} ${targetKind} #${number}: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }
+          }).catch(() => log('policy recheck batch interrupted'))
+          track(recheckTail)
         },
         onDraftResolved: (ev) => {
           // Always relay real maintainer review state transitions to the main Session so it reflects
@@ -412,7 +459,7 @@ export class Runtime extends Service implements SourceHost {
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Clear active human takeover when a human follow-up explicitly resumes an ended ticket.
-          if (event.type === 'ticket.resumed' && policyEngine.isTicketTakenOver(event.data.ticketId)) {
+          if (event.type === 'ticket.resumed' && policyEngine.stateStore.isTicketTakenOver(event.data.ticketId)) {
             policyEngine.resumeTakeover(event.data.ticketId, 'human-followup', 'Resumed by human follow-up')
           }
           // Notify the main Session only about domain events it did not initiate itself.
@@ -881,55 +928,51 @@ export class Runtime extends Service implements SourceHost {
       }
       const track = (task: Promise<unknown>): void => {
         this.inFlight.add(task)
-        void task.finally(() => { this.inFlight.delete(task) })
+        void task.then(() => this.inFlight.delete(task), err => {
+          this.inFlight.delete(task)
+          log(`background workflow failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
       }
-      const admitViaIngressLane = (params: {
-        readonly host: 'github' | 'gitcode'
-        readonly kind: 'issue' | 'pr'
-        readonly number: number
-        readonly actorLogin: string
-        readonly explicitMention: boolean
-        readonly stage: string
-      }): boolean => {
-        const forge = forges.get(params.host)
-        const repo = forge?.repository || policyEngine.getCompiled().snapshot.repoKey
-        const platform = params.host === 'github' ? 'github' : 'atomgit'
-        const actorLogin = params.actorLogin || 'external'
-        const resolvedRole = policyEngine.resolveActorRole({ login: actorLogin, isHuman: true }, repo).role
-        const res = policyEngine.submitIngressEvent({
-          deliveryId: `${params.host}:${params.stage}:${params.kind}:${params.number}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
-          object: { platform, repo, kind: params.kind, nativeId: String(params.number) },
-          actor: { login: actorLogin, isHuman: true, platformRole: resolvedRole },
-          addressedToAgent: params.explicitMention,
-          boundTickets: [],
-        }, repo)
-        if (res.decision.verdict === 'log_only') {
-          log(`ingress lane-3 degraded ${params.host} ${params.kind} #${params.number} to log_only (${res.decision.reasonCode})`)
-          return false
-        }
-        // Drain one item from the priority dispatcher (`preempt > committed > public_eval`) to track live occupancy cleanly
-        policyEngine.ingressDispatcher.dequeueNext()
+      let gateSequence = 0
+      const runGate = (
+        number: number, host: 'github' | 'gitcode', pull: boolean, item: ForgeItem | undefined,
+        work: () => Promise<boolean>,
+        trigger?: { id: string; human: boolean; actor: { id: string } },
+      ): Promise<boolean> => {
+        const repo = forges.get(host)?.repository || policyEngine.getCompiled().snapshot.repoKey
+        const login = trigger?.actor.id || item?.user?.login || 'external'
+        const isHuman = trigger?.human ?? true
+        const kind = pull ? 'pr' : 'issue'
+        const platformRole = policyEngine.resolveActorRole({ login, isHuman }, repo).role
+        const frozen = () => policyEngine.isTicketOrTargetTakenOver(undefined, number, pull, repo, host)
+        if (frozen()) return Promise.resolve(false)
+        const boundTickets = policyEngine.activeTargetTicketIds(number, pull, host).map(ticketId => ({
+          ticketId, status: 'active' as const, assignees: item?.assignees.map(a => a.login) ?? [],
+        }))
+        return policyEngine.ingressDispatcher.run(policyEngine.getCompiled(repo), {
+          deliveryId: `${host}:${repo}:${kind}:${number}:${trigger ? 'delegate:' + trigger.id : 'gate:' + ++gateSequence}`,
+          object: { platform: host === 'github' ? 'github' : 'atomgit', repo, kind, nativeId: String(number) },
+          actor: { login, isHuman, platformRole },
+          addressedToAgent: Boolean(trigger),
+          boundTickets,
+        }, async () => !this.lifetime.aborted && !this.paused() && !frozen() && await work())
+      }
+      const runItemGate = (
+        number: number, host: 'github' | 'gitcode', pull: boolean, item: ForgeItem | undefined, next: () => Promise<void>,
+      ) => runGate(number, host, pull, item, async () => {
+        if ((await community.guardItem(number, pull, host, item)).blocked) return false
+        if ((await dedup.run(number, pull, host, item)).blocked) return false
+        if (pull && (await community.checkPull(number, host, item)).blocked) return false
+        if (this.lifetime.aborted || this.paused()) return false
+        await next()
         return true
-      }
-      const runIssueGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
-        if (!admitViaIngressLane({ host, kind: 'issue', number, actorLogin: preloaded?.user?.login ?? 'external', explicitMention: false, stage: 'issue-gate' })) return false
-        if ((await community.guardItem(number, false, host, preloaded)).blocked) return false
-        if ((await dedup.run(number, false, host, preloaded)).blocked) return false
-        return true
-      }
-      const runPullGate = async (number: number, host: 'github' | 'gitcode', preloaded?: ForgeItem): Promise<boolean> => {
-        if (!admitViaIngressLane({ host, kind: 'pr', number, actorLogin: preloaded?.user?.login ?? 'external', explicitMention: false, stage: 'pull-gate' })) return false
-        if ((await community.guardItem(number, true, host, preloaded)).blocked) return false
-        if ((await dedup.run(number, true, host, preloaded)).blocked) return false
-        if ((await community.checkPull(number, host, preloaded)).blocked) return false
-        return true
-      }
+      })
       const gatedReviewPull = (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => {
         if (this.paused()) return
         const host = source === 'gitcode' ? 'gitcode' : 'github'
         track((async () => {
           const item = await loadCachedItem(number, true, host)
-          if (await runPullGate(number, host, item)) reviews.pull(number, when, source)
+          await runItemGate(number, host, true, item, async () => { reviews.pull(number, when, source) })
         })())
       }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine,
@@ -947,6 +990,7 @@ export class Runtime extends Service implements SourceHost {
         }, (source, repo, number, pull, state, actor) => {
           reconcileTargetClosed(source, repo, number, pull, state, actor)
         })
+      community.onClaimWindowElapsed = (number, source) => workflow.triageIssue(number, source)
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -971,10 +1015,11 @@ export class Runtime extends Service implements SourceHost {
           if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
           const item = await loadCachedItem(number, false, host)
-          if (!await runIssueGate(number, host, item)) return
-          await checks.run(number, false, host)
-          // Invalidate short-TTL cache because `checks.run` may have updated `issue-check-passed`/`issue-check-failed` labels.
-          this.itemCache.delete(`${host}:issue:${number}`)
+          await runItemGate(number, host, false, item, async () => {
+            await checks.run(number, false, host)
+            // Invalidate short-TTL cache because `checks.run` may have updated `issue-check-passed`/`issue-check-failed` labels.
+            this.itemCache.delete(`${host}:issue:${number}`)
+          })
         },
         triageIssue: async (number, source) => {
           if (this.paused()) return
@@ -985,41 +1030,35 @@ export class Runtime extends Service implements SourceHost {
             if (!store.get(checkKey)?.passed) return
           }
           const item = await loadCachedItem(number, false, host)
-          if (!await runIssueGate(number, host, item)) return
-          await community.autoRespondIssue(number, host, item)
-          this.itemCache.delete(`${host}:issue:${number}`)
-          await community.labelIssue(number, host)
-          this.itemCache.delete(`${host}:issue:${number}`)
-          await workflow.triageIssue(number, host)
+          await runItemGate(number, host, false, item, async () => {
+            await community.autoRespondIssue(number, host, item)
+            this.itemCache.delete(`${host}:issue:${number}`)
+            await community.labelIssue(number, host)
+            this.itemCache.delete(`${host}:issue:${number}`)
+            await workflow.triageIssue(number, host)
+          })
         },
         triagePull: async (number, source) => {
           if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
           const item = await loadCachedItem(number, true, host)
-          if (!await runPullGate(number, host, item)) return
-          await workflow.triagePull(number, host)
+          await runItemGate(number, host, true, item, () => workflow.triagePull(number, host))
         },
         delegate: async trigger => {
-          if (this.paused()) return
+          if (!trigger.human || this.paused()) return
           const number = Number(trigger.meta.number)
           if (number) {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
-            admitViaIngressLane({
-              host,
-              kind: trigger.meta.isPr === true ? 'pr' : 'issue',
-              number,
-              actorLogin: trigger.actor.id,
-              explicitMention: true,
-              stage: 'delegate',
-            })
-            const decision = await community.guardComment({
-              source: host,
-              number,
-              pull: trigger.meta.isPr === true,
-              login: trigger.actor.id,
-              text: trigger.text,
-            })
-            if (decision.blocked) return
+            const pull = trigger.meta.isPr === true
+            await runGate(number, host, pull, undefined, async () => {
+              const decision = await community.guardComment({
+                source: host, number, pull, login: trigger.actor.id, text: trigger.text,
+              })
+              if (decision.blocked) return false
+              await workflow.mention(trigger)
+              return true
+            }, trigger)
+            return
           }
           await workflow.mention(trigger)
         },
@@ -1054,12 +1093,12 @@ export class Runtime extends Service implements SourceHost {
         mergePull: (number, actor, source) => policyEngine.withExplicitMandate(
           actor,
           { targetNumber: number, isPull: true },
-          () => confirmation.mergePull(number, actor, source),
+          () => confirmation.mergePull(number, actor, source, policyEngine),
         ),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         isPolicyAdmin: actor => policyEngine.resolveActorRole({ login: actor.id, isHuman: true }).role === 'admin',
         resumeTakeover: (ticketId, operatorLogin, reason) => {
-          if (policyEngine.isTicketTakenOver(ticketId)) {
+          if (policyEngine.stateStore.isTicketTakenOver(ticketId)) {
             policyEngine.resumeTakeover(ticketId, operatorLogin, reason)
           }
         },
