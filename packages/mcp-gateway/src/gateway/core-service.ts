@@ -2063,17 +2063,32 @@ export class CommunityMcpGatewayService {
         || lowerLabels.includes('duplicate')
       const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
       const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info'
-      if (hasBlockingLabel || verifyNeedsAttention || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
+      const auditSource = ctx.recentAuditReceipts.length > 0 ? ctx.recentAuditReceipts : this.host.listAuditReceipts()
+      const targetReceipts = auditSource
+        .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
+        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      const latestReviewReceipt = targetReceipts.find(r => r.action.startsWith('review_decision:'))
+      const hasActiveConfirmBlockReceipt = Boolean(
+        latestReviewReceipt
+        && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
+        && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
+      )
+      if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
+        const blockedTitle = hasActiveConfirmBlockReceipt && !/待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)
+          ? `${label} 前置规范检查未通过（待整改补充）`
+          : `${label} ${st.statusSummary}`
         pushNotice({
-          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
+          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
           category: 'check_remediation_required',
           severity: 'action_needed',
           audienceReason: '你是作者',
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `${label} ${st.statusSummary}`,
-          summary: st.waitingReason,
+          title: blockedTitle,
+          summary: hasActiveConfirmBlockReceipt && !hasBlockingLabel
+            ? '维护者已确认前置规范检查未通过，请按原帖整改提示补充必填信息后重新提交。'
+            : st.waitingReason,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,

@@ -210,8 +210,12 @@ for (const [key, hostState] of Object.entries(bootstrap.alertScopes ?? {})) {
 }
 let awaitingHostState = false
 let editingAction = null
+let foregroundRefreshCount = 0
 function editingInteractionActive() {
   return Boolean(editingAction?.isConnected)
+}
+function releaseEditingAction(btn) {
+  if (!btn || editingAction === btn) editingAction = null
 }
 function captureActionContext() {
   const { authSwitchSeq, repo, token } = state
@@ -676,6 +680,7 @@ async function refreshAll(options = {}) {
   const keepDecision = background && candidateToken === state.token
     && (!selectedDecision || actionContextCurrent(selectedDecision.context))
   if (!keepDecision) { clearDecisionView(); ++state.authSwitchSeq }
+  if (!background) foregroundRefreshCount += 1
   const switchSeq = state.authSwitchSeq
   const superseded = () => requestSeq !== refreshSeq || switchSeq !== state.authSwitchSeq || candidateRepo !== state.repo
   try {
@@ -722,6 +727,7 @@ async function refreshAll(options = {}) {
       updateRepoSelectLabels()
       updateAlertState()
       renderTabs()
+      if (!background) editingAction = null
       renderGate.request(background && isEditing(document.activeElement))
       return { committed: true, superseded: false }
     }
@@ -803,6 +809,7 @@ async function refreshAll(options = {}) {
     if (reconnect) reconnect.hidden = true
     updateAlertState()
     renderTabs()
+    if (!background) editingAction = null
     renderGate.request(background && isEditing(document.activeElement))
     return { committed: true, superseded: false }
   } catch (err) {
@@ -851,6 +858,8 @@ async function refreshAll(options = {}) {
     }
     if (rethrowOnError) throw err
     return { committed: false, superseded: false }
+  } finally {
+    if (!background) foregroundRefreshCount = Math.max(0, foregroundRefreshCount - 1)
   }
 }
 
@@ -1611,7 +1620,7 @@ function renderMaintainerInbox(container) {
           return `
             <div class="form-field">
               <label for="${esc(fieldId)}">${esc(f.label)}</label>
-              <input class="review-input" type="text" id="${esc(fieldId)}" value="${esc(f.value)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''} />
+              <input class="review-input" type="text" id="${esc(fieldId)}" value="${esc(f.value)}" data-default-value="${esc(f.value)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''} />
             </div>
           `
         }
@@ -1859,6 +1868,33 @@ function bindMaintainerEvents(container) {
       } else if (outcome === 'keep_independent') {
         if (addInput) addInput.value = 'dedup-override'
         if (rmInput) rmInput.value = 'duplicate'
+      } else if (outcome === 'keep_open') {
+        if (addInput) addInput.value = ''
+        if (rmInput) rmInput.value = 'stale'
+      } else if (outcome === 'confirm_block' || outcome === 'confirm_duplicate' || outcome === 'publish' || outcome === 'skip_publish') {
+        const defaultAdd = addInput?.dataset.defaultValue ?? ''
+        const defaultRm = rmInput?.dataset.defaultValue ?? ''
+        let nextAdd = defaultAdd
+        let nextRm = defaultRm
+        if (!nextAdd && !nextRm) {
+          if (outcome === 'confirm_block') {
+            if (scenario === 'issue_missing_info') {
+              nextAdd = 'issue-check-failed'
+              nextRm = 'issue-check-passed'
+            } else if (scenario === 'intake_coarse_screening' && isPull) {
+              nextAdd = 'pr-check-failed'
+              nextRm = 'pr-check-passed'
+            } else if (scenario === 'intake_coarse_screening') {
+              nextAdd = 'needs-human-review'
+              nextRm = 'guard-override'
+            }
+          } else if (outcome === 'confirm_duplicate' && scenario === 'issue_root_cause_dedup') {
+            nextAdd = 'duplicate'
+            nextRm = 'dedup-override'
+          }
+        }
+        if (addInput) addInput.value = nextAdd
+        if (rmInput) rmInput.value = nextRm
       }
     })
   })
@@ -1902,13 +1938,17 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify(payload),
         })
+        state.actionEdits.delete(pendingKey)
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         appendChatMessage('agent', `维护者最终评审结论回执 (${esc(finalOutcome || 'approve')})`, esc(res.receipt.platformNote))
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
       } finally {
+        releaseEditingAction(btn)
         finishPendingAction(pendingKey, container)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -1925,13 +1965,17 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify({ decision: 'approve', editedBody }),
         })
+        state.actionEdits.delete(pendingKey)
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         appendChatMessage('agent', 'PolicyGatedForge · Draft 原位审发回执', esc(res.receipt.platformNote))
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
       } finally {
+        releaseEditingAction(btn)
         finishPendingAction(pendingKey, container)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -1946,12 +1990,16 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify({ decision: 'discard' }),
         })
+        state.actionEdits.delete(pendingKey)
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
       } finally {
+        releaseEditingAction(btn)
         finishPendingAction(pendingKey, container)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -1967,13 +2015,17 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify({ action }),
         })
+        state.actionEdits.delete(pendingKey)
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         appendChatMessage('agent', `工程决定拍板回执 (${res.receipt.receiptId})`, esc(res.receipt.platformNote))
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
       } finally {
+        releaseEditingAction(btn)
         finishPendingAction(pendingKey, container)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -1986,11 +2038,15 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify({ targetRef, mode: 'initiate', reason: '维护者通过端侧侧边栏发起人工接管' }),
         })
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         appendChatMessage('agent', '第 1 控制抢占通道 (人工接管)', esc(res.receipt.platformNote))
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
+      } finally {
+        releaseEditingAction(btn)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -2003,10 +2059,14 @@ function bindMaintainerEvents(container) {
           method: 'POST',
           body: JSON.stringify({ targetRef, mode: 'resume' }),
         })
+        releaseEditingAction(btn)
         showToast(res.receipt.platformNote)
         await refreshAll()
       } catch (err) {
         await handleActionError(err)
+      } finally {
+        releaseEditingAction(btn)
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -2586,12 +2646,15 @@ function renderContributorWorkTab(container) {
             ...(counterExample ? { counterExample } : {}),
           }),
         })
+        releaseEditingAction(btn)
         showToast(res.message || '复议申诉已提交，维护者将尽快核验。')
         await refreshAll()
       } catch (err) {
         showToast(`提交复议失败：${err.message}`, true)
       } finally {
+        releaseEditingAction(btn)
         btn.disabled = false
+        renderGate.flush(isEditing(document.activeElement))
       }
     })
   })
@@ -3237,7 +3300,7 @@ async function bootstrapInitialAuth() {
 let autoRefreshBusy = false
 function startAutoRefreshLoop() {
   setInterval(() => {
-    if (autoRefreshBusy || !state.token || (state.multiRepo && !state.repo)) return
+    if (autoRefreshBusy || foregroundRefreshCount > 0 || state.pendingActions.size > 0 || !state.token || (state.multiRepo && !state.repo)) return
     if (typeof document !== 'undefined' && document.hidden) return
     autoRefreshBusy = true
     void refreshAll({ background: true }).finally(() => {

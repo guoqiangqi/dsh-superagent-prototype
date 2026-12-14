@@ -644,6 +644,7 @@ export interface DecisionSwimlaneCard {
   readonly status: 'done' | 'running' | 'pending_approval' | 'blocked' | 'skipped' | 'unknown' | 'idle'
   readonly authority: 'Hypothesis' | 'Decision' | 'System'
   readonly egressMode?: string
+  readonly maintainerLabels?: readonly string[]
   readonly summary: string
   readonly updatedAt?: string
   readonly evidence: readonly DecisionEvidenceDimension[]

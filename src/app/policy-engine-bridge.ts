@@ -2852,14 +2852,31 @@ export class PolicyEngineBridge {
             }
             await forge.comment(targetNumber!, effectiveBody, isPull)
             // Apply companion label override or execute sibling `setLabels` draft atomically when consolidated!
-            const overrideAdd = input.override?.addLabels?.trim()
-            const overrideRemove = input.override?.removeLabels?.trim()
+            const rawOverrideAdd = input.override?.addLabels?.trim() ?? ''
+            const rawOverrideRemove = input.override?.removeLabels?.trim() ?? ''
+            const contradictsBlockingOutcome = (
+              (outcome === 'confirm_block' && existing.scenarioId === 'issue_missing_info'
+                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-passed')
+                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-failed'))
+              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && isPull
+                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-passed')
+                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-failed'))
+              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
+                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'guard-override')
+                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'needs-human-review'))
+              || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
+                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'dedup-override')
+                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'duplicate'))
+            )
+            const overrideAdd = contradictsBlockingOutcome ? '' : rawOverrideAdd
+            const overrideRemove = contradictsBlockingOutcome ? '' : rawOverrideRemove
             if (targetNumber !== undefined && (overrideAdd || overrideRemove)) {
               if (isFrozen()) return frozen
-              await forge.setLabels(targetNumber, overrideAdd ?? '', overrideRemove ?? '', undefined, isPull)
+              await forge.setLabels(targetNumber, overrideAdd, overrideRemove, undefined, isPull)
               deliveredAddLabels = splitLabels(overrideAdd)
               deliveredRemoveLabels = splitLabels(overrideRemove)
             } else if (targetNumber !== undefined) {
+              let appliedCompanionLabel = false
               for (const sib of companionActions) {
                 const sibOp = typeof sib.payload.op === 'string' ? sib.payload.op : undefined
                 if (sibOp === 'setLabels' || (!sibOp && sib.kind === 'set_labels')) {
@@ -2870,6 +2887,7 @@ export class PolicyEngineBridge {
                     await forge.setLabels(targetNumber, add, remove, undefined, isPull)
                     deliveredAddLabels = splitLabels(add)
                     deliveredRemoveLabels = splitLabels(remove)
+                    appliedCompanionLabel = true
                   }
                 } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
                   const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
@@ -2880,14 +2898,50 @@ export class PolicyEngineBridge {
                   await forge.closePull(targetNumber)
                 }
               }
+              if (contradictsBlockingOutcome && !appliedCompanionLabel) {
+                const fallbackAdd = existing.scenarioId === 'issue_missing_info'
+                  ? 'issue-check-failed'
+                  : existing.scenarioId === 'intake_coarse_screening'
+                    ? (isPull ? 'pr-check-failed' : 'needs-human-review')
+                    : 'duplicate'
+                const fallbackRemove = existing.scenarioId === 'issue_missing_info'
+                  ? 'issue-check-passed'
+                  : existing.scenarioId === 'intake_coarse_screening'
+                    ? (isPull ? 'pr-check-passed' : 'guard-override')
+                    : 'dedup-override'
+                if (isFrozen()) return frozen
+                await forge.setLabels(targetNumber, fallbackAdd, fallbackRemove, undefined, isPull)
+                deliveredAddLabels = splitLabels(fallbackAdd)
+                deliveredRemoveLabels = splitLabels(fallbackRemove)
+              }
             }
           } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
-            const add = input.override?.addLabels !== undefined
+            const rawAdd = input.override?.addLabels !== undefined
               ? input.override.addLabels
               : (typeof existing.payload.add === 'string' ? existing.payload.add : '')
-            const remove = input.override?.removeLabels !== undefined
+            const rawRemove = input.override?.removeLabels !== undefined
               ? input.override.removeLabels
               : (typeof existing.payload.remove === 'string' ? existing.payload.remove : '')
+            const contradictsBlocking = (
+              (outcome === 'confirm_block' && existing.scenarioId === 'issue_missing_info'
+                && splitLabels(rawAdd).some(l => l.toLowerCase() === 'issue-check-passed')
+                && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'issue-check-failed'))
+              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && isPull
+                && splitLabels(rawAdd).some(l => l.toLowerCase() === 'pr-check-passed')
+                && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'pr-check-failed'))
+              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
+                && splitLabels(rawAdd).some(l => l.toLowerCase() === 'guard-override')
+                && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'needs-human-review'))
+              || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
+                && splitLabels(rawAdd).some(l => l.toLowerCase() === 'dedup-override')
+                && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'duplicate'))
+            )
+            const add = contradictsBlocking
+              ? (typeof existing.payload.add === 'string' ? existing.payload.add : '')
+              : rawAdd
+            const remove = contradictsBlocking
+              ? (typeof existing.payload.remove === 'string' ? existing.payload.remove : '')
+              : rawRemove
             await forge.setLabels(targetNumber!, add, remove, undefined, isPull)
             deliveredAddLabels = splitLabels(add)
             deliveredRemoveLabels = splitLabels(remove)
@@ -2902,7 +2956,7 @@ export class PolicyEngineBridge {
             }
             const isPrivilegeErr = (err: unknown): boolean => {
               const msg = err instanceof Error ? err.message : String(err)
-              return /matching operation privileges|not a collaborator|GitCode 400|422|assignee/i.test(msg)
+              return /matching operation privileges|not a collaborator|GitCode 40[03]|403 Forbidden|Unauthorized access|422|assignee/i.test(msg)
             }
             try {
               await forge.addAssignee(targetNumber!, targetLogin, isPull)

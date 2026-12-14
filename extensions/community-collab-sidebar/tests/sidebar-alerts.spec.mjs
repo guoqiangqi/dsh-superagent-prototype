@@ -1254,3 +1254,104 @@ test('same-slug platform survives restoration and all workspace navigation targe
     assert.equal(countUnreadNotifications(snapshot.items, snapshot.acknowledgedIds), 1)
   } finally { h.dom.window.close() }
 })
+
+test('switching review outcome back to confirm_block restores blocking labels and clicking confirm auto-refreshes without manual reload', async () => {
+  const h = domHarness()
+  try {
+    const c = decisionCard('egress-2')
+    c.heldDraft.scenarioId = 'issue_missing_info'
+    c.heldDraft.structuredReview = {
+      metadata: { actionId: 'egress-2' },
+      target: { kind: 'issue', number: 5, title: 'Docs issue', stage: 'I1', labels: [] },
+      analysis: { stepLabel: 'Issue 规范检查', scenarioId: 'issue_missing_info', programVerdictLabel: '未通过规范检查', actionSummary: '标签 +issue-check-failed -issue-check-passed · 发布结论评论', siblingDraftCount: 2 },
+      decisionForm: {
+        defaultOutcome: 'confirm_block',
+        options: [
+          { value: 'confirm_block', label: '维持不通过·退回整改', shortLabel: '不通过·退回整改', description: '打 failed 标签并发布整改引导', recommendedByAi: true },
+          { value: 'pass_and_continue', label: '改为通过·直接放行', shortLabel: '改为通过·放行', description: '打 passed 标签并立即续跑首响与分诊', unblocksFlow: true },
+        ],
+        editableFields: [
+          { key: 'addLabels', label: '添加标签', type: 'text', value: 'issue-check-failed', group: 'primary' },
+          { key: 'removeLabels', label: '移除标签', type: 'text', value: 'issue-check-passed', group: 'primary' },
+        ],
+      },
+    }
+    setInbox(h, [c])
+    h.app.state.token = 'pat-maint'
+    h.app.state.repo = 'sunmao666/ops-math'
+    h.app.renderActiveTab()
+
+    const passRadio = h.document.querySelector('input[name="draftOutcome_egress-2"][value="pass_and_continue"]')
+    const blockRadio = h.document.querySelector('input[name="draftOutcome_egress-2"][value="confirm_block"]')
+    const addInput = h.document.querySelector('#draftField_egress-2_addLabels')
+    const rmInput = h.document.querySelector('#draftField_egress-2_removeLabels')
+    assert.equal(addInput.value, 'issue-check-failed')
+    assert.equal(rmInput.value, 'issue-check-passed')
+
+    // Switch to pass_and_continue, then switch back to confirm_block
+    passRadio.checked = true
+    passRadio.dispatchEvent(new h.window.Event('change', { bubbles: true }))
+    assert.equal(addInput.value, 'issue-check-passed')
+    assert.equal(rmInput.value, 'issue-check-failed')
+
+    blockRadio.checked = true
+    blockRadio.dispatchEvent(new h.window.Event('change', { bubbles: true }))
+    assert.equal(addInput.value, 'issue-check-failed')
+    assert.equal(rmInput.value, 'issue-check-passed')
+
+    // Focus an input inside the card, then mousedown + click confirm (simulating real browser interaction)
+    blockRadio.focus()
+    let submittedPayload = null
+    let approved = false
+    h.window.fetch = async (url, init = {}) => {
+      if (url.includes('/gateway/api/maintainer/drafts/egress-2')) {
+        submittedPayload = JSON.parse(init.body)
+        approved = true
+        return { ok: true, json: async () => ({ ok: true, receipt: { receiptId: 'r1', platformNote: '已按维护者最终结论执行。' } }) }
+      }
+      if (url.includes('/gateway/api/whoami')) {
+        return { ok: true, json: async () => ({ viewer: h.app.state.viewer, personas: [] }) }
+      }
+      if (url.includes('/gateway/api/maintainer/inbox')) {
+        return { ok: true, json: async () => ({ ...h.app.state.maintainerInbox, cards: approved ? [] : [c], recentAuditReceipts: approved ? [{ receiptId: 'r1', stepLabel: 'Issue 规范检查', action: 'review_decision:confirm_block', targetKind: 'issue', targetNumber: 5, operatorLogin: 'maint', platformNote: '已执行' }] : [] }) }
+      }
+      if (url.includes('/gateway/api/contributor/overview')) {
+        return { ok: true, json: async () => ({ items: [] }) }
+      }
+      if (url.includes('/gateway/api/policy/hierarchy')) {
+        return { ok: true, json: async () => ({ snapshot: { snapshotId: 'snap-1' } }) }
+      }
+      return { ok: true, json: async () => ({ tools: [] }) }
+    }
+
+    const submitBtn = h.document.querySelector('[data-submit-review="egress-2"]')
+    submitBtn.dispatchEvent(new h.window.MouseEvent('mousedown', { bubbles: true }))
+    submitBtn.click()
+    for (let i = 0; i < 8; i++) await tick()
+
+    assert.equal(submittedPayload.finalOutcome, 'confirm_block')
+    assert.equal(submittedPayload.addLabels, 'issue-check-failed')
+    assert.equal(submittedPayload.removeLabels, 'issue-check-passed')
+    // Must auto-refresh immediately after confirm without manual refresh or pendingUpdates banner
+    assert.equal(h.document.querySelector('[data-submit-review="egress-2"]'), null)
+    assert.equal(h.document.querySelector('#pendingUpdates')?.hidden, true)
+  } finally { h.dom.window.close() }
+})
+
+test('renderSwimlanesHtml displays maintainer action labels inside concrete capability cards', () => {
+  const html = visualizer.renderSwimlanesHtml([
+    {
+      id: 'lane-0', title: 'Issue 准入查重', subtitle: '社区准入',
+      cards: [{
+        id: 'event-2', title: 'Issue 规范检查', level: 'plugin', status: 'blocked', authority: 'Hypothesis',
+        egressMode: 'draft', summary: '未通过（未匹配模板）',
+        maintainerLabels: ['待维护者审发 · 发布回复', '待维护者审发 · 更新标签'],
+        evidence: [{ key: 'draft-1', label: '维护者审发 · 发布回复', evidence: '待维护者审发' }],
+      }],
+    },
+  ])
+  assert.match(html, /Issue 规范检查/)
+  assert.match(html, /data-maintainer-label>待维护者审发 · 发布回复/)
+  assert.match(html, /data-maintainer-label>待维护者审发 · 更新标签/)
+  assert.match(html, /维护者动作：/)
+})

@@ -122,14 +122,27 @@ test('F1 aggregate-only targets never expose maintainer anti-abuse titles to pub
 test('F4 verdicts distinguish pending approval, nonblocking shadow, allow and policy blocks', async () => {
   const { service, host } = serviceFor('maintainer')
   host.getIndexedItem = () => ({ ...item, state: 'open' })
-  const verdicts = ['hold_draft', 'record_shadow', 'allow_auto', 'deny', 'quarantine'] as const
-  host.getTargetDecisionTrace = () => ({ ...trace, drafts: [{ draftId: 'pending', actionId: 'pending', kind: 'hold_draft', status: 'pending', routedMaintainers: [], createdAt: '' }], decisions: verdicts.map(verdict => ({ id: verdict, actionKind: verdict, source: 'runtime', trigger: 'pr.review', verdict, allowed: verdict === 'allow_auto', reasonCode: verdict, summary: '门禁依据', effectiveEgressMode: verdict === 'record_shadow' ? 'shadow' : 'draft', gateChain: [{ gate: 'G3_EGRESS', passed: false, reasonCode: 'TEST', summary: '处理策略' }], recordedAt: '' })) })
+  const cases = [
+    { verdict: 'hold_draft' as const, plugin: 'pr-check', status: 'pending_approval', authority: 'Hypothesis', labelMatch: /待维护者审发/ },
+    { verdict: 'record_shadow' as const, plugin: 'eval-dispatch', status: 'done', authority: 'Hypothesis', egressMode: 'shadow', labelMatch: /影子观察/ },
+    { verdict: 'allow_auto' as const, plugin: 'review', status: 'done', authority: 'Decision' },
+    { verdict: 'deny' as const, plugin: 'ci-doctor', status: 'blocked', authority: 'Decision', labelMatch: /策略门禁拦截/ },
+    { verdict: 'quarantine' as const, plugin: 'intake-guard', status: 'blocked', authority: 'Decision', labelMatch: /策略门禁拦截/ },
+  ]
+  host.getTargetDecisionTrace = () => ({
+    ...emptyTrace,
+    drafts: [{ draftId: 'pending', actionId: 'pending', plugin: 'pr-check', kind: 'post_comment', status: 'pending', routedMaintainers: [], createdAt: '' }],
+    decisions: cases.map(c => ({ id: c.verdict, plugin: c.plugin, actionKind: 'post_comment', source: 'runtime', trigger: 'pr.review', verdict: c.verdict, allowed: c.verdict === 'allow_auto', reasonCode: c.verdict, summary: '门禁依据', effectiveEgressMode: c.verdict === 'record_shadow' ? 'shadow' : 'draft', gateChain: [{ gate: 'G3_EGRESS', passed: false, reasonCode: 'TEST', summary: '处理策略' }], recordedAt: '' })),
+  })
   const cards = (await service.getItemDecisionView('token', 'pr', 1)).swimlanes.flatMap(l => l.cards)
-  const get = (v: string) => cards.find(c => c.id === `decision-${v}`)!
-  assert.equal(get('hold_draft').status, 'pending_approval'); assert.equal(get('hold_draft').authority, 'Hypothesis'); assert.match(get('hold_draft').summary, /待维护者审发/)
-  assert.equal(get('record_shadow').status, 'done'); assert.equal(get('record_shadow').authority, 'Hypothesis'); assert.equal(get('record_shadow').egressMode, 'shadow'); assert.match(get('record_shadow').summary, /仅影子观察，不阻断主流程/)
-  assert.equal(get('allow_auto').status, 'done')
-  for (const v of ['deny', 'quarantine']) { assert.equal(get(v).status, 'blocked'); assert.equal(get(v).authority, 'Decision'); assert.match(get(v).summary, /出口\/准入策略判定/) }
+  for (const c of cases) {
+    const card = cards.find(card => card.evidence.some(e => e.key === `decision-${c.verdict}`))!
+    assert.ok(card, c.verdict)
+    assert.equal(card.status, c.status, c.verdict)
+    assert.equal(card.authority, c.authority, c.verdict)
+    if (c.egressMode) assert.equal(card.egressMode, c.egressMode, c.verdict)
+    if (c.labelMatch) assert.ok(card.maintainerLabels?.some(l => c.labelMatch!.test(l)), `${c.verdict} label`)
+  }
 })
 
 test('H1 Coding Agent prompts identify same-number targets by repository, kind and number', () => {
@@ -171,9 +184,9 @@ test('legacy public labels are conservative, review comments and merged state ne
   assert.match(merged.evaluations[0]!.axes[3]!.evidence, /已合入/)
   for (const state of ['merged', 'closed'] as const) assert.deepEqual(buildPublicItemDecisionView({ ...item, state }, 'org/repo').nextActions, [])
 })
-test('structured routing keeps actions separate, collapses history, and retires resolved or terminal holds', () => {
+test('structured routing folds drafts and decisions into capability cards with maintainer labels, collapses history, and retires resolved or terminal holds', () => {
   const decision = (id: string, extra = {}): TargetDecisionTrace['decisions'][number] => ({ id, source: 'egress', trigger: 'egress:post_comment', verdict: 'hold_draft', allowed: false, reasonCode: 'DRAFT', gateChain: [], summary: '需要审发', recordedAt: '2026-12-11T00:00:00Z', ...extra })
-  const draft = { draftId: 'd1', actionId: 'a1', kind: 'post_comment', scenarioId: 'issue_missing_info', status: 'approved', routedMaintainers: [], createdAt: '', resolvedAt: '2026-12-11T01:00:00Z' }
+  const draft = { draftId: 'd1', actionId: 'a1', kind: 'post_comment', scenarioId: 'issue_missing_info', status: 'approved', routedMaintainers: ['maint-a'], createdAt: '', resolvedAt: '2026-12-11T01:00:00Z' }
   const current = { ...emptyTrace, drafts: [draft], decisions: [
     decision('held', { scenarioId: 'issue_missing_info', actionKind: 'post_comment', draftId: 'd1' }),
     decision('labels', { scenarioId: 'issue_missing_info', actionKind: 'set_labels', verdict: 'allow_auto' }),
@@ -183,16 +196,21 @@ test('structured routing keeps actions separate, collapses history, and retires 
     decision('close', { actionKind: 'close' }), decision('legacy'),
   ] }
   const view = buildFullItemDecisionView({ ...item, kind: 'issue', state: 'open' }, 'org/repo', current, {})
-  const lane = (id: string) => view.swimlanes.find(l => l.cards.some(c => c.id === id))!
-  assert.equal(lane('decision-held').id, 'lane-0'); assert.equal(lane('draft-d1').id, 'lane-0')
-  assert.equal(lane('decision-labels').id, 'lane-0'); assert.equal(lane('decision-legacy').id, 'lane-0')
-  assert.equal(lane('decision-latest').id, 'lane-2'); assert.equal(lane('decision-verify').id, 'lane-1')
-  assert.equal(lane('decision-review').id, 'lane-3'); assert.equal(lane('decision-close').id, 'lane-4')
+  const laneOf = (pred: (c: (typeof view.swimlanes)[number]['cards'][number]) => boolean) => view.swimlanes.find(l => l.cards.some(pred))!
   const cards = view.swimlanes.flatMap(l => l.cards)
-  assert.equal(cards.find(c => c.id === 'decision-held')!.status, 'done')
-  assert.ok(!cards.some(c => c.id === 'decision-old'))
-  assert.match(JSON.stringify(cards.find(c => c.id === 'decision-latest')!.evidence), /old/)
-  assert.equal(cards.find(c => c.id === 'decision-labels')!.title, '策略门禁 · 更新标签')
+  // No standalone "待审草稿 · ..." or "策略门禁 · ..." blocks; all cards represent concrete capabilities with maintainerLabels
+  assert.ok(cards.every(c => !/^待审草稿|^策略门禁/.test(c.title)))
+  const issueCheckCard = cards.find(c => c.title === 'Issue 规范检查')!
+  assert.equal(laneOf(c => c === issueCheckCard).id, 'lane-0')
+  assert.equal(issueCheckCard.status, 'done')
+  assert.ok(issueCheckCard.maintainerLabels?.some(l => l.includes('发布回复')))
+  assert.ok(issueCheckCard.maintainerLabels?.some(l => l.includes('更新标签')))
+  const triageCard = cards.find(c => c.title === '分诊指派')!
+  assert.equal(laneOf(c => c === triageCard).id, 'lane-2')
+  assert.match(JSON.stringify(triageCard.evidence), /old/)
+  assert.equal(laneOf(c => c.title === '有效性核验').id, 'lane-1')
+  assert.equal(laneOf(c => c.title === 'AI 代码评审').id, 'lane-3')
+  assert.equal(laneOf(c => c.title === '事项闭环').id, 'lane-4')
   const terminal = buildFullItemDecisionView(item, 'org/repo', current, {})
   assert.ok(terminal.swimlanes.flatMap(l => l.cards).every(c => c.status !== 'pending_approval'))
   for (const status of ['approved', 'rejected', 'discarded', 'expired']) {
@@ -240,10 +258,11 @@ test('F4: legacy holds retire without matching pending drafts and never swallow 
       { draftId: 'labels', actionId: 'labels', kind: 'set_labels', status: 'pending', routedMaintainers: [], createdAt: '' }],
       decisions: [legacy, { ...legacy, id: 'label-hold', trigger: 'egress:set_labels' }] }, {})
     const cards = view.swimlanes.flatMap(l => l.cards)
-    const old = cards.find(c => c.id === 'decision-old-comment')!
+    const old = cards.find(c => c.evidence.some(e => e.key === 'decision-old-comment'))!
     assert.notEqual(old.status, 'pending_approval', status)
-    assert.equal(old.title, '策略门禁 · 历史审批')
-    assert.equal(cards.find(c => c.id === 'decision-label-hold')!.status, 'pending_approval')
+    const labelCard = cards.find(c => c.evidence.some(e => e.key === 'decision-label-hold'))!
+    assert.equal(labelCard.status, 'pending_approval')
+    assert.ok(labelCard.maintainerLabels?.some(l => l.includes('待维护者审发')))
   }
 })
 
@@ -571,9 +590,12 @@ test('Issue and PR lanes follow topology sequence with exact event, cache, draft
     const cacheOnly = buildFullItemDecisionView(current, 'org/repo', { ...trace, pipelineEvents: { events: [], truncated: false }, drafts: [], decisions: [] }, {})
     for (const [lane, group] of plugins.entries()) {
       for (const plugin of group) {
-        for (const id of [`event-${names.indexOf(plugin)}`, `draft-${plugin}`, `decision-${plugin}`]) {
-          assert.ok(full.swimlanes[lane]!.cards.some(c => c.id === id), `${kind}/${id} -> ${lane}`)
-        }
+        const laneCards = full.swimlanes[lane]!.cards
+        const evCard = laneCards.find(c => c.id === `event-${names.indexOf(plugin)}`)
+        assert.ok(evCard, `${kind}/event-${plugin} -> ${lane}`)
+        assert.ok(laneCards.some(c => c.evidence.some(e => e.key === `draft-${plugin}`)), `${kind}/draft-${plugin} folded into lane ${lane}`)
+        assert.ok(laneCards.some(c => c.evidence.some(e => e.key === `decision-${plugin}`)), `${kind}/decision-${plugin} folded into lane ${lane}`)
+        assert.ok(laneCards.every(c => !/^待审草稿|^策略门禁/.test(c.title)), `${kind} lane ${lane} only renders capability cards`)
         assert.ok(cacheOnly.swimlanes[lane]!.cards.some(c => c.id === `cache-${plugin}`), `${kind}/cache ${plugin}`)
       }
     }

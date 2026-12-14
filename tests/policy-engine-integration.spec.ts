@@ -4851,3 +4851,85 @@ business:
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('resolveDraft refuses contradictory issue-check-passed label override when outcome is confirm_block', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-policy-confirm-block-'))
+  const store = new Store(join(dir, 'test.sqlite'))
+  const setLabelCalls: Array<{ number: number; add: string; remove: string }> = []
+  const commentCalls: Array<{ number: number; body: string }> = []
+  const forge = makeFakeForge({
+    source: 'gitcode',
+    repository: 'sunmao666/ops-math',
+    async comment(number, body) { commentCalls.push({ number, body }) },
+    async setLabels(number, add, remove) { setLabelCalls.push({ number, add, remove }) },
+  })
+  let bridgeRef: PolicyEngineBridge | undefined
+  const forges = new ForgeRegistry({ gitcode: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+  store.saveSettings(SettingsSchema.parse({ policy: { sources: { gitcode: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+  const bridge = bridgeRef = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'sunmao666/ops-math',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+    initialGate3Enforced: true,
+  })
+  bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['maint-alice'], maintainers: ['maint-alice'] }, egress: { scenarios: { issue_missing_info: 'draft' } } } }, 'maint-alice')
+  try {
+    const gated = forges.require('gitcode')
+    await gated.setLabels(5, 'issue-check-failed', 'issue-check-passed', undefined, false)
+    await gated.comment(5, '### 提交内容检查：未通过\n<!-- dsh-superagent-issue-check -->', false)
+    const drafts = bridge.listDrafts('pending')
+    const commentDraft = drafts.find(d => d.kind === 'post_comment')!
+    const res = await bridge.resolveDraft({
+      draftId: commentDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+      override: { outcome: 'confirm_block', addLabels: 'issue-check-passed', removeLabels: 'issue-check-failed' },
+    })
+    expect(res.ok).toBe(true)
+    expect(commentCalls).toHaveLength(1)
+    expect(setLabelCalls).toEqual([{ number: 5, add: 'issue-check-failed', remove: 'issue-check-passed' }])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('resolveDraft addAssignee gracefully handles GitCode 403 Forbidden unauthorized collaborator errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-policy-assignee-403-'))
+  const store = new Store(join(dir, 'test.sqlite'))
+  const attemptedLogins: string[] = []
+  const forge = makeFakeForge({
+    source: 'gitcode',
+    repository: 'sunmao666/ops-math',
+    async addAssignee(_number, login) {
+      attemptedLogins.push(login)
+      throw new Error('GitCode 403: {"error_code":403,"error_code_name":"UN_KNOW","error_message":"403 Forbidden - Unauthorized access"}')
+    },
+  })
+  let bridgeRef: PolicyEngineBridge | undefined
+  const forges = new ForgeRegistry({ gitcode: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+  store.saveSettings(SettingsSchema.parse({ policy: { sources: { gitcode: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+  const bridge = bridgeRef = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'sunmao666/ops-math',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+    initialGate3Enforced: true,
+  })
+  bridge.applyPatchAndSyncSettings({ service: { rbac: { admins: ['maint-alice'], maintainers: ['maint-alice'] }, egress: { scenarios: { reviewer_recommendation: 'draft' } } } }, 'maint-alice')
+  try {
+    const gated = forges.require('gitcode')
+    await gated.addAssignee(5, 'guoqiangqi', false)
+    const draft = bridge.listDrafts('pending').find(d => d.kind === 'assign_reviewer')!
+    const res = await bridge.resolveDraft({
+      draftId: draft.draftId,
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+    })
+    expect(res.ok).toBe(true)
+    expect(attemptedLogins).toEqual(['guoqiangqi', 'maint-alice'])
+    expect(res.deliveryNote).toMatch(/已记录指派对象 @guoqiangqi/)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

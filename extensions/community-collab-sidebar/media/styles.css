@@ -1922,6 +1922,7 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 .decision-pill { border-radius:999px; white-space:nowrap; flex-shrink:0; width:auto; }
 .receipt-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 .decision-node-summary { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; font-size:12px; color:var(--text-muted); }
+.decision-maintainer-labels { display:flex; flex-wrap:wrap; gap:4px; }
 .decision-content { padding-bottom:32px; }
 #btnTogglePatInput { white-space:nowrap; flex-shrink:0; }
 /* Overlay does not alter either pane's header position. */

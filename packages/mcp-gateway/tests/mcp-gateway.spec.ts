@@ -5684,4 +5684,55 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.ok(pathCommInbox.cards.some(c => c.scopeAccess === 'out_of_scope_readonly'))
   })
 
+  it('T48 · Active confirm_block receipt prevents false gate_unblocked_progress notification even if stale passed label exists', async () => {
+    const demoHost = await createThursdayDemoHost()
+    const issueNum = 505
+    const author = 'ext_contributor_t48'
+    const baseListItems = demoHost.listIndexedItems.bind(demoHost)
+    const baseGetStatuses = demoHost.getContributorStatuses.bind(demoHost)
+    const baseReceipts = demoHost.listAuditReceipts.bind(demoHost)
+    demoHost.listIndexedItems = () => [
+      ...baseListItems(),
+      {
+        kind: 'issue', number: issueNum, title: '[Documentation]: missing links', body: 'docs link feedback', state: 'open',
+        author, labels: ['issue-check-passed'], assignees: [], changedPaths: [], stage: 'I1',
+        updatedAt: '2026-12-14T09:19:02.000Z',
+      },
+    ]
+    demoHost.getContributorStatuses = async (login: string) => [
+      ...(await baseGetStatuses(login)),
+      ...(login === author ? [{
+        number: issueNum, kind: 'issue' as const, state: 'open' as const, updatedAt: '2026-12-14T09:19:02.000Z',
+        title: '[Documentation]: missing links', author, stage: 'I1' as const,
+        statusSummary: '在途推进中 (I1)', waitingReason: '已分诊', pendingApproverRoles: [],
+        missingVerificationReceipts: [], nextContributorAction: '等待推进',
+        appealEntry: { available: false, instruction: '' },
+      }] : []),
+    ]
+    demoHost.listAuditReceipts = () => [
+      ...baseReceipts(),
+      {
+        receiptId: 'rcpt-t48-block', timestamp: '2026-12-14T09:19:03.000Z', repository: demoHost.repository,
+        targetKind: 'issue', targetNumber: issueNum, operatorLogin: 'eyehwan', operatorRole: 'maintainer',
+        actionId: 'draft-t48', action: 'review_decision:confirm_block', targetRef: `Issue#${issueNum}`,
+        gateVerdict: 'send_auto',
+        trace: { snapshotId: 'snap', evaluatedDomainHash: 'h', baselineCommitSha: 'sha', gate: 'G3_EGRESS', effectiveMode: 'auto', circuitTripped: false, reasonCode: 'EXPLICIT_MAINTAINER_DRAFT_APPROVED' },
+        platformNote: '已按维护者最终结论执行。',
+      },
+    ]
+    const svc = new CommunityMcpGatewayService({
+      host: demoHost,
+      auth: new GitcodeIdentityResolver({
+        repository: demoHost.repository,
+        verifyPatWithApi: async pat => {
+          if (pat === 'pat-t48') return { login: author, name: 'Ext T48' }
+          throw new Error('401')
+        },
+      }),
+    })
+    const feed = await svc.getRoleNotifications('pat-t48')
+    assert.ok(!feed.items.some(n => n.targetNumber === issueNum && n.category === 'gate_unblocked_progress'), 'must NOT emit 前置检查已通过 when confirm_block receipt is active')
+    assert.ok(feed.items.some(n => n.targetNumber === issueNum && n.category === 'check_remediation_required'), 'must emit check_remediation_required instead')
+  })
+
 })
