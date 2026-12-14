@@ -10,6 +10,7 @@ import {
   computePolicyFieldComparisons,
   createCordisPolicyEngineService,
   DEFAULT_L_ORG_BASELINE,
+  diffPolicySnapshots,
   evaluateMonotonicToolGuard,
   evaluatePanelAccess,
   evaluatePolicyDecision,
@@ -59,6 +60,7 @@ import {
   type PolicyOriginLayer,
   type PolicyPanelCapability,
   type PolicyRefreshResult,
+  type PolicyScopeDiff,
   type PolicySnapshot,
   type PolicySourceMode,
   type PolicyValidationResult,
@@ -193,6 +195,15 @@ export interface SandboxConfinementResult {
   readonly blockedReason?: string
 }
 
+export interface RetroactivePolicyDiffRecord {
+  readonly repoKey: string
+  readonly recordedAt: string
+  readonly fromSnapshotId: string
+  readonly toSnapshotId: string
+  readonly retroactiveCount: number
+  readonly diffs: readonly PolicyScopeDiff[]
+}
+
 export interface PolicyAuditView {
   readonly snapshots: readonly PersistedSnapshotRecord[]
   readonly drafts: readonly DraftQueueRecord[]
@@ -202,6 +213,11 @@ export interface PolicyAuditView {
   readonly activeLeases: readonly WriteLeaseRecord[]
   readonly decisions: readonly PersistedDecisionRecord[]
   readonly decisionStats: PolicyDecisionStats
+  readonly featureFlags: GovernanceFeatureFlags
+  readonly adoptionEdges: readonly PersistedAdoptionEdgeRecord[]
+  readonly verificationEvidence: readonly PersistedVerificationEvidenceRecord[]
+  readonly criterionCandidates: readonly PersistedCriterionCandidateRecord[]
+  readonly retroactiveDiffs: readonly RetroactivePolicyDiffRecord[]
 }
 
 export interface PolicyEngineBridgeOptions {
@@ -353,6 +369,8 @@ export class PolicyEngineBridge {
   private readonly takeoverListeners = new Set<(ticketId: string, record: TakeoverSessionRecord) => void>()
   /** Short-lived map of recent Gate ③ egress verdicts keyed by `${source}:${place}:${number}:${scenario}` and `${source}:${place}:${number}`. */
   private readonly recentEgress = new Map<string, RelayEgressState & { readonly at: number }>()
+  /** Bounded ring buffer of Reverse Re-check Path B policy diffs computed on baseline refreshes. */
+  private readonly recentRetroactiveDiffs: RetroactivePolicyDiffRecord[] = []
 
   constructor(options: PolicyEngineBridgeOptions) {
     this.ctx = options.ctx
@@ -2124,10 +2142,44 @@ export class PolicyEngineBridge {
     return closedCount
   }
 
+  private recordPathBDiffIfChanged(
+    repoKey: string,
+    prevCompiled: CompiledPolicy | undefined,
+    nextCompiled: CompiledPolicy,
+    recordedAt: string,
+  ): void {
+    if (!prevCompiled || prevCompiled.snapshot.snapshotId === nextCompiled.snapshot.snapshotId) return
+    const diffs = diffPolicySnapshots(prevCompiled, nextCompiled)
+    if (diffs.length === 0) return
+    const retroactiveCount = diffs.filter(d => d.retroactive).length
+    const entry: RetroactivePolicyDiffRecord = Object.freeze({
+      repoKey,
+      recordedAt,
+      fromSnapshotId: prevCompiled.snapshot.snapshotId,
+      toSnapshotId: nextCompiled.snapshot.snapshotId,
+      retroactiveCount,
+      diffs,
+    })
+    this.recentRetroactiveDiffs.unshift(entry)
+    if (this.recentRetroactiveDiffs.length > 50) this.recentRetroactiveDiffs.length = 50
+    try {
+      this.stateStore.saveAuditReceipt(repoKey, {
+        id: `pathb:${repoKey}:${nextCompiled.snapshot.snapshotId}:${recordedAt}`,
+        kind: 'policy_retroactive_diff',
+        ...entry,
+      })
+    } catch { /* best-effort Path B audit receipt */ }
+    if (retroactiveCount > 0) {
+      this.log(`policy-engine: Path B detected ${retroactiveCount} retroactive rule change(s) on ${repoKey} (auto-dispatch=${String(this.slotAdapters.getFeatureFlags().retroactiveSpecRecheckDispatch)})`)
+    }
+  }
+
   async refreshBaseline(params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
     const repoKey = params?.repoKey?.trim() || this.currentRepoKey()
     const revBefore = this.revision
     const prevYaml = this.lastFetchedYamlByRepo.get(repoKey)
+    let prevCompiled: CompiledPolicy | undefined
+    try { prevCompiled = this.service.getCompiled(repoKey) } catch { prevCompiled = undefined }
     const targetBranch = await this.resolveDefaultBranchForRepo(repoKey, params?.targetBranch)
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
     const refreshCtx: { readonly repoKey: string; fetchedYaml?: string } = { repoKey }
@@ -2148,6 +2200,9 @@ export class PolicyEngineBridge {
     if (!res.usedFallback) {
       this.lastFetchedYamlByRepo.set(repoKey, refreshCtx.fetchedYaml)
     }
+    if (res.changed && !res.usedFallback) {
+      this.recordPathBDiffIfChanged(repoKey, prevCompiled, this.service.getCompiled(repoKey), nowIso)
+    }
     // Only project back to Store.settings() when remote `.community-workflow/policy.yaml` actually appeared,
     // changed, or was removed (never when a concurrent local `settings.pause()` / `settings.save()` raced
     // with an in-flight baseline fetch on a repo with no policy YAML change).
@@ -2160,6 +2215,8 @@ export class PolicyEngineBridge {
       const secondaryRepos = this.activeRepoKeys().filter(k => k !== repoKey)
       for (const secondaryRepo of secondaryRepos) {
         const secBranch = await this.resolveDefaultBranchForRepo(secondaryRepo, params?.targetBranch)
+        let secPrev: CompiledPolicy | undefined
+        try { secPrev = this.service.getCompiled(secondaryRepo) } catch { secPrev = undefined }
         await this.refreshContextStorage.run({ repoKey: secondaryRepo }, async () => {
           const secRes = await this.service.refreshBaseline({
             repoKey: secondaryRepo,
@@ -2170,6 +2227,9 @@ export class PolicyEngineBridge {
           const secNow = new Date().toISOString()
           this.lastRepoSyncAtByRepo.set(secondaryRepo, secNow)
           this.lastRepoSyncErrorByRepo.set(secondaryRepo, secRes.usedFallback && secRes.error ? secRes.error.message : undefined)
+          if (secRes.changed && !secRes.usedFallback) {
+            this.recordPathBDiffIfChanged(secondaryRepo, secPrev, this.service.getCompiled(secondaryRepo), secNow)
+          }
         }).catch(() => {})
       }
     }
@@ -3259,6 +3319,17 @@ export class PolicyEngineBridge {
     return this.stateStore.listAckedNotificationIds(repoKey?.trim() ? [repoKey.trim()] : this.activeRepoKeys(), actorLogin)
   }
 
+  listRetroactiveDiffs(limit = 30, targetRepoKey?: string): readonly RetroactivePolicyDiffRecord[] {
+    const repoNorms = new Set(
+      (targetRepoKey?.trim() ? [targetRepoKey.trim()] : this.activeRepoKeys()).map(k => k.toLowerCase()),
+    )
+    return Object.freeze(
+      this.recentRetroactiveDiffs
+        .filter(d => repoNorms.size === 0 || repoNorms.has(d.repoKey.toLowerCase()))
+        .slice(0, Math.max(0, limit)),
+    )
+  }
+
   auditView(limit = 30, targetRepoKey?: string): PolicyAuditView {
     const repoKey = targetRepoKey?.trim() || this.currentRepoKey()
     const repoKeys = targetRepoKey?.trim() ? [repoKey] : this.activeRepoKeys()
@@ -3271,6 +3342,11 @@ export class PolicyEngineBridge {
       activeLeases: this.stateStore.listActiveWriteLeases(repoKeys),
       decisions: this.stateStore.listDecisions(repoKeys, limit),
       decisionStats: this.stateStore.summarizeDecisions(repoKeys),
+      featureFlags: this.slotAdapters.getFeatureFlags(),
+      adoptionEdges: this.stateStore.listAdoptionEdges({ repoKey: repoKeys, limit }),
+      verificationEvidence: this.stateStore.listVerificationEvidence({ repoKey: repoKeys, limit }),
+      criterionCandidates: this.stateStore.listCriterionCandidates({ repoKey: repoKeys, limit }),
+      retroactiveDiffs: this.listRetroactiveDiffs(limit, targetRepoKey),
     }
   }
 

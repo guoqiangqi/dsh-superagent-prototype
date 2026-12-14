@@ -12,6 +12,7 @@ import {
   matchesAnyGlob,
   matchesTargetBranch,
   type CompiledPolicy,
+  type PolicyScopeDiff,
   type SharedAssetSubStoreId,
   type SlotAssetWriteMode,
   type WorkflowPluginSlotId,
@@ -456,5 +457,68 @@ export class GovernanceSlotAdapters {
 
   listRegisteredThirdPartyPlugins(): readonly ThirdPartyPluginManifest[] {
     return Object.freeze([...this.thirdPartySlots.values()])
+  }
+
+  /**
+   * 7. Reverse Re-check Path B: matches open in-flight items against `retroactive=true` `PolicyScopeDiff` entries.
+   * Disabled by default (`retroactiveSpecRecheckDispatch=false`) to prevent in-flight re-run storms until enabled.
+   */
+  planRetroactiveSpecRecheck(input: {
+    readonly diffs: readonly PolicyScopeDiff[]
+    readonly inFlightTargets: readonly {
+      readonly targetKind: 'issue' | 'pr'
+      readonly targetNumber: number
+      readonly targetBranch?: string
+      readonly changedPaths?: readonly string[]
+      readonly stage?: string
+    }[]
+  }):
+    | GatedAdapterDisabledResult
+    | {
+        readonly enabled: true
+        readonly skipped: false
+        readonly retroactiveDiffCount: number
+        readonly matchedTargets: readonly {
+          readonly targetKind: 'issue' | 'pr'
+          readonly targetNumber: number
+          readonly matchedRuleIds: readonly string[]
+        }[]
+      } {
+    if (!this.flags.retroactiveSpecRecheckDispatch) {
+      return this.disabled('retroactiveSpecRecheckDispatch', '反向重核路径 B 在途工单自动触发重检')
+    }
+    const retroDiffs = input.diffs.filter(d => d.retroactive)
+    const matchedTargets: Array<{ readonly targetKind: 'issue' | 'pr'; readonly targetNumber: number; readonly matchedRuleIds: readonly string[] }> = []
+    for (const target of input.inFlightTargets) {
+      const ruleIds: string[] = []
+      for (const diff of retroDiffs) {
+        const branchOk = !target.targetBranch
+          || diff.scope.targetBranches.length === 0
+          || matchesTargetBranch(diff.scope.targetBranches, target.targetBranch)
+        if (!branchOk) continue
+        const pathOk = !diff.scope.pathGlobs.length
+          || !target.changedPaths?.length
+          || target.changedPaths.some(p => matchesAnyGlob(diff.scope.pathGlobs, p))
+        if (!pathOk) continue
+        const stageOk = !target.stage
+          || diff.scope.affectedStages.length === 0
+          || (diff.scope.affectedStages as readonly string[]).includes(target.stage)
+        if (!stageOk) continue
+        ruleIds.push(diff.ruleId)
+      }
+      if (ruleIds.length > 0) {
+        matchedTargets.push({
+          targetKind: target.targetKind,
+          targetNumber: target.targetNumber,
+          matchedRuleIds: [...new Set(ruleIds)],
+        })
+      }
+    }
+    return {
+      enabled: true,
+      skipped: false,
+      retroactiveDiffCount: retroDiffs.length,
+      matchedTargets,
+    }
   }
 }

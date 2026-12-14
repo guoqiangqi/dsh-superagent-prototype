@@ -19,6 +19,8 @@ export interface GovernanceFeatureFlags {
   readonly deliveryClosureAssetFeedback: boolean
   /** Open Ecosystem Slots: third-party `PluginManifest` dynamic slot registration & validation. */
   readonly thirdPartySlotManifestLoader: boolean
+  /** Reverse Re-check Path B: automatically dispatch/wake matching in-flight tickets on `retroactive=true` policy changes. */
+  readonly retroactiveSpecRecheckDispatch: boolean
 }
 
 export type GovernanceFeatureFlagKey = keyof GovernanceFeatureFlags
@@ -30,6 +32,7 @@ export const GOVERNANCE_FEATURE_FLAG_ENV_MAP: Readonly<Record<GovernanceFeatureF
   npuShaHardwareReceiptGate: 'COMMUNITY_ENABLE_NPU_SHA_RECEIPT_GATE',
   deliveryClosureAssetFeedback: 'COMMUNITY_ENABLE_DELIVERY_ASSET_FEEDBACK',
   thirdPartySlotManifestLoader: 'COMMUNITY_ENABLE_3P_SLOT_PLUGINS',
+  retroactiveSpecRecheckDispatch: 'COMMUNITY_ENABLE_RETROACTIVE_RECHECK_DISPATCH',
 })
 
 export const DEFAULT_GOVERNANCE_FEATURE_FLAGS: GovernanceFeatureFlags = Object.freeze({
@@ -39,6 +42,7 @@ export const DEFAULT_GOVERNANCE_FEATURE_FLAGS: GovernanceFeatureFlags = Object.f
   npuShaHardwareReceiptGate: false,
   deliveryClosureAssetFeedback: false,
   thirdPartySlotManifestLoader: false,
+  retroactiveSpecRecheckDispatch: false,
 })
 
 function parseEnvFlag(value: string | undefined): boolean {
@@ -62,5 +66,6 @@ export function resolveGovernanceFeatureFlags(
     npuShaHardwareReceiptGate: overrides?.npuShaHardwareReceiptGate ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.npuShaHardwareReceiptGate]),
     deliveryClosureAssetFeedback: overrides?.deliveryClosureAssetFeedback ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.deliveryClosureAssetFeedback]),
     thirdPartySlotManifestLoader: overrides?.thirdPartySlotManifestLoader ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.thirdPartySlotManifestLoader]),
+    retroactiveSpecRecheckDispatch: overrides?.retroactiveSpecRecheckDispatch ?? parseEnvFlag(env[GOVERNANCE_FEATURE_FLAG_ENV_MAP.retroactiveSpecRecheckDispatch]),
   })
 }

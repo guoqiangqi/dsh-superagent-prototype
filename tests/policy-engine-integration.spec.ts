@@ -3945,6 +3945,7 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
       npuShaHardwareReceiptGate: false,
       deliveryClosureAssetFeedback: false,
       thirdPartySlotManifestLoader: false,
+      retroactiveSpecRecheckDispatch: false,
     })
 
     const r1 = await defaultBridge.slotAdapters.runSandboxReproduction({ repoKey: 'cann/ops-nn', issueNumber: 1 })
@@ -3961,10 +3962,21 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
     const r6 = defaultBridge.slotAdapters.registerThirdPartyPluginManifest({
       pluginId: 'ext-reviewer', version: '1.0.0', slotId: 'pr.code-review', allowPluginWriteToken: false, readsFrom: [], writesTo: [],
     })
-    for (const r of [r1, r2, r3, r4, r5, r6]) {
+    const r7 = defaultBridge.slotAdapters.planRetroactiveSpecRecheck({
+      diffs: [],
+      inFlightTargets: [{ targetKind: 'pr', targetNumber: 2, targetBranch: 'main', changedPaths: ['kernels/a.cpp'], stage: 'P4' }],
+    })
+    for (const r of [r1, r2, r3, r4, r5, r6, r7]) {
       expect(r.enabled).toBe(false)
       expect(r.skipped).toBe(true)
     }
+    // Audit view surfaces all default-OFF flags & L1 ledger arrays cleanly
+    const defaultAudit = defaultBridge.auditView(20, 'cann/ops-nn')
+    expect(defaultAudit.featureFlags).toEqual(flags)
+    expect(defaultAudit.adoptionEdges).toEqual([])
+    expect(defaultAudit.verificationEvidence).toEqual([])
+    expect(defaultAudit.criterionCandidates).toEqual([])
+    expect(defaultAudit.retroactiveDiffs).toEqual([])
     // Zero side effects written to evidence ledger when disabled
     expect(defaultBridge.listVerificationEvidence({ repoKey: 'cann/ops-nn' })).toHaveLength(0)
   } finally {
@@ -3983,6 +3995,7 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
       npuShaHardwareReceiptGate: true,
       deliveryClosureAssetFeedback: true,
       thirdPartySlotManifestLoader: true,
+      retroactiveSpecRecheckDispatch: true,
     },
   })
   try {
@@ -4145,6 +4158,74 @@ it('keeps all 6 external-dependency GovernanceSlotAdapters OFF by default and va
       readsFrom: [],
       writesTo: [{ subStoreId: 'criterion.code_review_rule', writeMode: 'auto_append_fact' }],
     })).toThrow(/L_SYS_CRITERION_DIRECT_WRITE_FORBIDDEN/)
+
+    // 7. Reverse Re-check Path B: baseline refresh computes diffPolicySnapshots, records audit trail, and matches in-flight targets when enabled
+    let dynamicRepoYaml = 'version: 2\nbusiness:\n  verification:\n    rules: []\n'
+    const pathBForge = makeFakeForge({
+      source: 'gitcode',
+      hostLabel: 'GitCode',
+      repository: 'cann/ops-nn',
+      async readFile(path) { return path === '.community-workflow/policy.yaml' ? dynamicRepoYaml : undefined },
+    })
+    const pathBForges = new ForgeRegistry({ gitcode: () => pathBForge })
+    const pathBBridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'cann/ops-nn',
+      getForges: () => pathBForges,
+      initialSourceMode: 'hybrid',
+      featureFlags: { retroactiveSpecRecheckDispatch: true },
+    })
+    try {
+      await pathBBridge.refreshBaseline({ force: true })
+      dynamicRepoYaml = [
+        'version: 2',
+        'business:',
+        '  verification:',
+        '    rules:',
+        '      - id: kernel-ascend-a2',
+        '        paths: ["kernels/**"]',
+        '        target_branches: ["main"]',
+        '        required_ci_jobs: ["ci-npu-ut"]',
+        '        required_hardware_labels: ["npu-a2"]',
+        '        retroactive: true',
+      ].join('\n')
+      await pathBBridge.refreshBaseline({ force: true })
+      const pathBAudit = pathBBridge.auditView(20, 'cann/ops-nn')
+      expect(pathBAudit.retroactiveDiffs.length).toBeGreaterThanOrEqual(1)
+      const latestDiff = pathBAudit.retroactiveDiffs[0]!
+      expect(latestDiff.retroactiveCount).toBe(1)
+      expect(latestDiff.diffs.some(d => d.ruleId === 'kernel-ascend-a2' && d.retroactive)).toBe(true)
+
+      const plan = pathBBridge.slotAdapters.planRetroactiveSpecRecheck({
+        diffs: latestDiff.diffs,
+        inFlightTargets: [
+          { targetKind: 'pr', targetNumber: 501, targetBranch: 'main', changedPaths: ['kernels/flash.cpp'], stage: 'P4' },
+          { targetKind: 'pr', targetNumber: 502, targetBranch: 'main', changedPaths: ['docs/readme.md'], stage: 'P4' },
+        ],
+      })
+      expect(plan.enabled && plan.retroactiveDiffCount).toBe(1)
+      expect(plan.enabled && plan.matchedTargets).toEqual([
+        { targetKind: 'pr', targetNumber: 501, matchedRuleIds: ['kernel-ascend-a2'] },
+      ])
+    } finally {
+      pathBBridge.dispose()
+    }
+
+    // Audit view exposes verification evidence (including review_closure_record), criterion candidates & featureFlags
+    enabledBridge.appendVerificationEvidence({
+      repoKey: 'cann/ops-nn',
+      subStoreId: 'evidence.review_closure_record',
+      slotId: 'pr.code-review',
+      targetKind: 'pr',
+      targetNumber: 301,
+      pluginId: 'review',
+      summary: 'PR #301 review outcome: approved',
+      payload: { outcome: 'approved' },
+    })
+    const enabledAudit = enabledBridge.auditView(20, 'cann/ops-nn')
+    expect(enabledAudit.verificationEvidence.some(e => e.subStoreId === 'evidence.review_closure_record')).toBe(true)
+    expect(enabledAudit.criterionCandidates.some(c => c.candidateId === 'crit-delivery-1' && c.status === 'confirmed')).toBe(true)
+    expect(enabledAudit.featureFlags.retroactiveSpecRecheckDispatch).toBe(true)
   } finally {
     enabledBridge.dispose()
     store.close()

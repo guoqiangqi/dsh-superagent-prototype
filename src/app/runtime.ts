@@ -786,6 +786,23 @@ export class Runtime extends Service implements SourceHost {
         event => {
           const delivery = policyEngine.latestEgressForRelay({ source: event.source, place: 'pull', number: event.number, scenarioId: 'pr_incremental_review' })
           recordDispatchEvent(event, event => corpus.recordEvent(event), delivery)
+          try {
+            policyEngine.appendVerificationEvidence({
+              repoKey: event.repo,
+              subStoreId: 'evidence.review_closure_record',
+              slotId: 'pr.code-review',
+              targetKind: 'pr',
+              targetNumber: event.number,
+              pluginId: event.plugin,
+              summary: event.detail || `PR #${event.number} review outcome: ${event.outcome}`,
+              payload: {
+                source: event.source,
+                outcome: event.outcome,
+                blocked: event.blocked,
+                ...(delivery ? { deliveryState: delivery.deliveryState } : {}),
+              },
+            })
+          } catch { /* best-effort L1 evidence ledger append */ }
         })
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
