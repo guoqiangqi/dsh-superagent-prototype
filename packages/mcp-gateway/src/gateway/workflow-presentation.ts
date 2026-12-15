@@ -45,7 +45,7 @@ export function resolveWorkflowStage(input: {
     return input.rawStage as WorkflowStage
   }
   if (input.ticketDelivery) return isPull ? 'P8' : 'I3'
-  if (input.ticketActive) return isPull ? 'P6' : 'I2'
+  if (input.ticketActive) return isPull ? 'P1' : 'I2'
   return input.fallbackStage ?? (isPull ? 'P0' : 'I0')
 }
 

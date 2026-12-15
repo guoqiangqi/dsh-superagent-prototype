@@ -77,7 +77,7 @@ import {
   type WriteLeaseRecord,
 } from '@community-workflows/policy-engine'
 import { stringify as stringifyYaml } from 'yaml'
-import type { Forge, ForgeItem, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
+import type { Forge, ForgeComment, ForgeItem, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import type { Settings } from '../policy.ts'
@@ -2681,6 +2681,51 @@ export class PolicyEngineBridge {
     return matches.length === 1 ? matches[0] : undefined
   }
 
+  /**
+   * A flipped check conclusion replaces the current check comment when that comment is still
+   * the latest on the thread. A later human reply stays above it, and the new conclusion is appended.
+   */
+  private async deliverSupersedingComment(
+    forge: Forge,
+    targetNumber: number,
+    isPull: boolean,
+    body: string,
+    op: string | undefined,
+    commentId: unknown,
+  ): Promise<void> {
+    const preferred = typeof commentId === 'number' || typeof commentId === 'string' ? commentId : undefined
+    const marker = body.includes('<!-- dsh-superagent-issue-check -->')
+      ? '<!-- dsh-superagent-issue-check -->'
+      : body.includes('<!-- dsh-superagent-pr-check -->')
+        ? '<!-- dsh-superagent-pr-check -->'
+        : undefined
+    let comments: readonly ForgeComment[] | undefined
+    try { comments = await forge.comments(targetNumber, isPull) }
+    catch { comments = undefined }
+    const ordered = (comments ?? [])
+      .map((comment, index) => ({ comment, index }))
+      .sort((a, b) => (a.comment.at ?? '').localeCompare(b.comment.at ?? '') || (a.comment.id - b.comment.id) || (a.index - b.index))
+    const matchesId = (entry: { comment: ForgeComment }) => preferred !== undefined && (
+      entry.comment.rawId === preferred
+      || entry.comment.id === preferred
+      || String(entry.comment.rawId ?? entry.comment.id) === String(preferred)
+    )
+    const target = ordered.find(matchesId) ?? (marker ? ordered.filter(entry => entry.comment.text.includes(marker)).at(-1) : undefined)
+    if (target && ordered.at(-1) === target) {
+      await forge.updateComment(target.comment.rawId ?? target.comment.id, body, isPull)
+      return
+    }
+    if (target) {
+      await forge.comment(targetNumber, body, isPull)
+      return
+    }
+    if (op === 'updateComment' && preferred !== undefined) {
+      await forge.updateComment(preferred, body, isPull)
+      return
+    }
+    await forge.comment(targetNumber, body, isPull)
+  }
+
   async resolveDraft(input: {
     readonly draftId: string
     readonly decision: 'approved' | 'rejected'
@@ -2898,10 +2943,10 @@ export class PolicyEngineBridge {
               deliveredAddLabels = splitLabels(flipAdd)
               deliveredRemoveLabels = splitLabels(flipRemove)
             }
-            // If maintainer explicitly supplied custom public feedback text while flipping, post it too.
+            // A flipped conclusion updates the current check comment. It is appended only after a later human reply.
             if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
               if (isFrozen()) return frozen
-              await forge.comment(targetNumber, input.editedBody.trim(), isPull)
+              await this.deliverSupersedingComment(forge, targetNumber, isPull, input.editedBody.trim(), op, existing.payload.commentId)
             }
           } else if (op === 'updateComment') {
             const commentId = existing.payload.commentId

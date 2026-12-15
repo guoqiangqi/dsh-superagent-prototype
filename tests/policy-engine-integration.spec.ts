@@ -2787,6 +2787,87 @@ locked_floors:
     store.close()
   })
 
+  it('updates the current issue-check comment when a maintainer flips the conclusion and that comment is still newest', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-pe-flip-update-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const comments = [{
+      id: 210248710,
+      rawId: 210248710,
+      actor: 'sunmao666',
+      text: '### 提交内容规范性检查：未通过\n<!-- dsh-superagent-issue-check -->',
+      at: '2026-12-15T05:02:51.000Z',
+    }]
+    const commentCalls: number[] = []
+    const updateCalls: Array<{ id: number | string; body: string }> = []
+    const fakeForge = {
+      source: 'gitcode' as const,
+      hostLabel: 'GitCode' as const,
+      repository: 'sunmao666/ops-math',
+      login: 'sunmao666',
+      load: async () => ({ number: 7, title: 't', body: 'b', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], pullRequest: false }),
+      comments: async () => comments,
+      changedPaths: async () => [],
+      maintainers: async () => '',
+      comment: async (num: number) => { commentCalls.push(num) },
+      updateComment: async (id: number | string, body: string) => { updateCalls.push({ id, body }) },
+      addAssignee: async () => {},
+      setLabels: async () => {},
+      closeIssue: async () => {},
+      closePull: async () => {},
+      merge: async () => ({ merged: true }),
+      readFile: async () => undefined,
+      listDirectory: async () => [],
+      loadOpenPull: async () => undefined,
+      pullFiles: async () => [],
+      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+      publishReview: async () => 1,
+      prepareReviewWorktree: async () => '',
+    }
+    let forgesRef: ForgeRegistry | undefined
+    const bridge = new PolicyEngineBridge({
+      store,
+      getRepository: () => 'sunmao666/ops-math',
+      getForges: () => forgesRef,
+    })
+    const forges: ForgeRegistry = forgesRef = new ForgeRegistry({ gitcode: () => bridge.wrapForge(fakeForge as never) })
+    bridge.setSourceMode('hybrid')
+    bridge.setGate3Enforced(true)
+    bridge.applyPatchAndSyncSettings({
+      service: {
+        rbac: { admins: ['guoqiangqi'], maintainers: ['stephen3zero-maintainer'] },
+        egress: { scenarios: { issue_missing_info: 'draft' } },
+      },
+    }, 'guoqiangqi')
+    const gated = forges.get('gitcode')!
+    const passBody = '### 提交内容检查：通过\n<!-- dsh-superagent-issue-check -->'
+    await gated.updateComment(210248710, passBody, false, undefined, 7)
+    const pending = bridge.listDrafts('pending').find(d => d.payload.op === 'updateComment')!
+    const flipped = await bridge.resolveDraft({
+      draftId: pending.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      editedBody: passBody,
+      override: { outcome: 'pass_and_continue' },
+    })
+    expect(flipped.ok).toBe(true)
+    expect(updateCalls).toEqual([{ id: 210248710, body: passBody }])
+    expect(commentCalls).toEqual([])
+
+    comments.push({ id: 2, rawId: 2, actor: 'compass-contributor-test', text: '我先按这个范围改。', at: '2026-12-15T05:03:30.000Z' })
+    await gated.updateComment(210248710, passBody, false, undefined, 7)
+    const later = bridge.listDrafts('pending').find(d => d.payload.op === 'updateComment')!
+    const appended = await bridge.resolveDraft({
+      draftId: later.draftId,
+      decision: 'approved',
+      operatorLogin: 'stephen3zero-maintainer',
+      editedBody: passBody,
+      override: { outcome: 'pass_and_continue' },
+    })
+    expect(appended.ok).toBe(true)
+    expect(updateCalls).toHaveLength(1)
+    expect(commentCalls).toEqual([7])
+  })
+
   it('routes explicit PR re-review mentions to ReviewDispatch and replies with explanation when PR commit head is unchanged', async () => {
     const { ReviewDispatch } = await import('../src/app/review-dispatch.ts')
     const dir = mkdtempSync(join(tmpdir(), 'sa-pe-rereview-'))

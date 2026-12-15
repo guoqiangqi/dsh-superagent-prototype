@@ -832,6 +832,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
       // Ignore non-review bot comments (e.g. issue-check / pr-check / guard / dedup / auto-responder / delegation acks)
       const isNonReviewPlugin = /<!--\s*dsh-superagent-(?:issue-check|pr-check|guard|dedup|auto-responder|issue-verify|triage|delegation|stale)/i.test(text)
       if (isNonReviewPlugin && !isAiReview && !reviewState) continue
+      // A later instruction to the agent is not a new review, even when the agent opened the pull request.
+      const bot = botLogin?.trim().toLowerCase()
+      const mentionsBot = Boolean(bot && commentMentions(signalText).some(name => name.toLowerCase() === bot))
+      const approvalCommand = /^\s*\/(?:lgtm|approve)\s*$/im.test(signalText)
+      if (mentionsBot && !isAiReview && !reviewState && !approvalCommand) continue
       if (!isAiReview && !reviewState && !isOtherHuman) continue
 
       const leadingLoc = /^([\p{L}\p{N}_.\-/ ]+\.[A-Za-z0-9_+-]+)(?::(\d+))?\r?\n/u.exec(text)

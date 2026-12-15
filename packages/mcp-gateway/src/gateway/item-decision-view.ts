@@ -110,7 +110,7 @@ function resolveCapabilityMeta(
         : rawPlugin === 'ci-orchestrator' ? 'ci-doctor'
           : rawPlugin === 'vit' ? 'eval-dispatch'
             : rawPlugin === 'workflow-dispatch' || rawPlugin === 'code' ? 'assisted-fix'
-              : rawPlugin === 'assign' || rawPlugin === 'assign_reviewer' || rawPlugin === 'request_review' ? 'dsh-maintainer-triage'
+                : rawPlugin === 'assign' || rawPlugin === 'assign_reviewer' || rawPlugin === 'request_review' || rawPlugin === 'workflow-triage' ? 'dsh-maintainer-triage'
                 : rawPlugin === 'close' || rawPlugin === 'close_or_merge' ? 'stale-lifecycle'
                   : rawPlugin === 'merge' ? 'merge-acceptance'
                     : rawPlugin === 'set_labels' ? (itemKind === 'pr' ? 'pr-check' : 'issue-triage-label')
@@ -431,7 +431,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
         maintainerLabels: maintainerLabel ? [maintainerLabel] : [],
         evidence: [
           { key: `decision-${d.id}`, label: `策略门禁 · ${actLabel}`, evidence: `${disposition} · ${d.summary}` },
-          ...(d.gateChain ?? []).map(g => ({ key: g.gate, label: g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })),
+          ...(d.gateChain ?? []).map(g => ({ key: g.gate, label: ({ G1_ADMISSION: '准入门禁', G2_ORCHESTRATE: '编排门禁', G3_EGRESS: '外发门禁' } as Record<string, string>)[g.gate] ?? g.gate, evidence: `${g.passed ? '通过' : disposition} · ${g.summary}` })),
           ...history.slice(1).map(old => ({ key: old.id, label: '历史决策', evidence: `${old.recordedAt} · ${old.verdict} · ${old.summary}` })),
         ],
       })
@@ -527,7 +527,10 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
   }
   placeAdvisory(0, advisory('intake-guard', 'intake-guard'))
   const trustLane = laneIndex('dsh-contributor-trust-gate', item.kind, item.stage) ?? 0
-  placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict))
+  const trustSummary = trust?.verdict
+    ? ({ admit: '建议正常受理', review: '建议人工复核', deny: '建议拒绝', hold: '建议暂缓' } as Record<string, string>)[trust.verdict] ?? trust.verdict
+    : undefined
+  placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trustSummary))
   const triageLane = item.kind === 'issue' ? 2 : 4
   placeAdvisory(triageLane, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary))
   const platformPrefix = platform ? `platform=${platform}，` : ''

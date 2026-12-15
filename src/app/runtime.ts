@@ -573,7 +573,7 @@ export class Runtime extends Service implements SourceHost {
             const stage = t.delivery
               ? (isPull ? 'P8' : 'I3')
               : (t.attention || t.assignments.length > 0)
-                ? (isPull ? 'P6' : 'I2')
+                ? (isPull ? 'P1' : 'I2')
                 : (isPull ? 'P1' : 'I1')
             map.set(keyStr, { ticketId: t.id, stage })
           }
