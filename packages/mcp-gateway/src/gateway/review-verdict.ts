@@ -36,10 +36,14 @@ export function resolveReviewFeedback(
   const verdict = event.outcome as Feedback['verdict']
   if (feedback) {
     if (verdict === feedback.verdict) return feedback
+    // Pipeline summaries have no commit ID. Neither their timestamp nor ordinary discussion
+    // can release a published change request on the current head.
+    if (feedback.verdict === 'changes_requested' && feedback.currentHeadReviewed) return feedback
     const eventAt = parseTimestampMs(event.createdAt)
     const feedbackAt = Math.max(0, ...feedback.findings.map(f => parseTimestampMs(f.updatedAt)))
+    const canReplaceEvent = verdict !== 'changes_requested' || (feedback.verdict === 'approved' && feedback.currentHeadReviewed)
     if (feedbackAt && eventAt && feedbackAt !== eventAt) {
-      if (feedbackAt > eventAt) return feedback
+      if (feedbackAt > eventAt && canReplaceEvent) return feedback
     } else if (feedback.verdict === 'changes_requested' || verdict === 'approved') {
       return feedback
     }

@@ -1,5 +1,6 @@
 /** Reads GitHub issue forms and Markdown templates into the fields a scan can check. */
 import { parse } from 'yaml'
+export { ISSUE_VERDICT_TITLES, isDocumentationIssue } from './issue-verification.ts'
 
 export interface IssueField {
   kind: 'text' | 'dropdown' | 'checkboxes'

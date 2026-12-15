@@ -786,23 +786,6 @@ export class Runtime extends Service implements SourceHost {
           const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
           return corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'ci-doctor', 'pull', prNumber)?.result
         },
-        getIssueVerification: (issueNumber: number) => {
-          const repo = getActiveRepo(sourceOverride)
-          const primarySource = getActiveSource(sourceOverride)
-          const extract = (raw: Record<string, unknown> | undefined) => {
-            const draft = raw?.draft && typeof raw.draft === 'object' ? raw.draft as Record<string, unknown> : raw
-            const verdict = typeof draft?.verdict === 'string' ? draft.verdict : undefined
-            const summary = typeof draft?.summary === 'string' ? draft.summary : undefined
-            if (!verdict && !summary) return undefined
-            return { ...(verdict ? { verdict } : {}), ...(summary ? { summary } : {}) }
-          }
-          const primary = extract(corpus.getPluginCache<Record<string, unknown>>(primarySource, repo, 'issue-verify', 'issue', issueNumber)?.result)
-          if (primary || sourceOverride) return primary
-          const otherSource = primarySource === 'gitcode' ? 'github' : 'gitcode'
-          const otherRepoRaw = store.settings().sources[otherSource]?.config?.repository
-          const otherRepo = typeof otherRepoRaw === 'string' && otherRepoRaw.trim() ? otherRepoRaw.trim() : repo
-          return extract(corpus.getPluginCache<Record<string, unknown>>(otherSource, otherRepo, 'issue-verify', 'issue', issueNumber)?.result)
-        },
       })
       if (process.env.COMMUNITY_MCP_PORT && !options.isChildRuntime) {
         const mcpHealth = board.claim('mcp-gateway', { state: 'starting', detail: `Starting on port ${process.env.COMMUNITY_MCP_PORT}` })

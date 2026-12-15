@@ -204,6 +204,12 @@ export function renderConfirmedPublicComment(params: {
   const preservedMarkers = params.preserveSaMarkersFrom
     ? SA_TRUSTED_PLUGIN_MARKERS.filter(m => params.preserveSaMarkersFrom!.includes(m))
     : []
+  // The verification marker must terminate the original report. Ignore markers pasted into an edit or an example.
+  const original = params.preserveSaMarkersFrom?.trim()
+  const verificationMarker = original?.match(/\r?\n(<!-- dsh-superagent-(?:issue-verify|auto-responder) -->)$/)?.[1]
+  if (verificationMarker && original && /^(?:This is by an automated agent, not a human\.\s+)?### Issue 有效性验证与归因分析\s*\n/.test(original)) {
+    preservedMarkers.push(verificationMarker)
+  }
 
   // Strip all HTML comments and any unclosed `<!--` tail so no hidden disclosure or stale marker survives
   const withoutComments = params.rawBody

@@ -1,9 +1,10 @@
 import type { SaPolicyEngineBridgeLike } from '../src/bridges/sa-runtime-mount.ts'
+import { renderConfirmedPublicComment } from '../src/gateway/desensitize.ts'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { before, test } from 'node:test'
-import { createThursdayDemoHost, createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver, InMemoryAtomGitForge, createGatewayRequestHandler, McpProtocolDispatcher } from '../src/index.ts'
+import { DEMO_PERSONA_PRESETS, createThursdayDemoHost, createSaPolicyEngineBridgeGatewayHost, CommunityMcpGatewayService, GitcodeIdentityResolver, InMemoryAtomGitForge, createGatewayRequestHandler, McpProtocolDispatcher } from '../src/index.ts'
 import { InMemoryPolicyStateStore, type CompiledPolicy } from '../../policy-engine/src/index.ts'
 import { detectSubmissionCollisions, type IndexedCommunityItem, type McpGatewayHost } from '../src/bridges/sa-runtime-host.ts'
 import { compareNotifications, compareWorkItems, effectiveItemStage, isDocumentOnlyExempt } from '../src/gateway/workflow-presentation.ts'
@@ -69,15 +70,126 @@ test('unpublished issue-verify hypothesis stays off the contributor work item, a
   assert.doesNotMatch(view.nextActions?.[0]?.prompt ?? '', /修复问题|运行本地检查/)
 
   const published = await fixture([issue], undefined, { getIssueVerification: () => cached })
+  Object.defineProperty(published.forge, 'login', { value: 'bot' })
   published.forge.comments = async () => [{
     id: 3, actor: 'bot', at: '2026-12-15T05:05:00Z',
     text: '### Issue 有效性验证与归因分析\n初步判断：需补充信息后确认\n<!-- dsh-superagent-auto-responder -->',
   }]
   const shown = (await published.host.getContributorStatuses('zhangyujia77'))[0]!
   assert.equal(shown.issueVerification?.verdict, 'needs_info')
+  assert.equal(shown.issueVerification?.summary, undefined, 'a missing public explanation must never fall back to the private draft')
   assert.match(shown.statusSummary, /文档依据/)
   assert.match(shown.nextContributorAction, /文档位置/)
   assert.doesNotMatch(shown.nextContributorAction, /复现|错误日志/)
+})
+const verificationComment = (result: string, summary: string, id = 1) => ({
+  id, actor: 'bot', at: '2026-12-15T05:05:00Z',
+  text: [
+    '### Issue 有效性验证与归因分析', '', '| 检查项 | 检查结果 |', '| --- | --- |',
+    '| **Issue 有效性验证（issue-verify）** | **AI Hypothesis：' + result + '（置信度：high）** |',
+    '', '- **结论说明**：' + summary, '', '<!-- dsh-superagent-issue-verify -->',
+  ].join('\n'),
+})
+test('reviewed reports retain only the original publication marker and reflect the maintainer’s final wording', async () => {
+  for (const plugin of ['issue-verify', 'auto-responder']) {
+    const c = verificationComment('需补充信息后确认', '草稿中的假设')
+    const original = 'This is by an automated agent, not a human.\n\n' + c.text.replace('dsh-superagent-issue-verify', 'dsh-superagent-' + plugin)
+    const edited = original.replace('需补充信息后确认', '已确认有效').replace('草稿中的假设', '原帖已核实')
+    const rawBody = plugin === 'issue-verify' ? edited : edited
+      .replace('| 检查项 | 检查结果 |', '| 检查项 | 结论 |').replace('AI Hypothesis：已确认有效（置信度：high）', '已确认有效')
+    const params = { markerId: 'egress-2', rawBody, footerLine: '_经维护者 @reviewer 原位审阅确认发布_' }
+    const rendered = renderConfirmedPublicComment({ ...params, preserveSaMarkersFrom: original })
+    assert.ok(rendered.ok)
+    assert.ok(rendered.renderedBody.endsWith('<!-- dsh-superagent-' + plugin + ' -->'))
+    const injected = renderConfirmedPublicComment({ ...params, preserveSaMarkersFrom: '其他草稿' })
+    assert.ok(injected.ok)
+    assert.doesNotMatch(injected.renderedBody, /<!-- dsh-superagent-(?:auto-responder|issue-verify) -->/)
+    const f = await fixture([item(7, { kind: 'issue', stage: 'I1', labels: ['issue-check-passed'] })])
+    Object.defineProperty(f.forge, 'login', { value: 'bot' })
+    f.forge.comments = async () => [{ ...c, text: rendered.renderedBody }]
+    const view = await f.service.getItemDecisionView(authorSession, 'issue', 7)
+    assert.match(JSON.stringify(view), /原帖已核实/)
+    assert.match(view.swimlanes[1]!.cards[0]!.summary, /初步判断/)
+    assert.equal(view.evaluations[0]!.axes[2]!.score, null)
+    assert.deepEqual((await f.host.getContributorStatuses(contributorPersona.login))[0]!.issueVerification,
+      { verdict: 'valid', summary: '原帖已核实' })
+  }
+})
+test('private verification cannot reach status, notifications or the public trace on failed, missing, quoted or unrefreshed comments', async () => {
+  const receipt = verificationComment('超出本仓库职责范围', '未发布的内部草稿')
+  const issues = Array.from({ length: 40 }, (_, i) => item(i + 1, { kind: 'issue', stage: 'I1', labels: ['issue-check-passed'] }))
+  const f = await fixture(issues, async () => ({
+    pipelineEvents: { events: [{ id: 4, plugin: 'issue-verify', outcome: 'out_of_scope', detail: '未发布的内部草稿', createdAt: receipt.at, blocked: true, savedWork: false }], truncated: false },
+    pluginCaches: [], drafts: [], decisions: [],
+  }), { getIssueVerification: () => ({ verdict: 'out_of_scope', summary: '未发布的内部草稿' }) })
+  Object.defineProperty(f.forge, 'login', { value: 'bot' })
+  f.forge.comments = async number => {
+    if (number % 5 === 0) throw new Error('comments unavailable')
+    if (number % 5 === 1) return [{ ...receipt, actor: contributorPersona.login }]
+    if (number % 5 === 2) return [{ ...receipt, text: '~~~md\n' + receipt.text + '\n~~~' }]
+    if (number % 5 === 3) return [{ ...receipt, text: receipt.text.replace(/^/gm, '> ') }]
+    return []
+  }
+  const view = await f.service.getMyWorkStatus(authorSession)
+  assert.equal(view.items.length, 40)
+  assert.equal(view.items.filter(row => row.issueVerification).length, 0)
+  const feed = await f.service.getRoleNotifications(authorSession)
+  assert.equal(feed.items.some(n => n.category === 'check_remediation_required'), false)
+  const pub = await f.service.getItemDecisionView(authorSession, 'issue', 40)
+  assert.doesNotMatch(JSON.stringify([view, feed, pub]), /未发布的内部草稿|超出本仓范围/)
+  assert.match(JSON.stringify(await f.host.getTargetDecisionTrace!('issue', 40, 'full')), /未发布的内部草稿/)
+})
+test('only the latest public verification survives a conflicting draft, and a withdrawn result clears', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-15T05:10:00Z') })
+  const f = await fixture([item(7, { kind: 'issue', stage: 'I1', labels: ['issue-check-passed'] })], undefined,
+    { getIssueVerification: () => ({ verdict: 'needs_more_info', summary: '新一轮草稿' }) })
+  Object.defineProperty(f.forge, 'login', { value: 'bot' })
+  f.forge.comments = async () => [verificationComment('已确认有效', '公开确认', 2), verificationComment('需补充信息后确认', '旧意见')]
+  const status = async () => (await f.host.getContributorStatuses(contributorPersona.login))[0]!
+  assert.deepEqual((await status()).issueVerification, { verdict: 'valid', summary: '公开确认' })
+  const feed = await f.service.getRoleNotifications(authorSession)
+  assert.equal(feed.items.some(n => n.category === 'check_remediation_required'), false)
+  t.mock.timers.tick(16_000)
+  f.forge.comments = async () => { throw new Error('read failed') }
+  assert.equal((await status()).issueVerification, undefined)
+  f.forge.comments = async () => []
+  assert.equal((await status()).issueVerification, undefined)
+})
+test('experience request precheck and contributor remediation distinguish a runtime failure from a documentation touchpoint', async () => {
+  for (const doc of [false, true]) {
+    const title = '[Experience Request|体验需求]: ' + (doc ? '示例中的参数说明不明确' : '算子编译时崩溃，报错信息缺少算子名称')
+    const body = '### 体验活动所处阶段\n感知学习（了解基础概念、查阅开发资料等）\n\n### 体验改进触点（问题出现在哪类内容或环节）\n'
+      + (doc ? '开发资料' : '运行时反馈（日志、报错信息等）') + '\n\n### 详细描述\n' + title
+    const f = await fixture([item(7, { kind: 'issue', stage: 'I1', title, body, labels: ['issue-check-passed', 'requirement'] })])
+    Object.defineProperty(f.forge, 'login', { value: 'bot' })
+    f.forge.comments = async () => [verificationComment('需补充信息后确认', '尚缺证据')]
+    Object.assign(f.host, { getPrecheckRules: () => ({ issueVerifyEnabled: true }) })
+    const preview = await f.service.precheckSubmission(authorSession, { kind: 'issue', title, body })
+    const hint = preview.findings.find(n => n.code === 'ISSUE_VERIFY_ACTIVE')!.remediation!
+    assert.match(hint, doc ? /文档路径/ : /关键报错/)
+    const status = (await f.host.getContributorStatuses(contributorPersona.login))[0]!
+    assert.equal(status.issueVerification?.verdict, 'needs_info')
+    assert.match(status.nextContributorAction, doc ? /文档位置/ : /复现/)
+    const feed = await f.service.getRoleNotifications(authorSession)
+    const n = feed.items.find(n => n.category === 'check_remediation_required')!
+    assert.match(n.title, /需补充信息/)
+    assert.doesNotMatch(n.summary, /前置检查阻塞/)
+  }
+})
+test('a documentation report without a repository template is not blocked on hardware, while a runtime wording issue still needs repro evidence', async () => {
+  const f = await fixture()
+  Object.assign(f.host, { loadRepoIssueTemplates: async () => [], getPrecheckRules: () => ({ issueCheckEnabled: true, issueVerifyEnabled: true }) })
+  const doc = await f.service.precheckSubmission(authorSession, {
+    kind: 'issue', title: '[Documentation|文档反馈] 调用指南有错别字', body: 'docs/invocation.md 第七十三行的“单击”应改为“点击”。',
+  })
+  assert.equal(doc.readyToSubmit, true)
+  assert.doesNotMatch(JSON.stringify(doc.findings), /ISSUE_MISSING_(?:ENV|REPRO)|硬件环境|复现步骤/)
+  const runtime = await f.service.precheckSubmission(authorSession, {
+    kind: 'issue', title: '[Experience Request|体验需求]: 运行时错误码措辞不准确',
+    body: '### 体验改进触点（问题出现在哪类内容或环节）\n运行时反馈（日志、报错信息等）\n\n### 详细描述\n运行时错误码措辞不准确，无法定位报错原因。',
+  })
+  assert.match(runtime.findings.find(n => n.code === 'ISSUE_VERIFY_ACTIVE')!.remediation!, /关键报错/)
+  assert.ok(runtime.findings.some(n => n.code === 'ISSUE_MISSING_ENV_VERSION'))
 })
 test('Chinese review headings stay informational and map back to the stable category id', async () => {
   const f = await fixture()
@@ -230,8 +342,10 @@ test('F2: structured platform verdict takes precedence over ambiguous or contrad
   }
 })
 
-const authorSession = 'demo-pat-zhangyujia77'
-const maintainerSession = 'demo-pat-east_yang'
+const contributorPersona = DEMO_PERSONA_PRESETS.find(p => p.id === 'newcomer-contributor')!
+const authorSession = contributorPersona.tokenAlias
+const reviewerPersona = DEMO_PERSONA_PRESETS.find(p => p.id === 'sig-maintainer')!
+const maintainerSession = reviewerPersona.tokenAlias
 const reviewHead = 'a'.repeat(40)
 const reviewTime = (minute: number) => new Date(Date.UTC(2026, 11, 11, 3, minute)).toISOString()
 const publishedReview = (id: number, outcome: string) => ({
@@ -257,7 +371,7 @@ test('only a published review of the current commit can move a passed PR from th
     const f = await fixture([item(3, { stage: 'P1', labels: [...labels] })])
     const load = f.forge.load.bind(f.forge)
     f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead } })
-    f.forge.comments = async () => [{ id: 3, actor: 'review-bot', text: '**Maintainability**\n非阻塞建议', commitId: sha, at: reviewTime(3) }]
+    f.forge.comments = async () => [{ id: 3, actor: f.forge.login, text: '**Maintainability**\n非阻塞建议', commitId: sha, at: reviewTime(3) }]
     assert.equal((await f.service.getMyWorkStatus(authorSession)).items[0]!.stage, expected)
     assert.equal((await f.service.getItemDecisionView(authorSession, 'pr', 3)).stage, expected)
   }
@@ -418,6 +532,87 @@ test('a current change request survives untimed or partial approval, a newer nat
     assert.doesNotMatch(JSON.stringify(view.reviewFeedback), /LGTM/)
     assert.equal((await f.service.getRoleNotifications(maintainerSession)).items.some(n => n.category === 'pr_ready_to_merge'), false)
   }
+})
+
+test('ordinary approval prose and a model verdict cannot override a current native or bot change request', async () => {
+  for (const first of [
+    { actor: reviewerPersona.login, text: 'src/a.ts:2\n请修改边界检查', reviewState: 'CHANGES_REQUESTED', commitId: reviewHead },
+    { actor: 'review-bot', text: '<!-- dsh-superagent-review:pr=7 head=' + reviewHead + ' -->\nREQUEST_CHANGES 请修改边界检查' },
+  ]) {
+    for (const later of [
+      { actor: 'outsider', text: '这份改动我觉得可以接受。' },
+      { actor: 'outsider', text: 'LGTM', commitId: reviewHead },
+      { actor: 'outsider', text: '/approve', commitId: reviewHead },
+      { actor: 'outsider', text: '<!-- dsh-superagent-review:pr=7 head=' + reviewHead + ' -->\nLGTM' },
+      { actor: reviewerPersona.login, text: 'LGTM' },
+      { actor: reviewerPersona.login, text: '', reviewState: 'APPROVED' },
+      { actor: reviewerPersona.login, text: '', reviewState: 'APPROVED', commitId: 'b'.repeat(40) },
+      { actor: reviewerPersona.login, text: '', reviewState: 'APPROVED', commitId: reviewHead, at: reviewTime(1) },
+    ]) {
+      const f = await fixture([item(7, { stage: 'P1', labels: ['pr-check-passed'] })], () => reviewTrace(publishedReview(1, 'changes_requested')), {
+        classifyReviewComment: async () => ({ review: true, verdict: 'approved' }),
+      })
+      Object.defineProperty(f.forge, 'login', { value: 'review-bot' })
+      const load = f.forge.load.bind(f.forge)
+      f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead }, mergeable: true })
+      f.forge.comments = async () => [{ id: 1, at: reviewTime(1), ...first }, { id: 2, at: reviewTime(2), ...later }]
+      const feed = await f.service.getRoleNotifications(maintainerSession)
+      assert.ok(!feed.items.some(n => n.category === 'pr_ready_to_merge'), later.text)
+      const status = (await f.service.getMyWorkStatus(authorSession)).items[0]!
+      assert.equal(status.stage, 'P6')
+      assert.equal(status.prReviewFeedback?.verdict, 'changes_requested')
+      assert.match(status.prReviewFeedback!.summary, /边界检查/)
+      assert.equal((await f.service.getItemDecisionView(authorSession, 'pr', 7)).reviewFeedback?.verdict, 'changes_requested')
+    }
+  }
+})
+
+test('a model or ordinary comment alone cannot certify a current commit or signal readiness to merge', async () => {
+  for (const classifyReviewComment of [undefined, async () => ({ review: true, verdict: 'approved' as const }), async () => { throw new Error('unavailable') }]) {
+    const f = await fixture([item(7, { stage: 'P1', labels: ['pr-check-passed'] })], undefined, { classifyReviewComment })
+    const load = f.forge.load.bind(f.forge)
+    f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead }, mergeable: true })
+    f.forge.comments = async () => [{ id: 1, actor: 'outsider', text: 'LGTM', commitId: reviewHead, at: reviewTime(1) }]
+    const status = (await f.service.getMyWorkStatus(authorSession)).items[0]!
+    assert.equal(status.stage, 'P1')
+    assert.notEqual(status.prReviewFeedback?.verdict, 'approved')
+    assert.ok(!(await f.service.getRoleNotifications(maintainerSession)).items.some(n => n.category === 'pr_ready_to_merge'))
+  }
+})
+
+test('an untrusted marker cannot certify the head or revive a stale approval after a push', async () => {
+  for (const withPrevious of [false, true]) {
+    const f = await fixture([item(7, { stage: 'P1', labels: ['pr-check-passed'] })], () => withPrevious ? reviewTrace(publishedReview(3, 'approved')) : reviewTrace())
+    const load = f.forge.load.bind(f.forge)
+    f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead }, mergeable: true })
+    f.forge.comments = async () => [
+      ...(withPrevious ? [{ id: 1, actor: reviewerPersona.login, text: '', reviewState: 'APPROVED', commitId: 'b'.repeat(40), at: reviewTime(1) }] : []),
+      { id: 2, actor: 'outsider', text: '<!-- dsh-superagent-review:pr=7 head=' + reviewHead + ' -->\nLGTM', at: reviewTime(2) },
+    ]
+    const status = (await f.service.getMyWorkStatus(authorSession)).items[0]!
+    assert.equal(status.stage, 'P1')
+    assert.notEqual(status.prReviewFeedback?.verdict, 'approved')
+    assert.ok(!(await f.service.getRoleNotifications(maintainerSession)).items.some(n => n.category === 'pr_ready_to_merge'))
+  }
+})
+
+test('a bound change request requires a newer published approval on the same head, even after an unbound event', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(reviewTime(5)) })
+  const f = await fixture([item(7, { stage: 'P1', labels: ['pr-check-passed'] })], () => reviewTrace(publishedReview(2, 'approved')))
+  const load = f.forge.load.bind(f.forge)
+  f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead }, mergeable: true })
+  const comments = [{ id: 1, actor: reviewerPersona.login, text: '请修改', reviewState: 'CHANGES_REQUESTED', commitId: reviewHead, at: reviewTime(1) }]
+  f.forge.comments = async () => comments
+  const current = async () => (await f.service.getMyWorkStatus(authorSession)).items[0]!.prReviewFeedback?.verdict
+  assert.equal(await current(), 'changes_requested')
+  const view = await f.service.getItemDecisionView(authorSession, 'pr', 7)
+  assert.equal(view.reviewFeedback?.verdict, 'changes_requested')
+  assert.equal(view.swimlanes[2]!.cards[0]!.status, 'blocked')
+  assert.equal(view.evaluations[0]!.axes[3]!.score, null)
+  comments.push({ id: 3, actor: reviewerPersona.login, text: '', reviewState: 'APPROVED', commitId: reviewHead, at: reviewTime(3) })
+  t.mock.timers.tick(16_000)
+  assert.equal(await current(), 'approved')
+  assert.ok((await f.service.getRoleNotifications(maintainerSession)).items.some(n => n.category === 'pr_ready_to_merge'))
 })
 
 test('unversioned approvals expire on an observed push and stay retired until a fresh review', async t => {
@@ -924,7 +1119,47 @@ test('an agent-authored pull request keeps its formal review when later comments
   assert.doesNotMatch(JSON.stringify(feedback), /合入|绕过CI|合并/)
 })
 
-test('the model decides which comments are reviews and the board asks the author to act or only informs them', async () => {
+test('PR2: a direct question reaches its author independently of the model and never creates a review', async () => {
+  for (const model of [undefined, async () => ({ review: false }), async () => { throw new Error('unavailable') }]) {
+    const f = await pr2Fixture([
+      pr2Comment(1, 'sunmao666', '@guoqiangqi 收到。'),
+      pr2Comment(2, 'guoqiangqi', '[@compass-contributor-test](https://gitcode.com/compass-contributor-test) 明天有空一起确认文档范围吗？', { replyTo: 1 }),
+    ], {}, model)
+    const feed = await f.service.getRoleNotifications(pr2Token)
+    assert.equal(feed.items.filter(n => n.category === 'direct_mention_reply' && n.deliveryLevel === 'urgent_popup').length, 1)
+    assert.equal(feed.items.some(n => n.category === 'pr_review_feedback'), false)
+    assert.equal(f.host.listCollaborationSignals!()[0]!.latestReviewOrRemediationAt, undefined)
+  }
+})
+
+test('PR2: bot delegation and its reply chain cannot become author changes even when the model requests them', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-15T03:00:00Z') })
+  const formal = pr2Comment(1, 'sunmao666', '<!-- dsh-superagent-review:pr=2 -->\n### PR 代码评审\n本次未发现必须修改的问题。', { commitId: reviewHead })
+  const f = await pr2Fixture([formal], { stage: 'P1', labels: ['pr-check-passed'] }, async () => ({ review: true, verdict: 'changes_requested' }))
+  const load = f.forge.load.bind(f.forge)
+  f.forge.load = async (...args) => ({ ...await load(...args), head: { sha: reviewHead } })
+  const before = (await f.service.getMyWorkStatus(pr2Token)).items[0]!
+  const feed = await f.service.getRoleNotifications(pr2Token)
+  await f.service.ackRoleNotifications(pr2Token, feed.items.map(n => n.notificationId))
+  f.setComments([
+    ...pr2Discussion(), formal,
+    pr2Comment(7, 'guoqiangqi', '[@sunmao666](https://gitcode.com/sunmao666) 请更新代码'),
+    pr2Comment(8, 'guoqiangqi', '**@sunmao666** 根据意见调整代码'),
+    pr2Comment(9, 'guoqiangqi', '@sunmao666 根据前面意见调整代码'),
+    pr2Comment(10, 'guoqiangqi', '请协助处理余下修改。', { replyTo: 9 }),
+  ].reverse())
+  t.mock.timers.tick(16_000)
+  const after = (await f.service.getMyWorkStatus(pr2Token)).items[0]!
+  assert.equal(after.stage, 'P5')
+  assert.equal(after.prReviewFeedback?.findingCount, 1)
+  assert.deepEqual(after.prReviewFeedback, before.prReviewFeedback)
+  const updated = await f.service.getRoleNotifications(pr2Token)
+  assert.equal(updated.urgentPopupCount, 0)
+  assert.equal(updated.unreadDotCount, 0)
+  assert.equal(f.host.listCollaborationSignals!()[0]!.latestReviewOrRemediationAt, formal.at)
+})
+
+test('the model classifies feedback addressed to the author, while approval comes from a published review', async () => {
   const modelReading = async (input: { readonly text: string }) => {
     if (/评审通过|同意合入/.test(input.text) && !/需要修改|必须修复|空指针|REQUEST_CHANGES/.test(input.text)) return { review: true, verdict: 'approved' as const }
     if (/仅供参考/.test(input.text)) return { review: true, verdict: 'commented' as const }
@@ -932,9 +1167,9 @@ test('the model decides which comments are reviews and the board asks the author
     return { review: false }
   }
   for (const [label, text] of [
-    ['prose finding', '@sunmao666 无安全风险，但存在空指针缺陷，需要修改。'],
-    ['inline note', 'src/a.ts:12\n@sunmao666 边界检查缺失，必须修复。'],
-    ['verdict line', '@sunmao666\nREQUEST_CHANGES：请修改空指针缺陷。'],
+    ['prose finding', '@compass-contributor-test 无安全风险，但存在空指针缺陷，需要修改。'],
+    ['inline note', 'src/a.ts:12\n@compass-contributor-test 边界检查缺失，必须修复。'],
+    ['verdict line', '@compass-contributor-test\nREQUEST_CHANGES：请修改空指针缺陷。'],
   ] as const) {
     const f = await pr2Fixture([pr2Comment(1, 'guoqiangqi', text)], {}, modelReading)
     const status = (await f.service.getMyWorkStatus(pr2Token)).items[0]!
@@ -955,7 +1190,7 @@ test('the model decides which comments are reviews and the board asks the author
   }
   const reply = await pr2Fixture([
     pr2Comment(1, 'sunmao666', '@guoqiangqi 收到。'),
-    pr2Comment(2, 'another-maintainer', 'REQUEST_CHANGES：请修改这个问题。', { replyTo: 1 }),
+    pr2Comment(2, 'another-maintainer', '@compass-contributor-test REQUEST_CHANGES：请修改这个问题。', { replyTo: 1 }),
   ], {}, modelReading)
   const replied = (await reply.service.getMyWorkStatus(pr2Token)).items[0]!
   assert.equal(replied.prReviewFeedback?.verdict, 'changes_requested')
@@ -963,7 +1198,7 @@ test('the model decides which comments are reviews and the board asks the author
   assert.deepEqual(replied.prReviewFeedback?.reviewers, ['another-maintainer'])
   const head = 'abcdef1234567890abcd'
   const approved = await pr2Fixture([
-    pr2Comment(1, 'guoqiangqi', '@sunmao666\n评审通过，同意合入。', { commitId: head }),
+    pr2Comment(1, 'guoqiangqi', '@sunmao666\n评审通过，同意合入。', { commitId: head, reviewState: 'APPROVED' }),
   ], { stage: 'P1', labels: ['pr-check-passed'] }, modelReading)
   approved.forge.seedItem(2, true, {
     number: 2, title: '回归事项', body: '', state: 'open', user: { login: pr2Author },

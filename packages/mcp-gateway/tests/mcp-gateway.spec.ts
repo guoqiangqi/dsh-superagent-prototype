@@ -4394,9 +4394,17 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
         state: 'open',
         user: { login: 'zhangyujia77' },
         labels: pull ? [] : [{ name: 'issue-check-passed' }],
-        assignees: [],
+        assignees: pull ? [{ login: DEMO_SIG_ROSTER_BUNDLE.sigs[0]!.maintainers[0]! }] : [],
       }),
-      comments: async () => [],
+      comments: async number => number === 26 ? [{
+        id: 123, actor: 'cann-bot', at: '2026-12-09T14:01:30Z',
+        text: [
+          '### Issue 有效性验证与归因分析',
+          '| **Issue 有效性验证（issue-verify）** | **AI Hypothesis：超出本仓库职责范围（置信度：high）** |',
+          '- **结论说明**：该问题属于外部 CANN 硬件栈，超出本仓库范围。',
+          '<!-- dsh-superagent-issue-verify -->',
+        ].join('\n'),
+      }] : [],
       changedPaths: async () => ['docs/guide.md'],
       maintainers: async () => 'east_yang\n',
       comment: async () => {},
@@ -4446,9 +4454,6 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       policyEngine: bridgeStub,
       getForge: () => rawForge,
       listCorpusItems: () => [],
-      getIssueVerification: (issueNum) => issueNum === 26
-        ? { verdict: 'out_of_scope', summary: '该问题属于外部 CANN 硬件栈，超出本仓库范围。' }
-        : undefined,
     })
 
     // Seed a legacy ConfirmedDecisionRecord whose summary mentions `经 @TaoAnqi 拍板` (confirmer, NOT assignee!)

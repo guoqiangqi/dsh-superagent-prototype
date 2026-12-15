@@ -1,10 +1,12 @@
 /** Issue validity verification, read-only source-code root-cause attribution, and optional sandbox reproduction formatting. */
 import { z } from 'zod'
+import { isDocumentationIssue, ISSUE_VERDICT_TITLES } from '@community-workflows/policy-engine/issue-templates'
 import { parseJsonObject } from '../../analysis/judge.ts'
 import { cleanSummary } from '../../analysis/normalize.ts'
 import { formatGovernanceReport } from '../../analysis/report.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
 
+export { isDocumentationIssue }
 export const ISSUE_VERIFY_MARKER = '<!-- dsh-superagent-issue-verify -->'
 
 export const VALIDITY_VERDICTS = ['valid', 'already_fixed', 'expected_behavior', 'out_of_scope', 'needs_more_info'] as const
@@ -63,23 +65,7 @@ export function verdictLabel(verdict: ValidityVerdict): string {
   }
 }
 
-const VERDICT_TITLE: Record<ValidityVerdict, string> = {
-  valid: '已确认有效',
-  already_fixed: '疑似已在最新代码修复',
-  expected_behavior: '属于预期行为或配置问题',
-  out_of_scope: '超出本仓库职责范围',
-  needs_more_info: '需补充信息后确认',
-}
-
 type IssueContext = Pick<CorpusItem, 'title' | 'body' | 'labels'>
-
-export function isDocumentationIssue(issue: IssueContext): boolean {
-  if (issue.labels.some(label => /^(?:kind[/: -])?(?:docs?|documentation|文档)$/i.test(label))) return true
-  if (/文档反馈|文档规范|文档纠错|错别字|用词|措辞|\btypo\b/i.test(issue.title)) return true
-  if (/报错|失败|崩溃|异常|错误码|\b(?:error|failure|crash|exception)\b/i.test(issue.title)) return false
-  return /文档|指南|手册|教程|开发资料|\.md\b|\b(?:docs?|documentation)\b/i.test(issue.title)
-    || (/体验需求|experience request/i.test(issue.title) && /开发资料|docs\/[\w./-]+\.md\b/i.test(issue.body))
-}
 
 export function missingEvidenceAdvice(draft: IssueVerificationDraft, current?: IssueContext): string {
   const documentation = current ? isDocumentationIssue(current)
@@ -183,7 +169,7 @@ export function formatIssueVerificationComment(draft: IssueVerificationDraft, cu
   return formatGovernanceReport({
     heading: 'Issue 有效性验证与归因分析',
     checkName: 'Issue 有效性验证（issue-verify）',
-    result: `AI Hypothesis：${VERDICT_TITLE[draft.verdict]}（置信度：${draft.confidence}）`,
+    result: `AI Hypothesis：${ISSUE_VERDICT_TITLES[draft.verdict]}（置信度：${draft.confidence}）`,
     summary: draft.summary,
     details,
     nextStep: draft.verdict === 'needs_more_info' ? missingEvidenceAdvice(draft, current) : '若以上归因已解答您的疑问，欢迎直接关闭本 Issue；如需继续排查，请补充上下文以便维护者进一步处理。',

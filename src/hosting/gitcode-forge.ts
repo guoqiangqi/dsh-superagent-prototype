@@ -353,7 +353,7 @@ export class GitcodeForge implements Forge {
         state,
         author: prov.effectiveLogin,
         labels: (raw.labels ?? []).flatMap(label => typeof label === 'string' ? [label] : label.name ? [label.name] : []),
-        ...(assigneeLogins.length ? { assignees: assigneeLogins } : {}),
+        ...(Array.isArray(raw.assignees) || raw.assignee !== undefined ? { assignees: assigneeLogins } : {}),
         ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }

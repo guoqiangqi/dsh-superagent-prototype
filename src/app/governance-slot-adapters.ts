@@ -69,6 +69,7 @@ export function recordProfileShadow(
 export async function mergeWithGovernance(
   forge: Forge, policy: PolicyEngineBridge | undefined, number: number, actor: string,
   expectedHeadSha?: string, requireCiWithoutPolicy = false, linkedIssueNumbers?: readonly number[],
+  isDraftFrozen?: () => boolean,
 ): Promise<ForgeMerge & { deliveryUnverified?: boolean; linkedIssueNotices?: readonly { issueNumber: number; summary: string }[] }> {
   const compiled = policy?.getCompiled(forge.repository)
   const requireCi = compiled?.business.workflow.requireCiForMerge ?? requireCiWithoutPolicy
@@ -129,6 +130,8 @@ export async function mergeWithGovernance(
     }
   }
   // Distinct attempts even for the same PR must not hold simultaneous leases on one target ref.
+  // A queued approval can become stale during CI or PR reads, even if a takeover has already resumed.
+  if (isDraftFrozen?.()) throw new Error('TAKEOVER_ACTIVE')
   const lease = policy.acquireWriteLease({
     ticketId: `community:${forge.source}:pr:${number}:${randomUUID()}`,
     targetRef: `refs/heads/${branch}`, expectedParentSha: current.baseSha || compiled.snapshot.baselineCommitSha,

@@ -1,5 +1,6 @@
 /** Knowledge-base & resolved-history auto-response heuristics, prompt builder, and comment renderer. */
 import { z } from 'zod'
+import { ISSUE_VERDICT_TITLES } from '@community-workflows/policy-engine/issue-templates'
 import { cleanSummary } from '../../analysis/normalize.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
 import { parseJsonObject } from '../../analysis/judge.ts'
@@ -82,14 +83,6 @@ export function parseAutoResponse(raw: string, allowedRefs: readonly ScoredCandi
   return { answerable: parsed.answerable, confidence: parsed.confidence, summary, steps, refNumbers }
 }
 
-const VERDICT_LABEL_ZH: Record<IssueVerificationDraft['verdict'], string> = {
-  valid: '已确认有效',
-  already_fixed: '疑似已在最新代码修复',
-  expected_behavior: '属于预期行为或配置问题',
-  out_of_scope: '超出本仓库职责范围',
-  needs_more_info: '需补充信息后确认',
-}
-
 export function formatAutoResponseComment(
   draft: AutoResponseDraft | null,
   resolved: readonly ScoredCandidate[],
@@ -107,7 +100,7 @@ export function formatAutoResponseComment(
       '',
       '| 检查项 | 检查结果 |',
       '| --- | --- |',
-      `| **Issue 有效性验证（issue-verify）** | **AI Hypothesis：${VERDICT_LABEL_ZH[verification.verdict]}（置信度：${verification.confidence}）** |`,
+      `| **Issue 有效性验证（issue-verify）** | **AI Hypothesis：${ISSUE_VERDICT_TITLES[verification.verdict]}（置信度：${verification.confidence}）** |`,
       '',
       `- **结论说明**：${verification.summary}`,
     )

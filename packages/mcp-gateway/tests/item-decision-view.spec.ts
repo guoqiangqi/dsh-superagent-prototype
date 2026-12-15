@@ -297,7 +297,11 @@ test('public decision view preserves issue-triage-label and issue-verify outcome
     drafts: [{ draftId: 'd1', actionId: 'a1', kind: 'post_comment', status: 'pending', routedMaintainers: ['alice'], createdAt: '2026-12-13T00:03:00Z' }],
     decisions: [],
   }
-  const pub = buildPublicItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, 'gitcode')
+  const internalOnly = buildPublicItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', trace, 'gitcode')
+  assert.doesNotMatch(JSON.stringify(internalOnly), /超出本仓范围/)
+  const pub = buildPublicItemDecisionView(openIssue, 'sunmao666/dsh-deepseek-prototype', {
+    ...trace, publishedIssueVerification: { verdict: 'out_of_scope' },
+  }, 'gitcode')
   assert.equal(pub.swimlanes[2]!.cards[0]!.title, '自动分类打标')
   assert.match(pub.swimlanes[2]!.cards[0]!.summary, /kind\/bug/)
   assert.equal(pub.swimlanes[1]!.cards[0]!.title, '有效性核验')

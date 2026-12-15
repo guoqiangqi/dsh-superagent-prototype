@@ -116,6 +116,26 @@ describe('Canonical Workflow Plugin Slots & Shared Asset Base ("三库一画像"
     ).not.toThrow()
   })
 
+  it('refuses cross-slot evidence and undeclared third-party data access', () => {
+    expect(() => assertSlotAssetWriteSafety({
+      slotId: 'issue.intake-dedup', subStoreId: 'evidence.npu_hardware_receipt',
+      writeMode: 'auto_append_fact', confirmedByMaintainer: false,
+    })).toThrow(/cannot use/)
+    const repoPolicy = parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  slot_plugins:
+    pr.code-review:
+      plugin_id: foreign-reviewer
+      version: "1.0"
+      requires_write_token: false
+      reads_from: ["evidence.npu_hardware_receipt"]
+`)
+    expect(() => compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn', targetBranch: 'master', baselineCommitSha: 'baseline', repoPolicy,
+    })).toThrow(/cannot read/)
+  })
+
   it('allows third-party plugins to bind open ecosystem slots via PluginManifest.slotId under Gate ②', () => {
     const thirdPartyReviewManifest = validatePluginManifest({
       pluginId: 'cann-thirdparty-op-reviewer',
@@ -156,6 +176,50 @@ describe('Canonical Workflow Plugin Slots & Shared Asset Base ("三库一画像"
     expect(plan.runnablePlugins).toHaveLength(1)
     expect(plan.runnablePlugins[0]?.pluginId).toBe('cann-thirdparty-op-reviewer')
     expect(plan.runnablePlugins[0]?.slotId).toBe('pr.code-review')
+  })
+
+  it('requires explicit zero-token declarations and refuses repository-supplied executor paths', () => {
+    for (const extra of ['', 'requires_write_token: true', 'requires_write_token: false\n      entry: ./worker.js']) {
+      expect(() => parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  slot_plugins:
+    issue.triage-assign:
+      plugin_id: reference-owner-rotation
+      version: "1.0.0"
+      ${extra}
+`)).toThrow()
+    }
+  })
+
+  it('selects an exact version only when hosted and uses the built-in plugin for missing versions', () => {
+    const policy = compilePolicy({
+      repoKey: 'atomgit:cann/ops-nn', targetBranch: 'master', baselineCommitSha: 'baseline',
+      repoPolicy: parseRepoPolicyYaml(`
+version: 1
+orchestration:
+  slot_plugins:
+    pr.code-review:
+      plugin_id: team-reviewer
+      version: "2"
+      requires_write_token: false
+`),
+    })
+    const manifest = (pluginId: string, version: string): PluginManifest => ({
+      pluginId, version, slotId: 'pr.code-review', triggersOnStages: ['P5'],
+      requiresWriteToken: false, resourceLimits: { timeoutSeconds: 30 }, readOnlyDataSources: ['git_tree'],
+    })
+    const plan = (version: string, enableSlotOverrides = true) => resolveExecutionPlan(policy, new Map([
+      ['review', manifest('review', '1')], ['team-reviewer', manifest('team-reviewer', version)],
+    ]), {
+      enableSlotOverrides, stage: 'P5', ticketId: 'ticket', targetBranch: 'master', changedPaths: [],
+      circuitState: new Map(), mandate: {
+        actorLogin: 'maint', strength: 'inferred', allowedActions: ['read_analyze'], pinnedSnapshot: policy.snapshot,
+      },
+    }).runnablePlugins.map(p => p.pluginId)
+    expect(plan('2', false)).toEqual(['review'])
+    expect(plan('1')).toEqual(['review'])
+    expect(plan('2')).toEqual(['team-reviewer'])
   })
 
   it('marks all 10 issue/pr workflow plugin slots as uniformly open/replaceable while locking client.precheck-skill as project floor', () => {

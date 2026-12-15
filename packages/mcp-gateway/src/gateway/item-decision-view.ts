@@ -6,15 +6,13 @@ import { effectiveItemStage } from './workflow-presentation.ts'
 import { detectPublicDesensitizationViolation, redactDiagnosticText } from './desensitize.ts'
 
 const EMPTY_TRACE: TargetDecisionTrace = { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
-const PUBLIC_PLUGINS = new Set(['issue-check', 'issue-verify', 'issue-triage-label', 'pr-check', 'ci-doctor', 'review', 'reviewer', 'stale-lifecycle'])
+const PUBLIC_PLUGINS = new Set(['issue-check', 'issue-triage-label', 'pr-check', 'ci-doctor', 'review', 'reviewer', 'stale-lifecycle'])
 const PUBLIC_OUTCOMES = new Set(['passed', 'pass', 'success', 'valid', 'approved', 'changes_requested', 'commented', 'failed', 'partial_failed', 'blocked', 'ok', 'skipped'])
-const PUBLIC_VERIFY_OUTCOMES = new Set(['verified', 'confirmed', 'reproduced', 'out_of_scope', 'invalid', 'needs_info', 'unreproducible', 'not_reproducible', 'duplicate'])
 
 function isPublicPluginOutcome(plugin: string, outcome: string): boolean {
   if (!PUBLIC_PLUGINS.has(plugin)) return false
   const norm = outcome.trim().toLowerCase()
   if (PUBLIC_OUTCOMES.has(norm)) return true
-  if (plugin === 'issue-verify' && PUBLIC_VERIFY_OUTCOMES.has(norm)) return true
   if (plugin === 'issue-triage-label' && (/^(?:kind|area|priority|sig)\/[a-z0-9._-]+$/i.test(norm) || norm === 'labeled' || norm === 'triaged')) return true
   return false
 }
@@ -177,7 +175,8 @@ function outcomeSummary(outcome: string, detail?: string): string {
   const known: Record<string, string> = {
     passed: '检查已通过', pass: '检查已通过', success: '检查已通过', valid: '核验有效',
     verified: '有效性核验通过', confirmed: '问题已确认复现', reproduced: '问题已在沙箱复现',
-    out_of_scope: '经核验超出本仓范围', invalid: '经核验为无效报告', needs_info: '需补充更多复现信息',
+    out_of_scope: '经核验超出本仓范围', invalid: '经核验为无效报告', needs_info: '需补充信息后确认',
+    already_fixed: '疑似已在最新代码修复', expected_behavior: '属于预期行为或配置问题',
     unreproducible: '暂未复现，待进一步确认', not_reproducible: '暂未复现，待进一步确认', duplicate: '命中历史重复问题',
     approved: '评审明确批准', changes_requested: '评审要求修改', commented: '已发布评审评论，尚无明确批准结论',
     held_draft: '结果已生成，待维护者审发', failed: '执行或发布失败', partial_failed: '部分检查执行失败',
@@ -268,6 +267,13 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       updatedAt: newerFeedback && feedbackTime > epoch(event.createdAt) ? new Date(feedbackTime).toISOString() : event.createdAt,
       evidence: full ? [{ key: 'plugin', label: '执行插件', evidence: event.plugin }, { key: 'outcome', label: '执行结果', evidence: outcome },
         ...events.filter(e => e.plugin === event.plugin && (e.id !== event.id || outcome !== event.outcome || pendingForHead)).map(e => ({ key: `event-${e.id}`, label: '历史执行记录', evidence: `${e.createdAt} · ${e.outcome} · ${redactDiagnosticText(e.detail, 1200)}` }))] : [] })
+  }
+  const verification = trace.publishedIssueVerification
+  if (!full && item.kind === 'issue' && verification) {
+    registerCard(1, 'issue-verify', { id: 'published-issue-verify', title: pluginTitles['issue-verify']!, level: 'plugin', authority: 'System',
+      status: ['out_of_scope', 'invalid', 'needs_info'].includes(verification.verdict) ? 'blocked' : 'done',
+      summary: publicText('初步判断：' + outcomeSummary(verification.verdict)),
+      evidence: verification.summary ? [{ key: 'public-verification', label: '公开核验说明', evidence: publicText(verification.summary) }] : [] })
   }
   if (item.kind === 'issue' && !events.some(e => e.plugin === 'issue-check') && item.labels.some(l => /^(issue-check-passed|issue-check-failed)$/.test(l))) {
     const failed = item.labels.includes('issue-check-failed')
@@ -454,7 +460,7 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
   const pipelineEvents = trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents
   const feedback = item.kind === 'pr' ? resolveReviewFeedback(trace.prReviewFeedback, pipelineEvents.events,
     { number: item.number, repository, platform, reviewPendingForHead: trace.reviewPendingForHead }) : undefined
-  const publicTrace = { ...EMPTY_TRACE, pipelineEvents: { ...pipelineEvents,
+  const publicTrace = { ...EMPTY_TRACE, publishedIssueVerification: trace.publishedIssueVerification, pipelineEvents: { ...pipelineEvents,
     events: pipelineEvents.events.filter(e => isPublicPluginOutcome(e.plugin, e.outcome)) }, prReviewFeedback: feedback, reviewPendingForHead: trace.reviewPendingForHead }
   const swimlanes = fillEmptyLanes(lanes(item, publicTrace, false))
   const labels = item.kind === 'pr' ? ['规范与关联合规', '安全与敏感文件', 'CI 构建与测试', '评审闭环'] : ['描述完整度', '复现证据', '有效性核验', '闭环进展']

@@ -1,3 +1,4 @@
+import { isDocumentationIssue } from '../../../policy-engine/src/adapters/dsh-sa/issue-verification.ts'
 import { matchIssueTemplate } from './issue-template-match.ts'
 import { compareNotifications, compareWorkItems, effectiveItemStage, parseTimestampMs } from './workflow-presentation.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
@@ -351,6 +352,7 @@ export class CommunityMcpGatewayService {
 
     if (input.kind === 'issue') {
       const isCannRepo = this.isCannDomainRepository(compiled)
+      const documentationSubmission = isDocumentationIssue({ title, body: cleanBody })
       const repoTemplates = (await this.host.loadRepoIssueTemplates?.().catch(() => [])) ?? []
 
       if (prRules.issueCheckEnabled && repoTemplates.length > 0) {
@@ -391,7 +393,7 @@ export class CommunityMcpGatewayService {
             })
           }
         }
-      } else if (isCannRepo) {
+      } else if (isCannRepo && !documentationSubmission) {
         const hasEnvOrVersion = /\b(?:cann|8\.0|7\.0|ascend|910|310|npu|linux|aarch64|x86_64|python|pytorch|torch_npu)\b/i.test(combinedText)
         const hasReproOrError = /\b(?:shape|dtype|bf16|fp16|fp32|报错|error|ez\d+|nan|复现|步骤|调用|traceback|assert)\b/i.test(combinedText)
         const hasExpected = /(?:预期|期望|expected|应该|正常应)/i.test(combinedText)
@@ -426,11 +428,13 @@ export class CommunityMcpGatewayService {
             severity: prRules.issueCheckEnabled ? 'blocking' : 'warning',
             code: 'ISSUE_DESCRIPTION_TOO_BRIEF',
             message: `Issue 有效正文过短（去除模板注释后仅 ${cleanBody.length} 字符），缺少足够上下文信息。`,
-            remediation: '请补充问题背景、复现步骤或需求描述（不少于 20 字符），便于维护者与 SA 准确分诊。',
+            remediation: documentationSubmission
+              ? '请补充文档位置、原文片段和具体问题（不少于 20 字符）。'
+              : '请补充问题背景、复现步骤或需求描述（不少于 20 字符），便于维护者与 SA 准确分诊。',
           })
         }
         const hasContextSignal = /(?:复现|步骤|报错|日志|预期|期望|背景|场景|建议|repro|steps|error|expected|actual|traceback|version|环境)/i.test(combinedText)
-        if (cleanBody.length >= 20 && cleanBody.length < 80 && !hasContextSignal) {
+        if (!documentationSubmission && cleanBody.length >= 20 && cleanBody.length < 80 && !hasContextSignal) {
           findings.push({
             severity: 'warning',
             code: 'ISSUE_MISSING_REPRO_OR_CONTEXT',
@@ -441,7 +445,6 @@ export class CommunityMcpGatewayService {
       }
 
       if (prRules.issueVerifyEnabled) {
-        const documentationSubmission = /文档|指南|用词|措辞|体验需求|\.md\b|kind\/docs/i.test(combinedText)
         findings.push({
           severity: 'info',
           code: 'ISSUE_VERIFY_ACTIVE',
@@ -1384,12 +1387,10 @@ export class CommunityMcpGatewayService {
 
     // Candidate Committer strictly sees ONLY cards within active observation paths AND paired with their mentor!
     const indexedAll = this.host.listIndexedItems()
-    const approvedAsgs = this.host.listApprovedAssignments?.() ?? []
     const isAssignedToViewer = (kind: 'issue' | 'pr', nums: readonly number[]): boolean => {
       for (const n of nums) {
         const it = indexedAll.find(i => i.kind === kind && i.number === n)
         if (it && it.assignees.some(a => matchesLogin(a, viewer.login, strictCase))) return true
-        if (approvedAsgs.some(a => a.kind === kind && a.number === n && matchesLogin(a.assigneeLogin, viewer.login, strictCase))) return true
       }
       return false
     }
@@ -1839,6 +1840,8 @@ export class CommunityMcpGatewayService {
   ): Promise<readonly RoleNotificationItem[]> {
     const repo = this.host.repository
     const strictCase = ctx.compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
+    // Reading the author's statuses may refresh the live platform overlay.
+    const myStatuses = await this.host.getContributorStatuses(viewer.login)
     const indexed = this.host.listIndexedItems()
     const indexedMap = new Map(indexed.map(i => [`${i.kind}:${i.number}`, i]))
     const approvedAssignments = this.host.listApprovedAssignments?.() ?? []
@@ -1901,77 +1904,68 @@ export class CommunityMcpGatewayService {
       }
     }
 
-    // Build consolidated open assignment map: targetKey -> { assignees, assignedBy, assignedAt, source }
-    const assignedTargets = new Map<string, {
-      readonly kind: 'issue' | 'pr'
-      readonly number: number
-      readonly assignees: Set<string>
-      assignedBy?: string
-      assignedAt: string
-      sourceLabel: string
+    // Only the current platform roster establishes responsibility. An unconfirmed
+    // internal handoff may warrant an FYI but cannot qualify anyone for reviewer alerts.
+    const pendingAssignments = new Map<string, {
+      kind: 'issue' | 'pr'; number: number; login: string; at: string
     }>()
-    const ensureAssignedTarget = (kind: 'issue' | 'pr', num: number, assignedAt: string, sourceLabel: string) => {
-      const key = `${kind}:${num}`
-      let entry = assignedTargets.get(key)
-      if (!entry) {
-        entry = { kind, number: num, assignees: new Set<string>(), assignedAt, sourceLabel }
-        assignedTargets.set(key, entry)
+    const recordPending = (kind: 'issue' | 'pr', number: number, login: string, at: string) => {
+      const key = `${kind}:${number}`
+      const item = indexedMap.get(key)
+      if (item && (item.state !== 'open' || item.assignees.length > 0)) return
+      // A later platform update with no owners supersedes an older handoff.
+      if (item && (!parseTimestampMs(item.updatedAt) || parseTimestampMs(at) <= parseTimestampMs(item.updatedAt))) return
+      const prior = pendingAssignments.get(key)
+      if (!prior || parseTimestampMs(at) >= parseTimestampMs(prior.at)) {
+        pendingAssignments.set(key, { kind, number, login: login.trim(), at })
       }
-      return entry
-    }
-
-    for (const item of indexed) {
-      if (item.state !== 'open' || item.assignees.length === 0) continue
-      const entry = ensureAssignedTarget(item.kind, item.number, item.updatedAt || nowIso, '平台指派')
-      for (const a of item.assignees) entry.assignees.add(a)
     }
     for (const asg of approvedAssignments) {
-      const item = indexedMap.get(`${asg.kind}:${asg.number}`)
-      if (item && item.state !== 'open') continue
-      const entry = ensureAssignedTarget(
-        asg.kind,
-        asg.number,
-        asg.assignedAt || nowIso,
-        asg.source === 'approved_draft' ? '维护者审批指派' : 'SA 工单分诊指派',
-      )
-      entry.assignees.add(asg.assigneeLogin)
-      if (asg.assignedBy && !entry.assignedBy) entry.assignedBy = asg.assignedBy
+      if (asg.source !== 'approved_draft') continue
+      recordPending(asg.kind, asg.number, asg.assigneeLogin, asg.assignedAt)
     }
     for (const dec of confirmedDecisions) {
       if (dec.kind !== 'triage_assignment' && dec.kind !== 'competing_pr_selection') continue
-      const kind: 'issue' | 'pr' = dec.kind === 'competing_pr_selection' ? 'pr' : 'issue'
-      const item = indexedMap.get(`${kind}:${dec.primaryNumber}`)
-      if (item && item.state !== 'open') continue
-      // Strictly use structured `assignedOwners` (never scrape `经 @confirmer 拍板` from summary text!)
-      const owners = (dec.assignedOwners ?? []).map(o => o.trim()).filter(Boolean)
-      if (owners.length === 0) continue
-      const entry = ensureAssignedTarget(kind, dec.primaryNumber, dec.confirmedAt || nowIso, '维护者拍板指派')
-      for (const m of owners) entry.assignees.add(m)
-      if (!entry.assignedBy) entry.assignedBy = dec.confirmedBy
+      const kind = dec.targetKind ?? (dec.kind === 'competing_pr_selection' ? 'pr' : 'issue')
+      // Older PR decisions also included a non-voting observer after the primary reviewer.
+      recordPending(kind, dec.primaryNumber, dec.assignedOwners?.[0] ?? '', dec.confirmedAt)
     }
 
-    // 1. `assigned_to_me`: Proactively notify the assignee for EVERY open Issue/PR assigned to them (ALL roles!)
-    for (const entry of assignedTargets.values()) {
-      const assignedToViewer = [...entry.assignees].some(a => matchesLogin(a, viewer.login, strictCase))
-      if (!assignedToViewer) continue
-      const item = indexedMap.get(`${entry.kind}:${entry.number}`)
-      if (item && item.state !== 'open') continue
-      const label = `${entry.kind === 'pr' ? 'PR' : 'Issue'} #${entry.number}`
-      const bySuffix = entry.assignedBy ? `（由 @${entry.assignedBy} 确认）` : ''
+    // 1. Notify current owners, keeping internal handoffs separate even in acknowledgement IDs.
+    for (const item of indexed) {
+      if (item.state !== 'open' || !item.assignees.some(a => matchesLogin(a, viewer.login, strictCase))) continue
+      const label = `${item.kind === 'pr' ? 'PR' : 'Issue'} #${item.number}`
       pushNotice({
-        notificationId: `assigned:${entry.kind}:${entry.number}:${viewer.login.toLowerCase()}`,
+        notificationId: `assigned:${item.kind}:${item.number}:${viewer.login.toLowerCase()}`,
         category: 'assigned_to_me',
         severity: 'action_needed',
         audienceReason: '你是责任人',
-        targetKind: entry.kind,
-        targetNumber: entry.number,
-        ...(item?.title ? { targetTitle: item.title } : {}),
-        title: `${label} 已指派给你跟进${item?.title ? `：${item.title}` : ''}`,
-        summary: `来源：${entry.sourceLabel}${bySuffix}。${item?.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item?.stage ?? (entry.kind === 'pr' ? 'P5' : 'I1')}。`,
-        recommendedAction: entry.kind === 'pr'
+        targetKind: item.kind,
+        targetNumber: item.number,
+        targetTitle: item.title,
+        title: `${label} 已指派给你跟进${item.title ? `：${item.title}` : ''}`,
+        summary: `来源：平台指派。${item.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item.stage}。`,
+        recommendedAction: item.kind === 'pr'
           ? '请跟进代码评审、门禁检查与合入结论。'
           : '请跟进问题定界、方案确认或关联修复 PR。',
-        timestamp: entry.assignedAt,
+        timestamp: item.updatedAt || nowIso,
+        repository: repo,
+      })
+    }
+    for (const entry of pendingAssignments.values()) {
+      if (!entry.login || !matchesLogin(entry.login, viewer.login, strictCase)) continue
+      const label = `${entry.kind === 'pr' ? 'PR' : 'Issue'} #${entry.number}`
+      pushNotice({
+        notificationId: `assignment-pending:${entry.kind}:${entry.number}:${entry.at}`,
+        category: 'assigned_to_me',
+        severity: 'info',
+        actionIntent: 'fyi',
+        audienceReason: '内部分诊提醒',
+        targetKind: entry.kind,
+        targetNumber: entry.number,
+        title: `${label} 分诊记录提到了你，平台指派待核实`,
+        summary: '尚未从平台确认指派，当前无需操作。',
+        timestamp: entry.at || nowIso,
         repository: repo,
       })
     }
@@ -2018,7 +2012,6 @@ export class CommunityMcpGatewayService {
     }
 
     // 3. Author-centric notifications (PR review feedback, remediation, CI failure, triage assigned, gate unblocked, terminal state)
-    const myStatuses = await this.host.getContributorStatuses(viewer.login)
     for (const st of myStatuses) {
       const label = `${st.kind === 'pr' ? 'PR' : 'Issue'} #${st.number}`
       const rawItem = indexedMap.get(`${st.kind}:${st.number}`)
@@ -2153,10 +2146,11 @@ export class CommunityMcpGatewayService {
         && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
       )
       if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
-        const blockedTitle = verifyVerdict === 'out_of_scope'
-          ? `${label} 核验结论：超出本仓范围`
-          : lowerLabels.includes('duplicate')
-            ? `${label} 已标记为重复事项`
+        const verificationOnly = verifyNeedsAttention && !hasBlockingLabel && !hasActiveConfirmBlockReceipt
+        const blockedTitle = lowerLabels.includes('duplicate')
+          ? `${label} 已标记为重复事项`
+          : verificationOnly
+            ? `${label} 初步判断：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
             : `${label} 存在前置检查阻塞`
         pushNotice({
           notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
@@ -2169,7 +2163,7 @@ export class CommunityMcpGatewayService {
           title: blockedTitle,
           summary: hasActiveConfirmBlockReceipt
             ? '维护者已确认前置规范检查未通过。'
-            : `${label} 存在前置检查阻塞，当前阶段 ${st.stage}。`,
+            : verificationOnly ? st.statusSummary : `${label} 存在前置检查阻塞，当前阶段 ${st.stage}。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2221,22 +2215,23 @@ export class CommunityMcpGatewayService {
       }
 
       // Notify author when their open Issue/PR has been triaged & assigned to an owner (other than self)
-      const assignedEntry = assignedTargets.get(`${st.kind}:${st.number}`)
-      const otherOwners = assignedEntry
-        ? [...assignedEntry.assignees].filter(a => !matchesLogin(a, viewer.login, strictCase))
-        : []
-      if (otherOwners.length > 0) {
+      const otherOwners = [...new Set(rawItem?.assignees ?? [])].filter(a => !matchesLogin(a, viewer.login, strictCase))
+      const pending = pendingAssignments.get(`${st.kind}:${st.number}`)
+      const confirmed = rawItem?.state === 'open' && otherOwners.length > 0
+      if (confirmed || (pending?.login && !matchesLogin(pending.login, viewer.login, strictCase))) {
         pushNotice({
-          notificationId: `author-triaged:${st.kind}:${st.number}:${otherOwners.join(',').toLowerCase()}`,
+          notificationId: confirmed
+            ? `author-triaged:${st.kind}:${st.number}:${otherOwners.join(',').toLowerCase()}`
+            : `author-triage-pending:${st.kind}:${st.number}:${pending?.at}`,
           category: 'triage_assigned_author',
           severity: 'info',
           audienceReason: '你是作者',
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `${label} 已分诊指派责任人：@${otherOwners.join(', @')}`,
-          summary: `责任人已确认，后续评审与推进进度将自动同步至侧边栏。`,
-          timestamp: assignedEntry!.assignedAt,
+          title: confirmed ? `${label} 已分诊指派责任人：@${otherOwners.join(', @')}` : `${label} 平台指派待核实`,
+          summary: confirmed ? '责任人已确认，后续评审与推进进度将自动同步至侧边栏。' : '尚未从平台确认指派，当前无需操作。',
+          timestamp: confirmed ? ts : pending?.at || nowIso,
           repository: repo,
         })
       }
@@ -2361,9 +2356,8 @@ export class CommunityMcpGatewayService {
       const label = `${sig.kind === 'pr' ? 'PR' : 'Issue'} #${sig.number}`
       const targetAuthor = targetItem?.author ?? ''
       const isTargetAuthor = Boolean(targetAuthor && matchesLogin(targetAuthor, viewer.login, strictCase))
-      const assignedEntry = assignedTargets.get(`${sig.kind}:${sig.number}`)
       const isAssignedToViewer = Boolean(
-        assignedEntry && [...assignedEntry.assignees].some(a => matchesLogin(a, viewer.login, strictCase)),
+        isOpenItem && targetItem?.assignees.some(a => matchesLogin(a, viewer.login, strictCase)),
       )
       const isPriorReviewer = Boolean(
         sig.reviewers?.some(r => matchesLogin(r, viewer.login, strictCase)),
@@ -2456,7 +2450,7 @@ export class CommunityMcpGatewayService {
       if (
         authorRespondedAfterReview
         && !isTargetAuthor
-        && (isAssignedToViewer || isPriorReviewer || (viewer.role === 'maintainer' && !assignedEntry && (!sig.reviewers || sig.reviewers.length === 0)))
+        && (isAssignedToViewer || isPriorReviewer || (viewer.role === 'maintainer' && !targetItem?.assignees.length && (!sig.reviewers || sig.reviewers.length === 0)))
       ) {
         const updateKind = sig.authorPushedNewCommit ? '已推送新提交' : '已回应并更新内容'
         const activityTs = sig.latestAuthorActivityAt ?? targetItem?.updatedAt ?? nowIso
@@ -2464,7 +2458,7 @@ export class CommunityMcpGatewayService {
           notificationId: `rereview:${sig.kind}:${sig.number}:${activityTs.slice(0, 16)}:${sig.authorPushedNewCommit ? 'sha' : 'reply'}`,
           category: 'author_updated_ready_for_rereview',
           severity: 'action_needed',
-          audienceReason: isPriorReviewer ? '你是原评审人' : '你是责任人',
+          audienceReason: isPriorReviewer ? '你是原评审人' : isAssignedToViewer ? '你是责任人' : '仓库维护者',
           targetKind: sig.kind,
           targetNumber: sig.number,
           ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
@@ -3447,7 +3441,7 @@ export class CommunityMcpGatewayService {
           }
           await postOrUpdateConfirmComment(primaryNum, rendered.renderedBody, true)
           if (assigned) {
-            assignedOwnersForDecision = [routedAssignee, ...(coRev ? [coRev] : [])]
+            assignedOwnersForDecision = [routedAssignee]
             platformNote = `已确认 PR #${primaryNum} 为主线候选稿，主审 @${routedAssignee}${coRev ? `，陪审 @${coRev}` : ''}。`
           } else {
             platformNote = `已确认 PR #${primaryNum} 为主线候选稿。@${routedAssignee} 暂无 PR Assignee 仓库成员权限，主审待人工指派。`

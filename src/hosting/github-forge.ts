@@ -52,6 +52,7 @@ const CommentSchema = z.object({
   path: z.string().nullish(),
   line: z.number().nullish(),
   created_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
   submitted_at: z.string().nullish(),
   pull_request_review_id: z.number().int().optional(),
 })
@@ -113,7 +114,7 @@ export class GithubForge implements Forge {
     return listed.flatMap(comment => {
       if (!comment.user || (!comment.body && !comment.state)) return []
       const where = comment.path ? `${comment.path}${comment.line != null ? `:${comment.line}` : ''}\n` : ''
-      const at = comment.submitted_at ?? comment.created_at ?? undefined
+      const at = (pull ? comment.submitted_at : comment.updated_at) ?? comment.created_at ?? undefined
       return [{ id: comment.id, rawId: comment.id, actor: comment.user.login, text: `${where}${comment.body ?? ''}`,
         ...(comment.commit_id ? { commitId: comment.commit_id } : {}),
         ...(comment.state ? { reviewState: comment.state } : {}),
@@ -354,7 +355,7 @@ export class GithubForge implements Forge {
         state: row.pull_request?.merged_at ? 'merged' as const : row.state === 'open' ? 'open' as const : 'closed' as const,
         author: row.user?.login ?? '',
         labels: row.labels.map(label => label.name),
-        ...(assignees.length ? { assignees } : {}),
+        ...(Array.isArray(row.assignees) ? { assignees } : {}),
         ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
         ...(row.html_url ? { url: row.html_url } : {}),
       }

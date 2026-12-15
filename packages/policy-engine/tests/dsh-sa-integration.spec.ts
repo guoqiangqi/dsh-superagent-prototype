@@ -337,6 +337,54 @@ egress:
     expect(upstreamPolicyRef.revalidate(ticket.mandate)).toBe(false)
   })
 
+  it('executes only admitted deliveries and reserves capacity for delegations and takeover', async () => {
+    const { policy } = await new PolicySourceLoader('repo-strict').load({
+      repoKey: 'atomgit:cann/ops-nn', targetBranch: 'master', targetBranchCommitSha: MASTER_SHA_V1,
+    })
+    const recorded: string[] = []
+    const dispatcher = new PriorityIngressDispatcher({
+      publicEvalMaxQueueSize: 1, onRecordOnly: entry => recorded.push(entry.reasonCode),
+    })
+    const event = (id: string) => ({
+      deliveryId: id,
+      object: { platform: 'atomgit', repo: 'cann/ops-nn', kind: 'pr', nativeId: id },
+      actor: { login: 'alice', isHuman: true, platformRole: 'contributor' },
+      addressedToAgent: false, boundTickets: [],
+    } as const)
+    const calls: string[] = []
+    let release!: () => void
+    const wait = new Promise<void>(done => { release = done })
+    const slow = ['1', '2', '3', '4', '5'].map(id => dispatcher.run(policy, event(id), async () => {
+      calls.push(id)
+      await wait
+      return true
+    }))
+    const denied = async () => { throw new Error('unexpected delivery') }
+    expect(await dispatcher.run(policy, event('6'), denied)).toBe(false)
+    expect(await dispatcher.run(policy, event('5'), denied)).toBe(false)
+    const maintainer = { login: 'maint', isHuman: true, platformRole: 'admin' } as const
+    const delegation = dispatcher.run(policy, {
+      ...event('7'), actor: maintainer, commandIntent: 'delegate_explain', addressedToAgent: true,
+    }, async () => { calls.push('7'); await wait; return true })
+    await dispatcher.run(policy, {
+      ...event('8'), actor: maintainer, commandIntent: 'takeover', addressedToAgent: true,
+      boundTickets: [{ ticketId: 'GT-8', assignees: ['maint'], status: 'active' }],
+    }, async () => { calls.push('8'); return true })
+    expect(calls).toEqual(['1', '2', '3', '4', '7', '8'])
+    release()
+    await Promise.all([...slow, delegation])
+    expect(calls.at(-1)).toBe('5')
+    await expect(dispatcher.run(policy, event('9'), denied)).rejects.toThrow('unexpected delivery')
+    expect(await dispatcher.run(policy, event('9'), async () => true)).toBe(true)
+    expect(dispatcher.stats().publicEvalQueued).toBe(0)
+    expect(await dispatcher.run(policy, {
+      ...event('10'), actor: { login: '', isHuman: false, platformRole: 'bot' },
+      object: { ...event('10').object, kind: 'ci_run' },
+      boundTickets: [{ ticketId: 'GT-8', status: 'active', assignees: ['maint'] }],
+    }, denied)).toBe(false)
+    expect(recorded).toEqual(['PUBLIC_QUOTA_LOG_ONLY', 'TRUSTED_BOT_FACT_RECORDED'])
+  })
+
   it('2. L2 PriorityIngressDispatcher: isolates preempt control commands from flood, enforces per-author round-robin, and degrades excess public traffic to Log-Only', async () => {
     const loader = new PolicySourceLoader('repo-strict')
     const { policy } = await loader.load({

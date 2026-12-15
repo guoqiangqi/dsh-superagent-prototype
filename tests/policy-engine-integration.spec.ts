@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { CommunityManager } from '../src/app/community-manager.ts'
 import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
 import { SqlitePolicyStateStore } from '../src/app/policy-state-store.ts'
@@ -2787,85 +2787,193 @@ locked_floors:
     store.close()
   })
 
-  it('updates the current issue-check comment when a maintainer flips the conclusion and that comment is still newest', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'sa-pe-flip-update-'))
-    const store = new Store(join(dir, 'orchestrator.sqlite'))
-    const comments = [{
-      id: 210248710,
-      rawId: 210248710,
-      actor: 'sunmao666',
+  describe('superseding comments on maintainer override', () => {
+    const repo = 'sunmao666/ops-math'
+    const operatorLogin = 'stephen3zero-maintainer'
+    const passBody = '### 提交内容检查：通过\n<!-- dsh-superagent-issue-check -->'
+    const check = {
+      id: 210248710, rawId: 210248710, actor: 'sunmao666',
       text: '### 提交内容规范性检查：未通过\n<!-- dsh-superagent-issue-check -->',
       at: '2026-12-15T05:02:51.000Z',
-    }]
-    const commentCalls: number[] = []
-    const updateCalls: Array<{ id: number | string; body: string }> = []
-    const fakeForge = {
-      source: 'gitcode' as const,
-      hostLabel: 'GitCode' as const,
-      repository: 'sunmao666/ops-math',
-      login: 'sunmao666',
-      load: async () => ({ number: 7, title: 't', body: 'b', state: 'open', user: { login: 'dev' }, labels: [], assignees: [], pullRequest: false }),
-      comments: async () => comments,
-      changedPaths: async () => [],
-      maintainers: async () => '',
-      comment: async (num: number) => { commentCalls.push(num) },
-      updateComment: async (id: number | string, body: string) => { updateCalls.push({ id, body }) },
-      addAssignee: async () => {},
-      setLabels: async () => {},
-      closeIssue: async () => {},
-      closePull: async () => {},
-      merge: async () => ({ merged: true }),
-      readFile: async () => undefined,
-      listDirectory: async () => [],
-      loadOpenPull: async () => undefined,
-      pullFiles: async () => [],
-      reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
-      publishReview: async () => 1,
-      prepareReviewWorktree: async () => '',
     }
-    let forgesRef: ForgeRegistry | undefined
-    const bridge = new PolicyEngineBridge({
-      store,
-      getRepository: () => 'sunmao666/ops-math',
-      getForges: () => forgesRef,
-    })
-    const forges: ForgeRegistry = forgesRef = new ForgeRegistry({ gitcode: () => bridge.wrapForge(fakeForge as never) })
-    bridge.setSourceMode('hybrid')
-    bridge.setGate3Enforced(true)
-    bridge.applyPatchAndSyncSettings({
-      service: {
-        rbac: { admins: ['guoqiangqi'], maintainers: ['stephen3zero-maintainer'] },
-        egress: { scenarios: { issue_missing_info: 'draft' } },
-      },
-    }, 'guoqiangqi')
-    const gated = forges.get('gitcode')!
-    const passBody = '### 提交内容检查：通过\n<!-- dsh-superagent-issue-check -->'
-    await gated.updateComment(210248710, passBody, false, undefined, 7)
-    const pending = bridge.listDrafts('pending').find(d => d.payload.op === 'updateComment')!
-    const flipped = await bridge.resolveDraft({
-      draftId: pending.draftId,
-      decision: 'approved',
-      operatorLogin: 'stephen3zero-maintainer',
-      editedBody: passBody,
-      override: { outcome: 'pass_and_continue' },
-    })
-    expect(flipped.ok).toBe(true)
-    expect(updateCalls).toEqual([{ id: 210248710, body: passBody }])
-    expect(commentCalls).toEqual([])
+    const reply = { id: 2, actor: 'compass-contributor-test', text: '我先按这个范围改。', at: '2026-12-15T05:03:30.000Z' }
 
-    comments.push({ id: 2, rawId: 2, actor: 'compass-contributor-test', text: '我先按这个范围改。', at: '2026-12-15T05:03:30.000Z' })
-    await gated.updateComment(210248710, passBody, false, undefined, 7)
-    const later = bridge.listDrafts('pending').find(d => d.payload.op === 'updateComment')!
-    const appended = await bridge.resolveDraft({
-      draftId: later.draftId,
-      decision: 'approved',
-      operatorLogin: 'stephen3zero-maintainer',
-      editedBody: passBody,
-      override: { outcome: 'pass_and_continue' },
+    async function prepareFlip(op: 'comment' | 'updateComment' = 'updateComment') {
+      const dir = createTempDir()
+      const store = new Store(join(dir, 'orchestrator.sqlite'))
+      const comments = vi.fn<Forge['comments']>().mockResolvedValue([check])
+      const updateComment = vi.fn<Forge['updateComment']>().mockResolvedValue(undefined)
+      const onDraftDelivered = vi.fn()
+      const onDraftResolved = vi.fn()
+      const forge = makeFakeForge({
+        source: 'gitcode', hostLabel: 'GitCode', repository: repo, login: 'sunmao666', comments, updateComment,
+      })
+      let registry: ForgeRegistry | undefined
+      const bridge = new PolicyEngineBridge({
+        store, getRepository: () => repo, getForges: () => registry, onDraftDelivered, onDraftResolved,
+      })
+      registry = new ForgeRegistry({ gitcode: () => bridge.wrapForge(forge) })
+      onTestFinished(() => { bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) })
+      bridge.setSourceMode('hybrid')
+      bridge.setGate3Enforced(true)
+      bridge.applyPatchAndSyncSettings({
+        service: {
+          rbac: { admins: ['guoqiangqi'], maintainers: [operatorLogin] },
+          egress: { scenarios: { issue_missing_info: 'draft' } },
+        },
+      }, 'guoqiangqi')
+      const gated = registry.require('gitcode')
+      await gated.setLabels(7, 'issue-check-failed', 'issue-check-passed')
+      if (op === 'updateComment') await gated.updateComment(check.id, passBody, false, undefined, 7)
+      else await gated.comment(7, passBody, false)
+      const draftId = bridge.listDrafts('pending').find(d => d.payload.op === op)!.draftId
+      const resolve = () => bridge.resolveDraft({
+        draftId, decision: 'approved', operatorLogin, editedBody: passBody, override: { outcome: 'pass_and_continue' },
+      })
+      return { store, bridge, forge, comments, updateComment, resolve, draftId, onDraftDelivered, onDraftResolved }
+    }
+
+    it.each(['update', 'append', 'read failure', 'resume'])('stops pending writes when takeover races the fresh read (%s)', async mode => {
+      const { bridge, forge, comments, updateComment, resolve, draftId, onDraftDelivered, onDraftResolved } = await prepareFlip()
+      const key = mode === 'update' ? 'community:issue:7' : bridge.takeoverTargetKey('gitcode', repo, 'issue', 7)
+      comments.mockImplementationOnce(async () => {
+        bridge.startTakeover(key, operatorLogin, 'manual takeover', repo)
+        if (mode === 'resume') bridge.resumeTakeover(key, operatorLogin, 'new authorization', repo)
+        if (mode === 'read failure') throw new Error('comments unavailable')
+        return mode === 'append' ? [reply, check] : [check]
+      })
+      const result = await resolve()
+      expect(result).toMatchObject({ ok: false, code: 'TAKEOVER_ACTIVE' })
+      expect(result.unblockedGate).toBeFalsy()
+      expect(updateComment).not.toHaveBeenCalled()
+      expect(forge.postedComments).toEqual([])
+      expect(forge.addedLabels).toEqual([{ number: 7, add: 'issue-check-passed', remove: 'issue-check-failed' }])
+      const delivery = {
+        source: 'gitcode', repo, targetNumber: 7, isPull: false, op: 'setLabels',
+        addLabels: ['issue-check-passed'], removeLabels: ['issue-check-failed'],
+      }
+      expect(result.details).toMatchObject({ delivered: delivery })
+      expect(onDraftDelivered).toHaveBeenCalledExactlyOnceWith(delivery)
+      expect(bridge.listAuditReceipts()).toContainEqual(expect.objectContaining({ draftId, ...delivery }))
+      expect(onDraftResolved).not.toHaveBeenCalled()
+      expect(bridge.listDrafts('pending')).toHaveLength(2)
+      if (mode === 'resume') {
+        expect((await resolve()).ok).toBe(true)
+        expect(updateComment).toHaveBeenCalledTimes(1)
+      }
     })
-    expect(appended.ok).toBe(true)
-    expect(updateCalls).toHaveLength(1)
-    expect(commentCalls).toEqual([7])
+
+    it('updates only the newest own check and appends after a later reply', async () => {
+      const { bridge, forge, comments, updateComment, resolve, onDraftDelivered } = await prepareFlip()
+      comments.mockImplementationOnce(async () => {
+        bridge.startTakeover(bridge.takeoverTargetKey('gitcode', repo, 'pr', 7), operatorLogin, 'other target', repo)
+        bridge.startTakeover(bridge.takeoverTargetKey('github', repo, 'issue', 7), operatorLogin, 'other host', repo)
+        bridge.startTakeover('community:issue:7', operatorLogin, 'other repository', 'other/repo')
+        return [check]
+      })
+      expect((await resolve()).ok).toBe(true)
+      expect(updateComment).toHaveBeenCalledExactlyOnceWith(check.rawId, passBody, false)
+      expect(forge.postedComments).toEqual([])
+      expect(onDraftDelivered).toHaveBeenCalledTimes(1)
+
+      const later = await prepareFlip()
+      later.comments.mockResolvedValueOnce([reply, check])
+      expect((await later.resolve()).ok).toBe(true)
+      expect(later.updateComment).not.toHaveBeenCalled()
+      expect(later.forge.postedComments).toEqual([{ number: 7, body: passBody, pull: false }])
+    })
+
+    it('honors takeover persisted by another bridge during the comment read', async () => {
+      const { store, comments, updateComment, forge, resolve } = await prepareFlip()
+      const peer = new PolicyEngineBridge({ store, getRepository: () => repo })
+      try {
+        comments.mockImplementationOnce(async () => {
+          peer.beginTakeover(peer.takeoverTargetKey('gitcode', repo, 'issue', 7), operatorLogin)
+          return [check]
+        })
+        expect(await resolve()).toMatchObject({ ok: false, code: 'TAKEOVER_ACTIVE' })
+        expect(updateComment).not.toHaveBeenCalled()
+        expect(forge.postedComments).toEqual([])
+      } finally {
+        peer.dispose()
+      }
+    })
+
+    it.each(['comment', 'updateComment'] as const)('never edits a contributor quoting the check marker (%s)', async op => {
+      const { forge, comments, updateComment, resolve } = await prepareFlip(op)
+      comments.mockResolvedValueOnce([{ ...check, actor: reply.actor }])
+      expect((await resolve()).ok).toBe(true)
+      expect(updateComment).not.toHaveBeenCalled()
+      expect(forge.postedComments).toEqual([{ number: 7, body: passBody, pull: false }])
+    })
+
+    it('keeps the draft pending on failed reads without guessing a comment target', async () => {
+      const { bridge, forge, comments, updateComment, resolve, onDraftDelivered, onDraftResolved } = await prepareFlip()
+      comments.mockRejectedValueOnce(new Error('comments unavailable'))
+      expect(await resolve()).toMatchObject({ ok: false, code: 'DRAFT_DELIVERY_FAILED' })
+      expect(updateComment).not.toHaveBeenCalled()
+      expect(forge.postedComments).toEqual([])
+      expect(onDraftDelivered).toHaveBeenCalledTimes(1)
+      expect(onDraftResolved).not.toHaveBeenCalled()
+      expect(bridge.listDrafts('pending')).toHaveLength(2)
+    })
+
+    it('reports only completed writes if a later platform operation fails', async () => {
+      const { bridge, forge, resolve, updateComment, onDraftDelivered, onDraftResolved } = await prepareFlip()
+      vi.spyOn(forge, 'setLabels').mockRejectedValueOnce(new Error('labels unavailable'))
+      const failed = await resolve()
+      expect(failed).toMatchObject({ ok: false, code: 'DRAFT_DELIVERY_FAILED' })
+      expect(failed.details?.delivered).toBeUndefined()
+      expect(onDraftDelivered).not.toHaveBeenCalled()
+      updateComment.mockRejectedValueOnce(new Error('cannot edit comment'))
+      expect(await resolve()).toMatchObject({
+        ok: false, code: 'DRAFT_DELIVERY_FAILED', details: { delivered: { op: 'setLabels' } },
+      })
+      expect(onDraftDelivered).toHaveBeenCalledTimes(1)
+      expect(onDraftResolved).not.toHaveBeenCalled()
+      expect(bridge.listDrafts('pending')).toHaveLength(2)
+    })
+
+    it('settles an already-sent comment but does not dispatch work after takeover', async () => {
+      const { bridge, resolve, updateComment, onDraftResolved } = await prepareFlip()
+      updateComment.mockImplementationOnce(async () => {
+        bridge.startTakeover('community:issue:7', operatorLogin, 'in flight', repo)
+      })
+      const result = await resolve()
+      expect(result.ok).toBe(true)
+      expect(result.unblockedGate).toBeFalsy()
+      expect(onDraftResolved).toHaveBeenCalledWith(expect.objectContaining({ unblocksGate: false }))
+      expect(bridge.listDrafts('pending')).toEqual([])
+      expect((await resolve()).code).toBe('DRAFT_ALREADY_HANDLED')
+      expect(updateComment).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('invalidates a merge draft when takeover and resume occur during the last PR read', async () => {
+    const dir = createTempDir()
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const forge = makeFakeForge()
+    const registry = new ForgeRegistry({ github: () => forge })
+    const bridge = new PolicyEngineBridge({ store, getRepository: () => forge.repository, getForges: () => registry })
+    onTestFinished(() => { bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) })
+    bridge.applyPatchAndSyncSettings({ service: { rbac: { maintainers: ['alice'] } } }, 'owner')
+    bridge.stateStore.enqueueDraft({
+      draftId: 'merge', actionId: 'merge', repoKey: forge.repository, kind: 'close_or_merge', routedMaintainers: ['alice'],
+      status: 'pending', createdAt: new Date().toISOString(),
+      payload: { source: 'github', op: 'merge', targetNumber: 7, isPull: true, expectedHeadSha: 'head_sha_1' },
+    })
+    const resolve = () => bridge.resolveDraft({ draftId: 'merge', decision: 'approved', operatorLogin: 'alice' })
+    const current = await forge.load(7, true)
+    vi.spyOn(forge, 'load').mockImplementationOnce(async () => {
+      const key = bridge.takeoverTargetKey('github', forge.repository, 'pr', 7)
+      bridge.startTakeover(key, 'alice')
+      bridge.resumeTakeover(key, 'alice')
+      return current
+    })
+    expect(await resolve()).toMatchObject({ ok: false, code: 'TAKEOVER_ACTIVE' })
+    expect(forge.mergedNumbers).toEqual([])
+    expect((await resolve()).ok).toBe(true)
+    expect(forge.mergedNumbers).toEqual([7])
   })
 
   it('routes explicit PR re-review mentions to ReviewDispatch and replies with explanation when PR commit head is unchanged', async () => {

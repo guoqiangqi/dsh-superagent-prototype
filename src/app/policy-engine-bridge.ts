@@ -2685,24 +2685,23 @@ export class PolicyEngineBridge {
    * A flipped check conclusion replaces the current check comment when that comment is still
    * the latest on the thread. A later human reply stays above it, and the new conclusion is appended.
    */
-  private async deliverSupersedingComment(
+  private async findSupersededCommentId(
     forge: Forge,
     targetNumber: number,
     isPull: boolean,
     body: string,
-    op: string | undefined,
     commentId: unknown,
-  ): Promise<void> {
+  ): Promise<number | string | undefined> {
     const preferred = typeof commentId === 'number' || typeof commentId === 'string' ? commentId : undefined
     const marker = body.includes('<!-- dsh-superagent-issue-check -->')
       ? '<!-- dsh-superagent-issue-check -->'
       : body.includes('<!-- dsh-superagent-pr-check -->')
         ? '<!-- dsh-superagent-pr-check -->'
         : undefined
-    let comments: readonly ForgeComment[] | undefined
-    try { comments = await forge.comments(targetNumber, isPull) }
-    catch { comments = undefined }
-    const ordered = (comments ?? [])
+    if (!marker && preferred === undefined) return undefined
+    // A failed read cannot establish either authorship or the latest reply. Keep the draft pending.
+    const comments = await forge.comments(targetNumber, isPull)
+    const ordered = comments
       .map((comment, index) => ({ comment, index }))
       .sort((a, b) => (a.comment.at ?? '').localeCompare(b.comment.at ?? '') || (a.comment.id - b.comment.id) || (a.index - b.index))
     const matchesId = (entry: { comment: ForgeComment }) => preferred !== undefined && (
@@ -2711,19 +2710,12 @@ export class PolicyEngineBridge {
       || String(entry.comment.rawId ?? entry.comment.id) === String(preferred)
     )
     const target = ordered.find(matchesId) ?? (marker ? ordered.filter(entry => entry.comment.text.includes(marker)).at(-1) : undefined)
-    if (target && ordered.at(-1) === target) {
-      await forge.updateComment(target.comment.rawId ?? target.comment.id, body, isPull)
-      return
-    }
-    if (target) {
-      await forge.comment(targetNumber, body, isPull)
-      return
-    }
-    if (op === 'updateComment' && preferred !== undefined) {
-      await forge.updateComment(preferred, body, isPull)
-      return
-    }
-    await forge.comment(targetNumber, body, isPull)
+    if (!target || ordered.at(-1) !== target) return undefined
+    const self = forge.login?.trim()
+    const actor = target.comment.actor?.trim()
+    if (!self || (forge.source === 'github' ? actor?.toLowerCase() !== self.toLowerCase() : actor !== self)) return undefined
+    if (marker && !target.comment.text.includes(marker)) return undefined
+    return target.comment.rawId ?? target.comment.id
   }
 
   async resolveDraft(input: {
@@ -2823,10 +2815,11 @@ export class PolicyEngineBridge {
       // without a direct platform write. Re-check those transitions before changing state.
       const willPublish = input.decision === 'approved' && !skipPublicWrite
       const affectsWorkflow = willPublish || isRejectedBlockingDraft || isFlipUnblock
-      const isFrozen = () => [existing, ...cascadingDrafts].some(draft =>
-        this.isTicketOrTargetTakenOver(draft.ticketId, targetNumber, isPull, draft.repoKey, explicitSource ?? forge?.source))
-      const frozen = { ok: false, code: 'TAKEOVER_ACTIVE', error: '该事项已由人工接管，草稿仍待审。' } as const
-      if (affectsWorkflow && isFrozen()) return frozen
+      const isFrozen = affectsWorkflow
+        ? this.draftTakeoverGuard([existing, ...cascadingDrafts], existing.repoKey, explicitSource ?? forge?.source, targetNumber, isPull)
+        : () => false
+      const frozen = { ok: false, code: 'TAKEOVER_ACTIVE', error: '该事项发生人工接管，本次操作已停止，草稿仍待审。' } as const
+      if (isFrozen()) return frozen
       if (this.getFeatureFlags().livePlatformPermissionCheck && affectsWorkflow) {
         if (!forge || !await this.hasLiveWritePermission(forge, input.operatorLogin)) {
           return { ok: false, code: 'LIVE_PERMISSION_UNVERIFIED', error: '无法确认审批人在目标仓库的当前写权限，草稿仍待审。' }
@@ -2848,6 +2841,18 @@ export class PolicyEngineBridge {
         if (op !== 'updateComment' && targetNumber === undefined) {
           return { ok: false, error: 'Cannot deliver approved draft: missing targetNumber' }
         }
+        const delivery = () => ({
+          source: forge.source,
+          repo: forge.repository,
+          ...(targetNumber !== undefined ? { targetNumber } : {}),
+          isPull,
+          op: deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp,
+          ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
+          ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
+        })
+        const interrupted = () => deliveredAddLabels || deliveredRemoveLabels
+          ? { ...frozen, error: `平台标签已更新。${frozen.error}`, details: { delivered: delivery() } }
+          : frozen
         const applyApprovedLabels = async (): Promise<boolean> => {
           if (targetNumber === undefined) return false
           const rawOverrideAdd = input.override?.addLabels?.trim() ?? ''
@@ -2915,6 +2920,7 @@ export class PolicyEngineBridge {
           }
           return false
         }
+        let deliveryComplete = false
         try {
           if (isFlipUnblock && targetNumber !== undefined) {
             // Maintainer explicitly overruled AI's blocking conclusion and chose to pass/allow this item.
@@ -2938,15 +2944,20 @@ export class PolicyEngineBridge {
               }
             }
             if (flipAdd || flipRemove) {
+              if (isFrozen()) return frozen
               await forge.setLabels(targetNumber, flipAdd, flipRemove, undefined, isPull)
               deliveredOp = 'setLabels'
               deliveredAddLabels = splitLabels(flipAdd)
               deliveredRemoveLabels = splitLabels(flipRemove)
             }
-            // A flipped conclusion updates the current check comment. It is appended only after a later human reply.
+            // Decide which comment can be edited before the final synchronous authorization check.
             if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
-              if (isFrozen()) return frozen
-              await this.deliverSupersedingComment(forge, targetNumber, isPull, input.editedBody.trim(), op, existing.payload.commentId)
+              if (isFrozen()) return interrupted()
+              const body = input.editedBody.trim()
+              const commentId = await this.findSupersededCommentId(forge, targetNumber, isPull, body, existing.payload.commentId)
+              if (isFrozen()) return interrupted()
+              if (commentId !== undefined) await forge.updateComment(commentId, body, isPull)
+              else await forge.comment(targetNumber, body, isPull)
             }
           } else if (op === 'updateComment') {
             const commentId = existing.payload.commentId
@@ -2954,7 +2965,7 @@ export class PolicyEngineBridge {
               return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
             }
             await forge.updateComment(commentId, effectiveBody, isPull)
-            if (await applyApprovedLabels()) return frozen
+            if (await applyApprovedLabels()) return interrupted()
           } else if (op === 'publishReview') {
             const headSha = existing.payload.headSha
             const rawPost = existing.payload.post as Record<string, unknown> | undefined
@@ -2985,7 +2996,7 @@ export class PolicyEngineBridge {
               return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
             }
             await forge.comment(targetNumber!, effectiveBody, isPull)
-            if (await applyApprovedLabels()) return frozen
+            if (await applyApprovedLabels()) return interrupted()
           } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
             const rawAdd = input.override?.addLabels !== undefined
               ? input.override.addLabels
@@ -3017,7 +3028,7 @@ export class PolicyEngineBridge {
             deliveredAddLabels = splitLabels(add)
             deliveredRemoveLabels = splitLabels(remove)
             if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
-              if (isFrozen()) return frozen
+              if (isFrozen()) return interrupted()
               await forge.comment(targetNumber!, input.editedBody.trim(), isPull)
             }
           } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
@@ -3055,7 +3066,7 @@ export class PolicyEngineBridge {
             await forge.closePull(targetNumber!)
           } else if (op === 'merge') {
             const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
-            const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha)
+            const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha, false, undefined, isFrozen)
             if (mergeRes.unreadable || mergeRes.merged !== true) {
               return {
                 ok: false,
@@ -3067,27 +3078,33 @@ export class PolicyEngineBridge {
           } else {
             return { ok: false, error: `Unsupported draft operation: ${op ?? existing.kind}` }
           }
+          deliveryComplete = true
         } catch (err) {
+          if (isFrozen()) return interrupted()
           const rawMsg = err instanceof Error ? err.message : String(err)
+          const delivered = deliveredAddLabels || deliveredRemoveLabels ? delivery() : undefined
           return {
             ok: false,
             code: 'DRAFT_DELIVERY_FAILED',
-            error: `执行失败（${rawMsg}）。当前评审项已保留，请修改相关内容后重新确认执行。`,
-            details: { retryable: true },
+            error: `${delivered ? '平台标签已更新。' : ''}执行失败（${rawMsg}）。当前评审项已保留，请修改相关内容后重新确认执行。`,
+            details: { retryable: true, ...(delivered ? { delivered } : {}) },
           }
-        }
-        if (this.onDraftDelivered && forge) {
-          try {
-            this.onDraftDelivered({
-              source: forge.source,
-              repo: forge.repository,
-              ...(targetNumber !== undefined ? { targetNumber } : {}),
-              isPull,
-              op: deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp,
-              ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
-              ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
-            })
-          } catch { /* never fail draft approval because of write-through cache refresh */ }
+        } finally {
+          // A confirmed label write still needs a receipt and cache refresh when a later
+          // step is frozen or fails. It must not resolve the draft or advance the gate.
+          if (deliveryComplete || deliveredAddLabels || deliveredRemoveLabels) {
+            const delivered = delivery()
+            if (!deliveryComplete) {
+              try {
+                this.stateStore.saveAuditReceipt(existing.repoKey, {
+                  kind: 'draft_partial_delivery', draftId: existing.draftId, operatorLogin: input.operatorLogin,
+                  createdAt: new Date().toISOString(), ...delivered,
+                })
+              } catch { this.log(`draft ${existing.draftId}: failed to persist partial delivery receipt`) }
+            }
+            try { this.onDraftDelivered?.(delivered) }
+            catch { /* never fail draft approval because of write-through cache refresh */ }
+          }
         }
       }
 
@@ -3129,7 +3146,10 @@ export class PolicyEngineBridge {
         && outcome === 'publish' && isPull && existing.scenarioId === 'intake_coarse_screening'
         && Boolean(deliveredAddLabels?.includes('pr-check-passed'))
         && !deliveredAddLabels?.includes('pr-check-failed')
-      const unblocksGate = isFlipUnblock || isRejectedBlockingDraft || publishedPrPass
+      // A write already accepted by the host is settled once. Do not dispatch a stale continuation.
+      const shouldUnblock = isFlipUnblock || isRejectedBlockingDraft || publishedPrPass
+      const unblocksGate = shouldUnblock && !isFrozen()
+      if (shouldUnblock && !unblocksGate) deliveryNote = '平台已确认本次写入，因人工接管未自动续跑后续流程。'
       const formatExecutedAction = (): string => {
         if (input.decision === 'rejected') return '已否决草稿（未向仓库写入动作）'
         if (skipPublicWrite) return '仅记录评审结论（跳过平台外发，未向仓库写入动作）'
@@ -3373,6 +3393,27 @@ export class PolicyEngineBridge {
       keys.unshift(this.takeoverTargetKey(source, repoKey || this.currentRepoKey(), kind, number))
     }
     return keys
+  }
+
+  /** Bind one approval to the authorization generations in effect before its first platform read. */
+  private draftTakeoverGuard(
+    drafts: readonly DraftQueueRecord[], repoKey: string, source: ForgeSource | undefined,
+    targetNumber: number | undefined, isPull: boolean,
+  ): () => boolean {
+    const scope = new Set(drafts.flatMap(draft => draft.ticketId ? [draft.ticketId] : []))
+    if (targetNumber !== undefined) {
+      for (const id of this.targetTakeoverKeys(source, repoKey, isPull ? 'pr' : 'issue', targetNumber)) scope.add(id)
+      if (source) {
+        for (const id of this.activeTargetTicketIds(targetNumber, isPull, source)) scope.add(id)
+      }
+    }
+    const generations = Array.from(scope, id => ({ id, generation: this.getTakeoverGeneration(id, repoKey) }))
+    // A peer may have persisted a takeover. Even if it has already resumed, this attempt is stale.
+    return () => generations.some(({ id, generation }) => {
+      const session = this.stateStore.getTakeoverSession(id)
+      if (session && session.phase !== 'resumed' && this.takeoverBelongsToRepo(session, repoKey)) return true
+      return this.getTakeoverGeneration(id, repoKey) !== generation
+    }) || this.isTicketOrTargetTakenOver(undefined, targetNumber, isPull, repoKey, source)
   }
 
   private takeoverBelongsToRepo(

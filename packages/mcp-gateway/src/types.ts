@@ -651,6 +651,8 @@ export interface RadarDimensionItem {
   readonly evidence: string
 }
 export interface TargetDecisionTrace {
+  /** Read from the published platform comment, never from the pipeline's internal outcome. */
+  readonly publishedIssueVerification?: ContributorWorkItemStatus['issueVerification']
   /** An observed review belongs to a previous commit. Unbound pipeline events are history only. */
   readonly reviewPendingForHead?: boolean
   readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
