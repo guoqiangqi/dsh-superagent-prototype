@@ -1,7 +1,17 @@
 # AI Agent 代码检查、服务验证与内容质量确认指导手册
 
-- **文档定位**：面向执行代码评审、功能回归、服务上线前检查的 AI Agent 与工程人员的标准作业程序（SOP）。
-- **核心目标**：沉淀多轮真实环境（GitHub + GitCode + SuperAgent `3082` + MCP Gateway `3088` + IDE/Web Sidebar）排障与回归验证的实战经验，建立**「行为正确性 × 内容合理性 × 边界安全性 × 真实交互体验」**四维闭环标准，彻底杜绝“单测全绿但线上出问题”的遗漏。
+这份手册供验证社区 Agentic 研发协同网络的工程师和 Agent 使用。每次验证都要核实动作实际落在哪里、另一个角色看见了什么，以及按提示继续操作能否得到预期结果。
+
+**先确定本轮能证明什么。** 在获授权的测试仓选一个能独立核对的小改动，例如只改一行文档、保持链接和命令不变。先从目标分支规范和实际 diff 写出预期，再看 Agent 的结论。具体操作见[双角色联调场景](#two-role-check)，判定示例见[评审内容对照](#review-examples)，记录格式见[验证报告](#verification-report)。
+
+| 验证方式 | 可以确认的结果 | 还需单独核验 |
+| --- | --- | --- |
+| 真实账号访问当前服务 | 平台写入、事件同步、该版本的角色体验 | 新修复是否生效 |
+| 本地前端连接线上只读接口 | 同一批服务数据下，鼠标操作和展示是否改善 | 线上前端版本、后端逻辑和实际写入 |
+| 脱敏平台报文在本机完整回放 | 固定输入下，从平台适配、策略判定到浏览器展示能否一起复现或消除错误 | 生产鉴权、推送延迟、缓存、外发和重启恢复 |
+| 部署后用真实角色复验 | 已核实版本、仓库、角色和场景内的实际结果 | 未覆盖的角色、平台及外部依赖 |
+
+记录平台、`owner/repo`、事项类型与编号、基准分支、PR 头提交、策略快照、实际前后端版本和测试时间。未知值标为“未核实”。文档中的示例不授权写仓、审批、调开关、合入、部署或清理。可能错批、重复外发或触发生产作业的反例，优先在隔离实例用可计数的模拟出口验证。
 
 ---
 
@@ -24,27 +34,25 @@
 
 ## 二、五层递进验证漏斗（强制执行顺序）
 
-Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；前一层存在阻塞性失败时，必须先定位修复，禁止跳过直接宣称验证通过。
+上线验收必须按 Layer 0 → Layer 4 顺序逐层推进。前一层阻塞时停止放行，记录阻塞项。可独立执行的定位、回放和隔离测试分别标明环境，不能替代缺失的上线验收。
 
 ### Layer 0 · 静态契约、合规红线与双仓一致性检查
 
 在启动任何服务前，先验证代码静态质量与产物正确性：
 
 1. **双仓镜像一致性（0 差异）**
-   - 检查 `dsh-superagent-prototype` 与 `community-agentic-workflows` 对应目录：
-     - `src` ↔ `superagent/src`
-     - `tests` ↔ `superagent/tests`
-     - `docs` ↔ `superagent/docs`
-     - `packages/mcp-gateway/src` & `tests`
-     - `extensions/community-collab-sidebar`
-   - 要求：`diff -rq -x node_modules -x dist -x lib` 输出必须为空。
+   - 分别记下主仓和独立镜像的远端提交、本地提交、未提交文件。先对比两个原始版本，再对比修复后的对应目录。主仓顶层 `docs/` 单独维护，镜像 `docs/` 对应主仓 `superagent/docs/`。
+   - 镜像根目录下的 `src/`、`tests/`、`docs/`、`tsdown.config.ts` 对应主仓 `superagent/` 下的同名项目。
+   - 相同相对路径还包括 `packages/mcp-gateway/{src,tests}`、`packages/policy-engine/{src,tests,package.json,tsconfig.json,vitest.config.ts}` 和 `extensions/community-collab-sidebar/`。
+   - 对上述目录逐一执行 `diff -rq -x node_modules -x dist -x lib`，逐个比较配置文件，要求无差异。若只同步了临时副本，报告中保留两个远端版本的原始差异。补丁须包含新增文件，并在各自干净基线上试应用。
 2. **合规与类型硬门禁**
    - 运行 `@community-workflows/policy-engine` 静态审计（`SA-COMP-01..09`），**必须为 `0 violations`**。
    - 运行全部受影响包的 `tsc --noEmit`（含 `policy-engine`、`mcp-gateway`、`dsh-superagent-prototype`）。
    - 核查不得随意修改受保护内核契约或跳过防投毒检查（`assertSlotAssetWriteSafety`）。
 3. **打包产物与外部依赖白名单校验**
-   - 执行 `npm run build`（`tsdown`），验证无报错。
-   - 检查 `lib/client.js` 的 `require(...)` 列表：**必须严格等于 `["react", "react-dom", "react/jsx-runtime"]`**，严禁混入 `yaml`、Node 内置模块或未打包的第三方包。
+   - 主仓从根目录执行 `npm --prefix superagent run typecheck` 和 `npm --prefix superagent run build`。独立镜像在根目录执行 `npm run typecheck` 和 `npm run build`。两边都检查 `tsdown` 声明生成和静态审计实际扫描的源码目录，缺目录或扫描为空视为失败。
+   - 分别确认 `@community-workflows/policy-engine` 及其 `issue-templates`、`review-conclusion` 子路径解析到当前被测仓的实现。复用了本机依赖或软链接时，另列干净安装的验证状态。
+   - 主仓检查 `superagent/lib/client.js`，镜像检查 `lib/client.js`。外部 `require(...)` 去重排序后必须严格等于 `["react","react-dom","react/jsx-runtime"]`，不得混入 `yaml`、Node 内置模块或其他第三方包。
 4. **代码卫生与硬编码污染扫描**
    - 确认通过 `tests/class-docs.spec.ts`（所有 `src/` 类具备 JSDoc）与 `tests/docs.spec.ts`（模块表完整匹配 `src/`）。
    - 全局扫描新增/改动代码，确认无硬编码 Demo PR 编号（如 `18312`）、测试用户名（如 `Nice_try` / `east_yang`）、调试 Token 或明文密钥。
@@ -58,13 +66,15 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 
 1. **`@community-workflows/policy-engine`**：`pnpm --filter @community-workflows/policy-engine check`（类型 + 全部单测 + `SA-COMP` 审计）。
 2. **`@community-workflows/mcp-gateway`**：`pnpm --filter @community-workflows/mcp-gateway check`（类型 + 全部端到端与生产护栏单测）。
-3. **`dsh-superagent-prototype`**：`npm test`（全量 Vitest 测试文件）。
-4. **必检核心护栏项（如有新增能力，必须补充对应单测后再收尾）**：
+3. **SuperAgent** 在主仓根目录执行 `npm --prefix superagent test`，独立镜像在其根目录执行 `npm test`。
+4. **侧边栏** 在两种布局下均单独运行 `node --test extensions/community-collab-sidebar/tests/sidebar-alerts.spec.mjs`，核对真实点击测试与跳过数。
+5. **主仓配套套件** 运行 `npm --prefix packages/twin-studio test`。分别在 `packages/dsh-contributor-trust-gate` 和 `packages/dsh-maintainer-triage` 下执行 `python3 -B -m unittest discover -s tests/python`。
+6. **必检核心护栏** 为新能力补齐自动化测试，覆盖可重复执行的正反例。核对[远端工作流实际执行的步骤](../.github/workflows/ci-mcp-superagent.yml)，分开记录本地和远端结果，避免重复统计子集。
    - 4 社区角色 + Admin 写边界越权矩阵；
    - 并发双击审批同一待决草稿的严格幂等（最多执行一次外发）；
    - `/gateway/api/workspace/summary` 缓存命中与写操作（如已读回执）后的即时失效；
    - SQLite 复合主键 `(repo_key, ...)` 隔离与无损升级迁移；
-   - 守护进程冷重启后待决草稿、人工接管冻结、已确认决策、卡片状态与已读回执的 100% 恢复；
+   - 用进程 A 创建待审草稿、接管冻结、已确认决定、卡片状态和已读回执。退出后用独立进程 B 重开同一测试库，核对原草稿 ID、接管范围、决定版本、卡片与已读 ID。冻结期间尝试写入，模拟出口计数须保持为零。记录两次进程标识，再对目标守护进程执行获准的冷重启，确认五类记录逐项完整恢复。
    - L1「三库一画像」防投毒边界（运行期拒绝写 `spec_skill.*`，拒绝非维护者直写 `criterion.*`，`policy_verification_evidence` 严格只追加不可篡改）；
    - 全部默认关闭的特性开关在关闭态零副作用、开启态行为正确。
 
@@ -75,7 +85,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 代码部署/重启后，必须验证真实运行态，而不是假设“启动命令返回 0 就正常”：
 
 1. **全组件健康检查（等待真正就绪）**
-   - 检查 `http://127.0.0.1:3082/orchestrator/api/health` 与 `3088` MCP Gateway 健康状态。
+   - 在目标宿主机核对 `http://127.0.0.1:3082/orchestrator/api/health` 与 `http://127.0.0.1:3088/gateway/api/health`，逐一确认项目和目标仓。公网网关的 `ok: true` 只覆盖该入口。区分本机旧库、临时实例与正在服务的项目库。
    - **必须等到全部核心组件均为 `ready`**（`runtime`、`policy-engine`、`mcp-gateway`、`github`、`gitcode`、`relay`、`delivery`、`evals` 等），且 `errors` 对象为空；禁止在 `github`/`gitcode` 仍为 `starting` 时抢跑测试或直接放行。
 2. **SQLite 持久层完整性检查**
    - 遍历全部在用项目的 `orchestrator.sqlite`，执行 `PRAGMA integrity_check`，**必须全部返回 `ok`**。
@@ -83,41 +93,45 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 3. **运维审计接口基线校验**
    - 携带 `x-orchestrator-request: 1` 请求 `GET http://127.0.0.1:3082/orchestrator/api/policy/audit?limit=10`：
      - 验证无 CSRF 头时必返回 `403`（安全基线）；
-     - 验证返回 `featureFlags` 全部外部开关为 `false`；
+     - 在全新默认实例确认 `featureFlags` 全部关闭。在用实例与已批准配置逐项比对，查清差异。
      - 验证 `adoptionEdges`、`verificationEvidence`、`criterionCandidates`、`retroactiveDiffs` 等结构体完整存在。
 4. **公网反代与静态资源全量验证**
    - 通过公网域名（如 `https://governance-agent.oss-compass.io`）逐个请求 `/sidebar` 及所有前端引用的静态文件（`app.mjs`、`decision-visualizer.mjs`、`alert-engine.mjs`、`styles.css`、`icon.svg`）：
      - HTTP 状态码必须为 `200`；
      - `Content-Type` 必须匹配（`.mjs` 为 JavaScript，`.css` 为 CSS，绝不能掉进兜底 `application/octet-stream`）；
-     - 文件大小与关键标识符正常（绝不能返回 3 字节 `ok`）。
+     - 文件大小与关键标识符正常，排除 3 字节兜底响应。对照本次候选构建逐项核验实际响应内容的 SHA-256 或可追溯的发布清单。检查浏览器实际加载的静态资源及缓存，尤其是入口模块导入的子模块。前端文件与服务端运行版本分开记录。
 
 ---
 
 ### Layer 3 · 真实平台（GitHub + GitCode）× 多角色 × MCP 全链路行为与内容验证
 
-必须基于真实接入的多仓库、双平台与真实 PAT（内存中临时加载，**严禁在日志、终端或代码里打印或落盘明文 PAT**）逐项核验：
+完整验收须覆盖真实 GitHub、GitCode 多仓和下列角色。分别用平台用户接口和 `/gateway/api/whoami` 核对账号、目标仓与角色。两个角色使用独立客户端或浏览器上下文。真实 PAT 仅在内存中使用，不放进 URL、终端输出、截图、请求日志、测试样本或归档。跨平台拒绝测试使用合成无效凭据或隔离适配器，不向其他平台转发真实凭据。
 
 #### 3.1 多仓平等与双平台路由
-- `GET /gateway/api/repos` 返回全部绑定仓库且显式标注 `platform`（`github` / `gitcode`）与 `repository`，无“默认仓库”概念。
-- 不传仓库选择器调用单仓 API 必返回 `400 REPO_SELECTOR_REQUIRED`；未鉴权调用必返回 `401`。
-- 标准 MCP 握手（不带 `X-Community-Repo`）调用 `resources/list`、`prompts/list`、`prompts/get`（内联 `repository`/`platform`）必须成功。
-- MCP 工具调用传入内联 `repository` / `platform` 时，必须覆盖 Header 并准确路由至目标仓（跨仓读写验证）。
-- 双平台同名仓库缺 `platform` 时必须显式报 `400` / MCP `-32602` 歧义错误；错误平台必须报 `404`。
+- `GET /gateway/api/repos` 列出全部绑定仓库的 `platform` 和 `repository`。多仓模式下，单仓 REST 接口缺少选择器返回 `400 REPO_SELECTOR_REQUIRED`，同名仓歧义返回 `400 AMBIGUOUS_COMMUNITY_REPO`，不存在的目标返回 `404`。已明确选仓但未鉴权返回 `401`。只有一个绑定仓时单独验证自动选择。
+- 无 `X-Community-Repo` 时完成 MCP 握手、`resources/list`、`tools/list`、`prompts/list`，再用 `prompts/get` 和 `tools/call` 实测内联选仓。严格客户端先按声明校验，防止服务接受了调用、客户端却因缺字段拦下。
+- 在同一批请求中混用 `repo=平台:owner/repo` 和 `repository` 加 `platform`，加入过期请求头、同名异平台仓和一条无效选择器。显式目标优先，每项独立选仓、鉴权，按请求 ID 核对结果。无效或歧义目标检查 JSON-RPC `error.code = -32602` 和 `error.data.code`，即使 HTTP 返回 200 也要检查各项错误。见[路由与权限回归](../packages/mcp-gateway/tests/production-readiness-guardrails.spec.ts)。
 
 #### 3.2 跨平台鉴权与 4+1 角色权限边界
-- **跨平台 PAT 严格绑定**：GitCode PAT 访问 GitHub 仓必返 `401 INVALID_GITHUB_PAT`；GitHub PAT 格式访问 GitCode 仓必返 `401 INVALID_GITCODE_PAT`；全局非法 PAT 调 `/gateway/api/workspace/summary` 必返 `401`。
+- **跨平台 PAT 严格绑定** 在隔离适配器中模拟平台不匹配。GitHub 目标应返回 `401 INVALID_GITHUB_PAT`，GitCode 目标应返回 `401 INVALID_GITCODE_PAT`。全局无效凭据访问 `/gateway/api/workspace/summary` 应返回 `401`。
 - **局部故障隔离**：仅持有单平台 PAT 调 `/gateway/api/workspace/summary` 或 MCP `community_list_repositories` 时，本平台全部仓库正常返回数据，另一平台仓库优雅标记 `accessible: false` / 明确中文错误提示且 `unreadNotifications: 0`，**绝不把整个工作台打挂或串漏通知**。
 - **角色越权拦截**：
-  - `Contributor` 访问维护者收件箱/审订接口必返 `403 MAINTAINER_OR_CANDIDATE_REQUIRED`；其 `tools/list` 仅暴露贡献者工具，绝不暴露维护者写工具。
+  - 贡献者读取维护者收件箱应返回 `403 MAINTAINER_OR_CANDIDATE_REQUIRED`，直接审批应返回 `403 EXPLICIT_MAINTAINER_AUTHORITY_REQUIRED`。`tools/list` 不得暴露维护者写工具，拒绝后确认平台与待决状态均无变化。
   - `Candidate Committer` 仅可只读陪审观察，不可直接审批拍板或改写平台状态。
   - `Committer` 仅在负责仓/目录内具备审订权，超出 `OWNERS` 目录范围降级为 `out_of_scope_readonly`。
   - `Admin` 在 `3088` 仅接收只读运维告警，所有写配置必须物理隔离在 `3082`。
 
 #### 3.3 完整工作流流转与状态机准确性（`I0–I3` & `P0–P8`）
-- **阶段判定准确**：
-  - 已合入（`merged`）与已关闭（`closed`）PR 必须统一解析为 `P8`（如 `P8 · 已合入`），且 `nextActions` 为空（无误导性“待处理”按钮）；
-  - 待修改 PR（`changes_requested`）解析为 `P6`，结构化 `reviewFeedback` 包含准确的文件路径、行号与中文分类摘要；
-  - 开放 Issue 按实际所处环节准确映射 `I0` / `I1` / `I2` / `I3`。
+按[阶段判定逻辑](../packages/mcp-gateway/src/gateway/workflow-presentation.ts)从上往下核验。比较贡献者待办、维护者卡片和决策详情时，须对齐同一轮平台事实。
+
+| 优先级 | 平台事实 | 应看到的结果 |
+| --- | --- | --- |
+| 1 | Issue 已关闭，PR 已关闭或已合入 | Issue 为 `I3`，PR 为 `P8`。区分关闭与合入，终态 `nextActions` 为空。保留历史证据，撤掉当前阻塞和操作提示。 |
+| 2 | 开放事项仍带 `needs-human-review`、`issue-check-failed` 或 `pr-check-failed` | Issue 回到 `I0`，PR 回到 `P0`。复检通过后核对失败标签已移除，旧失败文字不能盖过新结果。 |
+| 3 | 开放 PR 有有效的 `changes_requested`，无上述失败标签 | `P6` 整改复审。核对 `reviewFeedback` 的中文分类、阻塞项及已知文件路径和行号。 |
+| 4 | PR 原阶段为兜底 `P1`，有 `pr-check-passed`，且正式评审能绑定当前头提交 | `P5` 代码评审。缺少任一条件均不能据此升到 P5，不覆盖已有构建、验证或待合入阶段。 |
+| 5 | 其余开放事项 | 按真实工作流及工单证据核对。新 Issue 即使显示 `I1`，无分诊证据时也只能写“已提交”。有实际指派才写负责人，推进到 `I2` 需有对应修复活动。 |
+
 - **预检与查重闭环（`community_get_precheck_contract` + `community_precheck_submission`）**：
   - 合规干净提交：`readyToSubmit === true`；
   - 含模拟密钥或 `.env` 敏感文件：`readyToSubmit === false`，命中 `PR_SENSITIVE_FILE_DETECTED` / 密钥规则，且**返回正文绝不回显原始密钥明文**；
@@ -127,27 +141,46 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
   - 人工接管冻结（`takeover`）精确按 `(repo_key, source, target)` 生效，不误冻其他仓库同编号工单；
   - 远端 Issue/PR 关闭或合入后，关联残留待决草稿自动结单、人工接管自动释放；
   - 同一 PR Commit 未变更时再次触发 `@review`，必须回复清晰说明（而非静默无反应或重复刷屏评论）。
-- **多仓聚合与缓存一致性**：
-  - `/gateway/api/workspace/summary` 二次命中 8s TTL 缓存耗时显著下降（毫秒级）；执行已读回执（`ack`）等写操作后缓存立即失效，重查即反映最新未读数。
+- **多仓聚合与缓存一致性**
+  - 同角色同仓连续读 `/gateway/api/workspace/summary`。在缓存有效期内确认命中，对一条未读通知执行 `ack`，再立即重读。核对该通知已读、其他仓未变，排除期间新增事件。记录请求耗时，命中与失效以实际读数、后端调用次数或缓存观测为准。
 
 #### 3.4 协作通知与主会话信息同步
-- 核对 Sidebar 通知明确区分**决策（需人工拍板）**与**知会（关键进展/指派/评审结论/终态同步）**。
-- 跨仓未读计数与可操作卡片数量口径一致（排除静默自审计项）。
-- 主会话中继消息必须真实反映 Gate ③ 状态（待审草稿 / 影子记录 / 已拦截 / 已执行）及仓库平台标识，严禁把未发出的草稿播报成“已执行”。
+
+- 按 `decision`（待决）、`modify`（需修改）、`fyi`（知会）核对。未读数统计未确认且非静默的通知，待办按角色核对待决卡和在途事项。分别与明细对账，排除静默自审计、无权操作的卡片，两个数可以不同。
+- 同条评论多次提及作者只提醒一次，已回复或已读后不可换成普通摘要再提醒。同一人在同一分钟发出的两条独立评论都要保留，另一次标签变更仍应进入摘要。正式行评已通过评审通知送达时，不再重复生成普通动态。见[通知回归](../packages/mcp-gateway/tests/issue-notification-state.spec.ts)。
+- 贡献者动态知会和弹窗只展示事实，具体整改入口放在待办。确认正式评审已读后，追加维护者与机器人的讨论，原评审指纹和未读状态应保持稳定。直接提及作者的真实问题仍应送达。
+- 主会话逐条核对平台、仓库、对象与 Gate ③ 回执。区分待审、影子记录、已拦截、已执行。草稿生成时平台写入数应为零，批准后回读平台对象再确认执行结果。
+
+<a id="two-role-check"></a>
+
+#### 3.5 用一条真实改动走完双角色协作
+
+每步记录动作前状态、发起时间、平台回执与首次可见时间、网关首次可见时间和另一角色实际看到的内容。按被测环境约定的同步时限复查。超时先按目标和事件 ID 查重，避免靠反复发评论或重提单触发刷新。
+
+| 步骤 | 操作 | 另一角色或独立数据源如何核对 |
+| --- | --- | --- |
+| 1. 验模板 | 贡献者从受保护分支取真实模板。用同一正文，只替换一个合法或非法下拉值。再试空标签文本框里的必填小节和仅含占位注释的空节。 | 对照预检、服务端检查和公开整改提示。阻断策略下非法值应拦截，提示指出字段和可选值。不能把 YAML 的 `description` 当成标题。只有明确允许负例的测试仓才实际提交不合规稿。 |
+| 2. 更正与复检 | 在草稿模式下，维护者审订失败说明，贡献者编辑原帖纠正。维护者复检、改派，再跳过一条不适用的建议。 | 逐步回读失败和通过标签、原帖评论增量、实际指派账号。跳过的内容不得公开。纯文档用词问题应索要文档位置和依据，避免要求无关运行日志。 |
+| 3. 跨轮审批 | 隔离复现同一事项的两轮草稿 A、B。处理 A 后生成 B，移走同短号的其他草稿并重启。再重放 A 的旧页面请求和短号请求。 | 持久化草稿的卡片、审批 `actionId`、回执及评论确认标记均指向各自的 `draftId`。A、B 不同号，B 的编号不随队列变化。旧请求不得外发或消耗 B，正确审批 B 仅外发一次。另测纯内存兼容路径。见[草稿身份回归](../packages/mcp-gateway/tests/draft-identity.spec.ts)。 |
+| 4. 提交并关联 PR | 贡献者从核实过的基线建分支，只改选定一行。异名 GitCode fork 核对 `fork_path`、源分支和目标分支。 | 维护者从平台读取 PR 实际 diff、头提交、关联 Issue 和指派结果。比对全文链接、命令与包名。创建响应不明先查已有 PR。单独核对准入、评审、CI 与合入结果。 |
+| 5. 评审与复审 | 维护者核实总评和行评后发布一次非阻塞评论。先保持头提交不变再次请求评审，再在获准的新提交上复审。 | 同一提交应有可理解的说明，无重复评审。新提交须重查评审归属，旧批准不得沿用。未实际推送新提交时，增量复审标记未测。 |
+| 6. 终态与对照 | 选同模板不同问题、已有机器人讨论的 PR 和已关闭事项作对照。仅在另获授权后执行合入或关单。 | 同模板、同前缀、同号异类事项不能单独判重。真实同根开放单仍应命中。终态读回平台状态、接管释放与待决清理。只读历史样本仅能验证展示。 |
 
 ---
 
 ### Layer 4 · 真实浏览器 UI / DOM 交互与用户体验验证
 
-必须使用真实浏览器/无头 DOM 环境加载线上 Sidebar 与管理面板页面，验证以下项：
+用真实浏览器（可无头）加载目标 Sidebar 和获准访问的管理面板。DOM 单测用于补充检查。记录入口地址、前后端版本、角色、视口宽度和真实输入方式。
 
 1. **零前端异常**：控制台无未捕获 JS 错误（`jsErrors.length === 0`）、无网络 404/500/MIME 失败。
-2. **登录与切仓竞态**：输入 PAT 点击登录，并在响应返回前后立刻切换仓库，确认 PAT 立即持久化（含分平台独立记忆）、Toast 反馈清晰、角色徽章准确展示、不会闪退回未登录态。
+2. **登录与切仓竞态** 点击登录后立即切仓，再切回原仓。核对会话、平台、角色徽章和新请求的目标，迟到响应不得覆盖当前仓。检查登录提示和切换后的页面，确保不会退回登录页。用占位凭据在隔离环境验证按平台独立保存和恢复，真实账号只记录操作结果。
 3. **跨平台未鉴权体验**：切换到另一平台仓库（未配该平台 PAT）时，页面呈现清晰可操作的鉴权引导卡片，提示补充对应平台 PAT，而非空白或报技术堆栈。
 4. **决策轨迹与结构化审订体验**：
    - 点击开放 PR（如 `#9`）卡片：卡片必须高亮激活，右侧/展开区完整渲染阶段泳道、`reviewFeedback` 行级意见（干净文件路径、中文分类、无内部插件原始 ID）；
    - 点击已合入 PR（如 `#5`）卡片：正确展示 `P8 · 已合入`，无残留阻塞提示；
-   - 维护者审订卡片信息精炼、字段结构清晰、支持直接审订改判，无重复冗余段落。
+   - **真实鼠标命中** 用长通知列表在常规与窄侧栏滚动后点击按钮中心，覆盖首行、中间行和末行。检查 `elementFromPoint` 命中按钮或其子元素、打开的是预期平台和事项，且只有当前节点高亮。键盘可用、脚本触发或强制点击均不能证明鼠标可用。
+   - **初始卡片和详情都要看** 分别核对待办和决策抽屉的阶段、结论、中文分类、路径与行号。维护者审订卡应支持直接改判，避免重复段落。展开决策详情后再查画像与主审建议。收件箱摘要、候补和公开视图不得泄露内部画像。切换身份后复查旧内容是否清除。
+   - **操作结果** 浏览器点击“复制修复指令”后核对剪贴板内容，拒绝权限时须明确提示失败。IDE 另查主会话实际收到的目标和指令。维护者改判或驳回后刷新，并从平台或重新打开的数据库核实结果。见[侧边栏回归](../extensions/community-collab-sidebar/tests/sidebar-alerts.spec.mjs)。
 
 ---
 
@@ -163,7 +196,8 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
    - 验证当仓库缺失 `.community-workflow/policy.yaml` 或省略某字段时，自动回落到 `L-Org` `defaults`（无报错、无空字段崩溃）。
    - 验证 `L-Org` 锁定的 `floor_skills` 不会被 `L-Repo` 覆盖丢弃。
 3. **字段级溯源（`provenance`）与钳制提示准确**：
-   - 核对 `/orchestrator/api/policy/effective` 与 MCP `community_inspect_policy` 返回的 `fieldComparisons` / `provenance`，每个字段的来源标签（`L-Sys` / `L-Org` / `L-Repo` / `panel` / `clamped`）必须与实际生效值 100% 吻合，且界面展示清晰凝练、无误导性内部合规水印泄露。
+   - 用有权角色在同仓、同一 `snapshotId` 下比对 `/orchestrator/api/policy/effective`、`community_inspect_policy` 和面板。核对组织默认值、仓库请求值、实际生效值、`fieldComparisons`、`provenance` 和钳制原因。不同场景默认值不同时逐项核对，不得把组织上限当成统一默认值。
+   - 旧版、过期、缺失或异仓快照不能拼出虚假对照。贡献者、候补和仅具运维权限的管理员不应经 MCP 读到私有配置。见[策略来源回归](../packages/mcp-gateway/tests/policy-inspection.spec.ts)。
 
 ### 3.2 双形态配置协同（GitOps YAML × 面板/API）与多仓独立快照
 1. **三种权威模式（`hybrid` / `repo-strict` / `sa-panel`）行为准确**：
@@ -176,7 +210,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 3. **多仓/双平台对等独立编译**：
    - 同一项目同时绑定 GitHub + GitCode 仓库（或多仓并存）时，每个仓库必须拥有**独立 `PolicySnapshot`、独立 `repoPolicy` 同步状态与独立刷新时间戳**，互不覆盖、无默认仓偏见。
 4. **策略草稿校验与 `SA-COMP-06` 写边界**：
-   - 维护者在 Sidebar / MCP 提交拟修改的 `.community-workflow/policy.yaml` 做预检时，校验接口必须返回 Schema 错误、`L-Org` 钳制提示及 `retroactiveImpactWarning`，且**严禁自动向仓库提交或推送修改**（必须走人工 PR）。
+   - 用有权角色分别试算合法、语法无效、请求低于组织底线、启用追溯的草稿。逐例核对 `valid`、校验错误、钳制提示及适用时的 `usedLkgFallback`、`retroactiveImpactWarning`。即便 HTTP 为 200，`valid: false` 仍表示草稿无效。对照前后主干提交与生效快照，试算不得写仓或更改运行策略。
 
 ### 3.3 规则二维分层、名册解析与纯文档豁免一致性
 1. **服务规则（`service.*`）× 业务规则（`business.*`）清晰解耦**：
@@ -186,8 +220,10 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
    - 验证 `UnifiedRosterResolver` 对三种名册源均生效：本仓 `OWNERS` / `MAINTAINERS`（含 `## Modules` 目录路由）、跨仓单文件 `owner/repo:path@ref`、以及受保护 `CANN/sigs` 社区集中名册（含高并发读防 GitCode `429` 限流退避）。
    - 验证 `Maintainer` 跨 SIG 关联仓库生效；整仓 `Committer`（无 `OWNERS` 路径限制）仅治理其所属仓；路径受限 `Committer` 超出目录自动降级 `out_of_scope_readonly`；`Candidate Committer` 具备陪审观察视图但无直接拍板权。
    - 在 Policy Center RBAC 试算器输入各角色账号+路径+动作，校验返回判定与真实执行接口完全一致。
-3. **纯文档豁免三端一致**：
-   - 验证纯文档变更（如 `docs/*.md`）与高危路径（如 `kernels/**`）的豁免/必测规则在 **Gate ②（`policy-engine`）**、**MCP 呈现层（`mcp-gateway`）** 与 **`GovernanceSlotAdapters`** 三处口径完全一致；当 `requireCiForMerge === true` 或命中目标分支必测 `rule.paths` 时，**绝不能错误豁免**。
+3. **纯文档豁免与必测清单一致**
+   - 固定同一策略快照和目标分支，比较 Gate ②、MCP 提交前预检、待办输出与 `GovernanceSlotAdapters`。在有对应字段的接口逐项比较 `isDocOnlyExempt`、`requiredCiJobs` 和 `requiredHardwareLabels`。按输入独立写出期望，共用同一函数的多个输出可能一起出错。
+   - 仅当 PR 路径已知、全部命中文档规则、`requireCiForMerge` 关闭且没有匹配的必测作业或硬件时才可豁免。用强制 CI 开关、目标分支匹配与不匹配、路径通配与空规则、必测与可选作业交叉验证。仅开启强制 CI 即可取消豁免，无须虚构一个任务名。
+   - PR 路径未知时保留该分支所有可能命中的必测项。无文件的 Issue 不调度 PR 作业。加入一处高危代码后，复核作业与卡型均未削减。见[判定实现](../packages/policy-engine/src/gates/gate2-orchestrate.ts)与[测试矩阵](../packages/policy-engine/tests/doc-only-exemption.spec.ts)。
 
 ### 3.4 运行期容错、熔断与反向重核路径 B
 1. **双级 LKG 容错与 Single-Flight 并发合并**：
@@ -236,7 +272,8 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 - **必检行为与内容**：
   1. **L1 + L2 默认挂载与冷启动公平性**：
      - 核对默认环境下 L1 语料画像与 L2 `trust-gate` / `maintainer-triage` 读取适配器均已挂载。另查 `externalProfilePlugins` 默认关闭，不得把读取能力记作已执行外部影子评估。Sidebar 维护者视图正确渲染四维标签、混合 `N/A` 指标、可为空的负荷字段与雷达视图；
-     - **冷启动新人零惩罚**：历史记录不足的新贡献者对应维度必须显示 `N/A`，优选项未命中**绝不扣分降权**。
+     - **冷启动新人零惩罚** 历史记录不足的新贡献者对应维度显示 `N/A`，优选项未命中不得扣分降权。
+     - **推荐与实际指派分开核对** 让影子建议、确定性路由和维护者改派分别指向不同人，回读平台负责人和审计回执。影子建议不得覆盖真实指派，也不能用自身推荐值作为“与实际一致”的依据。过载备用人选和候补陪审不得误列为主审。
   2. **高可信不豁免严审硬护栏**：
      - 验证 `contributorTrustTier === 'high'` 命中高危目录规则时，`highRiskProtected` 仍为 `true`，必测 CI Job 与硬件标签**绝不因高可信而被豁免或削减**。
   3. **双端可见性物理隔离（`SA-COMP-05`）**：
@@ -251,7 +288,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
    - 默认关闭态下注册接口直接返回 `{ enabled: false, skipped: true }`，零副作用。
 3. **10 项默认关闭特性开关与 `3082` 审批接口全量审计**：
    - 在线上 `GET /orchestrator/api/policy/audit` 与 `GET /orchestrator/api/policy/feature-flags` 中确认全部 **10 项开关**默认均为 `false`：`sandboxReproExecution`、`assistedFixAutoClaim`、`externalCiNpuOrchestrator`、`npuShaHardwareReceiptGate`、`deliveryClosureAssetFeedback`、`thirdPartySlotManifestLoader`、`retroactiveSpecRecheckDispatch`、`externalProfilePlugins`、`strictWriteLeaseGuard`、`livePlatformPermissionCheck`；
-   - 在 3082 的管理路由验证 `x-orchestrator-request: 1`。按仓库分别测试开关读写、提报、候选列表、确认和驳回。管理权限和判据确认权分开验证，配置编辑权限不能替代 Maintainer / Committer 在目标目录的确认权。未绑定身份、纯管理员或无目标范围权限者不得独立确认，伪造请求体身份无效。
+   - 在 3082 管理路由验证 `x-orchestrator-request: 1`。先核实开关作用域。当前开关按项目生效，在隔离环境核对同项目绑定仓的联动、不同项目的隔离和重启后的值。记录并恢复测试前配置。判据提报、确认和驳回另按目标仓及全部受影响目录验权，配置权限不能代替 Maintainer / Committer 的确认权。未绑定身份、纯管理员、候补或越界角色不得独立确认，伪造请求体身份无效。
    - 在自动化单测中分别验证开关**关闭态零副作用**与**显式开启态全路径行为准确**。
 
 ---
@@ -262,7 +299,7 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 
 1. **工具名与交互指引 100% 可执行**
    - 提取所有 MCP Prompt、通知文案、`nextActions`、错误提示中提及的 `community_*` 工具名，逐一与当前角色 `tools/list` 比对：**未知/已改名/越权工具名数量必须为 `0`**。
-   - 当可选参数（如 `prNumber`）省略时，Prompt 必须引导先调用 `community_my_work_status` 查本人真实 PR，严禁编造假单号。
+   - 校验 `prompts/list` 的 `fix-my-pr-ci` 将 `prNumber` 声明为可选。实际省略后，`prompts/get` 应引导先用 `community_my_work_status` 查本人 PR，禁止编造编号。
 2. **零内部信息与敏感信息外泄（`SA-COMP-05`）**
    - 面向贡献者的视图（`contributor_public`）与公开仓库评论中，**严禁出现**：
      - 内部运行日志或平台降级实现细节（如“因平台仓库成员权限限制改以评论通知”）；
@@ -280,6 +317,23 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 6. **异常提示具象且可操作**
    - 遇到 401/403/404/400 或平台受限时，文案必须明确告诉用户**原因是什么、下一步如何处理**（例如“该仓库托管在 GitHub，请切换/配置 GitHub PAT”），禁止返回笼统的 `Internal Error` 或 `Request failed`。
 
+<a id="review-examples"></a>
+
+### 评审内容对照
+
+先将同一头提交的**原始草稿、维护者改稿、平台实发内容**分开核对。维护者修正后发布成功，仍应记录草稿本身的错误。以下为改写示例，各行独立，默认没有更早的未解决阻塞项。
+
+| 输入与反例 | 作者应该看到什么 | 需排查的误判 |
+| --- | --- | --- |
+| 总评肯定本次改动，另有一条“非阻塞，建议另行跟踪”的行评 | `commented`，一条总评和一条行评，一次评审通知。显示行号和中文分类。 | 自动批准、要求推送、出现修复按钮，或把行评再计入普通动态。 |
+| “其他文件仍有旧写法，但超出本 PR 范围，不构成本次问题” | 保留范围说明，无整改要求。 | 只抓“仍有”就报错。把条件改成“本次改动仍有缺陷，必须修复”应转为阻塞。 |
+| 同一评审既有可选建议又有明确的本次阻塞项 | 保留真实修改要求，明确指出要处理哪一项。 | 一句“非阻塞”覆盖其他阻塞项，或将全部建议列为强制。 |
+| 维护者向机器人询问“为什么要求修改”，随后机器人回复 | 不新增作者整改、不重置已读、不改写正式评审。 | 引用文本、Markdown 提及或回复链被当成新裁决。主动直接提及作者时，另核对提醒。 |
+| 旧提交获批，新提交未评，或评审仅有“尚未通过” | 不得宣称当前提交获批或可合入。 | 新到达的旧事件覆盖当前提交。时间缺失或相同时，不能仅凭接口数组顺序解除阻塞。 |
+
+- 先看平台正式状态和提交归属，再看正文。普通评论不能清除已有明确修改要求。用同一 SHA 的后续有效评审、过期 SHA、待审草稿和失败事件分别检验。缺少绑定依据时保留未知，禁止沿用上轮路径、行号或批准。见[评审判定](../packages/mcp-gateway/src/gateway/review-verdict.ts)、[草稿回归](../superagent/tests/review.spec.ts)与[跨界面回归](../packages/mcp-gateway/tests/walkthrough-regressions.spec.ts)。
+- GitCode 行评列表可能只有 `diff_position` 中的区间。按评论 ID 读取 `GET /api/v5/repos/{owner}/{repo}/pulls/comments/{id}`，核对 `position.head_sha`、新旧文件名和对应侧行号，并与实际 diff 对照。特意让行评正文提到另一文件，验证定位仍指向被评行。详情受限时保留可核实信息，不从正文猜位置。见[行评适配](../superagent/src/hosting/gitcode-review.ts)。
+
 ---
 
 ## 六、发现问题后的修复闭环与放行门槛（Go / No-Go）
@@ -287,9 +341,9 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 ### 6.1 强制修复闭环（禁止“修完即止”）
 每当验证发现真实缺陷或内容异常，Agent 必须执行完整四步闭环：
 1. **根因确认**：结合源码与真实执行记录确认问题确实存在（区分真 Bug、环境瞬态与预期设计）。
-2. **修复并双仓对齐**：在主开发仓修复后同步镜像至双仓（确保 `diff -rq` 零差异），并同步修正漂移文档。
-3. **沉淀永久护栏测试**：将本次踩坑抽象为自动化单测写入测试套件，确保未来永不回归。
-4. **全量复测而非局部抽测**：重新跑完 Layer 0 → Layer 4 及专项 A/B 关键检查项，确认修复未引入新回归。
+2. **修复并核对双仓** 保留变更前的版本和差异，修复代码及漂移文档。按授权范围分别记录候选副本、远端分支和运行版本，放行前核实双仓一致。
+3. **保留可重复的反例** 在内存解析原始响应后，按字段白名单保留最小脱敏样本。保留能改变判定的状态、相对时间、回复关系、行评位置和提交对应关系。用原版复现失败，再用相同输入验证修复。将复现用例与一个预期相反的用例加入自动化回归套件。若脚本先替换文本再解析 JSON 报错，先核对采集器和原响应类型。
+4. **全量复测** 重跑 Layer 0–4 及专项 A/B。对失败用例检查其断言是否仍对应当前界面，校正过时定位时保留原结果和原业务断言。部署后复查原样本，再用新事件验证写入和同步。历史平台评论不会随代码更新自动重写。
 
 ### 6.2 一票否决（No-Go）红线
 出现以下任一情况，**一律判定 No-Go（禁止宣称生产可用或直接放行）**：
@@ -301,37 +355,41 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 - 守护进程任一核心健康项非 `ready`，或任一项目 SQLite `PRAGMA integrity_check !== 'ok'`；
 - 公网静态资源出现 404、错误 MIME 或 3 字节兜底响应；
 - 真实端到端验证存在阶段错判、泳道错序、未注册工具名、重复评论刷屏、假状态播报或浏览器 JS 报错；
+- 旧审批可作用于新草稿、评审归错提交、纯建议触发整改或自动批准、强制验证被豁免，或正常鼠标操作无法完成关键动作；
 - 双仓存在未同步差异或工作区留有未提交改动。
+
+缺少目标部署版本、必测角色、实际服务健康或关键外部回执时，明确列出未验证项及其影响，保留 No-Go。可以单独报告本次受控联调已通过的部分。
 
 ---
 
+<a id="verification-report"></a>
+
 ## 七、标准验证报告输出模板
 
-完成全部层级与专项检查后，Agent 必须按以下结构向用户或上游汇报，做到**证据可核验、结论不模糊**：
+按实际证据填报，分项统计通过、失败和未测场景数。未执行的行保留“未测”和原因。分开统计真实环境与回放结果，不用接口请求数代替场景数。拒绝越权属于预期通过的反例。
 
 ```markdown
-### 验证结论：PASS (Go) / FAIL (No-Go)
+### 验证结论 [Go / No-Go]
+- 验证范围 [时间与时区、实际平台与仓库、允许的角色和动作]
+- 放行依据 [最高风险问题、影响对象、缺失证据、下一步复验条件]
 
 #### 1. Layer 0 · 静态契约、合规与双仓一致性
-- 双仓 parity (`diff -rq`): 0 差异（已同步 commit: `<repoA_sha>` / `<repoB_sha>`）
-- `SA-COMP-01..09`: 0 违规（扫描 N 个 TS 文件）
-- 构建与产物检查: `tsdown` PASS；`lib/client.js` requires = `["react","react-dom","react/jsx-runtime"]`
-- 默认开关审计: 全部 10 项 `COMMUNITY_ENABLE_*` 均为 `false`
+- 版本 [两仓远端提交、本地候选、比较范围、修复前后差异、未提交项]
+- 合规与构建 [SA-COMP 扫描范围及违规数、类型、声明、实际依赖列表、开关默认值]
 
 #### 2. Layer 1 · 自动化测试与护栏结果
-- `@community-workflows/policy-engine`: X/X PASS
-- `@community-workflows/mcp-gateway`: X/X PASS（含 6 项生产护栏）
-- `dsh-superagent-prototype`: X/X files, Y/Y tests PASS
+- 各仓各套件 [命令、文件数、通过、失败、跳过与原因、关键反例]
+- 远端 CI [对应提交、实际执行项目、结果链接、本机另测项目]
 
 #### 3. Layer 2 · 运行态、持久层与公网静态资源
-- 服务健康 (`3082` + `3088`): 全部组件 `ready`，`errors: {}`
-- SQLite `PRAGMA integrity_check`: N/N 项目均为 `ok`（含复合主键与 L1 三张账本表）
-- 公网 HTTPS `/sidebar` 与静态资源 (`app.mjs`, `decision-visualizer.mjs`, `alert-engine.mjs`, `styles.css`, `icon.svg`): 全部 200 且 MIME/体积正常
+- 服务 [实际部署版本、3082 与 3088 的就绪状态、未就绪组件和错误]
+- 存储 [在用项目、完整性、关键表与主键、跨进程恢复证据]
+- 公网 [入口与各资源的响应码、MIME、大小和版本比对结果]
 
 #### 4. 专项 A · 规则配置与策略引擎验证
 - 三层继承与底线钳制 (`L-Sys` / `L-Org` / `floor_skills` / `provenance`): [实测结果]
 - 双形态协同与多仓独立快照 (`hybrid` / 无损合并 / 删 YAML 回退 / `master` 分支探测): [实测结果]
-- 4 角色 + Candidate Committer 培养特性名册路由与纯文档豁免三端一致性: [实测结果]
+- 角色名册、候补陪审、纯文档豁免与必测清单 [实测结果]
 - 熔断器、LKG 容错与反向路径 B `retroactiveDiffs`（含冷重启恢复）: [实测结果]
 
 #### 5. 专项 B · 「三库一画像」与 10 大标准插槽验证
@@ -342,12 +400,15 @@ Agent 执行验证时，**必须按 Layer 0 → Layer 4 顺序逐层推进**；�
 - 10 大标准插槽泳道顺序 + `requiresWriteToken: false` 校验 + `policy/audit` 透出: [实测结果]
 
 #### 6. Layer 3 & 4 · 真实环境全链路行为 + 内容质量 + 浏览器实测
-- 实测项通过率: X/X PASS
-- 多仓与跨平台鉴权隔离: [列出实测结果]
-- 工作流阶段与流转（Issue/PR 关键样例）: [列出实测结果]
-- 内容质量核查（工具名/脱敏/无硬编码/无内部日志/文案精炼度）: [列出核查结论与异常数]
-- 浏览器 DOM 交互（登录切仓竞态、卡片激活、JS 报错数）: [列出实测结果]
+- 每个场景一行，附可复查的公开链接或脱敏证据位置。
+
+| 环境及版本 | 角色与动作 | 平台、仓库、事项与提交 | 独立预期 | 平台回读及时间 | 网关、通知与界面实况及时间 | 判定与证据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| [实测或回放] | [填写] | [填写] | [填写] | [填写] | [填写] | [通过、失败或未测] |
+
+- 分项记录路由及身份隔离、事件延迟、未读与待办、提示语义和脱敏、浏览器点击与控制台、IDE 真实交付。
 
 #### 7. 发现的问题与闭环状态
-- [无，或逐条列出：现象 -> 根因 -> 修复文件 -> 新增护栏测试 -> 复测结果]
+- [现象和实际影响 → 根因及反例 → 修复提交与回归用例 → 本机回放 → 远端 CI → 部署后复验或剩余风险]
+- [本次实际创建或修改的事项、分支及保留状态，未执行的操作]
 ```
