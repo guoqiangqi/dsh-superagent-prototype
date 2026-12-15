@@ -1,5 +1,5 @@
 /** Deterministic scan of an issue title and body against parsed templates. It does not call a model. */
-import { checkFields, fieldKey, sectionForms, type IssueField, type IssueTemplate } from './templates.ts'
+import { checkFields, fieldKey, issueSectionLabel, matchesDropdown, sectionForms, type IssueField, type IssueTemplate } from './templates.ts'
 
 const PLACEHOLDERS = ['', '_No response_', 'No response']
 /** A whole answer that names no fact. A sentence that merely contains one of these words still counts. */
@@ -35,8 +35,8 @@ export function sectionsOf(body: string): IssueSection[] {
   }
   for (const line of body.split('\n')) {
     if (/^```/.test(line.trim())) { fence = !fence; lines.push(line); continue }
-    const heading = !fence ? /^#{1,6}\s+(.+?)\s*$/.exec(line) : undefined
-    if (heading) { flush(); lines.length = 0; current = { label: heading[1]!.trim(), text: '', checks: [] }; continue }
+    const label = !fence ? issueSectionLabel(line) : undefined
+    if (label) { flush(); lines.length = 0; current = { label, text: '', checks: [] }; continue }
     if (current) lines.push(line)
   }
   flush()
@@ -130,10 +130,9 @@ function gaps(field: IssueField, section: IssueSection | undefined): FieldGap[] 
     return blank(value, field) ? [{ label: field.label, reason: '此必填章节为空或仅含占位内容' }] : []
   }
   if (field.kind === 'dropdown') {
-    const value = section.text.split('\n').map(line => line.trim()).find(Boolean) ?? ''
+    const value = section.text.trim()
     if (blank(value, field)) return field.required ? [{ label: field.label, reason: '此必填章节为空或仅含占位内容' }] : []
-    const options = new Set(field.options.map(option => fieldKey(option)))
-    if (!options.size || options.has(fieldKey(value))) return []
+    if (!field.options.length || matchesDropdown(value, field)) return []
     const listed = field.options.join('、')
     return [{ label: field.label, reason: field.multiple ? `请从 ${listed} 中选择。` : `请从 ${listed} 中选择一项。` }]
   }

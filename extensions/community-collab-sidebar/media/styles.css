@@ -1652,19 +1652,15 @@ details.inbox-section > summary:hover { color: var(--ca-fg); }
 }
 .tone-urgent .inbox-summary { -webkit-line-clamp: 2; color: var(--ca-fg-secondary); }
 .tone-read .inbox-summary { display: none; }
+/* Keep controls in the row's hit area before hover, including after scrolling. */
 .inbox-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   margin-top: 5px;
-  height: 0;
-  overflow: hidden;
-  opacity: 0;
-  transition: opacity 0.12s;
 }
-.inbox-row:hover .inbox-actions,
-.inbox-row:focus-within .inbox-actions,
-.inbox-row.tone-urgent .inbox-actions { height: auto; opacity: 1; overflow: visible; }
+.inbox-actions .btn { white-space: nowrap; }
 
 /* ---- Buttons ---- */
 .btn {

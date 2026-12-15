@@ -42,6 +42,7 @@ import type {
   DraftDecisionOverrideInput,
   MaintainerInboxCard,
   OutboundGovernanceReceipt,
+  PolicyHierarchyInspectionView,
   RepoIssueTemplateSummary,
 } from '../types.ts'
 
@@ -107,7 +108,15 @@ export interface IndexedCommunityItem {
   readonly updatedAt: string
 }
 
+export function openItemWaitingReason(assignees: readonly string[]): string {
+  return assignees.length > 0
+    ? '平台已指派给 @' + assignees.join('、@') + '。'
+    : '后续处理结果将在原帖更新。'
+}
+
 export interface DirectMentionSignal {
+  /** Same source comment key as the activity digest, independent of excerpt truncation. */
+  readonly commentKey?: string
   readonly mentionedLogin: string
   readonly actor: string
   readonly excerpt: string
@@ -115,6 +124,7 @@ export interface DirectMentionSignal {
 }
 
 export interface TargetActivityCommentSummary {
+  readonly commentKey?: string
   readonly actor: string
   readonly excerpt: string
   readonly at: string
@@ -228,6 +238,8 @@ export interface McpGatewayHost {
   readonly hub: PolicyGovernanceHub
   readonly gatedForge: PolicyGatedForge
   getRawPolicyYaml(): string
+  /** Returns the YAML and Policy Center comparisons from one snapshot-bound read. */
+  getPolicyInspection?(snapshot: CompiledPolicy['snapshot']): Pick<PolicyHierarchyInspectionView, 'currentRepoPolicyYaml' | 'fieldComparisons'>
   getOrgBaseline?(): LOrgBaseline
   getPolicyCompileContext?(): HostPolicyCompileContext
   /** Optional live SA `prCheck` / `issueCheck` rule settings so MCP precheck stays 100% aligned with SA plugins. */
@@ -920,7 +932,7 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
     get gatedForge(): PolicyGatedForge {
       return resolveActiveForge()
     },
-    getRawPolicyYaml: () => options.getRawPolicyYaml?.() ?? '# Loaded via PolicySourceLoader (sa-panel / hybrid / repo-strict)\nversion: 1\n',
+    getRawPolicyYaml: () => options.getRawPolicyYaml?.() ?? '',
     getPolicyCompileContext: () => {
       const ctx = options.getPolicyCompileContext?.()
       if (!ctx) return {}
@@ -974,15 +986,15 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
             : checkFailed
               ? '前置规范检查待补充'
               : item.state === 'open'
-                ? '在途推进中'
+                ? (item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交')
                 : item.state,
           waitingReason: isQuarantined
             ? '触发自动准入保护阈值，已转交模块维护者人工核验（无需重复发帖催办）'
             : checkFailed
               ? '缺少必填环境/复现信息或关联说明，按模板编辑原帖正文后系统将自动复检'
               : checkStatus?.state === 'pending'
-                ? '常规编译已就绪，正在等待模块维护者评审与实机门禁回执'
-                : '已分诊至对应模块队列，按维护者注意力配额有序流转中',
+                ? '平台检查仍在进行中。'
+                : openItemWaitingReason(item.assignees),
           pendingApproverRoles: item.assignees.length > 0
             ? [`模块责任人 (@${item.assignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
@@ -1115,17 +1127,58 @@ export function detectSubmissionCollisions(params: {
   const stopwords = new Set('and the for with from that this run check com https http gitcode github blob main master issue issues pull pulls documentation document mandatory section link fixes closes resolves fix close resolve 文档反馈 必填 文档链接 问题文档片段 修改建议 问题描述 重现步骤 复现步骤 预期结果 环境信息 运行环境 关联 修复'.split(' '))
   for (const token of 'docs doc markdown readme git related summary version update add file section prerequisites prototype'.split(' ')) stopwords.add(token)
   for (const token of (params.repository ?? '').toLowerCase().split(/[^a-z0-9]+/)) stopwords.add(token)
-  const distinctive = new Set((`${params.title} ${params.body}`.match(/\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b/g) ?? []).map(t => t.toLowerCase()))
-  const tokens = [...new Set(
-    queryText
-      .split(/[^a-z0-9_\u4e00-\u9fa5]+/i)
-      .map(t => t.trim())
-      .filter(t => (t.length >= 3 || /^[\u4e00-\u9fa5]{2,}$/.test(t)) && !stopwords.has(t)),
-  )]
-
-  const chineseTitle = params.title.trim()
-  const exactChineseTitle = /^[\u4e00-\u9fa5]{3,}$/.test(chineseTitle) && !stopwords.has(chineseTitle)
-  const matchesChineseTitle = (text: string) => exactChineseTitle && text.trim() === chineseTitle
+  for (const name of (params.repository ?? '').toLowerCase().split('/')) stopwords.add(name)
+  // Match form answers independently of labels, category selections and URL scaffolding.
+  const contentOf = (title: string, body = '') => {
+    const subject = title.trim().replace(/^[\[【](?:[^\]】\n|｜]*[|｜][^\]】\n]*|(?:experience|feature)[ -]*request|体验需求|需求申请|bug report)[\]】]\s*[:：]?\s*/i, '')
+    let categorical = false
+    const answers = `${subject}\n${body}`.replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/).filter(line => {
+      if (!line.trim()) return false
+      if (/^\s*#{1,6}\s/.test(line)) {
+        categorical = /(?:阶段|触点|\b(?:stage|phase|touchpoint))\s*(?:[（(].*[)）])?\s*[:：]?\s*$/i.test(line)
+        return false
+      }
+      if (categorical || /[（(]\s*(?:必填|选填|required|optional)\s*[)）]\s*[:：]?\s*$/i.test(line)) return false
+      return !/^\s*(?:_no response_|n\/a)\s*$/i.test(line)
+    }).join('\n')
+    const files = new Set<string>()
+    const text = answers
+      .replace(/https?:\/\/[^\s<>\])，。；）]+/gi, url => {
+        const file = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(?:blob|raw)\/[^/]+\/([^?#]+)/i.exec(url)
+        return file && (!params.repository || file[1]!.toLowerCase() === params.repository.toLowerCase()) ? ` ${file[2]} ` : ' '
+      })
+      .replace(/(?<![\w./-])(?:\.\/)?((?:[\w.-]+\/)+[\w.-]+\.[a-z0-9]{1,12})(?![\w./-])/gi, (_, path: string, offset: number, source: string) => {
+        // Guidance cited as background is often shared by otherwise unrelated reports.
+        const reference = /(?:对照|参照|参考|参见|依据|see also)\s*$/i.test(source.slice(Math.max(0, offset - 20), offset))
+        if (!reference) files.add(path)
+        return ' '
+      })
+    return { subject, text, files }
+  }
+  const words = (text: string) => new Set((text.toLowerCase().match(/[a-z0-9_]{3,}|[\u4e00-\u9fa5]{2,}/g) ?? [])
+    .filter(t => !stopwords.has(t)))
+  const query = contentOf(params.title, params.body)
+  const tokens = [...words(query.text)]
+  const titleTokens = words(query.subject)
+  const distinctive = [...new Set([
+    ...(query.text.match(/\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b/g) ?? []),
+    ...(query.subject.match(/\b[A-Za-z]\w*-[\w-]{3,}\b/g) ?? []),
+  ].map(t => t.toLowerCase()).filter(t => !stopwords.has(t)))]
+  const exactChineseTitle = /^[\u4e00-\u9fa5]{3,}$/.test(query.subject) && !stopwords.has(query.subject)
+  const subjectFiles = [...query.files]
+  const compare = (title: string, body = '', paths: readonly string[] = []) => {
+    const candidate = contentOf(title, body)
+    const lower = candidate.text.toLowerCase()
+    const candidateWords = words(lower)
+    const matched = tokens.filter(t => candidateWords.has(t) || (/^[\u4e00-\u9fa5]/.test(t) && lower.includes(t)))
+    const overlapRatio = matched.length / Math.min(tokens.length || 1, 8)
+    const identifier = distinctive.find(t => lower.includes(t))
+    const sameFile = subjectFiles.find(path => paths.includes(path) || candidate.files.has(path))
+    const sameSubject = (exactChineseTitle && candidate.subject === query.subject)
+      || (titleTokens.size >= 2 && matched.filter(t => titleTokens.has(t)).length >= Math.max(2, titleTokens.size * 0.5))
+    const features = [...new Set([...(sameFile ? [sameFile] : []), ...(identifier ? [identifier] : []), ...matched])]
+    return { strong: Boolean(sameFile || identifier || sameSubject), matches: matched.length, overlapRatio, features }
+  }
 
   const changedSet = new Set(params.changedPaths.map(p => p.trim()).filter(Boolean))
   // Remove qualified references first, including repos named "fix" or "resolve".
@@ -1134,13 +1187,29 @@ export function detectSubmissionCollisions(params: {
     ? [...localRefText.matchAll(/(?:fixes|closes|resolves|fix|close|resolve|修复|关联)\s*(?:issue\s*)?#(\d+)/gi)].map(m => Number(m[1]))
     : [])
 
+  const indexed = new Map(params.items.map(item => [formatCommunityTargetRef(item.kind, item.number), item]))
+  const isActive = (item: IndexedCommunityItem) => item.state === 'open' && !item.labels.includes('needs-human-review')
   for (const dec of params.decisions) {
-    const decLower = dec.summary.toLowerCase()
-    if (matchesChineseTitle(dec.summary) || tokens.filter(tok => decLower.includes(tok)).length >= 2 || tokens.some(tok => distinctive.has(tok) && decLower.includes(tok))) {
-      const ticket = params.openTickets.find(t => t.ticketId === dec.goalTicketId) ?? {
-        ticketId: `${dec.kind === 'competing_pr_selection' ? 'pr' : 'issue'}#${dec.primaryNumber}`,
-        title: dec.summary.slice(0, 80), neededContribution: '参考已确认工程决定协同推进，避免重复工作',
-      }
+    const evidence = compare(dec.summary)
+    if (evidence.strong || evidence.matches >= 2) {
+      // Confirmed decisions outlive their targets. A known terminal state overrides even a stale open ticket.
+      const primaryTargets = dec.targets?.filter(t => t.number === dec.primaryNumber)
+      if (!dec.targetKind && primaryTargets?.some(t => t.kind !== primaryTargets[0]?.kind)) continue
+      const kind = dec.targetKind ?? primaryTargets?.[0]?.kind
+        ?? (dec.kind === 'competing_pr_selection' ? 'pr' : 'issue')
+      const ref = formatCommunityTargetRef(kind, dec.primaryNumber)
+      const primary = indexed.get(ref)
+      if ((primary && !isActive(primary)) || (kind === 'issue' && linkedIssues.has(dec.primaryNumber))) continue
+      const ticket = params.openTickets.find(t => {
+        const target = parseCommunityTargetRef(t.ticketId)
+        if (target) return target.canonicalId === ref
+        if (t.ticketId !== dec.goalTicketId) return false
+        if (t.boundTargets?.length) return t.boundTargets.some(b => b.kind === kind && b.number === dec.primaryNumber)
+        if (kind === 'issue' && t.primaryIssueNumber !== undefined && !t.targetNumbers?.length) return t.primaryIssueNumber === dec.primaryNumber
+        return (!t.targetKind || t.targetKind === kind) && (!t.targetNumbers?.length || t.targetNumbers.includes(dec.primaryNumber))
+      })
+      const active = ticket ?? primary
+      if (!active) continue
       out.push({
         kind: 'decision',
         id: `${dec.decisionId}@v${dec.revision}`,
@@ -1149,27 +1218,20 @@ export function detectSubmissionCollisions(params: {
         state: 'active_decision',
         relation: 'confirmed_decision',
         summary: dec.summary,
-        ...(ticket ? {
-          redirectGoalTicket: {
-            ticketId: ticket.ticketId,
-            title: ticket.title,
-            neededContribution: ticket.neededContribution,
-          },
-        } : {}),
+        redirectGoalTicket: {
+          ticketId: ticket?.ticketId ?? ref,
+          title: active.title,
+          neededContribution: ticket?.neededContribution ?? '参考已确认工程决定协同推进，避免重复工作',
+        },
       })
     }
   }
 
   for (const item of params.items) {
-    if (item.state !== 'open') continue
-    if (item.labels.includes('needs-human-review') || (item.kind === 'issue' && linkedIssues.has(item.number))) continue
+    if (!isActive(item) || (item.kind === 'issue' && linkedIssues.has(item.number))) continue
     const overlappingFiles = item.kind === 'pr' && changedSet.size > 0
       ? item.changedPaths.filter(p => changedSet.has(p))
       : []
-
-    const itemLower = `${item.title} ${item.body}`.toLowerCase()
-    const matchedTokens = tokens.filter(tok => itemLower.includes(tok))
-    const overlapRatio = tokens.length > 0 ? matchedTokens.length / Math.min(tokens.length, 8) : 0
 
     if (overlappingFiles.length > 0) {
       const ticket = params.openTickets.find(t => t.ticketId === item.goalTicketId) ?? {
@@ -1195,7 +1257,8 @@ export function detectSubmissionCollisions(params: {
       continue
     }
 
-    if (matchesChineseTitle(item.title) || (matchedTokens.length >= 2 && overlapRatio >= 0.35) || matchedTokens.some(t => distinctive.has(t))) {
+    const { strong, matches, overlapRatio, features } = compare(item.title, item.body, item.changedPaths)
+    if (strong || (matches >= 2 && overlapRatio >= 0.35)) {
       const ticket = params.openTickets.find(t => t.ticketId === item.goalTicketId) ?? {
         ticketId: `${item.kind}#${item.number}`, title: item.title,
         neededContribution: item.kind === 'pr' ? '协助评审改动边界或补充回归用例' : '补充最小复现或提交关联修复 PR',
@@ -1207,7 +1270,7 @@ export function detectSubmissionCollisions(params: {
         title: item.title,
         state: item.state,
         relation: overlapRatio >= 0.65 ? 'exact_duplicate_risk' : 'same_root_cause_active',
-        summary: `命中高相关在途${item.kind === 'pr' ? '补丁' : '报告'} #${item.number}（阶段 ${item.stage}，匹配特征：${matchedTokens.slice(0, 4).join(', ')}）`,
+        summary: `命中高相关在途${item.kind === 'pr' ? '补丁' : '报告'} #${item.number}（阶段 ${item.stage}，匹配特征：${redactDiagnosticText(features.slice(0, 4).join(', '), 160)}）`,
         ...(ticket ? {
           redirectGoalTicket: {
             ticketId: ticket.ticketId,

@@ -269,7 +269,12 @@ function mention(id: string, number: number, actor: string, text: string, pr = f
     at: '2026-09-09T00:00:00.000Z', text, channel: { source: 'github', thread: `github:${number}`, address: { number: String(number) } },
     meta: { number, isPr: pr, ...inReplyTo ? { inReplyTo } : {} } }
 }
-function world(options: { check?: boolean; fallback?: string[]; prByPath?: boolean; read?: (text: string, place: 'issue' | 'pull', context?: { agent?: string; author?: string }) => Promise<'explain' | 'design' | 'code' | 'assign' | 'close' | 'merge' | 'reject' | { action?: 'explain' | 'design' | 'code'; declineCodeUpdate?: string; source?: 'model' | 'fallback' } | undefined> } = {}) {
+function world(options: {
+  check?: boolean
+  fallback?: string[]
+  prByPath?: boolean
+  read?: ConstructorParameters<typeof WorkflowDispatch>[8]
+} = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'workflow-')), 'db'))
   stores.push(store)
   const git = new Git()

@@ -37,6 +37,59 @@ body:
 `
 const templates = (): IssueTemplate[] => [parseTemplateFile('feature.yml', FORM)!]
 
+it.each([false, true])('validates every dropdown choice including multi-line answers (multiple=%s)', multiple => {
+  const template = parseTemplateFile('experience.yml', `name: 体验需求
+title: "[体验需求]: "
+body:
+  - type: dropdown
+    attributes:
+      label: 阶段
+      multiple: ${multiple}
+      options:
+        - 感知学习（了解基础概念、查阅开发资料等）
+        - 算子编译
+    validations:
+      required: true`)!
+  const check = (choice: string) => decide({ title: '[体验需求]: 查阅示例', body: '### 阶段\n' + choice,
+    templates: [template], previouslyCommented: false, analysis: null }).passed
+  expect(check('算子调用')).toBe(false)
+  expect(check('算子编译')).toBe(true)
+  expect(check('算子编译\n算子调用')).toBe(false)
+  expect(check('感知学习（了解基础概念、查阅开发资料等）, 算子编译')).toBe(multiple)
+  expect(check('感知学习（了解基础概念、查阅开发资料等）\n算子编译')).toBe(multiple)
+})
+
+it('checks required Markdown fields inside an unlabeled documentation textarea and ignores optional hints', () => {
+  const body = `####  一、文档链接 （必填）
+<!-- 请给出有问题的文档链接 -->
+
+####  二、问题文档片段 （必填）
+<!-- 请给出问题文档片段或截图 -->
+
+💡 存在的问题（选填）`
+  const template = parseTemplateFile('documentation.yml', `name: Documentation|文档反馈
+title: "[Documentation|文档反馈]: "
+body:
+  - type: textarea
+    attributes:
+      label:
+      description: 提供尽可能多的信息描述产生了什么问题
+      value: |
+${body.replace(/^/gm, '        ')}
+    validations:
+      required: true`)
+  expect(template).toBeDefined()
+  const check = (body: string) => decide({ title: '[Documentation|文档反馈]: 文档公式有误', body,
+    templates: [template!], analysis: null, previouslyCommented: false })
+  const empty = check(body)
+  expect(empty.passed).toBe(false)
+  expect(empty.text).toContain('一、文档链接')
+  expect(empty.text).toContain('二、问题文档片段')
+  const linked = body.replace('<!-- 请给出有问题的文档链接 -->', 'https://example.org/docs')
+  expect(check(linked + '\n这里是选填的修改建议').passed).toBe(false)
+  expect(check(linked.replace('<!-- 请给出问题文档片段或截图 -->', '将索引范围写成了闭区间')).passed).toBe(true)
+})
+
 const filled = `## 需求描述\n导出 CSV\n## 优先级\n高\n## 确认\n- [x] 我已检索过已有 Issue\n`
 
 it('records a wrong title prefix without a model, and ignores that prefix once a model accepts the template', () => {
@@ -70,7 +123,7 @@ it('reminds the author when a required section is only a placeholder, and replac
   expect(reviewed.text).toContain('当前提交内容符合要求，可以继续处理。')
 })
 
-it('keeps a multiline placeholder and its trailing newline in the copyable template', () => {
+it('keeps placeholder instructions out of the copyable template', () => {
   const form = `name: 缺陷
 title: "[Bug]: "
 body:
@@ -84,7 +137,8 @@ body:
       required: true
 `
   const decision = decide({ title: '[Bug]: 启动失败', body: '', templates: [parseTemplateFile('bug.yml', form)!], analysis: null, previouslyCommented: false })
-  expect(decision.text).toContain('- Source：GitHub（选填）\n -->')
+  expect(decision.text).toContain('环境（必填）')
+  expect(decision.text).not.toContain('Source：GitHub')
 })
 
 it('asks for a template when the title and body match none', () => {
@@ -213,7 +267,7 @@ body:
   const decision = decide({ title: '[需求]: 接入', body: '## 方案\n还没写\n', templates: [parseTemplateFile('plan.yml', form)!], analysis: null, previouslyCommented: false })
   expect(decision.text).toContain('缺少此必填章节')
   expect(decision.text).toContain('背景')
-  expect(decision.text).toContain('<!-- 按章节填写 -->')
+  expect(decision.text).not.toContain('按章节填写')
   expect(decision.text).toContain('## 背景\n请填写背景')
   expect(decision.text).not.toContain('### 方案')
 })
@@ -237,7 +291,8 @@ body:
       required: true
 `
   const decision = decide({ title: 'hello', body: 'just text', templates: [parseTemplateFile('check.yml', form)!], analysis: null, previouslyCommented: false })
-  expect(decision.text).toContain('- [ ] 已阅读 <!-- 必选 -->')
+  expect(decision.text).toContain('确认（必填） 必选，已阅读')
+  expect(decision.text).toContain('- [ ] 已阅读\n')
 })
 
 it('asks the model path to add concrete content when a text gap has no question', () => {
@@ -406,4 +461,43 @@ it('updates marked governance comments in-place only when newest, and appends ch
   // 4. onlyIfExisting skips when no prior marked comment exists
   expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: [], marker, body: `放行\n${marker}`, onlyIfExisting: true })).toBe('skipped')
   expect(created).toHaveLength(1)
+})
+
+it('shows dropdown choices outside the copyable form and never turns hidden template comments into public hints', () => {
+  const template = parseTemplateFile('experience.yml', `name: 体验需求
+title: "[体验需求]: "
+body:
+  - type: dropdown
+    attributes:
+      label: 阶段
+      description: "hidden description"
+      multiple: true
+      options: ["算子编译", "环境安装部署<!-- hidden choice note -->"]
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: 触点
+      options: ["开发资料", "算子接口"]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 说明
+      value: |
+        ### 详细描述
+        <!-- hidden instruction -->
+
+
+
+        ### 改进建议
+        <!-- hidden unfinished
+`)!
+  const result = decide({ title: '[体验需求]: 调用指南', body: '', templates: [template], analysis: null, previouslyCommented: false })
+  const details = result.text!.match(/<details>[\s\S]*?<\/details>/)?.[0] ?? ''
+  expect(details).toContain('阶段（必填） 可多选，算子编译、环境安装部署')
+  expect(details).toContain('触点（必填） 单选，开发资料、算子接口')
+  expect(details).not.toMatch(/hidden|<!--|&lt;!--|\n{3,}/)
+  const body = /\x60{3}markdown\n([\s\S]*?)\n\x60{3}/.exec(details)?.[1]
+  expect(body).toBe('### 阶段\n\n### 触点\n\n### 详细描述\n\n### 改进建议')
 })

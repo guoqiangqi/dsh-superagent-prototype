@@ -293,6 +293,29 @@ function domHarness({ hostState, savedState } = {}) {
 const tick = () => new Promise(resolve => setTimeout(resolve, 10))
 const precheckResponse = { readyToSubmit: true, findings: [], collisions: [], codingAgentPromptHint: '完成', matchedVerification: { isDocOnlyExempt: false, requiredCiJobs: [], requiredHardwareLabels: [], mountedSpecs: [] } }
 
+test('notification actions keep their layout before hover and wrap in narrow sidebars', () => {
+  const h = domHarness()
+  try {
+    const stylesheet = h.document.createElement('style')
+    stylesheet.textContent = readFileSync(new URL('../media/styles.css', import.meta.url), 'utf8')
+    h.document.head.append(stylesheet)
+    h.app.state.activeTab = 'notices'
+    h.app.state.notificationsFeed = {
+      items: Array.from({ length: 90 }, (_, i) => ({ ...notice('row-' + i, 'unread_dot', i + 1), severity: 'info', category: 'pr_review_feedback' })),
+    }
+    h.app.renderActiveTab()
+    const button = h.document.querySelector('.inbox-row.tone-unread [data-open-decision="pr:42"]')
+    assert.ok(button)
+    const actions = h.window.getComputedStyle(button.closest('.inbox-actions'))
+    assert.notEqual(actions.height, '0px')
+    assert.notEqual(actions.opacity, '0')
+    assert.notEqual(actions.overflow, 'hidden')
+    assert.equal(actions.flexWrap, 'wrap')
+  } finally {
+    h.dom.window.close()
+  }
+})
+
 test('F2 real DOM: edited input -> mousedown -> blur -> timer -> click submits unsaved values', async () => {
   const h = domHarness()
   try {
@@ -471,7 +494,7 @@ test('all-repos (__all__) alerts exclude silent notices, scope dedup per repo, a
   assert.equal(delta.urgentCount, 3)
   assert.equal(delta.pendingUrgentAlert.count, 3)
   assert.equal(delta.pendingUrgentAlert.targetTab, 'all-todos')
-  assert.match(delta.pendingUrgentAlert.summary, /全部仓库 有 3 项紧急待办/)
+  assert.match(delta.pendingUrgentAlert.summary, /全部仓库 有 3 项重要提醒/)
 
   // Collapsed IDE extension host probes /gateway/api/workspace/summary without X-Community-Repo
   warnings.length = 0
@@ -675,14 +698,19 @@ test('P1-2/P1-4/P2-7 real DOM: three review tones, verification warnings and ter
   const h = domHarness()
   try {
     const feedback = verdict => ({ verdict, verdictLabel: verdict, reviewers: ['alice'], findingCount: 1, findings: [{ reviewer: 'alice', excerpt: '说明' }] })
-    setWork(h, [workItem(1, { prReviewFeedback: feedback('commented'), statusSummary: '收到 PR 评审意见（已评论）' }), workItem(2, { prReviewFeedback: feedback('approved') }), workItem(3, { prReviewFeedback: feedback('changes_requested') }),
+    setWork(h, [workItem(1, { prReviewFeedback: { ...feedback('commented'), summary: '可另行跟踪', findings: [
+      { category: 'Maintainability', path: 'docs/指南.md', line: 73, reviewer: 'alice', excerpt: '可另行跟踪' },
+    ] }, waitingReason: '已收到评审评论：可另行跟踪', statusSummary: '收到 PR 评审意见（已评论）' }), workItem(2, { prReviewFeedback: feedback('approved') }), workItem(3, { prReviewFeedback: feedback('changes_requested') }),
       ...['out_of_scope', 'invalid', 'needs_info'].map((verdict, i) => workItem(i + 4, { issueVerification: { verdict }, statusSummary: '待核对归属' })),
       workItem(7, { state: 'closed', issueVerification: { verdict: 'invalid' }, statusSummary: '已关闭' }), workItem(8, { state: 'merged', statusSummary: '已合入目标分支' })])
     h.app.renderActiveTab()
     const cards = [...h.document.querySelectorAll('article')]
     assert.equal(cards.length, 8)
     assert.match(cards[0].textContent, /PR 评审已评论/)
-    assert.doesNotMatch(cards[0].textContent, /待你修改|评审已通过/)
+    assert.doesNotMatch(cards[0].textContent, /待你修改|评审已通过|Maintainability/)
+    assert.match(cards[0].textContent, /可维护性/)
+    assert.equal(cards[0].querySelector('code').textContent, 'docs/指南.md:73')
+    assert.equal(cards[0].textContent.split('可另行跟踪').length, 2)
     assert.match(cards[0].querySelector('.sub-evidence-title').getAttribute('style'), /ca-blue/)
     assert.match(cards[1].textContent, /PR 评审已通过/)
     for (const i of [2, 3, 4, 5]) assert.match(cards[i].getAttribute('style'), /240,136,62/)
@@ -1119,8 +1147,10 @@ test('4D trust profile & 10-slot topology render slotDisplayName and maintainer-
     evaluations: [{
       id: 'trust',
       title: '贡献者可信画像',
+      pluginVersion: '0.3.0',
+      verdict: 'admit',
       redlineTriggered: false,
-      reviewDepthPolicy: 'lightweight_spot_check',
+      reviewDepthPolicy: 'determined_by_change_impact_only',
       talentCultivation: {
         eligibleForCandidateCommitter: true,
         reason: '外部贡献者已稳定合入 28 项 PR，交付质量优秀，建议评估纳入观察期候补 Committer。',
@@ -1137,8 +1167,8 @@ test('4D trust profile & 10-slot topology render slotDisplayName and maintainer-
   assert.match(laneHtml, /PR 准入查重插件/)
   assert.match(laneHtml, /pr\.intake-dedup/)
   const evalHtml = visualizer.renderDecisionViewHtml(view, { tab: 'evaluation' })
-  assert.match(evalHtml, /高潜 Committer 培养推荐/)
-  assert.match(evalHtml, /lightweight_spot_check/)
+  assert.match(evalHtml, /高潜 Committer 培养/)
+  assert.match(evalHtml, /检视深度仅由改动影响决定/)
 })
 
 test('renderDecisionViewHtml renders structured PR reviewFeedback findings, avoids @ on CJK names, translates categories, and auto-selects active swimlane card', () => {
@@ -1517,5 +1547,210 @@ test('notifications tab distinguishes decision / modify / fyi pills, hides next-
     assert.match(decText, /PR #12/)
     assert.doesNotMatch(decText, /PR #13/)
     assert.doesNotMatch(decText, /Issue #14/)
+  } finally { h.dom.window.close() }
+})
+
+const pr2Action = '请在本地补充空值检查、运行测试后推送更新。'
+const pr2Command = '@community-collab 目标 platform=gitcode repository=sunmao666/ops-math PR #2：修复空值检查'
+const pr2Notice = () => ({
+  ...notice('pr2-review', 'urgent_popup', 2), repository: 'sunmao666/ops-math', platform: 'gitcode',
+  category: 'pr_review_feedback', severity: 'action_needed', title: 'PR #2 收到 1 条评审意见 · 需修改',
+  summary: '评审方：sunmao666。共 1 条评审意见，结论：需修改。',
+  recommendedAction: pr2Action, localCodingAgentCommand: pr2Command,
+})
+const pr2Work = () => workItem(2, {
+  nextContributorAction: pr2Action, waitingReason: '空值检查缺失，需要修复后复审。',
+  prReviewFeedback: { verdict: 'changes_requested', verdictLabel: '需修改', findingCount: 1,
+    reviewers: ['sunmao666'], findings: [{ reviewer: 'sunmao666', excerpt: '需要补充空值检查。' }],
+    localCodingAgentCommand: pr2Command },
+})
+
+test('PR2 A real DOM: single-repo and all-repo notices show facts without action text or agent buttons, including read notices', () => {
+  const h = domHarness()
+  try {
+    for (const allRepos of [false, true]) {
+      Object.assign(h.app.state, {
+        repo: allRepos ? '__all__' : 'sunmao666/ops-math',
+        activeTab: allRepos ? 'all-notices' : 'notices',
+        viewer: { login: pr2AuthorForDom, platform: 'gitcode', role: 'contributor', capabilities: {} },
+      })
+      const notices = [pr2Notice(), { ...pr2Notice(), notificationId: 'pr2-read' }]
+      h.app.state.notificationsFeed = { repository: 'sunmao666/ops-math', platform: 'gitcode', items: notices, acknowledgedIds: ['pr2-read'] }
+      h.app.state.workspaceSummary = { repositories: [{ repository: 'sunmao666/ops-math', platform: 'gitcode' }], notifications: notices, acknowledgedByRepo: { 'sunmao666/ops-math': ['pr2-read'] } }
+      h.app.renderActiveTab()
+      const body = h.document.querySelector('#sidebarBody')
+      for (const id of ['pr2-review', 'pr2-read']) {
+        const row = body.querySelector(`[data-alert-id="${id}"]`)
+        assert.ok(row, `${allRepos ? 'all' : 'single'}: ${id}`)
+        assert.ok(row.textContent.includes(pr2Notice().summary))
+        assert.equal(row.textContent.includes(pr2Action), false)
+        assert.equal(row.innerHTML.includes(pr2Command), false)
+        assert.doesNotMatch(row.textContent, /交给 Agent 修复|立即处理|去修复/)
+        assert.equal(row.querySelector('[data-notice-send-agent], [data-send-agent-prompt]'), null)
+        assert.ok(row.querySelector('[data-open-decision]'), 'decision trace remains available')
+      }
+      assert.match(body.textContent, /重要知会/)
+      assert.ok(body.querySelector('[data-mark-notice-read], [data-cross-ack-id]'))
+      if (!allRepos) assert.ok(body.querySelector('[data-notice-view-thread]'))
+    }
+  } finally { h.dom.window.close() }
+})
+
+test('PR2 A: single/all-repo alert engine and actual popup DOM contain event facts only', () => {
+  const h = domHarness()
+  try {
+    for (const allRepos of [false, true]) {
+      const notifications = [pr2Notice(), { ...pr2Notice(), notificationId: 'pr3-review', targetNumber: 3, title: 'PR #3 收到评审意见' }]
+      const makeSnapshot = items => allRepos
+        ? buildWorkspaceAlertSnapshot({ notifications: items, repositories: [{ repository: 'sunmao666/ops-math', platform: 'gitcode' }] })
+        : { repository: 'sunmao666/ops-math', platform: 'gitcode', items }
+      const state = evaluateAlerts(evaluateAlerts({}, makeSnapshot([])), makeSnapshot(notifications))
+      assert.match(state.pendingUrgentAlert.summary, /收到.*评审意见/)
+      assert.doesNotMatch(state.pendingUrgentAlert.summary, /紧急待办|交给 Agent 修复|请在本地|修复空值检查/)
+      Object.assign(h.app.state, { repo: allRepos ? '__all__' : 'sunmao666/ops-math', activeTab: allRepos ? 'all-notices' : 'notices',
+        viewer: { login: pr2AuthorForDom, platform: 'gitcode', role: 'contributor', capabilities: {} } })
+      h.app.state.notificationsFeed = { items: [] }
+      h.app.state.workspaceSummary = { notifications: [], repositories: [{ repository: 'sunmao666/ops-math', platform: 'gitcode' }] }
+      h.app.updateAlertState()
+      h.app.state.notificationsFeed.items = notifications
+      h.app.state.workspaceSummary.notifications = notifications
+      h.app.updateAlertState()
+      const popup = h.document.querySelector('#urgentAlert')
+      assert.equal(popup.hidden, false)
+      assert.match(popup.textContent, /收到.*评审意见/)
+      assert.doesNotMatch(popup.textContent, /交给 Agent 修复|请在本地|修复空值检查/)
+      assert.equal(popup.querySelector('[data-send-agent-prompt], [data-notice-send-agent]'), null)
+    }
+  } finally { h.dom.window.close() }
+})
+const pr2AuthorForDom = 'compass-contributor-test'
+
+test('PR2 A real DOM: todo tracking retains full next action, remediation detail and working agent handoff', () => {
+  const h = domHarness({ hostState: {} })
+  try {
+    setWork(h, [pr2Work()])
+    h.app.renderActiveTab()
+    const body = h.document.querySelector('#sidebarBody')
+    assert.ok(body.textContent.includes(pr2Action))
+    assert.match(body.textContent, /空值检查缺失，需要修复后复审/)
+    assert.match(body.textContent, /需要补充空值检查/)
+    const button = body.querySelector('[data-send-agent-prompt]')
+    assert.match(button.textContent, /交给 Agent 修复/)
+    assert.equal(button.dataset.sendAgentPrompt, pr2Command)
+    button.click()
+    assert.ok(h.posted.some(m => m.type === 'sendToCodingAgent' && m.prompt === pr2Command))
+  } finally { h.dom.window.close() }
+})
+
+const conflictAction = '请在本地同步 release/next 分支、解决合并冲突并验证后推送更新。'
+const conflictCommand = '@community-collab 目标 platform=gitcode repository=sunmao666/ops-math PR #2：请先核对目标仓库一致，执行 git fetch origin && git rebase origin/release/next，解决合并冲突并跑通单测后推送更新'
+function pureConflictWork() {
+  return workItem(2, { mergeConflict: true, statusSummary: 'PR 与目标分支 release/next 存在合并冲突',
+    waitingReason: '当前分支与目标分支 release/next 存在冲突，无法自动合并。', nextContributorAction: conflictAction,
+    mergeConflictAction: { targetBranch: 'release/next', localCodingAgentCommand: conflictCommand } })
+}
+
+for (const conflict of [false, true]) test(`PR2 A/F4 real DOM: all-todos opens ${conflict ? 'pure conflict' : 'review'} repair with working handoff`, async () => {
+  const h = domHarness({ hostState: {} })
+  const work = conflict ? pureConflictWork() : pr2Work()
+  const action = conflict ? conflictAction : pr2Action
+  const command = conflict ? conflictCommand : pr2Command
+  try {
+    Object.assign(h.app.state, { repo: '__all__', activeTab: 'all-todos', multiRepo: true, tokensByPlatform: { gitcode: 'test-pat' },
+      repositories: [{ id: 'ops', repository: 'sunmao666/ops-math', platform: 'gitcode' }] })
+    h.app.state.workspaceSummary = {
+      totals: { repositoriesCount: 1, pendingDecisions: 0, openContributorItems: 1, unreadNotifications: 1, urgentNotifications: 1 },
+      repositories: [{ repository: 'sunmao666/ops-math', platform: 'gitcode', role: 'contributor' }],
+      pendingItems: [{ repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'contributor_work', id: 'pr#2',
+        targetKind: 'pr', targetNumbers: [2], priority: 'P1', needsContributorAction: true, title: 'PR #2', summary: work.waitingReason }],
+    }
+    const requests = []
+    h.window.fetch = async url => { requests.push(url); return { ok: true, json: async () => {
+      if (url.endsWith('/whoami')) return { viewer: { login: pr2AuthorForDom, platform: 'gitcode', role: 'contributor', capabilities: {} }, personas: [] }
+      if (url.endsWith('/contributor/overview')) return { viewer: { login: pr2AuthorForDom }, repository: 'sunmao666/ops-math', items: [work] }
+      if (url.endsWith('/notifications')) return { items: [pr2Notice()] }
+      if (url.endsWith('/policy/hierarchy')) return { snapshot: {}, lSysRedlines: [], lOrgBaseline: { floorPlugins: [], allowedRosterRepos: [], symmetricCircuitGuardrails: [] }, lRepoEffective: {} }
+      if (url.endsWith('/repos')) return { repositories: h.app.state.repositories }
+      return {}
+    } } }
+    h.app.renderActiveTab()
+    const entry = h.document.querySelector('[data-enter-repo="sunmao666/ops-math"][data-enter-tab="my-work"]')
+    assert.ok(entry)
+    entry.click()
+    for (let i = 0; i < 5; i++) await tick()
+    assert.equal(h.app.state.activeTab, 'my-work')
+    const body = h.document.querySelector('#sidebarBody')
+    assert.ok(body.textContent.includes(action), JSON.stringify({ body: body.textContent, viewer: h.app.state.viewer, requests, toast: h.document.querySelector('#toastBar')?.textContent }))
+    const button = body.querySelector('[data-send-agent-prompt]')
+    assert.match(button.textContent, /交给 Agent 修复/)
+    assert.equal(button.dataset.sendAgentPrompt, command)
+    button.click()
+    assert.ok(h.posted.some(m => m.type === 'sendToCodingAgent' && m.prompt === command))
+  } finally { h.dom.window.close() }
+})
+
+for (const ide of [true, false]) test(`F4 real DOM: pure conflict repair stays in todo and uses ${ide ? 'IDE' : 'browser clipboard'} handoff`, async () => {
+  const h = domHarness(ide ? { hostState: {} } : {})
+  try {
+    const work = pureConflictWork()
+    assert.equal(work.prReviewFeedback, undefined)
+    assert.equal(work.ciDiagnosis, undefined)
+    h.app.state.activeTab = 'notices'
+    h.app.state.viewer = { login: pr2AuthorForDom, platform: 'gitcode', role: 'contributor', capabilities: {} }
+    h.app.state.notificationsFeed = { items: [{ ...pr2Notice(), category: 'pr_merge_conflict', title: 'PR #2 与目标分支 release/next 存在合并冲突',
+      summary: work.waitingReason, recommendedAction: conflictAction, localCodingAgentCommand: conflictCommand }] }
+    h.app.renderActiveTab()
+    const body = h.document.querySelector('#sidebarBody')
+    assert.doesNotMatch(body.textContent, /交给 Agent 修复|git rebase|请在本地/)
+    assert.equal(body.querySelector('[data-send-agent-prompt], [data-notice-send-agent]'), null)
+    setWork(h, [work])
+    h.app.renderActiveTab()
+    assert.ok(body.textContent.includes(conflictAction))
+    assert.match(body.textContent, /合并冲突/)
+    const button = body.querySelector('[data-send-mode="merge-conflict"]')
+    assert.ok(button)
+    assert.match(button.textContent, ide ? /交给 Agent 修复/ : /复制修复指令/)
+    assert.equal(button.dataset.sendAgentPrompt, conflictCommand)
+    const copied = []
+    Object.defineProperty(h.window.navigator, 'clipboard', { value: { writeText: async text => copied.push(text) } })
+    button.click()
+    await tick()
+    if (ide) {
+      assert.ok(h.posted.some(m => m.type === 'sendToCodingAgent' && m.prompt === conflictCommand))
+      assert.deepEqual(copied, [])
+    } else {
+      assert.deepEqual(copied, [conflictCommand])
+      assert.match(h.document.querySelector('#toastBar').textContent, /已复制修复指令/)
+    }
+    assert.doesNotMatch(h.document.querySelector('#toastBar').textContent, /注入/)
+    setWork(h, [{ ...work, state: 'closed' }])
+    h.app.renderActiveTab()
+    assert.equal(body.querySelector('[data-send-mode="merge-conflict"]'), null)
+  } finally { h.dom.window.close() }
+})
+
+
+test('browser repair actions copy the actual review or CI prompt and report clipboard refusal', async () => {
+  const h = domHarness()
+  try {
+    const copied = []
+    const clipboard = { writeText: async text => copied.push(text) }
+    Object.defineProperty(h.window.navigator, 'clipboard', { value: clipboard })
+    setWork(h, [{ ...pr2Work(), ciDiagnosis: { jobName: 'lint', affectedFiles: ['README.md'],
+      category: 'lint', summary: '格式检查失败', suggestedFix: '请修正格式', localCodingAgentCommand: '检查本次修改的文档格式' } }])
+    h.app.renderActiveTab()
+    const buttons = [...h.document.querySelectorAll('[data-send-agent-prompt]')]
+    assert.equal(buttons.length, 2)
+    for (const button of buttons) {
+      assert.match(button.textContent, /复制修复指令/)
+      button.click()
+      await tick()
+    }
+    assert.deepEqual(copied, [pr2Command, '检查本次修改的文档格式'])
+    clipboard.writeText = async () => { throw new Error('permission denied') }
+    buttons[0].click()
+    await tick()
+    assert.match(h.document.querySelector('#toastBar').textContent, /复制失败/)
+    assert.doesNotMatch(h.document.querySelector('#toastBar').textContent, /注入|已复制/)
   } finally { h.dom.window.close() }
 })

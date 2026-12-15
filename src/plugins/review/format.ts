@@ -1,4 +1,5 @@
 /** Turns one agent's model text into one pull-request review: the same summary shape, plus line comments where the diff allows. */
+import { hasExplicitChangeRequest, isNonBlockingReview, reviewConclusion } from '@community-workflows/policy-engine/review-conclusion'
 import type { ReviewAgent, ReviewFile } from './registry.ts'
 
 export const reviewMarker = (id: string, head: string): string => `<!-- dsh-superagent-review:${id}:${head} -->`
@@ -8,7 +9,14 @@ const COMMENT_CAP = 10
 
 /** A comment on one changed line. GitHub's create-review call rejects a file-level comment, so a line outside the diff stays in the summary. */
 export type ReviewComment = { path: string; body: string; line: number; side: 'LEFT' | 'RIGHT' }
-export interface ReviewPost { body: string; comments: ReviewComment[]; summary: string }
+interface ReviewAssessment { blocking: number; advisory: boolean; requiresChanges: boolean }
+export interface ReviewPost {
+  body: string
+  comments: ReviewComment[]
+  summary: string
+  /** Computed per concern, before comments on the same line are combined. Never sent to the forge. */
+  assessment?: ReviewAssessment
+}
 
 /** Right-side and left-side line numbers a review comment can target in a unified diff. */
 export function commentableLines(patch: string): { right: Set<number>; left: Set<number> } {
@@ -63,40 +71,28 @@ function jsonOf(text: string): { summary?: unknown; conclusion?: unknown; nextSt
   } catch { return undefined }
 }
 
-function classifyReviewVerdict(text: string, findingCount: number): 'approved' | 'changes_requested' | 'commented' {
-  if (findingCount > 0) return 'changes_requested'
-  const body = text
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/^\s*>.*$/gm, '')
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/This is by an automated agent,\s*not a human\./gi, '')
-  const clauses = body.split(/[。！？!?；;，,\n]+|\bbut\b|但是|不过|然而|但/iu)
-  const unresolved = clauses.some(c => /部分.*(?:解决|修复)|(?:并非|并未).*(?:解决|修复)|(?:尚未|未完全|未全部|未)(?:被)?(?:解决|修复)|待处理/.test(c)
-    || (/(?:仍有|剩余)/.test(c) && !/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/.test(c)))
-  const defect = clauses.some(c => {
-    const remaining = c.replace(/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/g, '')
-      .replace(/(?:未发现|未见|没有发现|没有|并无|暂无|无)(?:实质性问题|明显问题|明显缺陷|运行时或边界行为影响|安全漏洞|安全风险|漏洞|问题|缺陷|隐患|风险|错误)/g, '')
-      .replace(/(?:\b(?:not|never|no|without)\b|未|不|没有|并非).{0,20}(?:request[ _]?changes|changes[ _]?requested|要求修改|需要修改|需修复)/gi, '')
-    return /request[ _]?changes|changes[ _]?requested|要求修改|需要修改|缺陷|不一致|假陈述|漏|风险|建议修改|建议同时|请修改|需修复/i.test(remaining)
-  })
-  if (defect || unresolved) return 'changes_requested'
-  const cleanNoIssue = /(?:未发现|未见|没有发现|没有|并无|暂无|无|没)(?:任何|实质性|明显|新的)?(?:问题|缺陷|隐患|风险|异常|错误)|\bno\s+(?:issues?|bugs?|problems?|defects?)\s+found\b/i
-  const strippedForUncertain = body.replace(new RegExp(cleanNoIssue.source, 'gi'), '')
-  const uncertain = /\b(?:not|never|cannot|can't|don't|pending|await|wait|if|after|once|unless|until|provided|when|subject)\b|\bno\s+(?:approval|approve)|(?:不|未|没(?:有)?|并非)[^。！？；;，,\n]{0,24}(?:批准|通过|approve|lgtm|合入)|尚未|未能|未予|不予|不应|不能|不要|暂不|没有|并非|评审未|评审尚未|未.*评审通过|待.*(?:测试|修复|确认)|(?:通过|合入).*(?:之后|以后|后再|前提)|(?:如果|若|仅当)/i.test(strippedForUncertain)
-  if (uncertain) return 'commented'
-  return /\bAPPROVE(?:D)?\b|\bLGTM\b|评审通过|同意合入|looks good|(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/i.test(body)
-    || cleanNoIssue.test(body)
-    ? 'approved'
-    : 'commented'
+function assessReview(summary: string, blocking: number, advisory: boolean, conclusion = '', nextStep = ''): ReviewAssessment {
+  // A separate suggestion never cancels an actionable finding in another concern or in the summary.
+  const requiresChanges = blocking > 0 || reviewConclusion(summary) === 'changes_requested'
+    || hasExplicitChangeRequest(conclusion) || hasExplicitChangeRequest(nextStep)
+  return { blocking, advisory: advisory || isNonBlockingReview(summary) || isNonBlockingReview(conclusion), requiresChanges }
 }
 
 function buildReviewConclusionSection(
   summaryText: string,
-  findingCount: number,
+  assessment: ReviewAssessment,
   explicitConclusion?: string,
   explicitNextStep?: string,
 ): string {
-  const verdict = classifyReviewVerdict(summaryText, findingCount)
+  const { blocking: findingCount, advisory, requiresChanges } = assessment
+  const footer = (conclusion: string, nextStep: string) =>
+    `---\n### 最终结论与下一步建议\n- **最终结论**：${conclusion}\n- **下一步动作建议**：${nextStep}`
+  if (advisory) {
+    return requiresChanges
+      ? footer('建议修改后再合入（仅需处理阻塞项）', '请提交者解决阻塞项并推送新提交。非阻塞建议可另行跟踪。')
+      : footer('已评审（仅有非阻塞建议，请维护者复核）', '这些建议可另行跟踪，当前无需为此推送新提交。请维护者核对门禁并作出评审决定。')
+  }
+  const verdict = requiresChanges ? 'changes_requested' : reviewConclusion(summaryText, undefined, true)
   const conclusion = explicitConclusion?.trim() || (
     verdict === 'changes_requested'
       ? (findingCount > 0 ? `建议修改后再合入（共 ${findingCount} 条意见）` : '建议修改后再合入')
@@ -111,7 +107,7 @@ function buildReviewConclusionSection(
         ? '提交者无需改动；请维护者核对门禁状态后推进合入。'
         : '请提交者核对上述说明并按需补充；维护者可在核对门禁后决定是否推进合入。'
   )
-  return `---\n### 最终结论与下一步建议\n- **最终结论**：${conclusion}\n- **下一步动作建议**：${nextStep}`
+  return footer(conclusion, nextStep)
 }
 
 function note(agent: ReviewAgent, body: string): string {
@@ -129,12 +125,22 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
   const comments: ReviewComment[] = []
   const loose: string[] = []
   const seen = new Set<string>()
+  let blocking = 0
+  let advisory = false
   for (const item of Array.isArray(parsed?.comments) ? parsed.comments : []) {
     if (!item || typeof item !== 'object') continue
-    const record = item as { path?: unknown; line?: unknown; side?: unknown; body?: unknown }
+    const record = item as { path?: unknown; line?: unknown; side?: unknown; body?: unknown; blocking?: unknown }
     const path = typeof record.path === 'string' ? record.path : ''
-    const body = typeof record.body === 'string' ? record.body.trim() : ''
-    if (!path || !body) continue
+    const raw = typeof record.body === 'string' ? record.body.trim() : ''
+    if (!path || !raw) continue
+    const identity = JSON.stringify([path, record.side, record.line, raw, record.blocking])
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    const marked = isNonBlockingReview(raw)
+    const optional = record.blocking !== true && (marked || (record.blocking === false && reviewConclusion(raw) !== 'changes_requested'))
+    if (optional) advisory = true
+    else blocking++
+    const body = optional && !marked ? '非阻塞建议：' + raw : raw
     if (comments.length >= COMMENT_CAP) { loose.push(`- \`${path}\`: ${body}`); continue }
     const file = files.find(candidate => candidate.filename === path)
     if (!file) { loose.push(`- \`${path}\`: ${body}`); continue }
@@ -144,10 +150,9 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
     const lines = commentableLines(file.patch ?? '')
     const placed = line > 0 && (side === 'LEFT' ? lines.left.has(line) : lines.right.has(line))
     if (!placed) { loose.push(`- \`${path}\`: ${body}`); continue }
-    const key = `${path}:${side}:${line}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    comments.push({ path, line, side, body: note(agent, body) })
+    const prior = comments.find(comment => comment.path === path && comment.line === line && comment.side === side)
+    if (prior) prior.body += '\n\n' + body.slice(0, 4_000)
+    else comments.push({ path, line, side, body: note(agent, body) })
   }
   const summary = [summaryText, loose.join('\n')].filter(Boolean).join('\n\n').trim()
   if (!summary && !comments.length) return undefined
@@ -156,9 +161,11 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
   const explicitNextStep = typeof parsed?.nextStep === 'string'
     ? parsed.nextStep.trim()
     : (typeof parsed?.next_step === 'string' ? parsed.next_step.trim() : undefined)
-  const footer = buildReviewConclusionSection(shown, comments.length + loose.length, explicitConclusion, explicitNextStep)
+  const assessment = assessReview(summaryText, blocking, advisory, explicitConclusion, explicitNextStep)
+  const footer = buildReviewConclusionSection(shown, assessment, explicitConclusion, explicitNextStep)
   return {
     summary: shown,
+    assessment,
     comments,
     body: `${DISCLOSURE}\n\n**${agent.name}**\n\n${shown.slice(0, 11_500)}\n\n${footer}\n\n${reviewMarker(agent.id, head)}`,
   }
@@ -183,7 +190,16 @@ export function combineReviews(parts: readonly { agent: ReviewAgent; post: Revie
     comments[at] = { ...prior, body: `${prior.body}\n\n${comment.body}` }
   }
   const summary = sections.join('\n\n')
-  const footer = buildReviewConclusionSection(summary, comments.length)
+  const assessments = parts.map(({ post }) => {
+    if (post.assessment) return post.assessment
+    const blocking = post.comments.filter(c => !isNonBlockingReview(c.body)).length
+    return assessReview(post.summary, blocking, blocking < post.comments.length)
+  })
+  const footer = buildReviewConclusionSection(summary, {
+    blocking: assessments.reduce((count, a) => count + a.blocking, 0),
+    advisory: assessments.some(a => a.advisory),
+    requiresChanges: assessments.some(a => a.requiresChanges),
+  })
   return { summary, comments, body: `${DISCLOSURE}\n\n${summary}\n\n${footer}\n\n${markers.join('\n')}` }
 }
 

@@ -176,7 +176,9 @@ test('legacy public labels are conservative, review comments and merged state ne
   }
   for (const verdict of ['approved', 'commented', 'changes_requested'] as const) {
     const view = buildPublicItemDecisionView(item, 'org/repo', { ...emptyTrace, prReviewFeedback: reviewFeedback(verdict) })
-    assert.equal(view.swimlanes[2]!.cards[0]!.status, verdict === 'changes_requested' ? 'blocked' : 'done')
+    assert.equal(view.swimlanes[2]!.cards[0]!.status, 'done')
+    assert.equal(view.reviewFeedback, undefined)
+    if (verdict === 'changes_requested') assert.match(JSON.stringify(view.swimlanes[2]!.cards[0]!.evidence), /评审要求修改/)
     assert.equal(view.evaluations[0]!.axes[3]!.score, verdict === 'approved' ? 100 : null)
   }
   const merged = buildPublicItemDecisionView(item, 'org/repo', emptyTrace)

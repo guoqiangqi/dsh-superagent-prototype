@@ -10,7 +10,7 @@ import {
   type Policy as UpstreamSaPolicy,
   type SourceScope,
   type Trigger as UpstreamSaTrigger,
-} from '../../../superagent/src/core/index.ts'
+} from '@test/superagent-core'
 import {
   discoverCandidateOwnersPaths,
   EgressInterceptedError,

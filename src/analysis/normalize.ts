@@ -1,7 +1,7 @@
 /** Reusable text normalization, bilingual tokenization, code/error/path extraction, and summary helpers for Issue/PR analysis plugins. */
 
 const CODE_FENCE = /```[\s\S]*?```/g
-const HTML_COMMENT = /<!--[\s\S]*?-->/g
+const HTML_COMMENT = /<!--[\s\S]*?(?:-->|$)/g
 const URL_RE = /https?:\/\/[^\s)>]+/gi
 const LINK_REF = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|dup(?:licate)?\s+of|relates?\s+to)\s+#(\d+)/gi
 const ISSUE_REF = /#(\d+)/g
@@ -27,12 +27,18 @@ export interface ExtractedSignals {
 }
 
 /** Strips HTML comments, Markdown fences/formatting, and collapses whitespace into a compact summary. */
-export function cleanSummary(text: string, maxChars = 600): string {
+export function cleanSummary(text: string, maxChars = 600, includeFileReferences = false): string {
   const stripped = (text || '')
     .replace(HTML_COMMENT, ' ')
     .replace(CODE_FENCE, ' ')
-    .replace(URL_RE, ' ')
-    .replace(/[#>*_`~[\]()]/g, ' ')
+    .replace(URL_RE, url => {
+      // Keep a public source location for verification without forwarding the URL, query or credentials.
+      if (!includeFileReferences) return ' '
+      const ref = /^https?:\/\/(?:github|gitcode|atomgit)\.com\/[\w.-]+\/[\w.-]+\/(?:blob|raw)\/[\w.-]+\/((?:[\w.-]+\/)*[\w.-]+\.[a-z0-9]{1,12})(?:#L(\d+))?(?=$|[?#，。])/i.exec(url)
+      return ref ? ` ${ref[1]}${ref[2] ? ` 第 ${ref[2]} 行` : ''} ` : ' '
+    })
+    .replace(/[#>*`~[\]()]/g, ' ')
+    .replace(/(?<![\w./])_+|_+(?![\w./])/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   return stripped.length > maxChars ? `${stripped.slice(0, maxChars)}…` : stripped

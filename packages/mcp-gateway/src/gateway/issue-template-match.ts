@@ -7,6 +7,8 @@
  * must not select a different template and mark the issue ready to submit.
  */
 import type { RepoIssueTemplateSummary } from '../types.ts'
+import { fieldKey, issueSectionLabel, matchesDropdown, sectionForms } from '../../../policy-engine/src/adapters/dsh-sa/issue-templates.ts'
+export { fieldKey, sectionForms }
 
 export interface IssueTemplateScan {
   readonly template?: RepoIssueTemplateSummary
@@ -16,63 +18,12 @@ export interface IssueTemplateScan {
   readonly titlePrefix?: string
 }
 
-const HINT = '(?:必填|必选|选填|可选|required|mandatory|optional)'
-const SECTION_SUFFIX = new RegExp(`(?:\\(${HINT}(?:[/|、]${HINT})*\\)|（${HINT}(?:[/／|、]${HINT})*）|\\[${HINT}(?:[/／|、]${HINT})*\\])+$`, 'i')
 const UNANSWERED = /^(?:无|没有|暂无|未知|不详|待定|略|待填|待补充|none|n\/?a|null|nil|tbd|todo|-+|\/)$/i
 const PLACEHOLDERS = ['', '_noresponse_', 'noresponse', '请填写', '请在此填写']
 
 interface IssueSection {
   readonly label: string
   readonly text: string
-}
-
-/** Compares headings and labels with whitespace, case, and a trailing required mark removed. */
-export function fieldKey(text: string): string {
-  let label = text.replace(/[*_`]/g, '').replace(/\s+/g, '').toLowerCase()
-    .replaceAll('（', '(').replaceAll('）', ')').replaceAll('／', '/')
-  while (label) {
-    const stripped = label.replace(/[:：]+$/, '').replace(SECTION_SUFFIX, '')
-    if (!stripped || stripped === label) return label
-    label = stripped
-  }
-  return label
-}
-
-/** Bilingual and slash-separated aliases of one section key. */
-export function sectionForms(key: string): Set<string> {
-  const language = (part: string): 'zh' | 'en' | undefined => {
-    if (/[()[\]]/.test(part)) return undefined
-    const chinese = /[\u3400-\u9fff]/.test(part)
-    const english = /[a-z]/.test(part)
-    if (chinese && !english) return 'zh'
-    if (english && !chinese) return 'en'
-    return undefined
-  }
-  const forms = new Set<string>([key])
-  let pair: [string, string] | undefined
-  const parenthetical = /^([^()]+)\(([^()]+)\)$/.exec(key)
-  if (parenthetical) {
-    const left = parenthetical[1]!
-    const right = parenthetical[2]!
-    if (new Set([language(left), language(right)]).size === 2 && language(left) && language(right)) pair = [left, right]
-  } else {
-    const parts = key.split('/')
-    const languages = parts.map(language)
-    const switches = languages.flatMap((item, index) => index > 0 && item !== languages[index - 1] ? [index] : [])
-    if (languages.every(item => item) && new Set(languages).size === 2 && switches.length === 1) {
-      const cut = switches[0]!
-      pair = [parts.slice(0, cut).join('/'), parts.slice(cut).join('/')]
-    }
-  }
-  if (pair) {
-    const [left, right] = pair
-    for (const form of [left, right, `${left}/${right}`, `${right}/${left}`, `${left}(${right})`, `${right}(${left})`]) forms.add(form)
-  }
-  for (const form of [...forms]) {
-    if (/[()[\]]/.test(form)) continue
-    for (const part of form.split('/')) if (part) forms.add(part)
-  }
-  return forms
 }
 
 export function titleMatches(title: string, prefix: string): boolean {
@@ -101,11 +52,11 @@ function sectionsOf(body: string): IssueSection[] {
       if (current) lines.push(line)
       continue
     }
-    const heading = !fence ? /^#{1,6}\s+(.+?)\s*$/.exec(line) : undefined
-    if (heading) {
+    const label = !fence ? issueSectionLabel(line) : undefined
+    if (label) {
       flush()
       lines.length = 0
-      current = { label: heading[1]!.trim() }
+      current = { label }
       continue
     }
     if (current) lines.push(line)
@@ -139,7 +90,9 @@ function assignedSections(
   return found
 }
 
-function filled(text: string): boolean {
+function filled(text: string, label: string, template: RepoIssueTemplateSummary): boolean {
+  const dropdown = template.dropdowns?.find(field => field.label === label)
+  if (dropdown) return matchesDropdown(text, dropdown)
   const value = text.replace(/```[^\n]*\n?([\s\S]*?)```/g, '$1').trim()
   const compact = value.replace(/\s+/g, '')
   if (UNANSWERED.test(compact.replace(/[。．.！!？?，,、；;：:]+$/g, ''))) return false
@@ -151,15 +104,16 @@ function missingFields(sections: readonly IssueSection[], template: RepoIssueTem
   const assigned = assignedSections(sections, template)
   return template.requiredFields.filter(field => {
     const text = assigned.get(field)
-    return text === undefined || !filled(text)
+    return text === undefined || !filled(text, field, template)
   })
 }
 
 function bodyMatch(sections: readonly IssueSection[], template: RepoIssueTemplateSummary): boolean {
   const assigned = assignedSections(sections, template)
   const required = template.requiredFields
-  if (required.length >= 2 && required.every(field => assigned.has(field) && filled(assigned.get(field) ?? ''))) return true
-  return !template.titlePrefix && required.some(field => assigned.has(field) && filled(assigned.get(field) ?? ''))
+  const complete = (field: string) => filled(assigned.get(field) ?? '', field, template)
+  if (required.length >= 2 && required.every(complete)) return true
+  return !template.titlePrefix && required.some(complete)
 }
 
 export function matchIssueTemplate(

@@ -43,6 +43,7 @@ const PullDetailSchema = z.object({
 const FileSchema = z.object({ filename: z.string(), status: z.string(), patch: z.string().optional() })
 const ReviewSchema = z.object({ id: z.number().int().optional(), body: z.string().nullish(), commit_id: z.string().optional() })
 const CommentSchema = z.object({
+  commit_id: z.string().nullish(),
   state: z.string().nullish(),
   id: z.number(),
   body: z.string().nullish(),
@@ -114,6 +115,7 @@ export class GithubForge implements Forge {
       const where = comment.path ? `${comment.path}${comment.line != null ? `:${comment.line}` : ''}\n` : ''
       const at = comment.submitted_at ?? comment.created_at ?? undefined
       return [{ id: comment.id, rawId: comment.id, actor: comment.user.login, text: `${where}${comment.body ?? ''}`,
+        ...(comment.commit_id ? { commitId: comment.commit_id } : {}),
         ...(comment.state ? { reviewState: comment.state } : {}),
         ...comment.in_reply_to_id ? { replyTo: comment.in_reply_to_id } : {}, ...at ? { at } : {} }]
     })

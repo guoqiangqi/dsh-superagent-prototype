@@ -1,3 +1,4 @@
+import { reviewConclusion } from '@community-workflows/policy-engine/review-conclusion'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -447,4 +448,91 @@ it('appends structured final conclusion and next-step advice to single and combi
   expect(combined.body).toContain('**最终结论**：建议修改后再合入（共 1 条意见）')
   expect(combined.body).toContain('<!-- dsh-superagent-review:correctness:sha-4 -->')
   expect(combined.body).toContain('<!-- dsh-superagent-review:security:sha-4 -->')
+})
+
+it('keeps a cross-guide follow-up as a comment when combining three favorable review summaries', () => {
+  const path = 'docs/zh/invocation/quick_op_invocation.md'
+  const files = [{ filename: path, status: 'modified', patch: '@@ -73 +73 @@\n-单击\n+点击' }]
+  const body = '术语对齐正确且仅此一处，与 CONTRIBUTING_DOCS.md 第 74 行“统一使用点击而非单击”一致。补充说明（非阻塞）：同一术语在仓库内仍有重复差异，docs/zh/install/quick_install.md 第 27、31 行仍写作“单击”，建议在 issue #7 中另行跟踪，避免扩散范围。'
+  const parts = ['correctness', 'security', 'maintainability'].map(id => {
+    const reviewer = agent(id)
+    const comments = id === 'maintainability' ? [{ path, line: 73, body }] : []
+    const post = reviewPost(reviewer, JSON.stringify({ summary: '本次改动正确，未发现问题。', comments }), 'abc', files)!
+    return { agent: reviewer, post }
+  })
+  const combined = combineReviews(parts, 'abc')
+  for (const post of [parts[2]!.post, combined]) {
+    expect(post.body).toContain('已评审（仅有非阻塞建议，请维护者复核）')
+    expect(post.body).not.toMatch(/建议修改后再合入|请提交者按上述评审意见|评审通过|具备合入条件/)
+    expect(post.comments[0]?.body).toContain(body)
+    expect(post).not.toHaveProperty('event')
+    expect(reviewConclusion(post.body)).toBe('commented')
+  }
+  expect(combined).not.toHaveProperty('assessment')
+  expect(reviewConclusion(combined.body, 'COMMENT')).toBe('commented')
+  expect(reviewConclusion(combined.body, 'REQUEST_CHANGES')).toBe('changes_requested')
+  expect(reviewConclusion(combined.body, 'APPROVE')).toBe('approved')
+})
+
+it('preserves blockers on the same line, in a distinct concern, or in the summary alongside optional advice', () => {
+  const path = 'src/a.ts'
+  const files = [{ filename: path, status: 'modified', patch: '@@ -2 +2 @@\n-old\n+new' }]
+  const optional = { path, line: 2, body: '后续可补充示例。', blocking: false }
+  const required = { path, line: 2, body: '未处理空列表。' }
+  const part = (comments: unknown[], summary = 'LGTM', conclusion = '') => {
+    const reviewer = agent('correctness')
+    return { agent: reviewer, post: reviewPost(reviewer, JSON.stringify({ summary, conclusion, comments }), 'abc', files)! }
+  }
+  const advice = part([optional])
+  expect(advice.post.comments[0]?.body).toContain('非阻塞建议：后续可补充示例。')
+  for (const parts of [
+    [part([optional, required])],
+    [advice, part([required])],
+    [advice, part([], '还有安全风险，合入前必须修复。')],
+    [part([optional], '请核对边界。', 'REQUEST_CHANGES')],
+    [part([optional, { ...required, blocking: false, body: '非阻塞建议之外，必须修复空列表崩溃。' }])],
+  ]) {
+    const combined = combineReviews(parts, 'abc')
+    expect(combined.comments).toHaveLength(1)
+    expect(combined.body).toContain('建议修改后再合入（仅需处理阻塞项）')
+    expect(combined.body).not.toContain('评审通过')
+    expect(reviewConclusion(combined.body)).toBe('changes_requested')
+  }
+  expect(part([optional, required]).post.comments[0]?.body).toContain(required.body)
+})
+
+it('preserves advisory and required findings moved outside the diff', () => {
+  const reviewer = agent('maintainability')
+  for (const [body, expected] of [
+    ['Non-blocking: consider adding a link in a follow-up.', 'commented'],
+    ['Nit: consider renaming the example.', 'commented'],
+    ['The example silently drops empty input.', 'changes_requested'],
+  ] as const) {
+    const post = reviewPost(reviewer, JSON.stringify({ summary: 'LGTM', comments: [{ path: 'old.md', body, line: 99 }] }), 'abc', [])!
+    const combined = combineReviews([{ agent: reviewer, post }], 'abc')
+    expect(combined.comments).toHaveLength(0)
+    expect(combined.summary).toContain(body)
+    expect(reviewConclusion(combined.body)).toBe(expected)
+  }
+})
+
+it('keeps an explicitly out-of-scope observation neutral without masking current PR findings', () => {
+  const note = '本仓库其他文件（如 docs/zh/invocation/quick_op_invocation.md 第 73 行）仍有“单击”，但这超出本 PR 声明的范围，不构成对本次改动的正确性问题。'
+  const review = [
+    '**Correctness**', '本次改动与 PR 描述相符。' + note,
+    '**Security**', '从安全维度看无实质问题，无需提出意见。',
+    '**Maintainability**', '该改动不存在可维护性层面的问题。',
+  ].join('\n\n')
+  expect(reviewConclusion(review)).toBe('commented')
+  expect(reviewConclusion(review, 'REQUEST_CHANGES')).toBe('changes_requested')
+  expect(reviewConclusion(review, 'APPROVE')).toBe('approved')
+  for (const mixed of [
+    '本次修改仍有越界风险，' + note,
+    note + '但本次修改仍有越界风险。',
+    review + '\n合入前必须修复当前文件。',
+    note.replace('超出本 PR 声明的范围，不构成', '属于本 PR 声明的范围，构成'),
+    '本次修改仍有缺陷。另一个文件超出本 PR 声明的范围，不构成对本次改动的正确性问题。',
+  ]) {
+    expect(reviewConclusion(mixed)).toBe('changes_requested')
+  }
 })

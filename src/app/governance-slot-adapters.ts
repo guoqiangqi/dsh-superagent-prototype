@@ -16,6 +16,7 @@ import {
   assertSlotPluginAssets,
   matchesAnyGlob,
   matchingVerificationRules,
+  resolveVerificationRequirement,
   matchesTargetBranch,
   type CompiledPolicy,
   type PolicyScopeDiff,
@@ -426,15 +427,9 @@ export class GovernanceSlotAdapters {
     if (!this.flags.externalCiNpuOrchestrator) {
       return this.disabled('externalCiNpuOrchestrator', '外部 CI/NPU 队列调度与动态裁剪')
     }
-    const paths = input.changedPaths
-    const rules = matchingVerificationRules(input.compiled, input.targetBranch, paths)
-    const jobs = new Set(rules.flatMap(rule => rule.requiredCiJobs))
-    const hw = new Set(rules.flatMap(rule => rule.requiredHardwareLabels))
-    const highRiskProtected = hw.size > 0
-    const isDocOnlyExempt = paths.length > 0
-      && input.compiled.business.workflow.requireCiForMerge !== true
-      && !jobs.size && !hw.size
-      && paths.every(p => matchesAnyGlob(input.compiled.verification.docOnlyExemptGlobs, p))
+    const { requiredCiJobs, requiredHardwareLabels, isDocOnlyExempt } =
+      resolveVerificationRequirement(input.compiled, input.targetBranch, input.changedPaths)
+    const highRiskProtected = requiredHardwareLabels.length > 0
 
     const queuePriority: 'high' | 'standard' | 'low' = highRiskProtected
       ? 'high'
@@ -458,13 +453,13 @@ export class GovernanceSlotAdapters {
       pluginId: 'ci-orchestrator-adapter',
       summary: isDocOnlyExempt
         ? '纯文档改动命中 NPU/CI 豁免策略'
-        : `CI/NPU 编排计划：priority=${queuePriority}，jobs=${jobs.size}，hw=${[...hw].join(',') || 'none'}`,
+        : `CI/NPU 编排计划：priority=${queuePriority}，jobs=${requiredCiJobs.length}，hw=${requiredHardwareLabels.join(',') || 'none'}`,
       payload: {
         queuePriority,
         highRiskProtected,
         isDocOnlyExempt,
-        requiredCiJobs: [...jobs],
-        requiredHardwareLabels: [...hw],
+        requiredCiJobs,
+        requiredHardwareLabels,
         allowBoundedFlakyRerun,
       },
     })
@@ -475,8 +470,8 @@ export class GovernanceSlotAdapters {
       queuePriority,
       highRiskProtected,
       isDocOnlyExempt,
-      requiredCiJobs: [...jobs],
-      requiredHardwareLabels: [...hw],
+      requiredCiJobs,
+      requiredHardwareLabels,
       allowBoundedFlakyRerun,
       maxFlakyReruns,
       evidence,

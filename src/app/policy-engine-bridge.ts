@@ -1698,7 +1698,7 @@ export class PolicyEngineBridge {
                 && ((newOp && oldOp) ? oldOp === newOp : old.kind === kind)
               ) {
                 this.stateStore.updateDraftStatus(old.draftId, 'rejected', 'system:superseded')
-                this.pruneResolvedDraftFromCaches(old.actionId, old.draftId)
+                this.pruneResolvedDraftFromCaches(old.draftId)
               }
             }
           }
@@ -1726,6 +1726,16 @@ export class PolicyEngineBridge {
             status: 'pending',
             createdAt: nowIso,
           })
+          // Gate ③ entries are frozen. Replace this entry only after persistence
+          // succeeds, keeping the local counter solely as diagnostic metadata in SQLite.
+          if (last) {
+            gated.draftQueue[gated.draftQueue.length - 1] = Object.freeze({
+              ...last,
+              actionId: draftId,
+              routedMaintainers: mergedRouted,
+              payload: { ...last.payload, __draftId: draftId },
+            })
+          }
           recordRecentEgress({
             deliveryState: 'pending_review_draft',
             draftId,
@@ -3037,7 +3047,7 @@ export class PolicyEngineBridge {
       }
 
       const updated = this.stateStore.updateDraftStatus(input.draftId, input.decision, input.operatorLogin)
-      this.pruneResolvedDraftFromCaches(existing.actionId, input.draftId)
+      this.pruneResolvedDraftFromCaches(input.draftId)
 
       // Cascade-resolve sibling pending drafts for the same governance step so the maintainer never has to click twice
       // and stale companion drafts never linger in the queue.
@@ -3046,7 +3056,7 @@ export class PolicyEngineBridge {
         const siblingStatus = input.decision === 'rejected' ? 'rejected' : 'approved'
         for (const sib of cascadingDrafts) {
           this.stateStore.updateDraftStatus(sib.draftId, siblingStatus, input.operatorLogin)
-          this.pruneResolvedDraftFromCaches(sib.actionId, sib.draftId)
+          this.pruneResolvedDraftFromCaches(sib.draftId)
           cascadedDraftIds.push(sib.draftId)
         }
       }
@@ -3179,7 +3189,7 @@ export class PolicyEngineBridge {
       const dRepo = d.repoKey?.trim().toLowerCase()
       if (expectedRepo && expectedRepo !== 'default/repo' && dRepo && dRepo !== 'default/repo' && dRepo !== expectedRepo) continue
       this.stateStore.updateDraftStatus(d.draftId, 'rejected', actor)
-      this.pruneResolvedDraftFromCaches(d.actionId, d.draftId)
+      this.pruneResolvedDraftFromCaches(d.draftId)
       closedDraftIds.push(d.draftId)
     }
 
@@ -3261,7 +3271,7 @@ export class PolicyEngineBridge {
       const dRepo = d.repoKey?.trim().toLowerCase()
       if (expectedRepo && expectedRepo !== 'default/repo' && dRepo && dRepo !== 'default/repo' && dRepo !== expectedRepo) continue
       this.stateStore.updateDraftStatus(d.draftId, 'rejected', `card-decision:${input.operatorLogin}`)
-      this.pruneResolvedDraftFromCaches(d.actionId, d.draftId)
+      this.pruneResolvedDraftFromCaches(d.draftId)
       closedDraftIds.push(d.draftId)
     }
     return closedDraftIds
@@ -3294,19 +3304,15 @@ export class PolicyEngineBridge {
     }
   }
 
-  private pruneResolvedDraftFromCaches(actionId: string, draftId?: string): void {
+  private pruneResolvedDraftFromCaches(draftId: string): void {
     for (const rawForge of this.rawForgeBySource.values()) {
       const gated = this.gatedForgeCache.get(rawForge)
       if (!gated || !Array.isArray(gated.draftQueue)) continue
       for (let i = gated.draftQueue.length - 1; i >= 0; i -= 1) {
         const entry = gated.draftQueue[i]
         if (!entry) continue
-        const entryDraftId = typeof entry.payload?.__draftId === 'string' ? entry.payload.__draftId : undefined
-        if (draftId && entryDraftId) {
-          if (entryDraftId === draftId) gated.draftQueue.splice(i, 1)
-        } else if (entry.actionId === actionId || (draftId && entry.actionId === draftId)) {
-          gated.draftQueue.splice(i, 1)
-        }
+        const entryDraftId = typeof entry.payload.__draftId === 'string' ? entry.payload.__draftId : entry.actionId
+        if (entryDraftId === draftId) gated.draftQueue.splice(i, 1)
       }
     }
   }

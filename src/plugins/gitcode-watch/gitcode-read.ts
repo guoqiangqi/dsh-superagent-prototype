@@ -1,5 +1,6 @@
 /** Read-only GitCode conversation, review discussion, and CI inspection for assessments and `orchestrator_read`. */
 import type { ContextMessage, ContextPart, ThreadContext } from '../../sources/kind.ts'
+import { locateGitcodeNotes } from '../../hosting/gitcode-review.ts'
 import { clientOf } from './gitcode-channel.ts'
 import { isHumanGitcodeLogin, unwrapTwinProvenance } from './gitcode-trigger.ts'
 import type { GitcodeConfig } from './gitcode.ts'
@@ -111,7 +112,7 @@ async function conversation(client: NonNullable<ReturnType<typeof clientOf>>, nu
   }
   if (pr) {
     if (page === 1) {
-      const pullNotes = await client.list(`pulls/${number}/comments`, {}, signal) as Note[]
+      const pullNotes = await locateGitcodeNotes(client, await client.list(`pulls/${number}/comments`, {}, signal) as Note[], signal)
       const seen = new Set(messages.map(message => message.id))
       messages.push(...everyNote(pullNotes, provCtx).filter(message => !seen.has(message.id)))
     }
@@ -161,7 +162,7 @@ export async function readGitcode(config: Record<string, unknown> | undefined, r
   }
   if (section === 'thread') {
     if (!match[4]) throw new Error('Name the review thread by one of its comments: gitcode/pulls/<number>/thread/<comment-id>')
-    const listed = await client.list(`pulls/${number}/comments`, {}, signal) as Note[]
+    const listed = await locateGitcodeNotes(client, await client.list(`pulls/${number}/comments`, {}, signal) as Note[], signal)
     const messages = discussion(listed, pageOrId, provCtx)
     if (!messages.length) throw new Error('No review comment of this PR has that id')
     return { messages }
@@ -199,6 +200,7 @@ export async function readGitcode(config: Record<string, unknown> | undefined, r
   if (!Number.isInteger(page) || page < 1) throw new Error('Page must be a positive integer')
   const listed = await client.get<Note[]>(`${path}/comments?per_page=20&page=${page}`, signal)
   const rows = Array.isArray(listed) ? listed : []
+  if (kind === 'pulls') await locateGitcodeNotes(client, rows, signal)
   const messages = everyNote(rows, provCtx)
   return {
     messages,
@@ -227,7 +229,7 @@ export const gitcodeThreadContext: ThreadContext<GitcodeConfig> = {
       ...(config.trustedMirrorBots?.length ? { trustedMirrorBots: config.trustedMirrorBots } : {}),
     }
     if (trigger.meta.kind === 'inline' && part !== 'thread') {
-      const listed = await client.list(`pulls/${number}/comments`) as Note[]
+      const listed = await locateGitcodeNotes(client, await client.list(`pulls/${number}/comments`) as Note[])
       const messages = discussion(listed, String(trigger.meta.commentId ?? ''), provCtx).slice(0, 1)
       return { messages, body: { status: 'review_thread', messages }, status: 'review_thread' }
     }

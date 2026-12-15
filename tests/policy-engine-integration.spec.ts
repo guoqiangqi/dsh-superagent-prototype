@@ -3339,7 +3339,10 @@ locked_floors:
         state: 'handed_over', timedOutWithChecklist: true, pendingInFlightActions: [pendingLease.leaseId],
       })
       bridge.resumeTakeover('community:pr:91', 'maint-alice')
-      const actionId = host.gatedForge.draftQueue.find((d: { payload?: { __draftId?: string }; actionId?: string }) => d.payload?.__draftId === draftId)?.actionId ?? draftId
+      const gated = forges.require('github') as unknown as { draftQueue: unknown[] }
+      expect(gated.draftQueue[0]).toMatchObject({ actionId: draftId, payload: { __draftId: draftId } })
+      const actionId = host.gatedForge.draftQueue.find((d: { payload?: { __draftId?: string }; actionId?: string }) => d.payload?.__draftId === draftId)?.actionId
+      expect(actionId).toBe(draftId)
       const one = gateway.reviewHeldDraft('test-token', { actionId, decision: 'approve' })
       await started
       const two = bridge.resolveDraft({ draftId, decision: 'approved', operatorLogin: 'core-bob' })
@@ -4151,6 +4154,7 @@ it('keeps all 7 external-dependency GovernanceSlotAdapters OFF by default and va
     })
     expect(highRiskPlan.enabled && highRiskPlan.highRiskProtected).toBe(true)
     expect(highRiskPlan.enabled && highRiskPlan.requiredHardwareLabels).toEqual(['npu-a2'])
+    expect(highRiskPlan.enabled && highRiskPlan.requiredCiJobs).toEqual(['ci-npu-ut'])
     expect(highRiskPlan.enabled && highRiskPlan.allowBoundedFlakyRerun).toBe(true)
 
     const exhaustedFlaky = enabledBridge.slotAdapters.planExternalCiNpuOrchestration({

@@ -12,6 +12,7 @@ import type {
   MountedSemanticAsset,
   PluginManifest,
   ResolveExecutionPlanFn,
+  VerificationRequirement,
   WorkflowPluginSlotId,
 } from '../types/index.ts'
 
@@ -24,6 +25,29 @@ export function matchingVerificationRules(compiled: CompiledPolicy, branch: stri
   return compiled.verification.rules.filter(rule =>
     matchesTargetBranch(rule.targetBranches, branch)
     && (!paths.length || !rule.paths.length || paths.some(path => matchesAnyGlob(rule.paths, path))))
+}
+
+/** A missing PR diff cannot waive branch checks. An Issue with no files does not schedule PR verification. */
+export function resolveVerificationRequirement(
+  compiled: CompiledPolicy,
+  branch: string,
+  paths: readonly string[],
+  kind: 'pr' | 'issue' = 'pr',
+): VerificationRequirement {
+  const rules = kind === 'issue' && !paths.length ? [] : matchingVerificationRules(compiled, branch, paths)
+  const requiredCiJobs = uniqueStrings(rules.flatMap(rule => rule.requiredCiJobs))
+  const requiredHardwareLabels = uniqueStrings(rules.flatMap(rule => rule.requiredHardwareLabels))
+  const isDocOnlyExempt = kind === 'pr' && paths.length > 0
+    && compiled.business.workflow.requireCiForMerge !== true
+    && !requiredCiJobs.length && !requiredHardwareLabels.length
+    && paths.every(path => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, path))
+  return Object.freeze({
+    matchedRuleIds: uniqueStrings(rules.map(rule => rule.id)),
+    requiredCiJobs,
+    requiredHardwareLabels,
+    optionalCiJobs: uniqueStrings(rules.flatMap(rule => rule.optionalCiJobs)),
+    isDocOnlyExempt,
+  })
 }
 
 export const resolveExecutionPlan: ResolveExecutionPlanFn = (
@@ -109,24 +133,10 @@ export const resolveExecutionPlan: ResolveExecutionPlanFn = (
   })
 
   // 4. Resolve verification matrix (required CI jobs, NPU hardware tags, doc-only exemption)
-  // An explicit empty changeset has no files to schedule. Live adapters conservatively
-  // apply all branch rules if the platform cannot establish the changed file list.
-  const matchedRules = input.changedPaths.length ? matchingVerificationRules(compiled, input.targetBranch, input.changedPaths) : []
-  const isDocOnlyExempt = input.changedPaths.length > 0
-    && compiled.business.workflow.requireCiForMerge !== true
-    && input.changedPaths.every(path => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, path))
-    && !matchedRules.some(rule => rule.requiredCiJobs.length || rule.requiredHardwareLabels.length)
-
   return Object.freeze({
     runnablePlugins: Object.freeze(runnablePlugins),
     mountedAssets: Object.freeze(mountedAssets),
-    verification: Object.freeze({
-      matchedRuleIds: uniqueStrings(matchedRules.map(r => r.id)),
-      requiredCiJobs: isDocOnlyExempt ? Object.freeze([]) : uniqueStrings(matchedRules.flatMap(r => r.requiredCiJobs)),
-      requiredHardwareLabels: isDocOnlyExempt ? Object.freeze([]) : uniqueStrings(matchedRules.flatMap(r => r.requiredHardwareLabels)),
-      optionalCiJobs: uniqueStrings(matchedRules.flatMap(r => r.optionalCiJobs)),
-      isDocOnlyExempt,
-    }),
+    verification: resolveVerificationRequirement(compiled, input.targetBranch, input.changedPaths, input.stage.startsWith('P') ? 'pr' : 'issue'),
     sandboxConstraints: Object.freeze({
       injectPlatformCredentials: false,
       allowPushExternalFork: false,

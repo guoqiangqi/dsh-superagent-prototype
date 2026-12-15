@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AutoResponderSettingsSchema } from '../src/plugins/auto-responder/settings.ts'
-import { AUTO_RESPONDER_MARKER, formatAutoResponseComment } from '../src/plugins/auto-responder/respond.ts'
+import { AUTO_RESPONDER_MARKER, autoResponderPrompt, formatAutoResponseComment } from '../src/plugins/auto-responder/respond.ts'
 import {
   ISSUE_VERIFY_MARKER, formatIssueVerificationComment, issueVerificationPrompt, parseIssueVerification,
   redactSandboxOutput, sanitizedSandboxEnv, verdictLabel,
@@ -103,4 +103,28 @@ describe('issue validity verification & attribution', () => {
     expect(redacted).not.toContain('sk-1234567890')
     expect(redacted).not.toContain('user:pass')
   })
+})
+
+it('keeps document locations intact in prompts and asks for missing documentary evidence only', () => {
+  const current = {
+    number: 7, pull: false, state: 'open' as const, author: 'dev', labels: [],
+    title: '[Experience Request|体验需求]: 算子调用指南下载指引用词与文档规范不一致',
+    body: '[指南](https://gitcode.com/org/repo/blob/master/docs/zh/invocation/quick_op_invocation.md#L73) 对照 \x60docs/CONTRIBUTING_DOCS.md\x60 第 74 行。<!-- hidden note --> https://example.org/a?private=123',
+  }
+  for (const prompt of [
+    issueVerificationPrompt({ current, sourceSnippets: [], recentMerged: [], resolved: [] }),
+    autoResponderPrompt(current, [], []),
+  ]) {
+    expect(prompt).toContain('docs/zh/invocation/quick_op_invocation.md 第 73 行')
+    expect(prompt).toContain('docs/CONTRIBUTING_DOCS.md 第 74 行')
+    expect(prompt).toContain('文档反馈')
+    expect(prompt).not.toMatch(/CONTRIBUTING DOCS|private=123|hidden note|https:/)
+  }
+  const draft = parseIssueVerification('{"verdict":"needs_more_info","summary":"目前无法核实。"}', [])!
+  for (const text of [formatIssueVerificationComment(draft, current), formatAutoResponseComment(null, [], [], draft, current)]) {
+    expect(text).toContain('文档版本、章节或原文片段')
+    expect(text).not.toMatch(/复现步骤|环境信息|错误日志|欢迎直接关闭/)
+  }
+  const bug = { ...current, title: '按指南操作后进程崩溃' }
+  expect(formatAutoResponseComment(null, [], ['README.md'], draft, bug)).toContain('复现步骤')
 })

@@ -559,7 +559,7 @@ export class CommunityDispatch {
     }
     if (publishStandalone) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
-      await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft))
+      await this.publishOnce(forge, current.number, false, comments, ISSUE_VERIFY_MARKER, formatIssueVerificationComment(draft, current))
       this.notifyMain({
         source: forge.source, plugin: 'issue-verify', place: 'issue', number: current.number,
         outcome: draft.verdict, blocked: false, detail: draft.summary,
@@ -629,7 +629,7 @@ export class CommunityDispatch {
       return
     }
     const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
-    const body = formatAutoResponseComment(draft, resolved, docSnippets.map(d => d.path), verification)
+    const body = formatAutoResponseComment(draft, resolved, docSnippets.map(d => d.path), verification, current)
     await this.publishOnce(forge, current.number, false, comments, AUTO_RESPONDER_MARKER, body)
     this.corpus.recordEvent({
       source: forge.source, repo: forge.repository, plugin: 'auto-responder', kind: 'issue',

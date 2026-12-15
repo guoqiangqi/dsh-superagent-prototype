@@ -13,7 +13,77 @@ import type { ReviewFile } from '../plugins/review/registry.ts'
 const exec = promisify(execFile)
 export interface GitcodePull { number: number; title: string; body: string; head: string; base: string; state: string; author?: string }
 interface RawFile { filename?: string; status?: string | null; patch?: string | { diff?: string } }
-interface RawNote {
+interface GitcodeNotePosition {
+  new_path?: string
+  old_path?: string
+  new_line?: number
+  old_line?: number
+  head_sha?: string
+}
+interface LocatedNote {
+  id?: number | string
+  comment_type?: string
+  updated_at?: string
+  diff_position?: { start_new_line?: number; start_old_line?: number }
+  position?: GitcodeNotePosition | number
+  path?: string | null
+  line?: number | null
+  new_line?: number | null
+  old_line?: number | null
+  commit_id?: string | null
+  reply?: LocatedNote[]
+}
+const notePositions = new WeakMap<GitcodeClient, Map<string, GitcodeNotePosition>>()
+
+/** GitCode v5 lists diff comments without paths. Only fetch missing anchors, never infer a file from the prose. */
+export async function locateGitcodeNotes<T extends LocatedNote>(client: GitcodeClient, notes: T[], signal?: AbortSignal): Promise<T[]> {
+  const cache = notePositions.get(client) ?? new Map<string, GitcodeNotePosition>()
+  notePositions.set(client, cache)
+  const queue: LocatedNote[] = []
+  const collect = (rows: LocatedNote[]): void => {
+    for (const row of rows) {
+      if (row.diff_position || row.comment_type === 'diff_comment' || typeof row.position === 'object') queue.push(row)
+      if (row.reply?.length) collect(row.reply)
+    }
+  }
+  collect(notes)
+  if (!queue.length) return notes
+  const deadline = AbortSignal.timeout(3000)
+  const bounded = signal ? AbortSignal.any([deadline, signal]) : deadline
+  const load = async (): Promise<void> => {
+    while (queue.length) {
+      signal?.throwIfAborted()
+      const note = queue.pop()!
+      const id = String(note.id ?? '')
+      const key = id + ':' + (note.updated_at ?? '')
+      let pos = (typeof note.position === 'object' && note.position) || cache.get(key)
+      if (!pos && !note.path && /^\d+$/.test(id) && !bounded.aborted) {
+        try {
+          const detail = await client.get<{ id?: number | string; position?: GitcodeNotePosition }>(`pulls/comments/${id}`, bounded)
+          if (String(detail?.id) === id && detail.position && typeof detail.position === 'object') {
+            pos = detail.position
+            if (cache.size >= 512) cache.delete(cache.keys().next().value!)
+            cache.set(key, pos)
+          }
+        } catch (error) {
+          signal?.throwIfAborted()
+          if (error instanceof GitcodeError && (error.status === 429 || error.status === 403)) queue.length = 0
+        }
+      }
+      const right = note.new_line ?? pos?.new_line ?? note.diff_position?.start_new_line
+      const left = note.old_line ?? pos?.old_line ?? note.diff_position?.start_old_line
+      const line = note.line ?? right ?? left
+      const path = note.path ?? (right != null ? pos?.new_path : pos?.old_path ?? pos?.new_path)
+      if (typeof path === 'string' && !/[\x00-\x1f]/.test(path)) note.path = path
+      if (typeof line === 'number' && Number.isSafeInteger(line) && line > 0) note.line = line
+      if (!note.commit_id && typeof pos?.head_sha === 'string' && /^[a-f0-9]{40,64}$/i.test(pos.head_sha)) note.commit_id = pos.head_sha
+    }
+  }
+  await Promise.all([load(), load()])
+  return notes
+}
+
+interface RawNote extends LocatedNote {
   id?: number | string
   body?: string | null
   path?: string | null
@@ -74,7 +144,7 @@ export async function gitcodeFiles(client: GitcodeClient, number: number, signal
 }
 /** Comment bodies already on the pull request, used as review markers, history (with line numbers), and earlier discussion. */
 export async function gitcodeNotes(client: GitcodeClient, number: number, signal?: AbortSignal): Promise<{ body: string; path?: string; line?: number; commit?: string }[]> {
-  const pull = await client.list(`pulls/${number}/comments`, {}, signal) as RawNote[]
+  const pull = await locateGitcodeNotes(client, await client.list(`pulls/${number}/comments`, {}, signal) as RawNote[], signal)
   const flatten = (rows: readonly RawNote[]): { body: string; path?: string; line?: number; commit?: string }[] =>
     rows.flatMap(note => {
       const line = note.line ?? note.new_line ?? note.old_line ?? undefined

@@ -296,7 +296,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.deepEqual(secretCheck.matchedVerification.requiredHardwareLabels, ['npu:A2'])
     assert.equal(secretCheck.matchedVerification.isDocOnlyExempt, false)
 
-    // Doc-only PR gets `isDocOnlyExempt: true` and zero NPU hardware requirement
+    // The demo requires CI even for documentation. Its NPU job is scoped to operator code.
     const docCheckRes = await httpCall(`/gateway/api/contributor/precheck`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
@@ -309,7 +309,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     })
     const docCheck = await docCheckRes.json() as any
     assert.equal(docCheck.readyToSubmit, true)
-    assert.equal(docCheck.matchedVerification.isDocOnlyExempt, true)
+    assert.equal(docCheck.matchedVerification.isDocOnlyExempt, false)
     assert.deepEqual(docCheck.matchedVerification.requiredHardwareLabels, [])
 
     // Collision search redirects duplicate/overlapping ForeachAdd report to active `GT-2026-104`
@@ -325,7 +325,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const collisionData = await collisionRes.json() as any
     assert.equal(collisionData.readyToSubmit, true)
     assert.ok(collisionData.collisions.length >= 1)
-    assert.equal(collisionData.collisions[0].redirectGoalTicket.ticketId, 'issue#10680')
+    assert.equal(collisionData.collisions[0].redirectGoalTicket.ticketId, 'GT-2026-104')
+    assert.ok(!collisionData.collisions.some((hit: { number: number }) => hit.number === 10680))
 
     // Contributor progress view exposes transparent waiting status & CI diagnosis, with ZERO internal credit score fields
     const overviewRes = await httpCall(`/gateway/api/contributor/overview`, {
@@ -1752,10 +1753,10 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       // Flip live forge online and approve SQLite-persisted draft -> syncs back to `stateStore` AND posts to forge!
       forgeConfigured = true
       const inboxBefore = await mounted.service.getMaintainerInbox('demo-pat-east_yang')
-      assert.ok(inboxBefore.cards.some(c => c.heldDraft?.actionId === 'egress-sql-99'))
+      assert.ok(inboxBefore.cards.some(c => c.heldDraft?.actionId === 'draft_sql_1'))
 
       const approved = await mounted.service.reviewHeldDraft('demo-pat-east_yang', {
-        actionId: 'egress-sql-99',
+        actionId: 'draft_sql_1',
         decision: 'approve',
       })
       assert.equal(approved.ok, true)
@@ -1941,17 +1942,17 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
 
       // C. Both drafts hydrated; then Admin Panel (3082) resolves `draft_admin_102` -> gateway MUST prune it on next read
       const inbox1 = await mounted.service.getMaintainerInbox('demo-pat-east_yang')
-      assert.ok(inbox1.cards.some(c => c.heldDraft?.actionId === 'egress-label-101'))
-      assert.ok(inbox1.cards.some(c => c.heldDraft?.actionId === 'egress-admin-102'))
+      assert.ok(inbox1.cards.some(c => c.heldDraft?.actionId === 'draft_label_101'))
+      assert.ok(inbox1.cards.some(c => c.heldDraft?.actionId === 'draft_admin_102'))
 
       stateStore.updateDraftStatus('draft_admin_102', 'approved', 'ops_admin')
       const inbox2 = await mounted.service.getMaintainerInbox('demo-pat-east_yang')
-      assert.equal(inbox2.cards.some(c => c.heldDraft?.actionId === 'egress-admin-102'), false)
-      assert.ok(inbox2.cards.some(c => c.heldDraft?.actionId === 'egress-label-101'))
+      assert.equal(inbox2.cards.some(c => c.heldDraft?.actionId === 'draft_admin_102'), false)
+      assert.ok(inbox2.cards.some(c => c.heldDraft?.actionId === 'draft_label_101'))
 
       // D. Approving non-comment `set_labels` draft executes `setLabels` via `resolveDraft` instead of posting JSON as a comment!
       const labelApproved = await mounted.service.reviewHeldDraft('demo-pat-east_yang', {
-        actionId: 'egress-label-101',
+        actionId: 'draft_label_101',
         decision: 'approve',
       })
       assert.equal(labelApproved.ok, true)
@@ -2552,7 +2553,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.ok(listToolsNoRepo.result.tools.some((t: any) => t.name === 'community_list_repositories'))
       const whoamiTool = listToolsNoRepo.result.tools.find((t: any) => t.name === 'community_whoami')
       assert.ok(whoamiTool.inputSchema.properties.repo, 'multi-repo tools/list exposes the repo argument')
-      assert.ok(whoamiTool.inputSchema.required.includes('repo'), 'repo is required when no X-Community-Repo header selects a repository')
+      assert.deepEqual(whoamiTool.inputSchema.anyOf, [{ required: ['repo'] }, { required: ['repository'] }], 'a repository selector is required when no X-Community-Repo header selects a repository')
 
       const listReposRpc = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
@@ -3085,6 +3086,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
         repoPolicy: { found: false, branch: 'main', commitSha: 'none' },
       }),
       listDrafts: () => [],
+      startTakeover: () => ({}) as never,
+      resumeTakeover: () => ({}) as never,
       isTicketTakenOver: () => false,
     }
     const ticket = {
@@ -5528,7 +5531,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(found[0]?.redirectGoalTicket?.neededContribution, matching.neededContribution)
     }
     const decision = { decisionId: 'd1', revision: 1, kind: 'competing_pr_selection' as const, summary: 'tensorcache allocator corruption', primaryNumber: 91, relatedNumbers: [], confirmedBy: 'maintainer', confirmedAt: '2026-12-10' }
-    assert.equal(detectSubmissionCollisions({ ...base, items: [], decisions: [decision] })[0]?.redirectGoalTicket?.ticketId, 'pr#91')
+    assert.equal(detectSubmissionCollisions({ ...base, items: [item('pr', 91, { title: 'other' })], decisions: [decision] })[0]?.redirectGoalTicket?.ticketId, 'pr#91')
     assert.deepEqual(detectSubmissionCollisions({ ...base, items: [], decisions: [{ ...decision, goalTicketId: matching.ticketId }], openTickets: [unrelated, matching] })[0]?.redirectGoalTicket, { ticketId: matching.ticketId, title: matching.title, neededContribution: matching.neededContribution })
   })
 
@@ -6042,7 +6045,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
           prReviewFeedback: {
             verdict: 'changes_requested' as const, verdictLabel: '需修改',
             reviewers: ['Correctness'], findingCount: 1, summary: '空列表未校验导致异常',
-            findings: [{ id: 'f1', reviewer: 'Correctness', path: 'src/a.ts', line: 12, body: '未判空', updatedAt: now }],
+            findings: [{ reviewer: 'Correctness', path: 'src/a.ts', line: 12, excerpt: '未判空', updatedAt: now }],
+            localCodingAgentCommand: '',
           },
         },
         {
@@ -6056,6 +6060,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
             verdict: 'approved' as const, verdictLabel: '已通过',
             reviewers: ['Correctness'], findingCount: 0, summary: '逻辑清晰，具备合入条件',
             findings: [],
+            localCodingAgentCommand: '',
           },
         },
       ] : []),
@@ -6067,6 +6072,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
           verdict: 'approved', verdictLabel: '已通过',
           reviewers: ['Correctness'], findingCount: 0, summary: '逻辑清晰，具备合入条件',
           findings: [],
+          localCodingAgentCommand: '',
         },
       },
     ]

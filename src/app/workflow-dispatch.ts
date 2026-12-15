@@ -314,11 +314,11 @@ export class WorkflowDispatch {
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
       : rawChosen
     const builtInOwners = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
-    let chosen = !pull && !existingResponsible.length && this.policyEngine?.getFeatureFlags().thirdPartySlotManifestLoader
+    const chosen = !pull && !existingResponsible.length && this.policyEngine?.getFeatureFlags().thirdPartySlotManifestLoader
       ? await this.policyEngine.slotAdapters.chooseIssueOwners(this.policyEngine, {
           repoKey: forge.repository, source: forge.source, number, owners: builtInOwners,
         }) : builtInOwners
-    // `dsh-maintainer-triage` may reorder or narrow the OWNERS pool. Handles outside that pool are ignored.
+    // Compare against the actual slot decision. Profile advice has no assignment authority.
     if (!existingResponsible.length && this.policyEngine?.getFeatureFlags().externalProfilePlugins && builtInOwners.length > 0) {
       const extTriage = await this.policyEngine.evaluateExternalMaintainerTriage({
         platform: forge.source, number,
@@ -331,11 +331,6 @@ export class WorkflowDispatch {
         candidateOwners: builtInOwners,
       }).catch(() => undefined)
       if (extTriage) {
-        const recommended = extTriage.recommendedAssignees
-          .map(handle => builtInOwners.find(owner => sameName(owner, handle)))
-          .filter((owner): owner is string => Boolean(owner))
-          .filter((owner, index, all) => all.findIndex(other => sameName(other, owner)) === index)
-        if (recommended.length) chosen = recommended
         recordProfileShadow(this.policyEngine, forge, item, pull, {
           plugin: 'maintainer-triage', evaluationSha256: extTriage.evaluationSha256,
           agrees: chosen.length === extTriage.recommendedAssignees.length

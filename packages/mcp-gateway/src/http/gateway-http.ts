@@ -16,7 +16,7 @@ import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GatewayAuthError } from '../auth/gitcode-identity.ts'
 import { CommunityMcpGatewayService, GatewayDomainError, type CardDecisionAction } from '../gateway/core-service.ts'
-import { LIST_REPOSITORIES_TOOL, listMcpToolsForRank, McpProtocolDispatcher, roleRankOf, WORKSPACE_SUMMARY_TOOL, type JsonRpcRequest, type JsonRpcResponse } from '../mcp/protocol.ts'
+import { listMcpPromptsForRank, listMcpToolsForRank, McpProtocolDispatcher, roleRankOf, type JsonRpcRequest, type JsonRpcResponse } from '../mcp/protocol.ts'
 import {
   MCP_GATEWAY_VERSION,
   type CrossRepoAggregatedWorkspaceView,
@@ -265,43 +265,35 @@ export function createGatewayRequestHandler(
     return `${tokenHash}::${repoKey}`
   }
 
-  const extractInlineRepoSelector = (rpcItem: unknown): { readonly repo?: string; readonly stripped: unknown } => {
+  const extractInlineRepoSelector = (rpcItem: unknown): { readonly repo?: string; readonly stripped: unknown; readonly invalid?: boolean } => {
     if (!rpcItem || typeof rpcItem !== 'object') return { stripped: rpcItem }
     const reqObj = rpcItem as Record<string, unknown>
     const params = reqObj.params
     if (!params || typeof params !== 'object') return { stripped: rpcItem }
     const paramsObj = params as Record<string, unknown>
-    const qualify = (rawRepo: string, rawPlatform?: unknown): string => {
-      const repoTrimmed = rawRepo.trim()
-      if (!repoTrimmed || /^(?:github|gitcode|atomgit):/i.test(repoTrimmed)) return repoTrimmed
-      const plat = typeof rawPlatform === 'string' ? rawPlatform.trim().toLowerCase() : ''
-      return (plat === 'github' || plat === 'gitcode' || plat === 'atomgit') ? `${plat}:${repoTrimmed}` : repoTrimmed
-    }
-    const pickRepoField = (obj: Record<string, unknown>): { readonly selector?: string; readonly rest: Record<string, unknown> } => {
-      const rawRepo = typeof obj.repo === 'string' && obj.repo.trim()
-        ? obj.repo.trim()
-        : (typeof obj.repository === 'string' && obj.repository.trim() ? obj.repository.trim() : '')
-      if (!rawRepo && typeof obj.platform !== 'string') return { rest: obj }
-      const { repo: _r, repository: _rep, platform: rawPlatform, ...rest } = obj
-      return {
-        ...(rawRepo ? { selector: qualify(rawRepo, rawPlatform) } : {}),
-        rest,
-      }
+    const pickRepoField = (obj: Record<string, unknown>) => {
+      const { repo, repository, platform, ...rest } = obj
+      if (repo === undefined && repository === undefined && platform === undefined) return { rest: obj }
+      const target = typeof (repo ?? repository) === 'string' ? String(repo ?? repository).trim() : ''
+      const plat = typeof platform === 'string' ? platform.trim().toLowerCase() : ''
+      const prefix = /^(github|gitcode|atomgit):/i.exec(target)?.[1]?.toLowerCase()
+      if (!target || (repo !== undefined && repository !== undefined && repo !== repository)
+        || (platform !== undefined && !['github', 'gitcode', 'atomgit'].includes(plat))
+        || (prefix && plat && prefix !== plat)) return { invalid: true, rest }
+      return { selector: plat && !prefix ? `${plat}:${target}` : target, rest }
     }
     const fromParams = pickRepoField(paramsObj)
-    if (fromParams.selector) {
-      return { repo: fromParams.selector, stripped: { ...reqObj, params: fromParams.rest } }
-    }
+    if (fromParams.invalid) return { invalid: true, stripped: rpcItem }
     if ((reqObj.method === 'tools/call' || reqObj.method === 'prompts/get') && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
-      const argsObj = paramsObj.arguments as Record<string, unknown>
-      const fromArgs = pickRepoField(argsObj)
-      if (fromArgs.selector || fromArgs.rest !== argsObj) {
-        return {
-          ...(fromArgs.selector ? { repo: fromArgs.selector } : {}),
-          stripped: { ...reqObj, params: { ...paramsObj, arguments: fromArgs.rest } },
-        }
+      const fromArgs = pickRepoField(paramsObj.arguments as Record<string, unknown>)
+      if (fromArgs.invalid || (fromParams.selector && fromArgs.selector && fromParams.selector !== fromArgs.selector)) {
+        return { invalid: true, stripped: rpcItem }
+      }
+      if (fromArgs.selector) {
+        return { repo: fromArgs.selector, stripped: { ...reqObj, params: { ...fromParams.rest, arguments: fromArgs.rest } } }
       }
     }
+    if (fromParams.selector) return { repo: fromParams.selector, stripped: { ...reqObj, params: fromParams.rest } }
     return { stripped: rpcItem }
   }
 
@@ -749,18 +741,28 @@ export function createGatewayRequestHandler(
       }
     }
 
-    const { repo: inlineRepo, stripped } = extractInlineRepoSelector(rpcItem)
+    const { repo: inlineRepo, stripped, invalid } = extractInlineRepoSelector(rpcItem)
+    if (invalid) {
+      return {
+        jsonrpc: '2.0', id,
+        error: {
+          code: -32602,
+          message: '目标仓库参数为空或冲突。请用 repo=github:owner/repo 或 repo=gitcode:owner/repo 指定唯一目标。',
+          data: { code: 'INVALID_REPO_SELECTOR' },
+        },
+      }
+    }
     // Explicit per-call inline `repo`/`repository` overrides connection-level `X-Community-Repo` default header.
     const effectiveSelector = inlineRepo || httpRepoSelector || ''
 
-    // Multi-repo `resources/list` and `prompts/list` without a repo selector must succeed cleanly for standard MCP client handshakes
+    // Unpinned discovery uses the union of authorized tools and prompts. Execution authenticates again on the chosen repository.
     const WORKSPACE_SUMMARY_RESOURCE = {
       uri: 'community://workspace/all-repos-summary',
       name: 'All-Repos Governance Workspace Summary',
       description: '跨仓待办、通知与角色权限聚合视图（无需指定单仓）',
       mimeType: 'application/json',
     }
-    if ((reqObj.method === 'resources/list' || reqObj.method === 'prompts/list') && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
+    if (['resources/list', 'prompts/list', 'tools/list'].includes(reqObj.method) && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
       try {
         let maxRank = 0
         let firstAuthErr: GatewayAuthError | undefined
@@ -803,76 +805,8 @@ export function createGatewayRequestHandler(
             result: { resources: [WORKSPACE_SUMMARY_RESOURCE] },
           }
         }
-        const repoArg = { name: 'repo', description: '目标仓库（如 owner/repo 或 platform:owner/repo；多仓模式下未设置 X-Community-Repo 时必填）', required: true }
-        const prompts = [
-          {
-            name: 'precheck-before-pr',
-            description: '推送代码前自动拉取目标仓生效仓规快照、检查敏感密钥并检索在途工作避撞',
-            arguments: [
-              repoArg,
-              { name: 'title', description: '拟提交 PR 标题', required: true },
-              { name: 'changedPaths', description: '逗号分隔的改动文件路径', required: false },
-            ],
-          },
-          {
-            name: 'fix-my-pr-ci',
-            description: '拉取本人指定 PR 的脱敏 CI 失败规则诊断与挂载 SDD 规格，在本地完成修复',
-            arguments: [
-              repoArg,
-              { name: 'prNumber', description: 'PR 编号', required: true },
-            ],
-          },
-          ...(maxRank >= 3 ? [{
-            name: 'triage-maintainer-inbox',
-            description: '按维护者注意力配额汇总当前待决洪峰/同根归并卡片与待审 Draft 草稿，逐项辅助拍板',
-            arguments: [repoArg],
-          }] : []),
-        ]
-        return { jsonrpc: '2.0', id, result: { prompts } }
-      } catch (err) {
-        if (err instanceof GatewayAuthError) {
-          return { jsonrpc: '2.0', id, error: { code: -32001, message: err.message, data: { code: err.code, status: err.statusCode } } }
-        }
-        return { jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } }
-      }
-    }
-
-    // Multi-repo `tools/list` without a repo selector returns union of tools across peer repos + `community_list_repositories`
-    if (reqObj.method === 'tools/list' && isMultiRepo && !effectiveSelector && options.resolveRepoService) {
-      try {
-        let maxRank = 0
-        let firstAuthErr: GatewayAuthError | undefined
-        const slugCounts = new Map<string, number>()
-        for (const p of peerRepos) {
-          const k = p.repository.toLowerCase()
-          slugCounts.set(k, (slugCounts.get(k) ?? 0) + 1)
-        }
-        for (const item of peerRepos) {
-          const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
-          const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
-          const svc = ambiguous
-            ? ((qualified ? options.resolveRepoService(qualified)?.service : undefined)
-              ?? options.resolveRepoService(item.id)?.service
-              ?? options.resolveRepoService(item.repository)?.service)
-            : (options.resolveRepoService(item.repository)?.service
-              ?? options.resolveRepoService(item.id)?.service
-              ?? (qualified ? options.resolveRepoService(qualified)?.service : undefined))
-          if (!svc) continue
-          try {
-            const viewer = await svc.authenticate(token)
-            maxRank = Math.max(maxRank, roleRankOf(viewer))
-          } catch (repoErr) {
-            if (repoErr instanceof GatewayAuthError) {
-              firstAuthErr ??= repoErr
-              continue
-            }
-            throw repoErr
-          }
-        }
-        if (maxRank === 0) {
-          if (firstAuthErr) throw firstAuthErr
-          const viewer = await fallbackService.authenticate(token)
-          maxRank = roleRankOf(viewer)
+        if (reqObj.method === 'prompts/list') {
+          return { jsonrpc: '2.0', id, result: { prompts: listMcpPromptsForRank(maxRank, 'required') } }
         }
         return {
           jsonrpc: '2.0',
@@ -914,12 +848,12 @@ export function createGatewayRequestHandler(
           id,
           error: {
             code: -32602,
-            message: `未找到匹配的多仓项目或仓库: ${effectiveSelector}`,
+            message: `未找到仓库 ${effectiveSelector}。请核对目标平台和仓库名后重试。`,
             data: { code: 'UNKNOWN_COMMUNITY_REPO', repo: effectiveSelector, availableRepositories: peerRepos },
           },
         }
       }
-      const dispatched = await matched.dispatcher.dispatch(stripped, token)
+      const dispatched = await matched.dispatcher.dispatch(stripped, token, isMultiRepo)
       if (reqObj.method === 'tools/call' && typeof paramsObj.name === 'string' && /^community_(?:submit_appeal|review_draft|confirm_decision|preempt_takeover)$/.test(paramsObj.name)) {
         invalidateWorkspaceSummaryCache()
       }
@@ -928,19 +862,6 @@ export function createGatewayRequestHandler(
         const resultObj = dispatched.result as { resources?: Array<{ readonly uri: string }> } | undefined
         if (Array.isArray(resultObj?.resources) && !resultObj.resources.some(r => r.uri === WORKSPACE_SUMMARY_RESOURCE.uri)) {
           return { ...dispatched, result: { ...resultObj, resources: [WORKSPACE_SUMMARY_RESOURCE, ...resultObj.resources] } }
-        }
-      }
-      // In multi-repo mode, keep cross-repo discovery & aggregation tools visible even when a default X-Community-Repo header is pinned
-      if (isMultiRepo && reqObj.method === 'tools/list' && dispatched && 'result' in dispatched) {
-        const resultObj = dispatched.result as { tools?: Array<{ readonly name: string }> } | undefined
-        if (Array.isArray(resultObj?.tools)) {
-          const existingNames = new Set(resultObj.tools.map(t => t.name))
-          const extras = [LIST_REPOSITORIES_TOOL, WORKSPACE_SUMMARY_TOOL]
-            .filter(t => !existingNames.has(t.name))
-            .map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }))
-          if (extras.length > 0) {
-            return { ...dispatched, result: { ...resultObj, tools: [...extras, ...resultObj.tools] } }
-          }
         }
       }
       return dispatched
@@ -1025,7 +946,10 @@ export function createGatewayRequestHandler(
       ? peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase()).length > 1
       : false
     const rawHasPlatformPrefix = /^(?:github|gitcode|atomgit):/i.test(rawRepoSelector)
-    if (rawRepoSelector && hasAmbiguousRepoSlug && !platformSelector && !rawHasPlatformPrefix) {
+    // A POST batch can target different repositories, even when the connection header is stale.
+    // Validate its effective selector per JSON-RPC item in dispatchSingleRpc, after inline overrides.
+    const routePerRpc = pathname === '/mcp' && method === 'POST'
+    if (!routePerRpc && rawRepoSelector && hasAmbiguousRepoSlug && !platformSelector && !rawHasPlatformPrefix) {
       const candidates = peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase())
       sendJson(res, 400, {
         error: `仓库 "${rawRepoSelector}" 同时托管在多个平台（${candidates.map(c => `${c.platform ?? 'unknown'}:${c.repository}`).join('、')}），请通过 ?platform=、X-Community-Platform 请求头或 platform:owner/repo 明确指定目标平台。`,
@@ -1041,7 +965,7 @@ export function createGatewayRequestHandler(
       : rawRepoSelector
 
     let service: CommunityMcpGatewayService | undefined
-    if (repoSelector && options.resolveRepoService) {
+    if (!routePerRpc && repoSelector && options.resolveRepoService) {
       const bareMatchesRequestedPlatform = Boolean(
         platformSelector
         && rawRepoSelector
@@ -1063,7 +987,7 @@ export function createGatewayRequestHandler(
         return
       }
       service = matched.service
-    } else if (!isMultiRepo) {
+    } else if (!routePerRpc && !isMultiRepo) {
       if (peerRepos.length === 1 && options.resolveRepoService) {
         const only = peerRepos[0]!
         const qualified = only.platform ? `${only.platform}:${only.repository}` : undefined

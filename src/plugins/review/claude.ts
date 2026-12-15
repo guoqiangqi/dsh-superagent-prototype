@@ -50,7 +50,8 @@ export function claudePrompt(input: { number: number; head: string; base: string
     'Stay inside this checkout. Do not install dependencies, run the test suite, read node_modules, or inspect anything outside this checkout.',
     'Do not edit files, push, or post to GitHub.',
     'For an earlier finding in a concern, say whether it is resolved, still present, or no longer applicable, and do not repeat a resolved finding.',
-    `Reply with one JSON object and no other text: {"agents":[{"id":"${input.agents.length === 1 ? input.agents[0]!.id : '<concern id>'}","summary":"","conclusion":"","nextStep":"","comments":[{"path":"","line":0,"side":"RIGHT","body":""}]}]}`,
+    `Reply with one JSON object and no other text: {"agents":[{"id":"${input.agents.length === 1 ? input.agents[0]!.id : '<concern id>'}","summary":"","conclusion":"","nextStep":"","comments":[{"path":"","line":0,"side":"RIGHT","body":"","blocking":true}]}]}`,
+    'Set blocking to false only for optional follow-ups outside this change. Keep required fixes in separate comments with blocking true.',
     'id is exactly the concern id above. summary is one to four sentences in the language of the title and body. conclusion is a concise one-line final verdict and nextStep is the recommended next action for the contributor or maintainer. comments cite a line you actually saw; leave comments empty when nothing in that concern is material.',
     talk,
   ].filter(Boolean).join('\n')

@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { superagentSourceRoot } from '../src/adapters/dsh-sa/source-root.ts'
 import { describe, expect, it } from 'vitest'
 import {
   auditSuperagentCompliance,
@@ -27,8 +27,7 @@ import {
   type LiveEgressContext,
 } from '../src/index.ts'
 
-const currentDir = dirname(fileURLToPath(import.meta.url))
-const REAL_SUPERAGENT_ROOT = resolve(currentDir, '../../../superagent')
+const REAL_SUPERAGENT_ROOT = superagentSourceRoot()
 const REPO_KEY = 'atomgit:cann/ops-nn'
 
 function makeExplicitMandate(policy: CompiledPolicy, actor = 'cann_lead'): GoalMandateDraft {
@@ -69,6 +68,20 @@ function makeLiveCtx(
 }
 
 describe('Phase 4: Continuous SuperAgent Compliance Verification & Double-Closed-Loop Fault Injection', () => {
+  it('finds the actual checkout in each layout and refuses an empty audit root', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-root-'))
+    try {
+      expect(() => superagentSourceRoot(root)).toThrow(/Cannot locate/)
+      for (const dir of [root, join(root, 'superagent')]) {
+        mkdirSync(join(dir, 'src/core'), { recursive: true })
+        writeFileSync(join(dir, 'src/core/index.ts'), 'export {}')
+        expect(superagentSourceRoot(root)).toBe(dir)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('1. Live `superagent/` codebase compliance audit: passes 100% of SA-COMP-01..06 rules against current upstream code', () => {
     const report = auditSuperagentCompliance(REAL_SUPERAGENT_ROOT)
 

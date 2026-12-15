@@ -176,11 +176,11 @@ describe('Governance adapters on live dispatch paths', () => {
     expect(stateStore.listShadows(forge.repository)[0]?.trace.reasonCode).toBe('PROFILE_SHADOW_DISAGREE')
   })
 
-  it('assigns the maintainer-triage recommendation when it stays inside the OWNERS pool', async () => {
-    const { policy, forge, item, settings } = setup()
+  it.each(['shadow', undefined] as const)('keeps the OWNERS pool when profile advice narrows it (egress %s)', async egressMode => {
+    const { policy, forge, item, settings, stateStore } = setup()
     vi.mocked(forge.maintainers).mockResolvedValue('- repository-owner\n- backup-owner')
     vi.mocked(policy.evaluateExternalMaintainerTriage).mockResolvedValue({
-      recommendedAssignees: ['backup-owner'], evaluationSha256: 'a'.repeat(64),
+      egressMode, recommendedAssignees: ['backup-owner'], evaluationSha256: 'a'.repeat(64),
     } as never)
     item.labels.push({ name: 'P0' })
     const workflow = new WorkflowDispatch(
@@ -193,7 +193,10 @@ describe('Governance adapters on live dispatch paths', () => {
     expect(policy.evaluateExternalMaintainerTriage).toHaveBeenCalledWith(expect.objectContaining({
       candidateOwners: ['repository-owner', 'backup-owner'],
     }))
-    expect(forge.addAssignee).toHaveBeenCalledExactlyOnceWith(42, 'backup-owner', false)
+    expect(vi.mocked(forge.addAssignee).mock.calls).toEqual([
+      [42, 'repository-owner', false], [42, 'backup-owner', false],
+    ])
+    expect(stateStore.listShadows(forge.repository)[0]?.trace.reasonCode).toBe('PROFILE_SHADOW_DISAGREE')
   })
 
   it('rejects partial GitHub API results, truncated pages and skipped-only jobs', async () => {

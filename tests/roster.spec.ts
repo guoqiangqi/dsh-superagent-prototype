@@ -348,13 +348,20 @@ describe('workflow triage, review dispatch, and intake-guard following unified s
     expect(assigned).toEqual([{ number: 42, login: 'ops-owner' }])
     expect(comments[0]?.body).toContain('@ops-owner')
 
-    // 2. @root-owner from external OWNERS has maintainer permission to trigger code task on PR
+    // Even an external OWNERS maintainer cannot ask the bot to modify a contributor's PR.
     const trigger: Trigger = {
       id: 'm1', source: 'github', threads: [{ source: 'github', id: '42' }],
       actor: { source: 'github', id: 'root-owner' }, human: true, at: new Date().toISOString(),
       text: '@bot 请开始代码开发', meta: { number: 42, isPr: true },
     }
     await workflow.mention(trigger)
+    expect(opened).toHaveLength(0)
+    expect(comments.at(-1)?.body).toContain('@contrib')
+    // On the bot's own PR, external OWNERS still authorizes the same request.
+    const item = await forge.load(42, true)
+    const load = forge.load
+    forge.load = async (n, pull) => n === 42 ? { ...item, user: { login: 'bot' } } : load(n, pull)
+    await workflow.mention({ ...trigger, id: 'm2' })
     expect(opened).toHaveLength(1)
   })
 

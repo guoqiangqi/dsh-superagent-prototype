@@ -11,6 +11,7 @@ import type {
   CandidateCommitterRecord,
   CompiledPolicy,
   EgressMode,
+  PolicyFieldComparison,
   PolicyScopeDiff,
   PolicySnapshot,
   PolicyTraceMeta,
@@ -60,6 +61,11 @@ export interface RepoIssueTemplateSummary {
   readonly name: string
   readonly titlePrefix?: string
   readonly requiredFields: readonly string[]
+  readonly dropdowns?: readonly {
+    readonly label: string
+    readonly options: readonly string[]
+    readonly multiple: boolean
+  }[]
 }
 
 export interface PublicRepoPrecheckContract {
@@ -179,6 +185,8 @@ export interface ContributorWorkItemStatus {
   /** Published PR code review conclusion & actionable findings routed to the PR author in their sidebar inbox. */
   readonly prReviewFeedback?: {
     readonly revisionFingerprint?: string
+    /** Published, formal review with a platform or marker commit matching the live PR head. */
+    readonly currentHeadReviewed?: boolean
     readonly verdict: 'changes_requested' | 'commented' | 'approved'
     readonly verdictLabel: string
     readonly reviewers: readonly string[]
@@ -201,6 +209,11 @@ export interface ContributorWorkItemStatus {
   }
   /** True when live PR metadata or labels indicate merge conflicts against the target branch. */
   readonly mergeConflict?: boolean
+  /** Local repair handoff for an open conflicted PR, independent of review or CI findings. */
+  readonly mergeConflictAction?: {
+    readonly targetBranch: string
+    readonly localCodingAgentCommand: string
+  }
 }
 
 export interface AuthorProfileSummary {
@@ -522,15 +535,20 @@ export interface PolicyHierarchyInspectionView {
   readonly repository: string
   readonly platform?: CommunityRepoPlatform
   readonly snapshot: PolicySnapshot
+  /** Private policy details are present only for authorized policy reviewers. */
+  readonly provenance?: CompiledPolicy['provenance']
+  readonly fieldComparisons?: readonly PolicyFieldComparison[]
   readonly lSysRedlines: readonly { readonly id: string; readonly rule: string; readonly immutable: true }[]
   readonly lOrgBaseline: {
     readonly floorPlugins: readonly string[]
     readonly allowedRosterRepos: readonly string[]
-    readonly defaultScenarioMode: EgressMode
-    readonly defaultMaxPendingPerMaintainer: number
+    /** Legacy scalar is meaningful only if the organization uses a single mode for all scenarios. */
+    readonly defaultScenarioMode?: EgressMode
+    readonly defaultScenarioModes?: Readonly<Record<ScenarioId, EgressMode>>
+    readonly defaultMaxPendingPerMaintainer?: number
     readonly symmetricCircuitGuardrails: readonly string[]
   }
-  readonly lRepoEffective: {
+  readonly lRepoEffective: Partial<{
     readonly ownersFiles: readonly string[]
     readonly trustedBots: readonly string[]
     readonly sigRosterSummary?: {
@@ -548,7 +566,7 @@ export interface PolicyHierarchyInspectionView {
     }>>
     readonly verificationRules: CompiledPolicy['verification']['rules']
     readonly attention: CompiledPolicy['egress']['attention']
-  }
+  }>
   readonly currentRepoPolicyYaml: string
   readonly writeRestrictionNotice: string
 }
@@ -633,6 +651,8 @@ export interface RadarDimensionItem {
   readonly evidence: string
 }
 export interface TargetDecisionTrace {
+  /** An observed review belongs to a previous commit. Unbound pipeline events are history only. */
+  readonly reviewPendingForHead?: boolean
   readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
   readonly demo?: boolean
   readonly pipelineEvents: { readonly events: readonly { readonly id: number; readonly plugin: string; readonly outcome: string; readonly blocked: boolean; readonly savedWork: boolean; readonly detail: string; readonly createdAt: string }[]; readonly truncated: boolean }

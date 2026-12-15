@@ -1,4 +1,4 @@
-import { mountDecisionVisualizer } from './decision-visualizer.mjs'
+import { mountDecisionVisualizer, formatReviewCategory } from './decision-visualizer.mjs'
 import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications as countUnread, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
 /**
  * Shared Client Controller for VS Code / Antigravity / OpenCode Sidebar Webview & Standalone IDE Split Preview (`app.mjs`).
@@ -1299,6 +1299,7 @@ function renderNoticeIntentPill(n) {
 }
 
 function renderNoticeNextStepHtml(n) {
+  if (!state.viewer?.capabilities?.canViewMaintainerInbox) return ''
   const intent = resolveNoticeIntent(n)
   if (intent === 'fyi') return ''
   const action = String(n?.recommendedAction || '').trim()
@@ -1520,7 +1521,7 @@ function renderAllReposNotificationsTab(container) {
         <button class="btn ghost compact" type="button" data-enter-repo="${esc(repoSelector(n))}" data-enter-tab="notices">打开</button>
       ` : `
         ${decisionButton(n.targetKind, n.targetNumber, n.repository, undefined, n.platform)}
-        <button class="btn ${intent !== 'fyi' ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(n))}" data-enter-tab="notices">${esc(primaryLabel)}</button>
+        <button class="btn ${(state.viewer?.capabilities?.canViewMaintainerInbox ? intent !== 'fyi' : tone === 'urgent') ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(n))}" data-enter-tab="notices">${esc(state.viewer?.capabilities?.canViewMaintainerInbox ? primaryLabel : '查看知会')}</button>
         <button class="btn ghost compact" type="button" data-cross-ack-repo="${esc(repoSelector(n))}" data-cross-ack-id="${esc(n.notificationId)}">${ICONS.check}已知晓</button>
       `,
     })
@@ -1554,8 +1555,9 @@ function renderAllReposNotificationsTab(container) {
   if (items.length === 0) {
     html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和状态变化会自动出现在这里</div>'
   } else {
-    if (urgent.length > 0) html += renderSectionHead('需要处理（决策 / 修改）', urgent.length) + `<div class="inbox-list">${urgent.map(n => row(n, false)).join('')}</div>`
-    if (normal.length > 0) html += renderSectionHead('未读知会（无需操作）', normal.length) + `<div class="inbox-list">${normal.map(n => row(n, false)).join('')}</div>`
+    const isMaintainerView = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
+    if (urgent.length > 0) html += renderSectionHead(isMaintainerView ? '需要处理（决策 / 修改）' : '重要知会', urgent.length) + `<div class="inbox-list">${urgent.map(n => row(n, false)).join('')}</div>`
+    if (normal.length > 0) html += renderSectionHead(isMaintainerView ? '未读知会（无需操作）' : '未读', normal.length) + `<div class="inbox-list">${normal.map(n => row(n, false)).join('')}</div>`
     if (unread.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
     if (read.length > 0) html += renderReadSection('已读', read.slice(0, 15).map(n => row(n, true)).join(''), read.length, false)
   }
@@ -2442,8 +2444,7 @@ function renderNotificationsTab(container) {
     const noticePlatform = resolveRepoPlatform(noticeRepo, n.platform || state.notificationsFeed?.platform || state.viewer?.platform)
     const actions = `
       ${decisionButton(n.targetKind, n.targetNumber, noticeRepo, undefined, noticePlatform)}
-      ${n.localCodingAgentCommand && intent !== 'fyi' ? `<button class="btn ${tone === 'urgent' || intent === 'modify' ? 'primary' : ''} compact" type="button" data-notice-send-agent="${esc(n.localCodingAgentCommand)}" data-pr-num="${esc(n.targetNumber ?? '')}">交给 Agent 修复</button>` : ''}
-      ${targetRef ? `<button class="btn ${!n.localCodingAgentCommand && intent !== 'fyi' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
+      ${targetRef ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(n.notificationId)}">${ICONS.check}已知晓</button>` : ''}
     `
     return renderInboxRow({
@@ -2466,10 +2467,11 @@ function renderNotificationsTab(container) {
   if (unreadItems.length === 0 && readItems.length === 0) {
     html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和工单状态变化会每 15 秒自动同步到这里</div>'
   } else {
-    const urgentItems = unreadItems.filter(n => noticeIsUrgent(n) || resolveNoticeIntent(n) !== 'fyi')
-    const normalItems = unreadItems.filter(n => !noticeIsUrgent(n) && resolveNoticeIntent(n) === 'fyi')
-    if (urgentItems.length > 0) html += renderSectionHead('需要处理（决策 / 修改）', urgentItems.length) + `<div class="inbox-list">${urgentItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
-    if (normalItems.length > 0) html += renderSectionHead('未读知会（无需操作）', normalItems.length) + `<div class="inbox-list">${normalItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
+    const isMaintainerView = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
+    const urgentItems = unreadItems.filter(n => isMaintainerView ? (noticeIsUrgent(n) || resolveNoticeIntent(n) !== 'fyi') : noticeIsUrgent(n))
+    const normalItems = unreadItems.filter(n => isMaintainerView ? (!noticeIsUrgent(n) && resolveNoticeIntent(n) === 'fyi') : !noticeIsUrgent(n))
+    if (urgentItems.length > 0) html += renderSectionHead(isMaintainerView ? '需要处理（决策 / 修改）' : '重要知会', urgentItems.length) + `<div class="inbox-list">${urgentItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
+    if (normalItems.length > 0) html += renderSectionHead(isMaintainerView ? '未读知会（无需操作）' : '未读', normalItems.length) + `<div class="inbox-list">${normalItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
     if (unreadItems.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
     if (readItems.length > 0) {
       html += renderReadSection('已读', readItems.map(n => renderNoticeCard(n, true)).join(''), readItems.length, unreadItems.length === 0)
@@ -2512,19 +2514,6 @@ function renderNotificationsTab(container) {
   })
 
   bindThreadClose(container)
-
-  container.querySelectorAll('[data-notice-send-agent]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const prompt = btn.dataset.noticeSendAgent
-      const prNum = Number(btn.dataset.prNum || 0)
-      if (vscodeApi) {
-        vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt, prNumber: prNum })
-      } else {
-        appendChatMessage('user', '从动态知会一键发送至本地 Coding Agent', esc(prompt))
-        showToast('已将修复指令发送至 Coding Agent 对话区。')
-      }
-    })
-  })
 }
 
 // ============================================================================
@@ -2724,6 +2713,7 @@ function renderContributorWorkTab(container) {
     html += '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
   }
 
+  const repairLabel = vscodeApi ? '交给 Agent 修复' : '复制修复指令'
   const renderWorkCard = (item) => {
     const isClosed = isTerminalItem(item)
     const isMerged = item.state === 'merged' || /已合入/.test(item.statusSummary || '')
@@ -2731,6 +2721,7 @@ function renderContributorWorkTab(container) {
     const hasPrReviewAction = !isClosed && Boolean(item.prReviewFeedback && item.prReviewFeedback.verdict === 'changes_requested')
     const needsAction = !isClosed && contributorNeedsAction(item)
     const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
+    const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
     let cardHtml = `
       <article class="collab-card" ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
@@ -2760,14 +2751,14 @@ function renderContributorWorkTab(container) {
             <ul class="signal-list">
               ${item.prReviewFeedback.findings.map(f => `
                 <li>
-                  <strong>${esc(f.category ? `[${f.category}] ` : '')}${esc(f.reviewer)}</strong>：${esc(f.excerpt)}
+                  <strong>${esc(f.category ? `[${formatReviewCategory(f.category)}] ` : '')}${esc(f.reviewer)}</strong>：${f.path ? `<code>${esc(f.path)}${f.line ? ':' + esc(f.line) : ''}</code> ` : ''}${esc(f.excerpt)}
                 </li>
               `).join('')}
             </ul>
             ${hasPrReviewAction ? `
               <div class="btn-row" style="margin-top:6px;">
                 <button class="btn primary" type="button" data-send-agent-prompt="${esc(item.prReviewFeedback.localCodingAgentCommand)}" data-pr-num="${esc(item.number)}" data-send-mode="pr-review">
-                  @ 发送至本地 Coding Agent 按评审意见修复
+                  ${repairLabel}
                 </button>
               </div>
             ` : ''}
@@ -2781,9 +2772,9 @@ function renderContributorWorkTab(container) {
         ` : ''}
 
         <div class="sub-evidence">
-          <div><strong>${isClosed ? '终态说明' : '当前等待原因'}：</strong>${esc(item.waitingReason)}</div>
-          ${!isClosed ? `<div><strong>差额审批角色：</strong>${esc(item.pendingApproverRoles.join(' · ') || '无')}</div>` : ''}
-          ${!isClosed && item.missingVerificationReceipts.length ? `<div><strong>待齐备验证回执：</strong><code>${esc(item.missingVerificationReceipts.join(' / '))}</code></div>` : ''}
+          ${repeatsReview ? '' : `<div><strong>${isClosed ? '终态说明' : '当前等待原因'}：</strong>${esc(item.waitingReason)}</div>`}
+          ${!isClosed ? `<div><strong>待审批角色：</strong>${esc(item.pendingApproverRoles.join(' · ') || '无')}</div>` : ''}
+          ${!isClosed && item.missingVerificationReceipts.length ? `<div><strong>待补验证回执：</strong><code>${esc(item.missingVerificationReceipts.join(' / '))}</code></div>` : ''}
           <div><strong>建议下一步：</strong>${esc(item.nextContributorAction)}</div>
         </div>
 
@@ -2813,6 +2804,17 @@ function renderContributorWorkTab(container) {
         ` : ''}
     `
 
+    if (!isClosed && item.mergeConflict && item.mergeConflictAction) {
+      cardHtml += `
+        <div class="sub-evidence" data-merge-conflict-repair>
+          <div class="sub-evidence-title">合并冲突 · 目标分支 ${esc(item.mergeConflictAction.targetBranch)}</div>
+          <button class="btn primary" type="button" data-send-agent-prompt="${esc(item.mergeConflictAction.localCodingAgentCommand)}" data-pr-num="${esc(item.number)}" data-send-mode="merge-conflict">
+            ${repairLabel}
+          </button>
+        </div>
+      `
+    }
+
     if (!isClosed && item.ciDiagnosis) {
       const ci = item.ciDiagnosis
       cardHtml += `
@@ -2826,7 +2828,7 @@ function renderContributorWorkTab(container) {
           <div><strong>修复指引：</strong>${esc(ci.suggestedFix)}</div>
           <div class="btn-row">
             <button class="btn primary" type="button" data-send-agent-prompt="${esc(ci.localCodingAgentCommand)}" data-pr-num="${esc(item.number)}">
-              @ 发送至本地 Coding Agent 原位修复
+              ${repairLabel}
             </button>
           </div>
         </div>
@@ -2925,16 +2927,16 @@ function renderContributorWorkTab(container) {
   container.querySelectorAll('[data-send-agent-prompt]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const prompt = btn.dataset.sendAgentPrompt
-      const prNum = Number(btn.dataset.prNum || 0)
-      const isPrReview = btn.dataset.sendMode === 'pr-review'
+      if (!prompt?.trim()) {
+        showToast('未收到修复指令，请刷新待办后重试。', true)
+        return
+      }
       if (vscodeApi) {
         vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
-      } else if (isPrReview || !Number.isInteger(prNum) || prNum <= 0) {
-        await executeMcpAndEchoChat(prompt, 'community_my_work_status', {})
-      } else {
-        await executeMcpAndEchoChat(prompt, 'community_diagnose_my_pr_ci', { prNumber: prNum })
+        return
       }
-      showToast(isPrReview ? '已将 PR 代码评审意见注入本地 Coding Agent 对话区。' : '已通过 MCP 将门禁诊断与仓规契约注入本地 Coding Agent 对话区。')
+      const copied = await copyTextToClipboard(prompt)
+      showToast(copied ? '已复制修复指令，请粘贴到本地 Coding Agent 对话中。' : '复制失败，请允许访问剪贴板后重试。', !copied)
     })
   })
 }

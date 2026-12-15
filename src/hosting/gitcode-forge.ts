@@ -6,7 +6,7 @@ import { reviewWorktree } from '../plugins/review/claude.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { unwrapTwinProvenance } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
-import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
+import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, locateGitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
 import { confirmsRepositoryWrite, parseForgeCommit } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
 import { ExternalFileCache, parseRosterPath } from './roster.ts'
@@ -34,6 +34,7 @@ interface RawItem {
 }
 interface RawComment {
   state?: string
+  commit_id?: string | null
   id?: number | string
   body?: string | null
   user?: Person | null
@@ -114,6 +115,7 @@ function commentsOf(rows: readonly RawComment[], agentLogin?: string, trustedMir
       : ''
     const own = actor && (row.body || row.state) && !seen.has(id)
       ? [{ id, ...(row.id !== undefined ? { rawId: row.id } : {}), actor, text: `${where}${row.body ?? ''}`, ...(row.state ? { reviewState: row.state } : {}),
+          ...(row.commit_id ? { commitId: row.commit_id } : {}),
           ...reply !== undefined && reply !== null ? { replyTo: commentId(reply) } : {}, ...at ? { at } : {} }]
       : []
     if (own.length) seen.add(id)
@@ -166,7 +168,9 @@ export class GitcodeForge implements Forge {
     const rows = pull
       ? await this.client.list(`pulls/${number}/comments`, {}, signal)
       : await this.client.list(`issues/${number}/comments`, {}, signal)
-    return commentsOf(rows as RawComment[], this.login, this.trustedMirrorBots)
+    const notes = rows as RawComment[]
+    if (pull) await locateGitcodeNotes(this.client, notes, signal)
+    return commentsOf(notes, this.login, this.trustedMirrorBots)
   }
   async changedPaths(number: number, signal?: AbortSignal): Promise<string[]> {
     const files = await this.client.list(`pulls/${number}/files`, {}, signal)

@@ -14,6 +14,9 @@
     "rewriteRelativeImportExtensions": true,
     "declaration": true,
     "noEmit": true,
+    "paths": {
+      "@test/superagent-core": ["../../superagent/src/core/index.ts", "../../src/core/index.ts"]
+    },
     "types": [
       "node"
     ]

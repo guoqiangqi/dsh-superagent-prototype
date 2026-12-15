@@ -144,7 +144,7 @@ export function evaluateAlerts(previous = {}, { repository = '', platform = '', 
   const label = first?.targetNumber == null ? displayRepo : `${displayRepo} · ${first.targetKind === 'pr' ? 'PR' : 'Issue'} #${first.targetNumber}`
   const pendingUrgentAlert = first ? {
     count: unique.size, eventIds: fresh.map(e => e.id), repository,
-    summary: unique.size === 1 ? `${label}：${first.reason}` : `${summaryPrefix} 有 ${unique.size} 项紧急待办：${label} ${first.reason}`,
+    summary: unique.size === 1 ? `${label}：${first.reason}` : `${summaryPrefix} 有 ${unique.size} 项重要提醒：${label} ${first.reason}`,
     targetTab: first.targetTab, targetId: first.targetId,
   } : null
   return { initialized: true, baseRevision: previous.revision ?? 0, revision: (previous.revision ?? 0) + 1, activeCardIds, cardEpochs, seenUrgentIds: [...seen],

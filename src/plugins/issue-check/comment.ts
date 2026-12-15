@@ -2,9 +2,13 @@
 import type { FieldGap } from './scan.ts'
 import type { IssueField, IssueTemplate } from './templates.ts'
 
+function visibleTemplateText(value: string): string {
+  return value.replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+}
+
 /** Turns model or template text into one comment line: no markup, links, or mentions. */
 export function escapeComment(value: string): string {
-  const flat = value.replace(/\s+/g, ' ').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '@\u200b')
+  const flat = visibleTemplateText(value).replace(/\s+/g, ' ').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '@\u200b')
   return flat.replace(/([\\`*_{}[\]()!#>|~])/g, '\\$1')
 }
 
@@ -13,27 +17,31 @@ function fence(text: string, kind: 'text' | 'markdown'): string {
   return '`'.repeat(Math.max(3, longest + 1)) + (kind === 'text' ? 'text' : 'markdown')
 }
 
-function formBody(template: IssueTemplate): string {
-  const parts: string[] = []
+// Keep choice lists outside the copyable form so they cannot become the submitted answer.
+function fieldGuide(template: IssueTemplate): string {
+  const lines: string[] = []
   for (const field of template.fields) {
-    if (field.markdownBody) {
-      if (field.description) parts.push(`<!-- ${field.description} -->`, '')
-      parts.push(field.markdownBody, '')
-      continue
-    }
-    parts.push(`### ${field.label}`, '')
-    const hints = [field.required || field.requiredOptions.length ? '必填' : '选填']
-    if (field.description) hints.push(field.description)
-    if (field.placeholder) hints.push(field.placeholder)
-    if (field.kind === 'dropdown' && field.options.length) hints.push(`${field.multiple ? '可多选：' : '请选择一项：'}${field.options.join('、')}`)
-    parts.push(`<!-- ${hints.join('\n')} -->`, '')
-    parts.push(fieldBody(field), '')
+    const label = escapeComment(field.label)
+    if (!label || field.markdownBody || template.markdown) continue
+    const required = field.required || field.requiredOptions.length > 0
+    const choices = field.kind === 'dropdown' ? field.options : field.requiredOptions
+    const visible = choices.map(escapeComment).filter(Boolean)
+    const kind = field.kind === 'checkboxes' ? '必选' : field.multiple ? '可多选' : '单选'
+    lines.push(`- ${label}（${required ? '必填' : '选填'}）${visible.length ? ` ${kind}，${visible.join('、')}` : ''}`)
   }
-  return parts.join('\n').trim()
+  return lines.length ? ['**填写说明**', ...lines].join('\n') : ''
+}
+
+function formBody(template: IssueTemplate): string {
+  return template.fields.map(field => {
+    if (field.markdownBody) return visibleTemplateText(field.markdownBody)
+    const label = visibleTemplateText(field.label).trim()
+    return label ? `### ${label}\n${visibleTemplateText(fieldBody(field))}`.trimEnd() : ''
+  }).filter(Boolean).join('\n\n')
 }
 
 function fieldBody(field: IssueField): string {
-  if (field.kind === 'checkboxes') return field.options.map(option => `- [ ] ${option}${field.requiredOptions.includes(option) ? ' <!-- 必选 -->' : ''}`).join('\n')
+  if (field.kind === 'checkboxes') return field.options.map(visibleTemplateText).filter(Boolean).map(option => `- [ ] ${option}`).join('\n')
   let content = field.value ?? ''
   if (field.render) {
     const marks = '`'.repeat(Math.max(3, 1 + (content.match(/`+/g)?.reduce((length, run) => Math.max(length, run.length), 0) ?? 0)))
@@ -44,19 +52,21 @@ function fieldBody(field: IssueField): string {
 
 /** Fold summary: collapse spaces and escape HTML only. Headings still use {@link escapeComment}. */
 function summaryName(value: string): string {
-  return value.replace(/\s+/g, ' ').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '@\u200b')
+  return visibleTemplateText(value).replace(/\s+/g, ' ').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '@\u200b')
 }
 
 /** A collapsible copy of one template. `name` labels it when several templates are listed. */
 export function templateBlock(template: IssueTemplate, shown: { title?: boolean; body?: boolean; name?: boolean } = {}): string {
   const blocks: string[] = []
   if (shown.title !== false) {
-    const title = template.title ?? ''
+    const title = visibleTemplateText(template.title ?? '')
     const marks = fence(title, 'text')
     blocks.push(`**模板标题**\n\n${marks}\n${title}\n${marks.slice(0, -4)}`)
   }
   if (shown.body !== false) {
-    const body = template.markdown ?? formBody(template)
+    const guide = fieldGuide(template)
+    if (guide) blocks.push(guide)
+    const body = visibleTemplateText(template.markdown ?? formBody(template)).replace(/\r\n/g, '\n').replace(/\n(?:[ \t]*\n){2,}/g, '\n\n').trim()
     const marks = fence(body, 'markdown')
     blocks.push(`**模板正文（Markdown）**\n\n${marks}\n${body}\n${marks.slice(0, -'markdown'.length)}`)
   }

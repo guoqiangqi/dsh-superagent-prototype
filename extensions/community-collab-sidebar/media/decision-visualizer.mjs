@@ -52,13 +52,14 @@ const formatReviewerName = value => {
   if (!cleaned) return '—'
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(cleaned) ? `@${cleaned}` : cleaned
 }
-const formatReviewCategory = value => {
+export const formatReviewCategory = value => {
   const raw = String(value ?? '').trim()
   if (!raw) return ''
   return reviewCategoryLabels[raw.toLowerCase()] ?? raw
 }
 function pickDefaultSwimlaneCard(cards) {
-  return cards.find(c => c.status === 'blocked' || c.status === 'pending_approval' || c.status === 'running')
+  return cards.find(c => c.id === 'terminal')
+    ?? cards.find(c => c.status === 'blocked' || c.status === 'pending_approval' || c.status === 'running')
     ?? [...cards].reverse().find(c => c.status === 'done')
     ?? cards[0]
 }

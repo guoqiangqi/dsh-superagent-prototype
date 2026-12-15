@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { cleanSummary } from '../../analysis/normalize.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
 import { parseJsonObject } from '../../analysis/judge.ts'
-import type { IssueVerificationDraft } from './verify.ts'
+import { DOCUMENTATION_GUIDANCE, isDocumentationIssue, missingEvidenceAdvice, type IssueVerificationDraft } from './verify.ts'
 
 export const AUTO_RESPONDER_MARKER = '<!-- dsh-superagent-auto-responder -->'
 const DISCLOSURE = 'This is by an automated agent, not a human.'
@@ -49,12 +49,13 @@ export function autoResponderPrompt(
   return [
     '你是开源社区的技术支持助手。请严格基于下面给出的历史已解决 Issue/PR、仓库文档以及（如有）前置验证归因结论，判断能否给出准确、可执行的自助排查/解决方案。',
     '严禁编造不存在的命令、参数或链接。如果参考资料不足以准确回答，必须返回 `"answerable": false`。',
+    ...(isDocumentationIssue(current) ? [DOCUMENTATION_GUIDANCE] : []),
     '只输出一个 JSON 对象，格式如下：',
     '{"answerable":true|false,"confidence":"high"|"medium"|"low","summary":"一句话结论","steps":["排查或解决步骤1","步骤2"],"ref_numbers":[12]}',
     '',
     `[当前 Issue #${current.number}]`,
     `Title: ${current.title}`,
-    `Body: ${cleanSummary(current.body, 1200)}`,
+    `Body: ${cleanSummary(current.body, 1200, true)}`,
     ...(verifyBlock ? ['', `[前置验证与归因结论]\n${verifyBlock}`] : []),
     '',
     refs ? `[历史已解决参考]\n${refs}` : '[历史已解决参考]\n无',
@@ -94,6 +95,7 @@ export function formatAutoResponseComment(
   resolved: readonly ScoredCandidate[],
   docPaths: readonly string[],
   verification?: IssueVerificationDraft | null,
+  current?: Pick<CorpusItem, 'title' | 'body' | 'labels'>,
 ): string {
   const byNum = new Map(resolved.map(c => [c.item.number, c.item]))
   const lines = [DISCLOSURE]
@@ -155,7 +157,7 @@ export function formatAutoResponseComment(
     ? verification.verdict === 'valid'
       ? '该问题/需求已通过 AI 初步有效性核验，将自动进入维护者分诊与排期；如需进一步推进方案设计或代码开发，可由负责人、维护者或管理员 @ 智能体跟进。'
       : verification.verdict === 'needs_more_info'
-        ? '建议按上述提示补充缺失的复现步骤、环境信息或错误日志，以便维护者与自动化流程进一步定位。'
+        ? missingEvidenceAdvice(verification, current)
         : '如确认该问题已在主干修复或超出当前仓库范围，欢迎直接关闭本 Issue；如仍有差异，请补充上下文以便维护者复核。'
     : '如果以上信息已解决您的问题，欢迎直接关闭本 Issue；如仍有疑问或需继续跟进，请补充上下文，维护者将结合上述分析继续处理。'
 

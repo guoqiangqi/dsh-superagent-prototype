@@ -1,14 +1,12 @@
 /**
  * Standalone CLI command: `pnpm --filter @community-workflows/policy-engine audit:sa`
- * Audits `../../superagent` against all 6 Policy Engine compliance rules and exits non-zero on any violation.
+ * Audits the local SuperAgent sources against the Policy Engine compliance rules and exits non-zero on any violation.
  */
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
+import { superagentSourceRoot } from './source-root.ts'
 import { auditSuperagentCompliance } from './compliance-auditor.ts'
 
-const currentDir = dirname(fileURLToPath(import.meta.url))
-const defaultSuperagentDir = resolve(currentDir, '../../../../../superagent')
-const targetDir = process.argv[2] ? resolve(process.argv[2]) : defaultSuperagentDir
+const targetDir = process.argv[2] ? resolve(process.argv[2]) : superagentSourceRoot()
 
 const report = auditSuperagentCompliance(targetDir)
 

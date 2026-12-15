@@ -6,6 +6,7 @@
  * prompts (`prompts/list`, `prompts/get`) over both stdio and Streamable HTTP (`/mcp`).
  */
 import { z } from 'zod'
+import { redactDiagnosticText } from '../gateway/desensitize.ts'
 import { GatewayAuthError } from '../auth/gitcode-identity.ts'
 import { CommunityMcpGatewayService, GatewayDomainError } from '../gateway/core-service.ts'
 import { MCP_GATEWAY_VERSION, type ResolvedCommunityIdentity } from '../types.ts'
@@ -95,7 +96,7 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
     inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['issue', 'pr'], description: '事项类型：issue 或 pr' }, number: { type: 'integer', minimum: 1, description: 'Issue 或 PR 编号' } }, required: ['kind', 'number'], additionalProperties: false } },
   {
     name: 'community_whoami',
-    description: '查看当前 GitCode 认证身份、在目标仓的统一治理角色（contributor / committer / maintainer，及只读 isAdmin 标记）与原位协同权限边界（与管理员运维后台物理隔离）。',
+    description: '查看当前平台认证身份、在目标仓的统一治理角色（contributor / committer / maintainer，及只读 isAdmin 标记）与原位协同权限边界（与管理员运维后台物理隔离）。',
     minRole: 'contributor',
     inputSchema: {
       type: 'object',
@@ -187,7 +188,7 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        prNumber: { type: 'integer', description: '本人提交的 PR 编号' },
+        prNumber: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: '本人提交的 PR 编号' },
       },
       required: ['prNumber'],
       additionalProperties: false,
@@ -308,14 +309,14 @@ const PrecheckArgsSchema = z.object({
 
 export function listMcpToolsForRank(
   rank: number,
-  options?: { readonly includeRepoArg?: boolean; readonly includeListReposTool?: boolean },
+  options?: { readonly includeRepoArg?: boolean | 'optional'; readonly includeListReposTool?: boolean },
 ): Array<{ readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown> }> {
   const repoProp = {
-    repo: {
-      type: 'string',
-      description: '目标仓库（如 owner/repo 或项目 ID；多仓模式下未设置 X-Community-Repo 请求头时必填）',
-    },
+    repo: { type: 'string', minLength: 1, description: '目标仓库，建议填写 platform:owner/repo，也可传 owner/repo 或项目 ID。' },
+    repository: { type: 'string', minLength: 1, description: 'repo 的别名，可与 platform 一起指定目标仓库。' },
+    platform: { type: 'string', enum: ['github', 'gitcode', 'atomgit'], description: '与 repo 或 repository 一起指定平台，跨平台同名仓必须明确平台。' },
   }
+  const requireRepo = { anyOf: [{ required: ['repo'] }, { required: ['repository'] }] }
   const tools = MCP_TOOLS
     .filter(t => rank >= (t.allowCandidateObserver ? 2 : ROLE_RANK[t.minRole]))
     .map(({ name, description, inputSchema }) => {
@@ -323,16 +324,13 @@ export function listMcpToolsForRank(
       const origProps = (inputSchema.properties && typeof inputSchema.properties === 'object')
         ? inputSchema.properties as Record<string, unknown>
         : {}
-      const origRequired = Array.isArray(inputSchema.required)
-        ? inputSchema.required.filter((item): item is string => typeof item === 'string' && item !== 'repo')
-        : []
       return {
         name,
         description,
         inputSchema: {
           ...inputSchema,
           properties: { ...repoProp, ...origProps },
-          required: ['repo', ...origRequired],
+          ...(options.includeRepoArg === true ? requireRepo : { dependentSchemas: { platform: requireRepo } }),
         },
       }
     })
@@ -352,6 +350,38 @@ export function listMcpToolsForRank(
     ]
   }
   return tools
+}
+
+export function listMcpPromptsForRank(rank: number, selector?: 'required' | 'optional') {
+  const repoArgs = selector ? [{
+    name: 'repo',
+    description: '目标仓库，如 github:owner/repo 或 gitcode:owner/repo。传入时覆盖连接指定的仓库。',
+    required: selector === 'required',
+  }] : []
+  return [
+    {
+      name: 'precheck-before-pr',
+      description: '推送代码前拉取仓规快照、检查敏感信息并检索在途工作',
+      arguments: [
+        ...repoArgs,
+        { name: 'title', description: '拟提交 PR 标题', required: true },
+        { name: 'changedPaths', description: '逗号分隔的改动文件路径', required: false },
+      ],
+    },
+    {
+      name: 'fix-my-pr-ci',
+      description: '拉取本人 PR 的脱敏 CI 诊断与关联规格，在本地完成修复',
+      arguments: [
+        ...repoArgs,
+        { name: 'prNumber', description: '本人 PR 的正整数编号，省略时先查询本人在途 PR。', required: false },
+      ],
+    },
+    ...(rank >= ROLE_RANK.committer ? [{
+      name: 'triage-maintainer-inbox',
+      description: '按维护者注意力配额汇总待决卡片与待审草稿，逐项辅助拍板',
+      arguments: repoArgs,
+    }] : []),
+  ]
 }
 
 export function roleRankOf(viewerOrRole: Pick<ResolvedCommunityIdentity, 'role' | 'candidateObservation'> | ResolvedCommunityIdentity['role']): number {
@@ -375,7 +405,7 @@ export class McpProtocolDispatcher {
    * Handles one JSON-RPC 2.0 request or notification.
    * Returns `null` for notifications (messages without `id`).
    */
-  async dispatch(message: unknown, token: string | undefined): Promise<JsonRpcResponse | null> {
+  async dispatch(message: unknown, token: string | undefined, multiRepo = false): Promise<JsonRpcResponse | null> {
     if (!message || typeof message !== 'object') {
       return {
         jsonrpc: '2.0',
@@ -399,7 +429,7 @@ export class McpProtocolDispatcher {
     }
 
     try {
-      const result = await this.handleMethod(req.method, req.params ?? {}, token)
+      const result = await this.handleMethod(req.method, req.params ?? {}, token, multiRepo)
       return { jsonrpc: '2.0', id, result }
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -443,6 +473,7 @@ export class McpProtocolDispatcher {
     method: string,
     params: Record<string, unknown>,
     token: string | undefined,
+    multiRepo: boolean,
   ): Promise<unknown> {
     switch (method) {
       case 'initialize': {
@@ -460,7 +491,7 @@ export class McpProtocolDispatcher {
             name: '@community-workflows/mcp-gateway',
             version: MCP_GATEWAY_VERSION,
           },
-          instructions: '面向开源社区贡献者与维护者的原位无感协同 MCP 网关（按个人 GitCode 身份自适应暴露预检避撞、进度诊断、Draft 原位审发与 Decision 拍板工具；与管理员后台物理权限隔离）。',
+          instructions: '面向开源社区贡献者与维护者的原位无感协同 MCP 网关（按个人平台身份自适应暴露预检避撞、进度诊断、Draft 原位审发与 Decision 拍板工具；与管理员后台物理权限隔离）。',
         }
       }
 
@@ -469,11 +500,11 @@ export class McpProtocolDispatcher {
 
       case 'tools/list': {
         const viewer = await this.service.authenticate(token)
-        const rank = roleRankOf(viewer)
-        const visibleTools = MCP_TOOLS
-          .filter(t => rank >= (t.allowCandidateObserver ? 2 : ROLE_RANK[t.minRole]))
-          .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
-        return { tools: visibleTools }
+        return {
+          tools: listMcpToolsForRank(roleRankOf(viewer), multiRepo
+            ? { includeRepoArg: 'optional', includeListReposTool: true }
+            : undefined),
+        }
       }
 
       case 'tools/call': {
@@ -553,31 +584,7 @@ export class McpProtocolDispatcher {
 
       case 'prompts/list': {
         const viewer = await this.service.authenticate(token)
-        const basePrompts = [
-          {
-            name: 'precheck-before-pr',
-            description: '推送代码前自动拉取目标仓生效仓规快照、检查敏感密钥并检索在途工作避撞',
-            arguments: [
-              { name: 'title', description: '拟提交 PR 标题', required: true },
-              { name: 'changedPaths', description: '逗号分隔的改动文件路径', required: false },
-            ],
-          },
-          {
-            name: 'fix-my-pr-ci',
-            description: '拉取本人指定 PR 的脱敏 CI 失败规则诊断与挂载 SDD 规格，在本地完成修复',
-            arguments: [
-              { name: 'prNumber', description: 'PR 编号', required: true },
-            ],
-          },
-        ]
-        if (ROLE_RANK[viewer.role] >= ROLE_RANK.committer) {
-          basePrompts.push({
-            name: 'triage-maintainer-inbox',
-            description: '按维护者注意力配额汇总当前待决洪峰/同根归并卡片与待审 Draft 草稿，逐项辅助拍板',
-            arguments: [],
-          })
-        }
-        return { prompts: basePrompts }
+        return { prompts: listMcpPromptsForRank(roleRankOf(viewer), multiRepo ? 'optional' : undefined) }
       }
 
       case 'prompts/get': {
@@ -586,31 +593,36 @@ export class McpProtocolDispatcher {
         const args = (params.arguments && typeof params.arguments === 'object')
           ? params.arguments as Record<string, string>
           : {}
-        const targetCtx = `目标 platform=${viewer.platform ?? 'gitcode'}，repository=${viewer.repository}。`
+        const platform = viewer.platform ?? 'gitcode'
+        const targetCtx = `目标 platform=${platform}，repository=${viewer.repository}。`
+          + (multiRepo ? `每次调用单仓工具时请传入 repo=${platform}:${viewer.repository}。` : '')
         if (name === 'precheck-before-pr') {
+          const title = redactDiagnosticText(String(args.title ?? ''))
+          const paths = redactDiagnosticText(String(args.changedPaths ?? ''))
           return {
             description: '提交前原位仓规预检与查重避撞',
             messages: [{
               role: 'user',
               content: {
                 type: 'text',
-                text: `${targetCtx}请先调用 community_get_precheck_contract 与 community_precheck_submission 工具，对拟提交 PR「${args.title ?? '待填标题'}」（改动文件：${args.changedPaths ?? '自动检测本地 git status'}）做仓规、密钥扫描与在途撞车检查，若有阻塞项或关联开放社区 Issue/PR 请先在本地告诉我并协助修正。`,
+                text: `${targetCtx}请先调用 community_get_precheck_contract 获取仓规，核对拟提交 PR 的真实标题和正文，缺失时请向我确认。标题参考「${title || '待确认'}」，改动路径参考「${paths || '请从本地 Git 变更中获取'}」。`
+                  + '请在本地检查新增代码中的敏感信息，再调用 community_precheck_submission，传入 kind=pr、title、body 和路径数组 changedPaths。需要检查新增行时仅提供可安全共享的 addedDiffPreview。列出阻塞项和关联的在途事项，协助我在本地修正。',
               },
             }],
           }
         }
         if (name === 'fix-my-pr-ci') {
           const rawPrNumber = String(args.prNumber ?? args.pr_number ?? '').trim()
-          const prNumber = /^\d+$/.test(rawPrNumber) ? rawPrNumber : ''
+          const prNumber = /^\d+$/.test(rawPrNumber) ? Number(rawPrNumber) : NaN
           return {
             description: '原位诊断并修复本人 PR 门禁失败',
             messages: [{
               role: 'user',
               content: {
                 type: 'text',
-                text: prNumber
-                  ? `${targetCtx}请调用 community_diagnose_my_pr_ci（prNumber=${prNumber}）和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`
-                  : `${targetCtx}请先调用 community_my_work_status 查询本人当前在途 PR 编号，再调用 community_diagnose_my_pr_ci 和 community_get_precheck_contract，读取门禁规则归因与对应目录的 enforced 规格要求，定位本地代码并完成修复与单测验证。`,
+                text: Number.isSafeInteger(prNumber) && prNumber > 0
+                  ? `${targetCtx}请调用 community_diagnose_my_pr_ci（prNumber=${prNumber}）和 community_get_precheck_contract，读取门禁失败原因与该目录必须遵守的规范，定位本地代码并完成修复与单测验证。`
+                  : `${targetCtx}请先调用 community_my_work_status 查询本人在途 PR。若有多条请让我选择，找不到时告知我并停止。确认编号后用 prNumber 调用 community_diagnose_my_pr_ci，再调用 community_get_precheck_contract 核对该目录必须遵守的规范，在本地修复并运行单测。`,
               },
             }],
           }
@@ -629,7 +641,7 @@ export class McpProtocolDispatcher {
               role: 'user',
               content: {
                 type: 'text',
-                text: `${targetCtx}请调用 community_maintainer_inbox 拉取我名下配额内的浓缩待决卡片与待审 Draft 草稿，按优先级列出每项的核心证据、反例风险与建议动作；未经我明确确认前不要调用写确认工具。`,
+                text: `${targetCtx}请调用 community_maintainer_inbox 拉取我的待决卡片与待审草稿，按优先级列出每项的核心证据、风险与建议动作。未经我明确确认，请勿调用写入工具。`,
               },
             }],
           }
@@ -701,7 +713,7 @@ export class McpProtocolDispatcher {
       }
 
       case 'community_diagnose_my_pr_ci': {
-        const prNumber = z.number().int().positive().parse(args.prNumber)
+        const prNumber = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).parse(args.prNumber)
         const status = await this.service.getMyWorkStatus(token, prNumber)
         const found = status.items.find(i => i.kind === 'pr' && i.number === prNumber)
         if (!found) {

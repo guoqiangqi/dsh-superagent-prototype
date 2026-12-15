@@ -1,4 +1,4 @@
-import { matchesAnyGlob, matchesTargetBranch, WORKFLOW_STAGES, type CompiledPolicy, type WorkflowStage } from '../../../policy-engine/src/index.ts'
+import { resolveVerificationRequirement, WORKFLOW_STAGES, type CompiledPolicy, type WorkflowStage } from '../../../policy-engine/src/index.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
 import type { ContributorWorkItemStatus, RoleNotificationItem } from '../types.ts'
 
@@ -26,6 +26,8 @@ export function resolveWorkflowStage(input: {
   readonly state?: 'open' | 'closed' | 'merged'
   readonly labels?: readonly string[]
   readonly rawStage?: string
+  readonly reviewVerdict?: NonNullable<ContributorWorkItemStatus['prReviewFeedback']>['verdict']
+  readonly currentHeadReviewed?: boolean
   readonly ticketDelivery?: boolean
   readonly ticketActive?: boolean
   readonly fallbackStage?: WorkflowStage
@@ -35,6 +37,10 @@ export function resolveWorkflowStage(input: {
   if (input.labels?.some(l => /^(needs-human-review|issue-check-failed|pr-check-failed)$/i.test(l))) {
     return isPull ? 'P0' : 'I0'
   }
+  if (isPull && input.reviewVerdict === 'changes_requested') return 'P6'
+  // P1 is the fallback for newly discovered PRs. A current formal review supersedes that fallback only.
+  if (isPull && input.rawStage === 'P1' && input.currentHeadReviewed
+    && input.labels?.some(l => /^pr-check-passed$/i.test(l))) return 'P5'
   if (input.rawStage && VALID_STAGE_SET.has(input.rawStage)) {
     return input.rawStage as WorkflowStage
   }
@@ -43,19 +49,18 @@ export function resolveWorkflowStage(input: {
   return input.fallbackStage ?? (isPull ? 'P0' : 'I0')
 }
 
-export function effectiveItemStage(item: Pick<IndexedCommunityItem, 'kind' | 'state' | 'stage' | 'labels'>): IndexedCommunityItem['stage'] {
+export function effectiveItemStage(item: Pick<IndexedCommunityItem, 'kind' | 'state' | 'stage' | 'labels'>, reviewVerdict?: NonNullable<ContributorWorkItemStatus['prReviewFeedback']>['verdict'], currentHeadReviewed = false): IndexedCommunityItem['stage'] {
   return resolveWorkflowStage({
     kind: item.kind,
     state: item.state,
     labels: item.labels,
     rawStage: item.stage,
+    reviewVerdict,
+    currentHeadReviewed,
     fallbackStage: item.stage,
   })
 }
 /** Unknown file lists and target-wide mandatory verification must remain conservative. */
 export function isDocumentOnlyExempt(paths: readonly string[], compiled: CompiledPolicy, targetBranch: string): boolean {
-  return compiled.business.workflow.requireCiForMerge !== true && paths.length > 0 && paths.every(path => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, path))
-    && !compiled.verification.rules.some(rule => matchesTargetBranch(rule.targetBranches, targetBranch)
-      && (rule.requiredCiJobs.length > 0 || rule.requiredHardwareLabels.length > 0)
-        && (rule.paths.length === 0 || paths.some(p => matchesAnyGlob(rule.paths, p))))
+  return resolveVerificationRequirement(compiled, targetBranch, paths).isDocOnlyExempt
 }

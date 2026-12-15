@@ -1,5 +1,5 @@
 import { matchIssueTemplate } from './issue-template-match.ts'
-import { compareNotifications, compareWorkItems, effectiveItemStage } from './workflow-presentation.ts'
+import { compareNotifications, compareWorkItems, effectiveItemStage, parseTimestampMs } from './workflow-presentation.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
 import type { IndexedCommunityItem, TargetCollaborationSignals } from '../bridges/sa-runtime-host.ts'
 import type { ItemDecisionView, TargetDecisionTrace } from '../types.ts'
@@ -18,7 +18,7 @@ import {
   evaluateIngress,
   L_SYS_INVARIANTS,
   matchesAnyGlob,
-  matchesTargetBranch,
+  resolveVerificationRequirement,
   resolveEffectiveEgressMode,
   resolveOwnersForFile,
   PolicyV2Schema,
@@ -92,6 +92,20 @@ function matchesLogin(a: string, b: string, strictCase: boolean): boolean {
 }
 
 const shortFingerprint = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 12)
+function activityCommentKey(comment: { commentKey?: string; actor: string; at: string; excerpt: string }): string {
+  return comment.commentKey ?? shortFingerprint([comment.actor, comment.at, comment.excerpt])
+}
+// Persisted drafts are identified by their durable row, even in hosts that
+// still keep a process-local actionId on the queue entry.
+function draftActionId(entry: DraftHeldEntry): string {
+  return typeof entry.payload.__draftId === 'string' && entry.payload.__draftId ? entry.payload.__draftId : entry.actionId
+}
+
+function projectedDraft(entry: DraftHeldEntry): DraftHeldEntry {
+  const actionId = draftActionId(entry)
+  return actionId === entry.actionId ? entry : { ...entry, actionId }
+}
+
 // Shared by service instances in this process; SA's executor also claims its persisted draft.
 const inFlightDraftActions = new Map<string, { operator: string; startedAt: string }>()
 
@@ -367,11 +381,13 @@ export class CommunityMcpGatewayService {
             })
           }
           if (scan.missingFields.length > 0) {
+            const choices = scan.template.dropdowns?.filter(field => scan.missingFields.includes(field.label))
+              .map(field => `「${field.label}」${field.multiple ? '可多选' : '限单选'}，可选值为${field.options.join('、')}。`) ?? []
             findings.push({
               severity,
               code: 'ISSUE_TEMPLATE_MISSING_FIELDS',
-              message: `对照仓库 Issue 模板「${scan.template.name}」缺少或未填写必填项：${scan.missingFields.join('、')}（提交后将触发远端 issue-check 补证拦截）。`,
-              remediation: `请补齐模板「${scan.template.name}」中的 ${scan.missingFields.join('、')} 有效内容后再提交。`,
+              message: `仓库 Issue 模板「${scan.template.name}」中，以下必填项缺失或填写有误：${scan.missingFields.join('、')}。`,
+              remediation: `请按模板补齐或更正上述内容后再提交。${choices.join('')}`,
             })
           }
         }
@@ -515,23 +531,8 @@ export class CommunityMcpGatewayService {
     }
 
     // Match verification rules & mounted specs from CompiledPolicy
-    const isDocOnlyExempt = changedPaths.length > 0
-      && changedPaths.every(p => matchesAnyGlob(compiled.verification.docOnlyExemptGlobs, p))
-
-    const requiredCiSet = new Set<string>()
-    const requiredHwSet = new Set<string>()
-    if (!isDocOnlyExempt) {
-      for (const rule of compiled.verification.rules) {
-        if (!matchesTargetBranch(rule.targetBranches, targetBranch)) continue
-        const pathMatched = changedPaths.length === 0
-          ? input.kind === 'pr'
-          : changedPaths.some(p => matchesAnyGlob(rule.paths, p))
-        if (pathMatched) {
-          for (const job of rule.requiredCiJobs) requiredCiSet.add(job)
-          for (const hw of rule.requiredHardwareLabels) requiredHwSet.add(hw)
-        }
-      }
-    }
+    const { isDocOnlyExempt, requiredCiJobs, requiredHardwareLabels } =
+      resolveVerificationRequirement(compiled, targetBranch, changedPaths, input.kind)
 
     const mountedSpecs = compiled.orchestration.skillsAndSpecs
       .filter(asset => changedPaths.length === 0 || changedPaths.some(p => matchesAnyGlob(asset.appliesToPaths, p)))
@@ -568,8 +569,8 @@ export class CommunityMcpGatewayService {
       findings,
       matchedVerification: {
         isDocOnlyExempt,
-        requiredCiJobs: [...requiredCiSet],
-        requiredHardwareLabels: [...requiredHwSet],
+        requiredCiJobs,
+        requiredHardwareLabels,
         mountedSpecs,
       },
       collisions,
@@ -1346,7 +1347,8 @@ export class CommunityMcpGatewayService {
     // Consolidate sibling drafts for the exact same (targetNumber, isPull, scenarioId) into one structured review card
     // (preferring `post_comment` / `publishReview` as primary and surfacing companion labels/close actions in the same form).
     const groupedDrafts = new Map<string, DraftHeldEntry[]>()
-    for (const d of this.host.gatedForge.draftQueue) {
+    for (const raw of this.host.gatedForge.draftQueue) {
+      const d = projectedDraft(raw)
       const groupKey = (d.targetNumber !== undefined && d.scenarioId)
         ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
         : `single:${d.actionId}`
@@ -2029,7 +2031,7 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}：${st.title}`,
-          summary: st.waitingReason,
+          summary: `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2037,7 +2039,8 @@ export class CommunityMcpGatewayService {
         continue
       }
 
-      // Submission acknowledgement notice so submitters immediately receive an event notification after opening an Issue/PR
+      // Legacy hosts may include the stage suffix in the summary as well.
+      const statusSummary = st.statusSummary.replace(/\s*[（(](?:当前阶段\s*)?[IP]\d+[)）]\s*$/, '')
       pushNotice({
         notificationId: `submitted:${st.kind}:${st.number}`,
         category: 'submission_received',
@@ -2047,8 +2050,11 @@ export class CommunityMcpGatewayService {
         targetNumber: st.number,
         targetTitle: st.title,
         title: `已收到你提交的 ${label}：${st.title}`,
-        summary: `${st.statusSummary}（当前阶段 ${st.stage}）— ${st.waitingReason}`,
-        recommendedAction: st.nextContributorAction,
+        // Keep receipt text distinct from the dedicated review notice, including after a refresh.
+        summary: st.prReviewFeedback
+          ? `PR 已提交（当前阶段 ${st.stage}）。`
+          : `${statusSummary}（当前阶段 ${st.stage}）。${st.waitingReason}`,
+        ...(!st.prReviewFeedback ? { recommendedAction: st.nextContributorAction } : {}),
         timestamp: ts,
         repository: repo,
       })
@@ -2068,7 +2074,7 @@ export class CommunityMcpGatewayService {
           title: needFix
             ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见 · ${fb.verdictLabel}`
             : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见 · 已评论`,
-          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：${fb.summary.length > 150 ? `${fb.summary.slice(0, 149)}…` : fb.summary}`,
+          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条评审意见`,
           ...(needFix ? { recommendedAction: st.nextContributorAction || '请按评审意见修改代码并推送新提交，系统将自动触发增量复审。' } : {}),
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
           timestamp: fb.findings[0]?.updatedAt ?? ts,
@@ -2087,7 +2093,7 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `PR #${st.number} CI 门禁失败（${ci.jobName} · ${ci.category}）`,
-          summary: redactDiagnosticText(ci.summary, 220),
+          summary: `CI 作业 ${ci.jobName} 失败，诊断分类：${ci.category}。`,
           recommendedAction: redactDiagnosticText(ci.suggestedFix, 180),
           localCodingAgentCommand: ci.localCodingAgentCommand,
           timestamp: ts,
@@ -2108,7 +2114,7 @@ export class CommunityMcpGatewayService {
       const conflictEpoch = (previousConflict?.epoch ?? 0) + (hasMergeConflict && !previousConflict?.active ? 1 : 0)
       if (st.kind === 'pr') this.conflictStates.set(st.number, { active: hasMergeConflict, epoch: conflictEpoch })
       if (hasMergeConflict) {
-        const targetBranch = this.host.targetBranch || 'main'
+        const targetBranch = st.mergeConflictAction?.targetBranch || this.host.targetBranch || 'main'
         const epochSuffix = conflictEpoch > 1 ? `:r${conflictEpoch}` : ''
         pushNotice({
           notificationId: `pr-conflict:${st.number}:${collabForSelf?.headSha ?? rawItem?.headSha ?? 'unknown'}:${collabForSelf?.conflictEpoch ?? rawItem?.conflictEpoch ?? ''}${epochSuffix}`,
@@ -2119,9 +2125,9 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `PR #${st.number} 与目标分支 ${targetBranch} 存在合并冲突`,
-          summary: `目标分支近期有新提交合入，当前分支无法自动合并；建议尽快变基解决冲突后重推。`,
+          summary: `当前分支与目标分支 ${targetBranch} 存在冲突，无法自动合并。`,
           recommendedAction: `请在本地同步 ${targetBranch} 分支、解决冲突并强制推送分支更新。`,
-          localCodingAgentCommand: `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${repo} PR #${st.number}：请先核对目标仓库一致，执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
+          localCodingAgentCommand: st.mergeConflictAction?.localCodingAgentCommand ?? `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${repo} PR #${st.number}：请先核对目标仓库一致，执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
           timestamp: ts,
           repository: repo,
         })
@@ -2144,9 +2150,11 @@ export class CommunityMcpGatewayService {
         && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
       )
       if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
-        const blockedTitle = hasActiveConfirmBlockReceipt && !/待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)
-          ? `${label} 前置规范检查未通过（待整改补充）`
-          : `${label} ${st.statusSummary}`
+        const blockedTitle = verifyVerdict === 'out_of_scope'
+          ? `${label} 核验结论：超出本仓范围`
+          : lowerLabels.includes('duplicate')
+            ? `${label} 已标记为重复事项`
+            : `${label} 存在前置检查阻塞`
         pushNotice({
           notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
           category: 'check_remediation_required',
@@ -2156,9 +2164,9 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: blockedTitle,
-          summary: hasActiveConfirmBlockReceipt && !hasBlockingLabel
-            ? '维护者已确认前置规范检查未通过，请按原帖整改提示补充必填信息后重新提交。'
-            : st.waitingReason,
+          summary: hasActiveConfirmBlockReceipt
+            ? '维护者已确认前置规范检查未通过。'
+            : `${label} 存在前置检查阻塞，当前阶段 ${st.stage}。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2201,8 +2209,8 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `${label} ${waitDesc}，请及时更新以免自动关闭`,
-          summary: st.waitingReason,
+          title: `${label} ${waitDesc}`,
+          summary: `${label} ${waitDesc}，当前阶段 ${st.stage}。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2224,7 +2232,7 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `${label} 已分诊指派责任人：@${otherOwners.join(', @')}`,
-          summary: `责任人已确认，后续评审与推进进度将自动同步至侧边栏，无需在原帖催办。`,
+          summary: `责任人已确认，后续评审与推进进度将自动同步至侧边栏。`,
           timestamp: assignedEntry!.assignedAt,
           repository: repo,
         })
@@ -2316,9 +2324,9 @@ export class CommunityMcpGatewayService {
         targetNumber: appeal.number,
         ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
         title: `${label} ${outcomeLabel}${bySuffix}`,
-        summary: appeal.resolutionNote
-          ? redactDiagnosticText(appeal.resolutionNote, 220)
-          : (approved ? '维护者已采纳你的反例依据并放行继续推进。' : '维护者已核验反例并维持原治理结论，详情请查阅原帖说明。'),
+        summary: approved
+          ? '维护者已采纳反例依据，复议已通过并放行。'
+          : '维护者已核验反例依据，复议已结束并维持原判。',
         recommendedAction: approved
           ? '门禁已放行，后续推进将自动同步至侧边栏。'
           : '请按维护者核验结论调整方案或在原帖补充新的技术证据。',
@@ -2358,13 +2366,20 @@ export class CommunityMcpGatewayService {
         sig.reviewers?.some(r => matchesLogin(r, viewer.login, strictCase)),
       )
 
+      // A reply or read acknowledgement must not make the same @mention reappear as a digest.
+      // Other viewers still receive the comment as ordinary activity.
+      const viewerMentions = (sig.directMentions ?? []).filter(m =>
+        matchesLogin(m.mentionedLogin, viewer.login, strictCase) && !matchesLogin(m.actor, viewer.login, strictCase))
+      const mentionedComments = new Set(viewerMentions.map(activityCommentKey))
+
       // (d) Aggregated per-item activity digest (`item_activity_digest`): comments + label edits + status transitions
       if (sig.activityDigest) {
         const digest = sig.activityDigest
         const isMaintViewer = viewer.capabilities.canViewMaintainerInbox
         const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || isMaintViewer
         if (eligibleViewer) {
-          const nonSelfComments = digest.recentComments.filter(c => !matchesLogin(c.actor, viewer.login, strictCase))
+          const nonSelfComments = digest.recentComments.filter(c =>
+            !matchesLogin(c.actor, viewer.login, strictCase) && !mentionedComments.has(activityCommentKey(c)))
           const hasLabelChanges = digest.addedLabels.length > 0 || digest.removedLabels.length > 0
           // Avoid duplicating terminal close/merge when the viewer already received `lifecycle_terminal` with no other updates
           const alreadyHasTerminalNotice = Boolean(
@@ -2418,7 +2433,7 @@ export class CommunityMcpGatewayService {
               title: `${label} 动态汇总（${titleParts.join(' · ')}）${targetItem?.title ? `：${targetItem.title}` : ''}`,
               summary: detailParts.join('｜'),
               fingerprint: shortFingerprint([
-                nonSelfComments.map(c => `${c.actor.toLowerCase()}:${c.at}`),
+                nonSelfComments.map(activityCommentKey),
                 digest.addedLabels,
                 digest.removedLabels,
                 includeStateChange && digest.stateChange ? `${digest.stateChange.from}->${digest.stateChange.to}` : '',
@@ -2470,9 +2485,9 @@ export class CommunityMcpGatewayService {
           || lowerTargetLabels.includes('conflict')
           || sig.mergeable === false
           || targetItem?.mergeable === false
-        if (sig.prReviewFeedback?.verdict === 'approved' && !hasBlocker) {
+        if (sig.prReviewFeedback?.verdict === 'approved' && !sig.authorPushedNewCommit && !hasBlocker) {
           pushNotice({
-            notificationId: `pr-ready-merge:${sig.number}`,
+            notificationId: `pr-ready-merge:${sig.number}:${sig.headSha ?? ''}:${sig.prReviewFeedback.revisionFingerprint ?? ''}`,
             category: 'pr_ready_to_merge',
             severity: 'action_needed',
             audienceReason: isAssignedToViewer ? '你是责任人' : '维护者合入权限',
@@ -2490,12 +2505,10 @@ export class CommunityMcpGatewayService {
 
       // (c) `direct_mention_reply`
       const viewerLastReplyAt = sig.latestCommentAtByActor?.[viewer.login.toLowerCase()]
-      for (const m of sig.directMentions ?? []) {
-        if (!matchesLogin(m.mentionedLogin, viewer.login, strictCase)) continue
-        if (matchesLogin(m.actor, viewer.login, strictCase)) continue
-        if (viewerLastReplyAt && viewerLastReplyAt >= m.at) continue
+      for (const m of viewerMentions) {
+        if (viewerLastReplyAt && parseTimestampMs(viewerLastReplyAt) >= parseTimestampMs(m.at)) continue
         pushNotice({
-          notificationId: `mention:${sig.kind}:${sig.number}:${m.actor.toLowerCase()}:${m.at.slice(0, 16)}`,
+          notificationId: `mention:${sig.kind}:${sig.number}:${m.actor.toLowerCase()}:${activityCommentKey(m)}`,
           category: 'direct_mention_reply',
           severity: 'action_needed',
           audienceReason: `@${m.actor} 提及了你`,
@@ -2503,7 +2516,7 @@ export class CommunityMcpGatewayService {
           targetNumber: sig.number,
           ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
           title: `@${m.actor} 在 ${label} 中 @了你`,
-          summary: m.excerpt || `对方在 ${label} 评论区直接提及你，请查阅上下文并回复。`,
+          summary: `@${m.actor} 在 ${label} 评论区直接提及了你。`,
           recommendedAction: '点击查看原帖对话并回复确认，避免阻塞当前协作。',
           timestamp: m.at,
           repository: repo,
@@ -2848,7 +2861,7 @@ export class CommunityMcpGatewayService {
     const preAuthMandate = this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`)
 
     const queue = this.host.gatedForge.draftQueue
-    const idx = queue.findIndex(entry => entry.actionId === params.actionId)
+    const idx = queue.findIndex(entry => draftActionId(entry) === params.actionId)
     const resolution = this.host.getDraftResolution?.(params.actionId)
     const receipt = this.host.listAuditReceipts().find(r => r.actionId === params.actionId && (!r.repository || r.repository === this.host.repository))
     const parsed = receipt ? parseCommunityTargetRef(receipt.targetRef.replace(/\s*\([^)]+\)$/, '')) : undefined
@@ -2866,7 +2879,7 @@ export class CommunityMcpGatewayService {
       }
       throw new GatewayDomainError(404, 'DRAFT_NOT_FOUND', '待审事项不存在，请刷新列表。')
     }
-    const entry = queue[idx]!
+    const entry = projectedDraft(queue[idx]!)
     if (!isValidGovernanceMarkerId(entry.actionId)) {
       throw new GatewayDomainError(400, 'INVALID_GOVERNANCE_MARKER_ID', '队列中草稿 actionId 非法，拒绝拼接治理标记。')
     }
@@ -2887,7 +2900,7 @@ export class CommunityMcpGatewayService {
       : preAuthMandate
 
     const stepLabel = this.buildStructuredDraftReview(entry, [], this.host.hub.currentPolicy(), this.host.listIndexedItems().find(i => i.number === targetNum && (i.kind === 'pr') === isPull)).analysis.stepLabel
-    const canonicalActionId = typeof entry.payload.__draftId === 'string' ? entry.payload.__draftId : entry.actionId
+    const canonicalActionId = entry.actionId
     const lockKey = `${this.host.gatedForge.source}:${this.host.repository}:${canonicalActionId}`
     const busy = inFlightDraftActions.get(lockKey)
     if (busy) throw this.draftHandledError(busy.operator, busy.startedAt, 'processing')
@@ -2962,7 +2975,7 @@ export class CommunityMcpGatewayService {
         } else {
           this.host.onHeldDraftResolved?.(entry.actionId, 'discard', viewer.login)
         }
-        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        const stillIdx = queue.findIndex(item => draftActionId(item) === canonicalActionId)
         if (stillIdx >= 0) queue.splice(stillIdx, 1)
         const receipt = this.recordReceipt({
           viewer,
@@ -3001,7 +3014,7 @@ export class CommunityMcpGatewayService {
         } else {
           this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
         }
-        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        const stillIdx = queue.findIndex(item => draftActionId(item) === canonicalActionId)
         if (stillIdx >= 0) queue.splice(stillIdx, 1)
         const receipt = this.recordReceipt({
           viewer,
@@ -3058,7 +3071,7 @@ export class CommunityMcpGatewayService {
         if (!execRes.ok) {
           throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '草稿执行失败', execRes.details)
         }
-        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        const stillIdx = queue.findIndex(item => draftActionId(item) === canonicalActionId)
         if (stillIdx >= 0) queue.splice(stillIdx, 1)
         this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
         const receipt = this.recordReceipt({
@@ -3124,7 +3137,7 @@ export class CommunityMcpGatewayService {
         if (!execRes.ok) {
           throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '评论草稿执行失败', execRes.details)
         }
-        const stillIdx = queue.findIndex(item => item.actionId === entry.actionId)
+        const stillIdx = queue.findIndex(item => draftActionId(item) === canonicalActionId)
         if (stillIdx >= 0) queue.splice(stillIdx, 1)
         this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
         const targetPrefix = draftOriginSource && draftOriginSource !== this.host.gatedForge.source
@@ -3210,7 +3223,7 @@ export class CommunityMcpGatewayService {
         },
       )
 
-      const resolvedIdx = queue.findIndex(item => item.actionId === entry.actionId)
+      const resolvedIdx = queue.findIndex(item => draftActionId(item) === canonicalActionId)
       if (resolvedIdx >= 0) queue.splice(resolvedIdx, 1)
       this.host.onHeldDraftResolved?.(entry.actionId, 'approve', viewer.login)
       const receipt = this.recordReceipt({
@@ -3697,6 +3710,20 @@ export class CommunityMcpGatewayService {
     }
 
     const compiled = this.host.hub.currentPolicy()
+    const identity = { repository: this.host.repository, platform: this.host.platform, snapshot: compiled.snapshot }
+    const canInspect = (viewer.role === 'maintainer' || viewer.role === 'committer')
+      && viewer.capabilities.canValidateRepoPolicyDraft && !viewer.candidateObservation
+    if (!canInspect) {
+      return {
+        ...identity,
+        lSysRedlines: [],
+        lOrgBaseline: { floorPlugins: [], allowedRosterRepos: [], symmetricCircuitGuardrails: [] },
+        lRepoEffective: {},
+        currentRepoPolicyYaml: '',
+        writeRestrictionNotice: '当前身份可查看仓库策略快照。提交要求请通过仓库预检查看。',
+      }
+    }
+    const details = this.host.getPolicyInspection?.(compiled.snapshot)
     const circuitSnapshot = this.host.hub.circuitBreaker.snapshot()
     const scenariosView = {} as Record<ScenarioId, {
       readonly repoConfigured: 'off' | 'shadow' | 'draft' | 'auto'
@@ -3715,27 +3742,31 @@ export class CommunityMcpGatewayService {
     }
 
     const roster = compiled.admission.sigRoster
-    const liveOrgBaseline = this.host.getOrgBaseline?.() ?? DEFAULT_L_ORG_BASELINE
-    const effectiveFloorPlugins = liveOrgBaseline.lockedFloors?.floorPlugins ?? liveOrgBaseline.floorPlugins
-    const effectiveMaxPending = liveOrgBaseline.defaultService?.egress?.maxPendingPerMaintainer
-      ?? liveOrgBaseline.defaultMaxPendingPerMaintainer
+    const org = this.host.getOrgBaseline?.()
+    const defaultScenarioModes = org ? { ...org.defaultScenarioModes, ...org.defaultService?.egress?.scenarios } : undefined
+    const modes = new Set(defaultScenarioModes && SCENARIO_IDS.map(id => defaultScenarioModes[id]))
 
     return {
-      repository: this.host.repository,
-      platform: this.host.platform,
-      snapshot: compiled.snapshot,
+      ...identity,
+      provenance: compiled.provenance,
+      ...(details?.fieldComparisons ? {
+        fieldComparisons: details.fieldComparisons.filter(row => compiled.provenance[row.field] === row.origin),
+      } : {}),
       lSysRedlines: [
         { id: 'L-SYS-01', rule: `领域插件与执行沙箱强制零平台写凭据 (allowPluginWriteToken=${L_SYS_INVARIANTS.allowPluginWriteToken})`, immutable: true },
         { id: 'L-SYS-02', rule: `严禁代推外部贡献者个人 Fork 分支 (allowPushExternalContributorFork=${L_SYS_INVARIANTS.allowPushExternalContributorFork})`, immutable: true },
         { id: 'L-SYS-03', rule: '规约与 OWNERS 仅从目标受保护分支已合入基线读取，待审 PR 源分支零权限生效', immutable: true },
         { id: 'L-SYS-04', rule: 'auto 主动评论仅作带机器声明的 AI Hypothesis，绝不自动升格为权威 Decision，且严禁外泄内部信用分', immutable: true },
-        { id: 'L-SYS-05', rule: '任何 Agent / 插件 / MCP 网关禁止自动修改或提交 .community-workflow/policy.yaml (SA-COMP-06)', immutable: true },
+        { id: 'L-SYS-05', rule: '任何 Agent / 插件 / MCP 网关禁止自动修改或提交 .community-workflow/policy.yaml', immutable: true },
       ],
       lOrgBaseline: {
-        floorPlugins: [...effectiveFloorPlugins],
-        allowedRosterRepos: [...liveOrgBaseline.allowedRosterRepos],
-        defaultScenarioMode: 'shadow',
-        defaultMaxPendingPerMaintainer: effectiveMaxPending,
+        floorPlugins: [...compiled.orchestration.floorPlugins],
+        allowedRosterRepos: org?.allowedRosterRepos ?? [],
+        ...(org ? {
+          defaultScenarioModes,
+          ...(modes.size === 1 ? { defaultScenarioMode: [...modes][0] } : {}),
+          defaultMaxPendingPerMaintainer: org.defaultService?.egress?.maxPendingPerMaintainer ?? org.defaultMaxPendingPerMaintainer,
+        } : {}),
         symmetricCircuitGuardrails: [
           '维护者防过载护栏：主动提示人工推翻率超标或评审负荷集中度越界时，单向熔断退回 shadow/off',
           '贡献者防误拦对称护栏：新贡献者与有效补丁误退率越界时，单向熔断退回 shadow/off',
@@ -3758,8 +3789,8 @@ export class CommunityMcpGatewayService {
         verificationRules: compiled.verification.rules,
         attention: compiled.egress.attention,
       },
-      currentRepoPolicyYaml: this.host.getRawPolicyYaml(),
-      writeRestrictionNotice: '合规约束 (SA-COMP-06)：L-Sys 系统红线与 L-Org 社区底线为只读继承；本仓 L-Repo 策略调整在下方通过 Schema 预检后仅生成合规 YAML 草稿，需由维护者人工审阅并走受保护主干分支 PR 合入，MCP 网关与 Agent 绝不自动改写仓库策略文件。',
+      currentRepoPolicyYaml: details?.currentRepoPolicyYaml ?? this.host.getRawPolicyYaml(),
+      writeRestrictionNotice: '系统红线和社区底线只读。仓库策略预检仅生成 YAML 草稿，须由维护者审阅并通过 PR 合入受保护分支。MCP 网关和 Agent 不会改写仓库策略文件。',
     }
   }
 

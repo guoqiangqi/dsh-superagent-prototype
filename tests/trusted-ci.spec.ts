@@ -121,6 +121,9 @@ it('does not report verified delivery or close upstream issues after a final tre
 it('rejects missing candidate metadata and changes during verification before acquiring the lease', async () => {
   const { item, forge, respond, merge, policy } = environment()
   respond()
+  vi.mocked(forge.readCommit!).mockResolvedValueOnce({ sha: CANDIDATE, treeSha: TREE, parents: [HEAD, BASE] })
+  expect((await merge()).merged).toBe(false)
+  expect(policy.acquireWriteLease).not.toHaveBeenCalled()
   vi.mocked(forge.readCommit!).mockResolvedValueOnce(undefined)
   expect((await merge()).merged).toBe(false)
   vi.mocked(forge.load).mockResolvedValueOnce(item).mockResolvedValueOnce({ ...item, baseSha: FINAL })

@@ -9,7 +9,6 @@ import {
   McpProtocolDispatcher,
   createGatewayRequestHandler,
 } from '../src/index.ts'
-import { listMcpToolsForRank } from '../src/mcp/protocol.ts'
 import type { ResolvedCommunityIdentity } from '../src/types.ts'
 
 async function invokeHttp(
@@ -18,6 +17,7 @@ async function invokeHttp(
   url: string,
   token: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ readonly status: number; readonly json: any; readonly raw: string }> {
   let status = 200
   let raw = ''
@@ -26,6 +26,7 @@ async function invokeHttp(
   req.url = url
   req.headers = {
     host: '127.0.0.1:3088',
+    ...headers,
     authorization: `Bearer ${token}`,
     ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
   }
@@ -83,6 +84,24 @@ test('Guardrail 1: 4-role RBAC write-boundary matrix (maintainer, path-scoped co
   }
   const dispatcher = new McpProtocolDispatcher(service)
   const handler = createGatewayRequestHandler({ service, dispatcher })
+
+  // Prompt references must be usable by the current viewer, not just registered for another role.
+  for (const [token, viewer] of Object.entries(identities)) {
+    const rpc = async (method: string, params = {}) =>
+      (await invokeHttp(handler, 'POST', '/mcp', token, { jsonrpc: '2.0', id: 1, method, params })).json
+    const tools = new Set((await rpc('tools/list')).result.tools.map((t: { name: string }) => t.name))
+    assert.equal(tools.has('community_maintainer_inbox'), viewer.capabilities.canViewMaintainerInbox)
+    assert.equal(tools.has('community_review_draft'), viewer.capabilities.canApproveDraftAndDecision)
+    const prompts = (await rpc('prompts/list')).result.prompts
+    assert.equal(prompts.some((p: { name: string }) => p.name === 'triage-maintainer-inbox'), viewer.capabilities.canApproveDraftAndDecision)
+    for (const { name } of prompts) {
+      const args = name === 'precheck-before-pr' ? { title: 'docs: revise contributor guide' } : {}
+      const text = (await rpc('prompts/get', { name, arguments: args })).result.messages[0].content.text
+      const references = text.match(/\bcommunity_[a-z0-9_]+\b/g) ?? []
+      assert.ok(references.length > 0)
+      for (const tool of references) assert.ok(tools.has(tool), `${viewer.login} cannot call ${tool} in ${name}`)
+    }
+  }
 
   // 1. Maintainer sees inbox and can initiate + resume takeover
   const maintInbox = await invokeHttp(handler, 'GET', '/gateway/api/maintainer/inbox', 'tok-maintainer')
@@ -208,7 +227,7 @@ test('Guardrail 3: workspace/summary 8s TTL cache serves warm hits and invalidat
   assert.ok(ackedIds.includes(firstNotifId), 'acknowledged notification must be visible immediately after invalidation')
 })
 
-test('Guardrail 4: global MCP prompts & decision-view content contract (100% registered tools, zero 18312 fallback, zero internal metric leaks)', async () => {
+test('Guardrail 4: MCP prompt contract, PR number discovery and public precheck guidance', async () => {
   const host = await createThursdayDemoHost()
   const auth = new GitcodeIdentityResolver({
     repository: host.repository,
@@ -217,10 +236,16 @@ test('Guardrail 4: global MCP prompts & decision-view content contract (100% reg
   })
   const service = new CommunityMcpGatewayService({ host, auth })
   const dispatcher = new McpProtocolDispatcher(service)
-  const registeredTools = new Set(listMcpToolsForRank(99, { includeListReposTool: true }).map(t => t.name))
+  const handler = createGatewayRequestHandler({ service, dispatcher })
+  const { json: listed } = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-zhangyujia77', { jsonrpc: '2.0', id: 1, method: 'prompts/list' })
+  const fix = listed.result.prompts.find((p: { name: string }) => p.name === 'fix-my-pr-ci')
+  assert.equal(fix.arguments.find((a: { name: string }) => a.name === 'prNumber').required, false)
+  assert.equal(fix.arguments.some((a: { name: string }) => a.name === 'repo'), false)
 
   for (const [name, args, token] of [
-    ['precheck-before-pr', { title: 'docs: update readme' }, 'demo-pat-zhangyujia77'],
+    ['precheck-before-pr', { title: 'docs: update readme', changedPaths: 'src/a.ts, password=syntheticOnly' }, 'demo-pat-zhangyujia77'],
+    ['fix-my-pr-ci', { prNumber: '0' }, 'demo-pat-zhangyujia77'],
+    ['fix-my-pr-ci', { prNumber: '9007199254740992' }, 'demo-pat-zhangyujia77'],
     ['fix-my-pr-ci', {}, 'demo-pat-zhangyujia77'],
     ['fix-my-pr-ci', { prNumber: '42' }, 'demo-pat-zhangyujia77'],
     ['triage-maintainer-inbox', {}, 'demo-pat-east_yang'],
@@ -235,8 +260,18 @@ test('Guardrail 4: global MCP prompts & decision-view content contract (100% reg
     assert.doesNotMatch(text, /<!--|recent_2d_handled|median_response_hours/, `prompt ${name} must not leak raw markup or internal metric names`)
     assert.match(text, /platform=/, `prompt ${name} must include explicit platform context`)
     assert.match(text, /repository=/, `prompt ${name} must include explicit repository context`)
-    for (const cited of text.match(/\bcommunity_[a-z0-9_]+\b/g) ?? []) {
-      assert.ok(registeredTools.has(cited), `prompt ${name} cites unregistered MCP tool "${cited}"`)
+    const { json: catalog } = await invokeHttp(handler, 'POST', '/mcp', token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    const visibleTools = new Set(catalog.result.tools.map((t: { name: string }) => t.name))
+    for (const tool of text.match(/\bcommunity_[a-z0-9_]+\b/g) ?? []) assert.ok(visibleTools.has(tool))
+    if (name === 'fix-my-pr-ci') {
+      if ('prNumber' in args && args.prNumber === '42') assert.match(text, /prNumber=42/)
+      else {
+        assert.match(text, /community_my_work_status.*community_diagnose_my_pr_ci/)
+        assert.doesNotMatch(text, /prNumber=\d+/)
+      }
+    } else if (name === 'precheck-before-pr') {
+      assert.match(text, /community_get_precheck_contract.*community_precheck_submission.*kind=pr.*title.*body.*changedPaths/)
+      assert.doesNotMatch(text, /syntheticOnly/)
     }
   }
 })
@@ -327,6 +362,75 @@ test('Guardrail 6: standard multi-repo MCP client handshake (resources/list, pro
   const promptText = promptGet.json?.result?.messages?.[0]?.content?.text ?? ''
   assert.match(promptText, new RegExp(`platform=${host.platform ?? 'atomgit'}`))
   assert.match(promptText, new RegExp(host.repository.replace('/', '\\/')))
+})
+
+test('MCP discovery and per-call routing agree for same-slug peers, including stale headers and batches', async () => {
+  const base = await createThursdayDemoHost()
+  const repository = 'org/shared'
+  const peers = (['gitcode', 'github'] as const).map(platform => ({ id: platform, repository, platform }))
+  const services = peers.map(peer => {
+    const host = { ...base, ...peer }
+    const auth = new GitcodeIdentityResolver({ ...peer, allowDemoPersonas: true })
+    const service = new CommunityMcpGatewayService({ host, auth })
+    const authenticate = service.authenticate.bind(service)
+    service.authenticate = async token => ({
+      ...await authenticate(token), repository, platform: peer.platform,
+      role: peer.platform === 'github' ? 'contributor' : 'maintainer',
+    })
+    return { service, dispatcher: new McpProtocolDispatcher(service) }
+  })
+  const handler = createGatewayRequestHandler({
+    ...services[0]!,
+    listAvailableProjects: () => peers,
+    resolveRepoService: selector => services[peers.findIndex(p => selector === `${p.platform}:${repository}`)],
+  })
+  const request = async (body: unknown, header = '') => {
+    const res = await invokeHttp(handler, 'POST', '/mcp', 'demo-pat-zhangyujia77', body, header ? { 'x-community-repo': header } : {})
+    assert.equal(res.status, 200)
+    return res.json
+  }
+  const rpc = (id: number, method: string, params = {}) => ({ jsonrpc: '2.0', id, method, params })
+  const github = `github:${repository}`
+  const gitcode = `gitcode:${repository}`
+  for (const header of ['', github, gitcode]) {
+    const { tools } = (await request(rpc(1, 'tools/list'), header)).result
+    const { prompts } = (await request(rpc(2, 'prompts/list'), header)).result
+    const fix = prompts.find((p: { name: string }) => p.name === 'fix-my-pr-ci')
+    assert.equal(fix.arguments.find((a: { name: string }) => a.name === 'repo').required, !header)
+    assert.equal(fix.arguments.find((a: { name: string }) => a.name === 'prNumber').required, false)
+    assert.equal(tools.some((t: { name: string }) => t.name === 'community_review_draft'), header !== github)
+    assert.equal(prompts.some((p: { name: string }) => p.name === 'triage-maintainer-inbox'), header !== github)
+    const schema = tools.find((t: { name: string }) => t.name === 'community_get_item_journey').inputSchema
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['kind', 'number', 'platform', 'repo', 'repository'])
+    assert.deepEqual(schema.required, ['kind', 'number'])
+    assert.deepEqual(schema.anyOf, header ? undefined : [{ required: ['repo'] }, { required: ['repository'] }])
+    if (header) assert.deepEqual(schema.dependentSchemas.platform.anyOf, [{ required: ['repo'] }, { required: ['repository'] }])
+    assert.equal(schema.additionalProperties, false)
+  }
+
+  const who = (id: number, args = {}) => rpc(id, 'tools/call', { name: 'community_whoami', arguments: args })
+  for (const header of [repository, 'github:org/removed', gitcode]) {
+    const [prompt, explicit, alias, fallback, ambiguous, forbidden, denied] = await request([
+      rpc(1, 'prompts/get', { name: 'fix-my-pr-ci', arguments: { repository, platform: 'github' } }),
+      who(2, { repo: github }), who(3, { repository, platform: 'github' }), who(4), who(5, { repo: repository }),
+      rpc(6, 'prompts/get', { name: 'triage-maintainer-inbox', arguments: { repo: github } }),
+      rpc(7, 'tools/call', { name: 'community_review_draft', arguments: { repository, platform: 'github', actionId: 'dummy' } }),
+    ], header)
+    assert.match(prompt.result.messages[0].content.text, /repo=github:org\/shared.*community_my_work_status/)
+    assert.equal(explicit.result.structuredContent.viewer.platform, 'github')
+    assert.equal(alias.result.structuredContent.viewer.platform, 'github')
+    if (header === gitcode) assert.equal(fallback.result.structuredContent.viewer.platform, 'gitcode')
+    else assert.equal(fallback.error.data.code, header === repository ? 'AMBIGUOUS_COMMUNITY_REPO' : 'UNKNOWN_COMMUNITY_REPO')
+    assert.equal(ambiguous.error.data.code, 'AMBIGUOUS_COMMUNITY_REPO')
+    assert.equal(forbidden.error.data.code, 'MCP_PROMPT_FORBIDDEN')
+    assert.equal(denied.error.data.status, 403)
+  }
+  for (const args of [{ repo: '' }, { repo: github, platform: 'gitcode' }, { repo: github, repository: gitcode }, { platform: 'github' }]) {
+    assert.equal((await request(who(7, args), gitcode)).error.data.code, 'INVALID_REPO_SELECTOR')
+  }
+  const rest = await invokeHttp(handler, 'GET', '/gateway/api/whoami', 'demo-pat-zhangyujia77', undefined, { 'x-community-repo': repository })
+  assert.equal(rest.status, 400)
+  assert.equal(rest.json.code, 'AMBIGUOUS_COMMUNITY_REPO')
 })
 
 test('Guardrail: SA-COMP-05 strips cannTriageAdvisory for candidate_committer inbox cards, preserves lockedByProjectFloor on precheck, and allows x-community-platform in CORS', async () => {

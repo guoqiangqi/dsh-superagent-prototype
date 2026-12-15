@@ -22,11 +22,12 @@ it('Gate ② exempts only real documentation changes without applicable mandator
               ticketId: 'test', stage: 'P3', targetBranch, changedPaths: paths, circuitState: new Map(),
               mandate: { actorLogin: 'maintainer', strength: 'explicit', allowedActions: ['read_analyze'], pinnedSnapshot: compiled.snapshot },
             })
-            const applicable = targetBranch === 'main' && rulePaths[0] !== 'ops/**'
+            const applicable = targetBranch === 'main' && (!paths.length || rulePaths[0] !== 'ops/**')
             const exempt = paths.length > 0 && !requireCiForMerge && (!applicable || required === 'optional')
+            expect(plan.verification.matchedRuleIds).toEqual(applicable ? ['matrix'] : [])
             expect(plan.verification.isDocOnlyExempt).toBe(exempt)
-            expect(plan.verification.requiredCiJobs).toEqual(paths.length && applicable && required === 'job' ? ['unit'] : [])
-            expect(plan.verification.requiredHardwareLabels).toEqual(paths.length && applicable && required === 'hardware' ? ['npu:A2'] : [])
+            expect(plan.verification.requiredCiJobs).toEqual(applicable && required === 'job' ? ['unit'] : [])
+            expect(plan.verification.requiredHardwareLabels).toEqual(applicable && required === 'hardware' ? ['npu:A2'] : [])
           }
         }
       }

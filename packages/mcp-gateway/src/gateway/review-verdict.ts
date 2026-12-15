@@ -1,22 +1,60 @@
-/** Shared by dispatch telemetry and the public platform adapter; discussion is not approval. */
-export function reviewConclusion(text: string, platformState?: string): 'approved' | 'changes_requested' | 'commented' {
-  const state = platformState?.trim().toLowerCase().replace(/[ -]+/g, '_')
-  if (state === 'approved') return 'approved'
-  if (state === 'changes_requested' || state === 'request_changes') return 'changes_requested'
-  if (state === 'commented' || state === 'dismissed' || state === 'pending') return 'commented'
-  const body = text.replace(/<!--[\s\S]*?-->/g, '').replace(/^\s*>.*$/gm, '').replace(/```[\s\S]*?```/g, '').replace(/This is by an automated agent,\s*not a human\./gi, '')
-  const clauses = body.split(/[。！？!?；;，,\n]+|\bbut\b|但是|不过|然而|但/iu)
-  const unresolved = clauses.some(c => /部分.*(?:解决|修复)|(?:并非|并未).*(?:解决|修复)|(?:尚未|未完全|未全部|未)(?:被)?(?:解决|修复)|待处理/.test(c)
-    || (/(?:仍有|剩余)/.test(c) && !/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/.test(c)))
-  const defect = clauses.some(c => {
-    const remaining = c.replace(/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/g, '')
-      .replace(/(?:未发现|未见|没有发现|没有|并无|暂无|无)(?:实质性问题|明显问题|明显缺陷|运行时或边界行为影响|安全漏洞|安全风险|漏洞|问题|缺陷|隐患|风险|错误)/g, '')
-      .replace(/(?:\b(?:not|never|no|without)\b|未|不|没有|并非).{0,20}(?:request[ _]?changes|changes[ _]?requested|要求修改|需要修改|需修复)/gi, '')
-    return /request[ _]?changes|changes[ _]?requested|要求修改|需要修改|缺陷|不一致|假陈述|漏|风险|建议修改|建议同时|请修改|需修复/i.test(remaining)
-  })
-  if (defect || unresolved) return 'changes_requested'
-  // Scope negation and conditions to the whole statement, including a condition after LGTM.
-  const uncertain = /\b(?:not|never|cannot|can't|don't|pending|await|wait|if|after|once|unless|until|provided|when|subject)\b|\bno\s+(?:approval|approve)|(?:不|未|没(?:有)?|并非)[^。！？；;，,\n]{0,24}(?:批准|通过|approve|lgtm|合入)|尚未|未能|未予|不予|不应|不能|不要|暂不|没有|并非|评审未|评审尚未|未.*评审通过|待.*(?:测试|修复|确认)|(?:通过|合入).*(?:之后|以后|后再|前提)|(?:如果|若|仅当)/i.test(body)
-  if (uncertain) return 'commented'
-  return /\bAPPROVE(?:D)?\b|\bLGTM\b|评审通过|同意合入|looks good|(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/i.test(body) ? 'approved' : 'commented'
+import type { ContributorWorkItemStatus, TargetDecisionTrace } from '../types.ts'
+import { parseTimestampMs } from './workflow-presentation.ts'
+
+export { reviewConclusion } from '../../../policy-engine/src/adapters/dsh-sa/review-conclusion.ts'
+
+type Feedback = NonNullable<ContributorWorkItemStatus['prReviewFeedback']>
+type ReviewEvent = TargetDecisionTrace['pipelineEvents']['events'][number]
+
+/** A native commit binding takes precedence over both generations of SA review markers. */
+export function reviewedCommit(text: string, commitId?: string): string | undefined {
+  const sha = commitId?.trim() || /<!--\s*dsh-superagent-review:(?:[^:>\s]+:|[^>]*?\bhead=)([a-f0-9]{7,64})\b[^>]*-->/i.exec(text)?.[1]
+  return sha?.toLowerCase()
+}
+
+export function matchesReviewedHead(reviewed: string, liveHead: string): boolean {
+  const head = liveHead.trim().toLowerCase()
+  return reviewed === head || (Math.min(reviewed.length, head.length) >= 7 && (head.startsWith(reviewed) || reviewed.startsWith(head)))
+}
+
+/**
+ * Resolve one published verdict for the journey, author and reviewer feeds. Never project
+ * draft text or raw event details. A time tie or missing timestamp cannot lift a change request.
+ */
+export function resolveReviewFeedback(
+  feedback: Feedback | undefined,
+  events: readonly ReviewEvent[],
+  target: { number: number; repository: string; platform?: string; reviewPendingForHead?: boolean },
+): Feedback | undefined {
+  if (target.reviewPendingForHead) return undefined
+  const event = events.filter(e => /^(review|reviewer)$/.test(e.plugin) && /^(approved|changes_requested|commented|failed|partial_failed)$/.test(e.outcome))
+    .sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt) || b.id - a.id)[0]
+  if (!event) return feedback
+  if (/^(failed|partial_failed)$/.test(event.outcome) || (event.blocked && event.outcome !== 'changes_requested')) {
+    return feedback?.verdict === 'approved' ? undefined : feedback
+  }
+  const verdict = event.outcome as Feedback['verdict']
+  if (feedback) {
+    if (verdict === feedback.verdict) return feedback
+    const eventAt = parseTimestampMs(event.createdAt)
+    const feedbackAt = Math.max(0, ...feedback.findings.map(f => parseTimestampMs(f.updatedAt)))
+    if (feedbackAt && eventAt && feedbackAt !== eventAt) {
+      if (feedbackAt > eventAt) return feedback
+    } else if (feedback.verdict === 'changes_requested' || verdict === 'approved') {
+      return feedback
+    }
+  }
+  // Only the summary is known for this round. Do not attach paths, authors or excerpts from older feedback.
+  const verdictLabel = { approved: '已批准', changes_requested: '需修改', commented: '已评论' }[verdict]
+  const summary = { approved: '最新代码评审已批准。', changes_requested: '最新代码评审要求修改，请核对 PR 原帖中的具体意见。', commented: '最新代码评审已发布评论，尚无明确批准记录。' }[verdict]
+  const reviewer = 'AI 代码评审'
+  const platform = target.platform ? 'platform=' + target.platform + ' ' : ''
+  return {
+    verdict, verdictLabel, summary, reviewers: [reviewer], findingCount: 1,
+    revisionFingerprint: 'event-' + event.id,
+    findings: [{ reviewer, excerpt: summary, updatedAt: event.createdAt }],
+    localCodingAgentCommand: verdict === 'changes_requested'
+      ? '@community-collab 目标 ' + platform + 'repository=' + target.repository + ' PR #' + target.number + '：请读取原帖最新评审意见，逐项修复并运行本地检查。'
+      : '',
+  }
 }
