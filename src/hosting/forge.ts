@@ -154,7 +154,7 @@ export interface Forge {
   /** Uncached, repository-scoped platform check. An unavailable provider cannot authorize writes. */
   hasRepositoryWrite?(login: string, signal?: AbortSignal): Promise<boolean>
   comment(number: number, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
-  updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
+  updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal, itemNumber?: number): Promise<void>
   addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void>
   setLabels(number: number, add: string, remove: string, signal?: AbortSignal, pull?: boolean): Promise<void>
   closeIssue(number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal): Promise<void>
@@ -234,7 +234,7 @@ export async function publishMarkedComment(input: {
   const isNewest = ordered.at(-1) === latestMarked
   if (isNewest) {
     try {
-      await forge.updateComment(latestMarked.comment.rawId ?? latestMarked.comment.id, body, pull, signal)
+      await forge.updateComment(latestMarked.comment.rawId ?? latestMarked.comment.id, body, pull, signal, number)
       return 'updated'
     } catch {
       /* fall back to posting a fresh comment when editing is unsupported */

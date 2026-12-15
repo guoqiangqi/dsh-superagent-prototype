@@ -114,6 +114,25 @@ export interface DirectMentionSignal {
   readonly at: string
 }
 
+export interface TargetActivityCommentSummary {
+  readonly actor: string
+  readonly excerpt: string
+  readonly at: string
+  readonly automated?: boolean
+}
+
+export interface TargetActivityDigest {
+  readonly updatedAt: string
+  readonly recentComments: readonly TargetActivityCommentSummary[]
+  readonly addedLabels: readonly string[]
+  readonly removedLabels: readonly string[]
+  readonly stateChange?: {
+    readonly from: 'open' | 'closed' | 'merged'
+    readonly to: 'open' | 'closed' | 'merged'
+    readonly at: string
+  }
+}
+
 export interface TargetCollaborationSignals {
   readonly kind: 'issue' | 'pr'
   readonly number: number
@@ -133,6 +152,8 @@ export interface TargetCollaborationSignals {
   readonly directMentions?: readonly DirectMentionSignal[]
   /** Latest comment timestamp keyed by lowercase actor login, used to suppress already-answered mentions. */
   readonly latestCommentAtByActor?: Readonly<Record<string, string>>
+  /** Aggregated repository activity digest (new comments, label changes, state transitions) to notify submitters & maintainers without spam. */
+  readonly activityDigest?: TargetActivityDigest
 }
 
 export interface ConfirmedDecisionRecord {

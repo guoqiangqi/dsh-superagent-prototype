@@ -93,6 +93,30 @@ it('quotes the GitCode comment it answers, including a pull request comment', as
   expect(posted).not.toContain('secret')
 })
 
+it('posts a general GitCode pull comment on the visible timeline even when it has a discussion id', async () => {
+  const posts: { url: string; body: string }[] = []
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/pulls/9/comments') && (init?.method ?? 'GET') === 'GET') {
+      return json([{ id: 'abc', body: '根据评审意见调整实现', discussion_id: 'disc1' }])
+    }
+    if ((init?.method ?? 'GET') === 'POST') { posts.push({ url, body: String(init?.body ?? '') }); return json({}) }
+    return json([])
+  }) as typeof globalThis.fetch
+  try {
+    const message = { id: 'reply-visible', kind: 'reply' as const, text: 'This is by an automated agent, not a human.\n\n评审没有要求改代码。',
+      channel: { source: 'gitcode', thread: 'gitcode:pull:9', address: { number: '9', pr: '1', commentId: 'abc', discussionId: 'disc1' } } }
+    expect(await sendGitcode({ config: { repository: 'acme/demo', token: 'secret', login: 'bot' } }, message)).toBe('sent')
+  } finally { globalThis.fetch = previous }
+  expect(posts).toHaveLength(1)
+  expect(posts[0]?.url).toContain('/pulls/9/comments')
+  expect(posts[0]?.url).not.toContain('/discussions/')
+  const posted = JSON.parse(posts[0]?.body ?? '{}') as { body?: string }
+  expect(posted.body).toContain('评审没有要求改代码。')
+  expect(posted.body).toContain('> 根据评审意见调整实现')
+})
+
 it('replies inside a GitCode review discussion instead of quoting it on the issue', async () => {
   const posts: { url: string; body: string }[] = []
   const previous = globalThis.fetch
@@ -705,6 +729,39 @@ it('coalesces Single-Flight poke bursts and immediately wakes a sleeping gitcode
   await new Promise(resolve => setTimeout(resolve, 35))
   expect(woken).toBe(1)
   unsub()
+})
+
+it('accepts GitCode usernames with underscores in schema and HTML5 field patterns', () => {
+  const parsed = gitcodeKind.schema.parse({
+    repository: 'sunmao666/ops-math',
+    login: 'lsbtest_0001',
+    token: 'tok',
+  })
+  expect(parsed.login).toBe('lsbtest_0001')
+
+  const loginField = gitcodeKind.fields.find(f => f.key === 'login')
+  expect(loginField && 'pattern' in loginField ? loginField.pattern : undefined).toBeTruthy()
+  const loginRegex = new RegExp(`^(?:${(loginField as { pattern: string }).pattern})$`, 'v')
+  expect(loginRegex.test('lsbtest_0001')).toBe(true)
+  expect(loginRegex.test('east_yang')).toBe(true)
+  expect(loginRegex.test('bad/login')).toBe(false)
+
+  const policy = gitcodeKind.policy
+  expect(policy).toBeDefined()
+  if (!policy) return
+  const policyParsed = policy.schema.parse({
+    allowed: [{ id: 'lsbtest_0001' }],
+    fallback: [{ id: 'east_yang' }],
+    bots: [{ id: 'twin_sync_bot[bot]' }],
+  })
+  expect((policyParsed as { allowed: { id: string }[] }).allowed[0]?.id).toBe('lsbtest_0001')
+  for (const field of policy.fields) {
+    if (field.type !== 'rows') continue
+    const col = field.columns[0]
+    if (!col || !('pattern' in col) || !col.pattern) continue
+    const colRegex = new RegExp(`^(?:${col.pattern})$`, 'v')
+    expect(colRegex.test('lsbtest_0001')).toBe(true)
+  }
 })
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })

@@ -797,21 +797,40 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
       notifications: [], acknowledgedNotificationIds: [], activeTakeovers: [], recentAuditReceipts: [],
     }
     h.app.renderActiveTab()
-    const profBox = h.document.querySelector('[data-profile-card="card-l2"]')
-    const triageBox = h.document.querySelector('[data-triage-card="card-l2"]')
-    assert.ok(profBox, 'L1 + L2 author profile block should render')
+    const reviewCard = h.document.querySelector('[data-alert-id="card-l2"]')
+    assert.ok(reviewCard)
+    assert.equal(reviewCard.querySelector('[data-profile-card], [data-triage-card], [data-profile-advisory], [data-triage-advisory]'), null)
+    assert.doesNotMatch(reviewCard.textContent, /开发者画像参考|L2 维护者分诊建议/)
+    const card = h.app.state.maintainerInbox.cards[0]
+    const advisoryView = {
+      visibility: 'maintainer_full', kind: 'pr', number: 77, title: 'PR 评审', stage: 'P3', repository: 'org/repo',
+      swimlanes: [], nextActions: [], truncated: false,
+      evaluations: [
+        { id: 'trust', title: '贡献者可信画像', axes: [], authorProfile: card.authorProfile, pluginVersion: card.cannTrustAdvisory.pluginVersion, verdict: card.cannTrustAdvisory.verdict, queuePriority: card.cannTrustAdvisory.queuePriority, compileGateRecommendation: card.cannTrustAdvisory.compileGateRecommendation, reviewDepthPolicy: card.cannTrustAdvisory.reviewDepthPolicy, coldStartProtected: card.cannTrustAdvisory.coldStartProtected, signals: [] },
+        { id: 'triage', title: '维护者分诊推荐', axes: [], pluginVersion: card.cannTriageAdvisory.pluginVersion, candidates: card.cannTriageAdvisory.recommendedPrimary, coReviewers: card.cannTriageAdvisory.coReviewers, avoidedOverloaded: card.cannTriageAdvisory.avoidedOverloaded },
+      ],
+    }
+    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView)
+    const profBox = h.document.querySelector('[data-profile-advisory]')
+    const triageBox = h.document.querySelector('[data-triage-advisory]')
+    assert.ok(profBox, 'profile reference belongs in the decision view')
+    assert.match(profBox.textContent, /开发者画像参考/)
     assert.match(profBox.textContent, /新人冷启动保护/)
     assert.match(profBox.textContent, /L2 建议放行 \(ADMIT\)/)
     assert.match(profBox.textContent, /检视深度仅由改动影响决定/)
     assert.match(profBox.textContent, /冷启动 N\/A/)
-    assert.ok(triageBox, 'L2 maintainer triage block should render')
+    assert.ok(triageBox, 'triage advice belongs in the decision view')
+    assert.match(triageBox.textContent, /L2 维护者分诊建议/)
     assert.match(triageBox.textContent, /@east_yang/)
     assert.match(triageBox.textContent, /@TaoAnqi/)
     assert.match(triageBox.textContent, /建议避让过载人员：@qianzehong/)
     assert.doesNotMatch(triageBox.querySelector('[data-primary-reviewers]').textContent, /qianzehong|TaoAnqi/)
-    h.app.state.maintainerInbox.cards[0].cannTriageAdvisory.recommendedPrimary.shift()
-    h.app.renderActiveTab()
+    card.cannTriageAdvisory.recommendedPrimary.shift()
+    advisoryView.evaluations[1].candidates = card.cannTriageAdvisory.recommendedPrimary
+    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView)
     assert.match(h.document.querySelector('[data-primary-reviewers]').textContent, /无合适的主审推荐/)
+    const publicHtml = visualizer.renderDecisionViewHtml({ ...advisoryView, visibility: 'contributor_public' })
+    assert.doesNotMatch(publicHtml, /开发者画像参考|L2 维护者分诊建议|authorProfile/)
   } finally { h.dom.window.close() }
 })
 
@@ -1354,4 +1373,149 @@ test('renderSwimlanesHtml displays maintainer action labels inside concrete capa
   assert.match(html, /data-maintainer-label>待维护者审发 · 发布回复/)
   assert.match(html, /data-maintainer-label>待维护者审发 · 更新标签/)
   assert.match(html, /维护者动作：/)
+})
+
+test('secondary Issue/PR filter filters pending items, renders approval content & human-readable stage, and guards restart flicker', async () => {
+  const h = domHarness()
+  try {
+    h.app.state.multiRepo = true
+    h.app.state.repo = '__all__'
+    h.app.state.viewer = { login: 'east_yang', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
+    h.app.state.activeTab = 'all-todos'
+    h.app.state.workspaceSummary = {
+      totals: { repositoriesCount: 1, pendingDecisions: 2, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
+      repositories: [{ id: 'ops-math', repository: 'sunmao666/ops-math', platform: 'gitcode', role: 'maintainer', pendingDecisions: 2, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 }],
+      pendingItems: [
+        {
+          repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'card-i6',
+          priority: 'P1', title: 'Issue #6 规范检查待审', summary: '待审',
+          targetKind: 'issue', targetNumbers: [6], targetTitle: '算子文档链接缺失',
+          stage: 'I1', approvalStepLabel: 'Issue 规范检查', approvalVerdictLabel: '未通过规范检查',
+          approvalActionSummary: '标签 +issue-check-failed · 发布整改回复', approvalContentPreview: '缺少复现步骤与环境版本信息',
+        },
+        {
+          repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'card-p9',
+          priority: 'P0', title: 'PR #9 评审待审', summary: '待审',
+          targetKind: 'pr', targetNumbers: [9], targetTitle: 'Fix bf16 cast',
+          stage: 'P5', approvalStepLabel: 'PR 代码评审', approvalVerdictLabel: '建议修改',
+          approvalActionSummary: '发布 2 条行级评审意见', approvalContentPreview: '边界检查缺失可能导致越界读取',
+        },
+      ],
+      notifications: [],
+      acknowledgedByRepo: {},
+    }
+    h.app.renderActiveTab()
+
+    // Verify human-readable stage & concrete approval content are rendered
+    const bodyHtml = h.document.querySelector('#sidebarBody').innerHTML
+    assert.match(bodyHtml, /I1 规范检查与分诊/)
+    assert.match(bodyHtml, /P5 代码评审/)
+    assert.match(bodyHtml, /标签 \+issue-check-failed/)
+    assert.match(bodyHtml, /缺少复现步骤与环境版本信息/)
+
+    // Filter to PR only via secondary kind filter
+    h.document.querySelector('[data-target-kind="pr"]').click()
+    const prOnlyText = h.document.querySelector('#sidebarBody').textContent
+    assert.match(prOnlyText, /PR #9/)
+    assert.doesNotMatch(prOnlyText, /Issue #6/)
+
+    // Reset to all and select specific Issue #6 via dropdown
+    h.document.querySelector('[data-target-kind="all"]').click()
+    const sel = h.document.querySelector('#targetItemSelect')
+    sel.value = 'issue:6'
+    sel.dispatchEvent(new h.window.Event('change', { bubbles: true }))
+    const issue6Only = h.document.querySelector('#sidebarBody').textContent
+    assert.match(issue6Only, /Issue #6/)
+    assert.doesNotMatch(issue6Only, /PR #9/)
+
+    // Partial repo error during restart must not bump cardEpochs and trigger duplicate popup on recovery
+    const baseline = evaluateAlerts({}, buildWorkspaceAlertSnapshot(h.app.state.workspaceSummary))
+    assert.equal(baseline.pendingUrgentAlert, null)
+    const partialOutage = evaluateAlerts(baseline, buildWorkspaceAlertSnapshot({
+      ...h.app.state.workspaceSummary,
+      repositories: [{ ...h.app.state.workspaceSummary.repositories[0], error: '502 restart' }],
+      pendingItems: [],
+    }))
+    const recovered = evaluateAlerts(partialOutage, buildWorkspaceAlertSnapshot(h.app.state.workspaceSummary))
+    assert.equal(recovered.pendingUrgentAlert, null, 'recovering from a transient partial repo error must NOT re-popup existing cards')
+  } finally { h.dom.window.close() }
+})
+
+test('notifications tab distinguishes decision / modify / fyi pills, hides next-step for fyi, and filters by actionIntent', async () => {
+  const h = domHarness()
+  try {
+    h.app.state.multiRepo = false
+    h.app.state.repo = 'sunmao666/ops-math'
+    h.app.state.viewer = { login: 'east_yang', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
+    h.app.state.activeTab = 'notices'
+    h.app.state.noticeFilter = 'all'
+    h.app.state.notificationsFeed = {
+      repository: 'sunmao666/ops-math',
+      platform: 'gitcode',
+      items: [
+        {
+          notificationId: 'n-decision',
+          category: 'pr_ready_to_merge',
+          severity: 'action_needed',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'decision',
+          targetKind: 'pr',
+          targetNumber: 12,
+          title: 'PR #12 评审通过，具备合入条件',
+          summary: '评审方 Correctness 已通过，无冲突。',
+          recommendedAction: '请维护者核对门禁并合入。',
+          timestamp: '2026-12-15T02:00:00.000Z',
+        },
+        {
+          notificationId: 'n-modify',
+          category: 'pr_review_feedback',
+          severity: 'action_needed',
+          deliveryLevel: 'urgent_popup',
+          actionIntent: 'modify',
+          targetKind: 'pr',
+          targetNumber: 13,
+          title: 'PR #13 收到 1 条评审意见 · 需修改',
+          summary: '结论：需修改｜评审方：Correctness｜要点：空列表未校验',
+          recommendedAction: '请按评审意见修改代码并重新推送。',
+          timestamp: '2026-12-15T02:01:00.000Z',
+        },
+        {
+          notificationId: 'n-fyi',
+          category: 'submission_received',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          targetKind: 'issue',
+          targetNumber: 14,
+          title: '已收到你提交的 Issue #14',
+          summary: '已进入 I1 规范检查阶段。',
+          recommendedAction: '不应渲染的提示',
+          timestamp: '2026-12-15T02:02:00.000Z',
+        },
+      ],
+    }
+    h.app.renderActiveTab()
+
+    const bodyHtml = h.document.querySelector('#sidebarBody').innerHTML
+    assert.match(bodyHtml, /intent-decision[^>]*>需维护者决策/)
+    assert.match(bodyHtml, /intent-modify[^>]*>需修改处理/)
+    assert.match(bodyHtml, /intent-fyi[^>]*>仅知会 · 无需操作/)
+    assert.match(bodyHtml, /下一步决策：.*请维护者核对门禁并合入/)
+    assert.match(bodyHtml, /下一步修改：.*请按评审意见修改代码并重新推送/)
+    assert.doesNotMatch(bodyHtml, /不应渲染的提示/, 'fyi notifications must never display next-step box')
+
+    // Click '仅知会' filter -> only Issue #14 remains
+    h.document.querySelector('[data-notice-filter="fyi"]').click()
+    const fyiText = h.document.querySelector('#sidebarBody').textContent
+    assert.match(fyiText, /Issue #14/)
+    assert.doesNotMatch(fyiText, /PR #12/)
+    assert.doesNotMatch(fyiText, /PR #13/)
+
+    // Click '需决策' filter -> only PR #12 remains
+    h.document.querySelector('[data-notice-filter="decision"]').click()
+    const decText = h.document.querySelector('#sidebarBody').textContent
+    assert.match(decText, /PR #12/)
+    assert.doesNotMatch(decText, /PR #13/)
+    assert.doesNotMatch(decText, /Issue #14/)
+  } finally { h.dom.window.close() }
 })

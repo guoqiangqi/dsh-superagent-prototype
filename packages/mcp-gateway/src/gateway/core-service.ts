@@ -1,6 +1,7 @@
+import { matchIssueTemplate } from './issue-template-match.ts'
 import { compareNotifications, compareWorkItems, effectiveItemStage } from './workflow-presentation.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
-import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
+import type { IndexedCommunityItem, TargetCollaborationSignals } from '../bridges/sa-runtime-host.ts'
 import type { ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 /**
  * Role-Adaptive Community MCP Collaboration Core Service (`CommunityMcpGatewayService`).
@@ -52,6 +53,7 @@ import type {
   PrecheckSubmissionResult,
   PublicRepoPrecheckContract,
   ResolvedCommunityIdentity,
+  RoleNotificationActionIntent,
   RoleNotificationFeed,
   RoleNotificationItem,
   StructuredDraftReview,
@@ -336,37 +338,40 @@ export class CommunityMcpGatewayService {
     if (input.kind === 'issue') {
       const isCannRepo = this.isCannDomainRepository(compiled)
       const repoTemplates = (await this.host.loadRepoIssueTemplates?.().catch(() => [])) ?? []
-      const normalizeSectionKey = (s: string): string =>
-        s.replace(/[*_`（）()\[\]：:\s]/g, '').toLowerCase()
 
       if (prRules.issueCheckEnabled && repoTemplates.length > 0) {
-        // Align directly with live repository Issue templates (same single source of truth as SA `issue-check`)
-        const matchedTemplate = repoTemplates.find(tpl =>
-          tpl.titlePrefix && title.toLowerCase().startsWith(tpl.titlePrefix.trim().toLowerCase()),
-        ) ?? repoTemplates
-          .map(tpl => {
-            const hits = tpl.requiredFields.filter(f => normalizeSectionKey(cleanBody).includes(normalizeSectionKey(f))).length
-            return { tpl, hits }
+        // Same match rules as SA `issue-check`: title prefix first, body-only only when unambiguous.
+        const scan = matchIssueTemplate(title, cleanBody, repoTemplates)
+        const severity = prRules.issueCheckBlockAccept ? 'blocking' as const : 'warning' as const
+        if (!scan.template) {
+          const prefixes = repoTemplates
+            .map(tpl => tpl.titlePrefix?.trim())
+            .filter((prefix): prefix is string => Boolean(prefix))
+          findings.push({
+            severity,
+            code: 'ISSUE_TEMPLATE_NOT_MATCHED',
+            message: prefixes.length > 0
+              ? `标题未使用仓库 Issue 模板前缀，正文也没有唯一对上某一模板的必填章节。可用前缀：${prefixes.join('、')}。`
+              : '正文没有唯一对上仓库 Issue 模板的必填章节。',
+            remediation: prefixes.length > 0
+              ? `请把标题改成以「${prefixes[0]}」等模板前缀开头，并按该模板补齐必填章节。`
+              : '请按仓库 Issue 模板补齐必填章节后再提交。',
           })
-          .sort((a, b) => b.hits - a.hits)[0]?.tpl
-
-        if (matchedTemplate && matchedTemplate.requiredFields.length > 0) {
-          const normBody = normalizeSectionKey(cleanBody)
-          const missingFields = matchedTemplate.requiredFields.filter(field => {
-            const key = normalizeSectionKey(field)
-            if (!key || !normBody.includes(key)) return true
-            // Ensure the heading has meaningful content after it (not blank or just placeholder)
-            const headingRx = new RegExp(`${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\n]*\\n([\\s\\S]*?)(?=\\n#{2,3}\\s|$)`, 'i')
-            const sec = headingRx.exec(cleanBody)
-            if (sec && sec[1]!.replace(/[-*_`>\s]/g, '').length < 3) return true
-            return false
-          })
-          if (missingFields.length > 0) {
+        } else {
+          if (scan.titlePrefix) {
             findings.push({
-              severity: prRules.issueCheckBlockAccept ? 'blocking' : 'warning',
+              severity,
+              code: 'ISSUE_TEMPLATE_TITLE_PREFIX',
+              message: `正文对上了模板「${scan.template.name}」，但标题未以 ${scan.titlePrefix.trim()} 开头（提交后 issue-check 会判为部分匹配）。`,
+              remediation: `请把标题改为以「${scan.titlePrefix.trim()}」开头。`,
+            })
+          }
+          if (scan.missingFields.length > 0) {
+            findings.push({
+              severity,
               code: 'ISSUE_TEMPLATE_MISSING_FIELDS',
-              message: `对照仓库 Issue 模板「${matchedTemplate.name}」缺少或未填写必填项：${missingFields.join('、')}（提交后将触发远端 issue-check 补证拦截）。`,
-              remediation: `请补齐模板「${matchedTemplate.name}」中的 ${missingFields.join('、')} 有效内容后再提交。`,
+              message: `对照仓库 Issue 模板「${scan.template.name}」缺少或未填写必填项：${scan.missingFields.join('、')}（提交后将触发远端 issue-check 补证拦截）。`,
+              remediation: `请补齐模板「${scan.template.name}」中的 ${scan.missingFields.join('、')} 有效内容后再提交。`,
             })
           }
         }
@@ -1349,13 +1354,22 @@ export class CommunityMcpGatewayService {
       if (bucket) bucket.push(d)
       else groupedDrafts.set(groupKey, [d])
     }
+    const assignmentNoticeAlreadyDone = (entry: DraftHeldEntry): boolean => {
+      if (entry.scenarioId !== 'reviewer_recommendation' || entry.kind === 'assign_reviewer' || entry.payload.op === 'addAssignee') return false
+      const body = typeof entry.payload.body === 'string' ? entry.payload.body : ''
+      if (!/已指定|已指派/.test(body)) return false
+      const item = this.host.listIndexedItems().find(i => i.number === entry.targetNumber && (i.kind === 'pr') === Boolean(entry.isPull))
+      const mentions = [...body.matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*)/g)].map(match => match[1]!.toLowerCase())
+      return Boolean(item && mentions.length > 0 && mentions.every(name => item.assignees.some(assignee => assignee.toLowerCase() === name)))
+    }
     const heldDraftCards = await Promise.all(
-      [...groupedDrafts.values()].map(bucket => {
+      [...groupedDrafts.values()].flatMap(bucket => {
+        if (bucket.every(assignmentNoticeAlreadyDone)) return []
         const primary = bucket.find(d => d.kind === 'post_comment')
           ?? bucket.find(d => d.payload.op === 'publishReview')
           ?? bucket[0]!
         const siblings = bucket.filter(d => d.actionId !== primary.actionId)
-        return this.buildHeldDraftCard(primary, compiled, siblings)
+        return [this.buildHeldDraftCard(primary, compiled, siblings)]
       }),
     )
     const staticCards = await this.host.getStaticMaintainerCards()
@@ -1830,6 +1844,36 @@ export class CommunityMcpGatewayService {
     const nowIso = new Date(nowMs).toISOString()
 
     const byId = new Map<string, RoleNotificationItem>()
+    const inferActionIntent = (
+      item: Omit<RoleNotificationItem, 'deliveryLevel'> & { deliveryLevel?: RoleNotificationItem['deliveryLevel'] },
+    ): RoleNotificationActionIntent => {
+      if (item.actionIntent) return item.actionIntent
+      if (
+        item.category === 'pr_ready_to_merge'
+        || item.category === 'author_updated_ready_for_rereview'
+        || item.category === 'quota_overflow_reroute'
+        || (item.category === 'ops_health_alert' && item.severity === 'action_needed')
+        || (item.category === 'contributor_appeal' && item.severity === 'action_needed')
+        || (item.category === 'sla_timeout_escalation' && item.notificationId.startsWith('sla-draft:'))
+        || (item.category === 'assigned_to_me' && viewer.capabilities.canViewMaintainerInbox && !viewer.candidateObservation)
+        || (item.category === 'direct_mention_reply' && viewer.capabilities.canViewMaintainerInbox && !viewer.candidateObservation)
+      ) {
+        return 'decision'
+      }
+      if (
+        item.category === 'ci_failure_alert'
+        || item.category === 'pr_merge_conflict'
+        || item.category === 'check_remediation_required'
+        || item.category === 'direct_mention_reply'
+        || item.category === 'assigned_to_me'
+        || (item.category === 'pr_review_feedback' && item.severity === 'action_needed')
+        || (item.category === 'sla_timeout_escalation' && item.notificationId.startsWith('sla-author:'))
+        || (item.category === 'appeal_resolved' && item.severity !== 'success')
+      ) {
+        return 'modify'
+      }
+      return 'fyi'
+    }
     const pushNotice = (item: Omit<RoleNotificationItem, 'deliveryLevel'> & { deliveryLevel?: RoleNotificationItem['deliveryLevel'] }): void => {
       const maintUrgent = ['sla_timeout_escalation', 'quota_overflow_reroute', 'direct_mention_reply']
       const authorUrgent = ['ci_failure_alert', 'pr_merge_conflict', 'check_remediation_required', 'sla_timeout_escalation', 'direct_mention_reply']
@@ -1839,8 +1883,16 @@ export class CommunityMcpGatewayService {
         || (item.category === 'pr_review_feedback' && item.severity === 'action_needed')
         || (item.category === 'ops_health_alert' && item.severity === 'action_needed')
       const deliveryLevel = item.deliveryLevel ?? (urgent ? 'urgent_popup' : 'unread_dot')
+      const actionIntent = inferActionIntent(item)
       if (!byId.has(item.notificationId)) {
-        byId.set(item.notificationId, { ...item, ...(item.platform ? {} : { platform: this.host.platform }), deliveryLevel })
+        const { recommendedAction, ...rest } = item
+        byId.set(item.notificationId, {
+          ...rest,
+          ...(actionIntent !== 'fyi' && recommendedAction ? { recommendedAction } : {}),
+          ...(item.platform ? {} : { platform: this.host.platform }),
+          deliveryLevel,
+          actionIntent,
+        })
       }
     }
 
@@ -1985,6 +2037,22 @@ export class CommunityMcpGatewayService {
         continue
       }
 
+      // Submission acknowledgement notice so submitters immediately receive an event notification after opening an Issue/PR
+      pushNotice({
+        notificationId: `submitted:${st.kind}:${st.number}`,
+        category: 'submission_received',
+        severity: 'info',
+        audienceReason: '你是作者',
+        targetKind: st.kind,
+        targetNumber: st.number,
+        targetTitle: st.title,
+        title: `已收到你提交的 ${label}：${st.title}`,
+        summary: `${st.statusSummary}（当前阶段 ${st.stage}）— ${st.waitingReason}`,
+        recommendedAction: st.nextContributorAction,
+        timestamp: ts,
+        repository: repo,
+      })
+
       if (st.prReviewFeedback) {
         const fb = st.prReviewFeedback
         const needFix = fb.verdict === 'changes_requested'
@@ -1992,6 +2060,7 @@ export class CommunityMcpGatewayService {
           notificationId: `pr-review:${st.number}:${fb.verdict}:${fb.revisionFingerprint ?? shortFingerprint([fb.findings, fb.summary])}`,
           category: 'pr_review_feedback',
           severity: needFix ? 'action_needed' : fb.verdict === 'approved' ? 'success' : 'info',
+          actionIntent: needFix ? 'modify' : 'fyi',
           audienceReason: '你是作者',
           targetKind: 'pr',
           targetNumber: st.number,
@@ -1999,8 +2068,8 @@ export class CommunityMcpGatewayService {
           title: needFix
             ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见 · ${fb.verdictLabel}`
             : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见 · 已评论`,
-          summary: `评审方：${fb.reviewers.join('、')} — ${fb.summary.length > 160 ? `${fb.summary.slice(0, 159)}…` : fb.summary}`,
-          recommendedAction: st.nextContributorAction,
+          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：${fb.summary.length > 150 ? `${fb.summary.slice(0, 149)}…` : fb.summary}`,
+          ...(needFix ? { recommendedAction: st.nextContributorAction || '请按评审意见修改代码并推送新提交，系统将自动触发增量复审。' } : {}),
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
           timestamp: fb.findings[0]?.updatedAt ?? ts,
           repository: repo,
@@ -2040,8 +2109,9 @@ export class CommunityMcpGatewayService {
       if (st.kind === 'pr') this.conflictStates.set(st.number, { active: hasMergeConflict, epoch: conflictEpoch })
       if (hasMergeConflict) {
         const targetBranch = this.host.targetBranch || 'main'
+        const epochSuffix = conflictEpoch > 1 ? `:r${conflictEpoch}` : ''
         pushNotice({
-          notificationId: `pr-conflict:${st.number}:${collabForSelf?.headSha ?? rawItem?.headSha ?? 'unknown'}:${collabForSelf?.conflictEpoch ?? rawItem?.conflictEpoch ?? ''}:${conflictEpoch}`,
+          notificationId: `pr-conflict:${st.number}:${collabForSelf?.headSha ?? rawItem?.headSha ?? 'unknown'}:${collabForSelf?.conflictEpoch ?? rawItem?.conflictEpoch ?? ''}${epochSuffix}`,
           category: 'pr_merge_conflict',
           severity: 'action_needed',
           audienceReason: '你是作者',
@@ -2261,9 +2331,22 @@ export class CommunityMcpGatewayService {
     //     - `author_updated_ready_for_rereview` (author updated/pushed after review -> notify reviewer/assignee)
     //     - `pr_ready_to_merge` (PR approved + clean mergeable + no blocking labels -> notify assignee/maintainer)
     //     - `direct_mention_reply` (human directly `@mentioned` viewer on an open thread and viewer hasn't replied yet)
+    //     - `item_activity_digest` (aggregated per-item comments, label adjustments, and state transitions -> quiet unread_dot)
+    const activityDigestCandidates: Array<{
+      readonly sig: TargetCollaborationSignals
+      readonly targetItem: IndexedCommunityItem | undefined
+      readonly label: string
+      readonly isTargetAuthor: boolean
+      readonly isAssignedToViewer: boolean
+      readonly isPriorReviewer: boolean
+      readonly updatedAt: string
+      readonly title: string
+      readonly summary: string
+      readonly fingerprint: string
+    }> = []
     for (const sig of collabSignals) {
       const targetItem = indexedMap.get(`${sig.kind}:${sig.number}`)
-      if (targetItem && targetItem.state !== 'open') continue
+      const isOpenItem = !targetItem || targetItem.state === 'open'
       const label = `${sig.kind === 'pr' ? 'PR' : 'Issue'} #${sig.number}`
       const targetAuthor = targetItem?.author ?? ''
       const isTargetAuthor = Boolean(targetAuthor && matchesLogin(targetAuthor, viewer.login, strictCase))
@@ -2274,6 +2357,78 @@ export class CommunityMcpGatewayService {
       const isPriorReviewer = Boolean(
         sig.reviewers?.some(r => matchesLogin(r, viewer.login, strictCase)),
       )
+
+      // (d) Aggregated per-item activity digest (`item_activity_digest`): comments + label edits + status transitions
+      if (sig.activityDigest) {
+        const digest = sig.activityDigest
+        const isMaintViewer = viewer.capabilities.canViewMaintainerInbox
+        const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || isMaintViewer
+        if (eligibleViewer) {
+          const nonSelfComments = digest.recentComments.filter(c => !matchesLogin(c.actor, viewer.login, strictCase))
+          const hasLabelChanges = digest.addedLabels.length > 0 || digest.removedLabels.length > 0
+          // Avoid duplicating terminal close/merge when the viewer already received `lifecycle_terminal` with no other updates
+          const alreadyHasTerminalNotice = Boolean(
+            digest.stateChange
+            && (digest.stateChange.to === 'closed' || digest.stateChange.to === 'merged')
+            && (isTargetAuthor || Boolean(targetItem?.assignees.some(a => matchesLogin(a, viewer.login, strictCase)))),
+          )
+          const includeStateChange = Boolean(
+            digest.stateChange && (!alreadyHasTerminalNotice || nonSelfComments.length > 0 || hasLabelChanges),
+          )
+          if (nonSelfComments.length > 0 || hasLabelChanges || includeStateChange) {
+            const titleParts: string[] = []
+            const detailParts: string[] = []
+            if (nonSelfComments.length > 0) {
+              titleParts.push(`${nonSelfComments.length} 条新评论`)
+              const uniqueActors: string[] = []
+              for (const c of nonSelfComments) {
+                if (!uniqueActors.some(a => a.toLowerCase() === c.actor.toLowerCase())) uniqueActors.push(c.actor)
+              }
+              const shownActors = uniqueActors.slice(0, 3).map(a => `@${a}`).join('、')
+              const actorSuffix = uniqueActors.length > 3 ? `${shownActors} 等 ${uniqueActors.length} 人` : shownActors
+              const latestComment = nonSelfComments[nonSelfComments.length - 1]!
+              detailParts.push(`新增 ${nonSelfComments.length} 条评论（${actorSuffix}）：“${latestComment.excerpt}”`)
+            }
+            if (hasLabelChanges) {
+              titleParts.push('标签调整')
+              const labelTokens = [
+                ...digest.addedLabels.slice(0, 4).map(l => `+${l}`),
+                ...digest.removedLabels.slice(0, 4).map(l => `-${l}`),
+              ]
+              const extraLabelCount = Math.max(0, digest.addedLabels.length - 4) + Math.max(0, digest.removedLabels.length - 4)
+              detailParts.push(`标签调整：${labelTokens.join('、')}${extraLabelCount > 0 ? ` 等共 ${digest.addedLabels.length + digest.removedLabels.length} 项` : ''}`)
+            }
+            if (includeStateChange && digest.stateChange) {
+              const stateText = digest.stateChange.to === 'merged'
+                ? '已合入'
+                : digest.stateChange.to === 'closed'
+                  ? '已关闭'
+                  : '已重新打开'
+              titleParts.push(`状态${stateText}`)
+              detailParts.push(`状态变更：${stateText}`)
+            }
+            activityDigestCandidates.push({
+              sig,
+              targetItem,
+              label,
+              isTargetAuthor,
+              isAssignedToViewer,
+              isPriorReviewer,
+              updatedAt: digest.updatedAt || targetItem?.updatedAt || nowIso,
+              title: `${label} 动态汇总（${titleParts.join(' · ')}）${targetItem?.title ? `：${targetItem.title}` : ''}`,
+              summary: detailParts.join('｜'),
+              fingerprint: shortFingerprint([
+                nonSelfComments.map(c => `${c.actor.toLowerCase()}:${c.at}`),
+                digest.addedLabels,
+                digest.removedLabels,
+                includeStateChange && digest.stateChange ? `${digest.stateChange.from}->${digest.stateChange.to}` : '',
+              ]),
+            })
+          }
+        }
+      }
+
+      if (!isOpenItem) continue
 
       // (a) `author_updated_ready_for_rereview`
       const authorRespondedAfterReview = Boolean(
@@ -2351,6 +2506,53 @@ export class CommunityMcpGatewayService {
           summary: m.excerpt || `对方在 ${label} 评论区直接提及你，请查阅上下文并回复。`,
           recommendedAction: '点击查看原帖对话并回复确认，避免阻塞当前协作。',
           timestamp: m.at,
+          repository: repo,
+        })
+      }
+    }
+
+    // Emit bounded, aggregated `item_activity_digest` notifications (quiet unread_dot; fold overflow beyond 8 active items into 1 repo digest)
+    if (activityDigestCandidates.length > 0) {
+      activityDigestCandidates.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      const MAX_INDIVIDUAL_DIGESTS = 8
+      const topDigests = activityDigestCandidates.slice(0, MAX_INDIVIDUAL_DIGESTS)
+      const overflowDigests = activityDigestCandidates.slice(MAX_INDIVIDUAL_DIGESTS)
+      for (const entry of topDigests) {
+        pushNotice({
+          notificationId: `activity:${entry.sig.kind}:${entry.sig.number}:${entry.fingerprint}`,
+          category: 'item_activity_digest',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          audienceReason: entry.isTargetAuthor
+            ? '你是作者'
+            : entry.isAssignedToViewer
+              ? '你是责任人'
+              : entry.isPriorReviewer
+                ? '你是原评审人'
+                : '仓库动态汇总',
+          targetKind: entry.sig.kind,
+          targetNumber: entry.sig.number,
+          ...(entry.targetItem?.title ? { targetTitle: entry.targetItem.title } : {}),
+          title: entry.title,
+          summary: entry.summary,
+          recommendedAction: '点击查看原帖最新评论、标签与状态变更，按需回复或推进。',
+          timestamp: entry.updatedAt,
+          repository: repo,
+        })
+      }
+      if (overflowDigests.length > 0) {
+        const refs = overflowDigests.slice(0, 6).map(d => d.label).join('、')
+        const overflowFp = shortFingerprint(overflowDigests.map(d => `${d.sig.kind}:${d.sig.number}:${d.fingerprint}`))
+        pushNotice({
+          notificationId: `activity-overflow:${repo}:${overflowFp}`,
+          category: 'item_activity_digest',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          audienceReason: '仓库动态聚合',
+          targetKind: 'repo',
+          title: `另有 ${overflowDigests.length} 项 Issue/PR 有新评论、标签或状态变更`,
+          summary: `已自动折叠避免刷屏：${refs}${overflowDigests.length > 6 ? ` 等 ${overflowDigests.length} 项` : ''}。`,
+          timestamp: overflowDigests[0]!.updatedAt,
           repository: repo,
         })
       }
@@ -2473,8 +2675,14 @@ export class CommunityMcpGatewayService {
       ) {
         const satList = peerSaturated.length > 0 ? peerSaturated : ctx.quotaContext.saturatedMaintainers
         const satSuffix = satList.length > 0 ? `（@${satList.join(', @')} 已达单人上限 ${ctx.quotaContext.maxPendingPerMaintainer} 项）` : ''
+        const quotaEpochSuffix = this.quotaState.epoch > 1 ? `:r${this.quotaState.epoch}` : ''
+        const latestOverflowTs = ctx.visibleCards
+          .map(c => c.heldDraft?.createdAt)
+          .filter((t): t is string => Boolean(t))
+          .sort()
+          .at(-1) ?? nowIso
         pushNotice({
-          notificationId: `quota-overflow:${repo}:${[...ctx.quotaContext.saturatedMaintainers].sort().join(',')}:${this.quotaState.epoch}`,
+          notificationId: `quota-overflow:${repo}:${[...ctx.quotaContext.saturatedMaintainers].sort().join(',')}${quotaEpochSuffix}`,
           category: 'quota_overflow_reroute',
           severity: 'action_needed',
           audienceReason: isFallbackViewer ? '备选维护者接力' : '同仓配额分担',
@@ -2482,7 +2690,7 @@ export class CommunityMcpGatewayService {
           title: `维护者审批配额饱和${satSuffix}，当前有 ${Math.max(ctx.quotaContext.repoPoolCount, 1)} 项待分担`,
           summary: `主路由维护者待决配额已满，系统已将溢出事项开放至公共待决池，请备选维护者协助分流审批。`,
           recommendedAction: '请前往「待决审批」优先认领公共池中的高优待决事项。',
-          timestamp: nowIso,
+          timestamp: latestOverflowTs,
           repository: repo,
         })
       }

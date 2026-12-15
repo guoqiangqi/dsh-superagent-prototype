@@ -413,6 +413,8 @@ export type RoleNotificationCategory =
   | 'linked_item_progress'
   | 'check_remediation_required'
   | 'triage_assigned_author'
+  | 'submission_received'
+  | 'item_activity_digest'
   | 'ci_failure_alert'
   | 'gate_unblocked_progress'
   | 'sla_timeout_escalation'
@@ -438,8 +440,12 @@ export interface ContributorAppealRecord {
   readonly resolutionNote?: string
 }
 
+export type RoleNotificationActionIntent = 'fyi' | 'decision' | 'modify'
+
 export interface RoleNotificationItem {
   readonly deliveryLevel: 'urgent_popup' | 'unread_dot' | 'silent'
+  /** Explicit action nature: `fyi` (仅知会，无需操作), `decision` (需维护者决策拍板), `modify` (需修改或回复处理). */
+  readonly actionIntent?: RoleNotificationActionIntent
   readonly notificationId: string
   readonly category: RoleNotificationCategory
   readonly severity: 'action_needed' | 'info' | 'success'
@@ -569,9 +575,14 @@ export interface CrossRepoPendingItemSummary {
   readonly summary: string
   readonly targetKind?: 'issue' | 'pr'
   readonly targetNumbers: readonly number[]
+  readonly targetTitle?: string
   readonly routingBucket?: 'assigned_to_me' | 'repo_pool' | 'out_of_scope'
   readonly scopeAccess?: 'authorized' | 'out_of_scope_readonly'
   readonly stage?: WorkflowStage
+  readonly approvalStepLabel?: string
+  readonly approvalVerdictLabel?: string
+  readonly approvalActionSummary?: string
+  readonly approvalContentPreview?: string
   readonly needsContributorAction?: boolean
 }
 
@@ -660,6 +671,13 @@ export interface DecisionEvaluationCard {
   readonly redlineTriggered?: boolean
   readonly reviewDepthPolicy?: string
   readonly talentCultivation?: CannTrustAdvisorySummary['talentCultivation']
+  readonly pluginVersion?: string
+  readonly verdict?: CannTrustAdvisorySummary['verdict']
+  readonly queuePriority?: string
+  readonly compileGateRecommendation?: string
+  readonly coldStartProtected?: boolean
+  readonly dimensionHighlights?: readonly string[]
+  readonly rosterCommitSha?: string | null
   readonly candidates?: CannTriageAdvisorySummary['recommendedPrimary']
   readonly coReviewers?: CannTriageAdvisorySummary['coReviewers']
   readonly avoidedOverloaded?: readonly string[]

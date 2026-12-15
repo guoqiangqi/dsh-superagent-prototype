@@ -53,6 +53,8 @@ export interface SessionsHost {
   resolveRepository?(source?: string): RepositoryIdentity | undefined
   /** Optional resolver returning real Gate ③ delivery/review state (`pending_review_draft` / `shadow_only` / `intercepted` / `executed`) for main-session relays. */
   resolveEgressState?(query: RelayEgressQuery): RelayEgressStatus | undefined
+  /** Optional hook forwarding enriched relays from a child project runtime into the primary `dsh-superagent` main Session. */
+  forwardRelay?(requestId: string, payload: string): void
 }
 
 /**
@@ -222,6 +224,7 @@ export class Sessions {
     const withRepo = this.host.resolveRepository ? enrichRelayWithRepository(text, s => this.host.resolveRepository?.(s)) : text
     const payload = this.host.resolveEgressState ? enrichRelayWithEgressState(withRepo, q => this.host.resolveEgressState?.(q)) : withRepo
     this.host.effects.enqueue('relay', requestId, { text: payload })
+    this.host.forwardRelay?.(requestId, payload)
   }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }

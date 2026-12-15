@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -126,6 +127,7 @@ export class Runtime extends Service implements SourceHost {
       beforeInit?: (runtime: Runtime) => void
       initialCommunityYaml?: string
       isChildRuntime?: boolean
+      forwardPrimaryRelay?: (requestId: string, payload: string) => void
       resolveProjectMcpTarget?: (selector: string) => Record<string, unknown> | undefined
       listProjectMcpSummary?: () => readonly { readonly id: string; readonly repository: string; readonly platform?: 'gitcode' | 'github' }[]
     } = {},
@@ -353,6 +355,7 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         resolveRepository,
+        ...(options.forwardPrimaryRelay ? { forwardRelay: options.forwardPrimaryRelay } : {}),
         resolveEgressState: (query) => policyEngine.latestEgressForRelay({
           source: query.source,
           place: query.place,
@@ -439,7 +442,11 @@ export class Runtime extends Service implements SourceHost {
           }
           return readRepositoryPath(commands.withSignal(signal), path, kind)
         },
-        deliver: (id, text) => sessions.prompt(masterId, id, enrichRelayWithRepository(text, resolveRepository), 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => {
+          const payload = enrichRelayWithRepository(text, resolveRepository)
+          options.forwardPrimaryRelay?.(`assess:${id}`, payload)
+          return sessions.prompt(masterId, id, payload, 'steer')
+        }, candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => {
@@ -655,6 +662,23 @@ export class Runtime extends Service implements SourceHost {
         getRepository: () => getActiveRepo(sourceOverride),
         getPrimarySource: () => getActiveSource(sourceOverride),
         getGitcodeApiBase,
+        resolveSaConfiguredToken: (candidateToken: string) => {
+          const trimmed = candidateToken.trim()
+          if (!trimmed) return undefined
+          const pref = getActiveSource(sourceOverride)
+          if (pref !== 'gitcode') return undefined
+          const saved = store.settings().sources.gitcode?.config
+          const configuredToken = typeof saved?.token === 'string' && saved.token.trim()
+            ? saved.token.trim()
+            : (setup.configured() ? setup.deployment.gitcode?.token?.trim() : '')
+          const configuredLogin = typeof saved?.login === 'string' && saved.login.trim()
+            ? saved.login.trim()
+            : (setup.configured() ? setup.deployment.gitcode?.login?.trim() : '')
+          if (!configuredToken || !configuredLogin) return undefined
+          const a = createHash('sha256').update(trimmed).digest()
+          const b = createHash('sha256').update(configuredToken).digest()
+          return timingSafeEqual(a, b) ? { login: configuredLogin, name: configuredLogin } : undefined
+        },
         getPrecheckRules,
         getIndexedItem: (kind: 'issue' | 'pr', number: number) => {
           const { source, item } = resolveIndexedTarget(kind, number, sourceOverride)
@@ -982,9 +1006,9 @@ export class Runtime extends Service implements SourceHost {
       }
       const workflow = new WorkflowDispatch(() => commands, store, () => store.settings(), engine,
         () => setup.configured() ? (setup.deployment.github?.login ?? setup.deployment.gitcode?.login ?? '') : '', log,
-        gatedReviewPull, tell, async (text, place) => {
+        gatedReviewPull, tell, async (text, place, context) => {
           const model = await evalOrDefaultModel()
-          return model ? readMention(ctx.llm, model, place, text, this.lifetime) : classify(text, place)
+          return model ? readMention(ctx.llm, model, place, text, this.lifetime, context) : classify(text, place)
         }, undefined, forges, async (modules, title, body) => {
           const model = await evalOrDefaultModel()
           return model ? classifyModules(ctx.llm, model, modules, title, body, this.lifetime) : []
@@ -1203,6 +1227,11 @@ export class Runtime extends Service implements SourceHost {
   }
   /** Exposes this repo Runtime's optional MCP mount target so CommunityManager can route multi-repo & dual-host MCP requests on one port. */
   mcpMountTarget(sourceOverride?: 'gitcode' | 'github'): Record<string, unknown> { return this.buildMcpTarget(sourceOverride) }
+  /** Enqueues an already-enriched cross-project relay directly into this primary Runtime's main Session. */
+  relayExternal(requestId: string, text: string): void {
+    if (this.closing()) return
+    this.effects.enqueue('relay', requestId, { text })
+  }
   /** Exposes this repo Runtime's HTTP host interface so a multi-repo CommunityManager can route requests to it. */
   httpHost(): HttpHost {
     const runtime = this

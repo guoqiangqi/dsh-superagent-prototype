@@ -106,6 +106,8 @@ export interface GitcodeIdentityResolverOptions {
   readonly verifyGithubPatWithApi?: (pat: string, apiBase: string) => Promise<GitcodeUserApiResponse>
   /** Optional explicit collaborator role map synced from live platform collaborators endpoint. */
   readonly getRepoCollaboratorRoles?: () => ReadonlyMap<string, 'maintainer' | 'committer'>
+  /** Optional SA-configured token identity resolver (constant-time match against SA's configured source token) so SA config is authoritative even under platform rate limits. */
+  readonly resolveSaConfiguredToken?: (token: string) => GitcodeUserApiResponse | undefined
 }
 
 interface CachedTokenIdentity {
@@ -248,6 +250,10 @@ export function resolveRoleFromCompiledPolicy(
   let hasCommitter = false
   let isAdmin = false
 
+  const isActiveCandidate = compiled.admission.candidateCommitters.some(
+    rule => matchesHandle(rule.gitcodeId, login, strictCase) && isCandidateCommitterActive(rule, nowIso),
+  )
+
   // 0. Collect PolicyV2 `service.rbac` admins & explicit maintainers (configured in SA Policy Center / Settings / L-Org)
   const rbac = compiled.service?.rbac
   if (rbac) {
@@ -256,6 +262,16 @@ export function resolveRoleFromCompiledPolicy(
       isAdmin = true
       hasMaintainer = true
     } else if (rbac.maintainers.some(m => matchesHandle(m, login, rbacStrict))) {
+      hasMaintainer = true
+    }
+  }
+
+  // 0b. SA-configured fallback owners (`policy.sources.<src>.fallback` -> `attention.moduleFallbacks['*']`)
+  // grant maintainer role when not restricted by an active observation-period candidate_committer rule.
+  if (!hasMaintainer && !isActiveCandidate) {
+    const fallbackOwners = compiled.service?.egress?.attention?.moduleFallbacks?.['*'] ?? []
+    const fallbackStrict = rbac?.strictCaseId ?? strictCase
+    if (fallbackOwners.some(fb => matchesHandle(fb, login, fallbackStrict))) {
       hasMaintainer = true
     }
   }
@@ -385,6 +401,30 @@ export class GitcodeIdentityResolver {
           capabilities: buildCapabilitiesForRole(resolved.role, Boolean(resolved.candidateObservation)),
         })
       }
+    }
+
+    // 1b. SA-configured source token identity match (constant-time lookup provided by SA Runtime; immune to platform 429)
+    const saMatchedUser = this.options.resolveSaConfiguredToken?.(token)
+    if (saMatchedUser?.login) {
+      const resolved = resolveRoleFromCompiledPolicy(
+        saMatchedUser.login,
+        compiled,
+        nowIso,
+        this.options.getRepoCollaboratorRoles?.(),
+        explicitLocalRootOwners,
+      )
+      return Object.freeze({
+        login: saMatchedUser.login,
+        displayName: saMatchedUser.name ?? saMatchedUser.login,
+        platform,
+        repository: activeRepository,
+        role: resolved.role,
+        ...(resolved.isAdmin ? { isAdmin: true } : {}),
+        ...(resolved.committerScope ? { committerScope: resolved.committerScope } : {}),
+        authMode: 'gitcode_pat_verified',
+        ...(resolved.candidateObservation ? { candidateObservation: resolved.candidateObservation } : {}),
+        capabilities: buildCapabilitiesForRole(resolved.role, Boolean(resolved.candidateObservation)),
+      })
     }
 
     // 2. Real GitCode / GitHub PAT verification with short-TTL positive & SHA-256 negative caches (never persisted to disk!)

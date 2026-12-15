@@ -2535,6 +2535,14 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       assert.equal(mcpNoRepo.error.data.code, 'REPO_SELECTOR_REQUIRED')
       assert.equal(mcpNoRepo.error.data.availableRepositories.length, 2)
 
+      // Unknown JSON-RPC methods must not be reported as a missing repository selector
+      const unknownMethod = await gatewayCall(mounted.server, `/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer demo-pat-zhangyujia77' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9000, method: 'foo/bar', params: {} }),
+      }).then(r => r.json()) as any
+      assert.equal(unknownMethod.error.data.code, 'MCP_METHOD_NOT_FOUND')
+
       // `community_list_repositories` & `tools/list` work WITHOUT repo selector in multi-repo mode
       const listToolsNoRepo = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
@@ -2543,7 +2551,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       }).then(r => r.json()) as any
       assert.ok(listToolsNoRepo.result.tools.some((t: any) => t.name === 'community_list_repositories'))
       const whoamiTool = listToolsNoRepo.result.tools.find((t: any) => t.name === 'community_whoami')
-      assert.ok(whoamiTool.inputSchema.properties.repo, 'multi-repo tools/list exposes optional repo argument')
+      assert.ok(whoamiTool.inputSchema.properties.repo, 'multi-repo tools/list exposes the repo argument')
+      assert.ok(whoamiTool.inputSchema.required.includes('repo'), 'repo is required when no X-Community-Repo header selects a repository')
 
       const listReposRpc = await gatewayCall(mounted.server, `/mcp`, {
         method: 'POST',
@@ -3059,6 +3068,59 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.deepEqual(githubHost.gatedForge.draftQueue.map(d => d.targetNumber), [99])
     const ghCards = await githubHost.getStaticMaintainerCards()
     assert.deepEqual(ghCards.map(c => c.cardId), ['CARD-ISSUE-99'])
+  })
+
+  it('an already-assigned open PR is not kept as a reviewer-selection decision', async () => {
+    const { createSaPolicyEngineBridgeGatewayHost } = await import('../src/bridges/sa-runtime-mount.ts')
+    const { PolicyEngineCore, InMemoryPolicyStateStore } = await import('../../policy-engine/src/index.ts')
+    const stateStore = new InMemoryPolicyStateStore()
+    const core = new PolicyEngineCore({ defaultRepoKey: 'sunmao666/ops-math', stateStore })
+    const bridge = {
+      stateStore,
+      service: { core },
+      getCompiled: () => core.getCompiled('sunmao666/ops-math'),
+      effectiveView: () => ({
+        repoKey: 'sunmao666/ops-math',
+        effectiveYaml: 'version: 2\n',
+        repoPolicy: { found: false, branch: 'main', commitSha: 'none' },
+      }),
+      listDrafts: () => [],
+      isTicketTakenOver: () => false,
+    }
+    const ticket = {
+      id: 'code-pr-1',
+      title: 'code #6 docs',
+      assignments: [{ id: 'a1', state: 'running' }],
+      channels: [{ source: 'gitcode', thread: 'gitcode:issue:6', address: { number: '6', pr: '0' } }],
+      follows: [{ thread: 'gitcode:pull:1', own: true }],
+    }
+    const pull = (assignees: readonly string[]) => ({
+      kind: 'pr' as const,
+      number: 1,
+      title: '[Docs] 补充 --pkg-type 参数说明并同步 --help 文案',
+      body: '',
+      state: 'open' as const,
+      author: 'sunmao666',
+      labels: [] as string[],
+      assignees,
+      changedPaths: ['docs/zh/install/build.md'],
+      stage: 'P6' as const,
+      updatedAt: '2026-12-15T02:19:50.108Z',
+    })
+    const hostFor = (assignees: readonly string[]) => createSaPolicyEngineBridgeGatewayHost({
+      getRepository: () => 'sunmao666/ops-math',
+      getPrimarySource: () => 'gitcode' as const,
+      policyEngine: bridge,
+      getForge: () => undefined,
+      runtime: { store: { tickets: { open: () => [ticket] } } } as never,
+      listCorpusItems: () => [pull(assignees)],
+    })
+    const assigned = await hostFor(['stephen3zero-maintainer']).getStaticMaintainerCards()
+    assert.equal(assigned.find(card => card.cardId === 'CARD-PR-1'), undefined)
+    const pending = await hostFor([]).getStaticMaintainerCards()
+    const card = pending.find(item => item.cardId === 'CARD-PR-1')
+    assert.ok(card)
+    assert.ok(card!.availableActions.includes('confirm_pr_selection'))
   })
 
   it('T24: getContributorStatuses refreshes live labels & extracts redacted remediation guidance even when local corpus cache is stale', async () => {
@@ -5037,6 +5099,15 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.ok(badIssue.findings.some(f => f.code === 'ISSUE_TEMPLATE_MISSING_FIELDS' && f.message.includes('运行环境版本')))
     assert.ok(badIssue.findings.some(f => f.code === 'ISSUE_VERIFY_ACTIVE'))
 
+    // A heading that merely shares words with some other template must not pass precheck
+    const incidental = await svc.precheckSubmission('demo-pat-zhangyujia77', {
+      kind: 'issue',
+      title: '探针：预检可用性',
+      body: '## 问题描述\n这是一次只读预检探针，不会创建 Issue。\n',
+    })
+    assert.equal(incidental.readyToSubmit, false)
+    assert.ok(incidental.findings.some(f => f.code === 'ISSUE_TEMPLATE_NOT_MATCHED'))
+
     // 3. PR precheck strips HTML comments before minDescriptionChars AND rejects bare `#42` without Fixes/Refs keyword (matching `pr-check/check.ts`)
     const badPr = await svc.precheckSubmission('demo-pat-zhangyujia77', {
       kind: 'pr',
@@ -5733,6 +5804,325 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const feed = await svc.getRoleNotifications('pat-t48')
     assert.ok(!feed.items.some(n => n.targetNumber === issueNum && n.category === 'gate_unblocked_progress'), 'must NOT emit 前置检查已通过 when confirm_block receipt is active')
     assert.ok(feed.items.some(n => n.targetNumber === issueNum && n.category === 'check_remediation_required'), 'must emit check_remediation_required instead')
+  })
+
+  it('T49 · Submitter receives submission_received notification, SA-configured token & fallback role align with SA config, and /mcp handles SSE GET 405 & __all__', async () => {
+    const demoHost = await createThursdayDemoHost()
+    const issueNum = 509
+    const author = 'new_submitter_t49'
+    const baseListItems = demoHost.listIndexedItems.bind(demoHost)
+    const baseGetStatuses = demoHost.getContributorStatuses.bind(demoHost)
+    demoHost.listIndexedItems = () => [
+      ...baseListItems(),
+      {
+        kind: 'issue', number: issueNum, title: '[Bug]: fresh submission', body: 'fresh body', state: 'open',
+        author, labels: [], assignees: [], changedPaths: [], stage: 'I0',
+        updatedAt: '2026-12-15T01:00:00.000Z',
+      },
+    ]
+    demoHost.getContributorStatuses = async (login: string) => [
+      ...(await baseGetStatuses(login)),
+      ...(login === author ? [{
+        number: issueNum, kind: 'issue' as const, state: 'open' as const, updatedAt: '2026-12-15T01:00:00.000Z',
+        title: '[Bug]: fresh submission', author, stage: 'I0' as const,
+        statusSummary: '刚提交待受理 (I0)', waitingReason: '已进入自动检查与维护者分诊流程', pendingApproverRoles: ['maintainer'],
+        missingVerificationReceipts: [], nextContributorAction: '等待系统检查与维护者确认',
+        appealEntry: { available: false, instruction: '' },
+      }] : []),
+    ]
+
+    let externalApiCalls = 0
+    const auth = new GitcodeIdentityResolver({
+      repository: demoHost.repository,
+      resolveSaConfiguredToken: tok => tok === 'sa-configured-pat' ? { login: 'lsbtest_0001', name: 'SA Configured' } : undefined,
+      verifyPatWithApi: async pat => {
+        externalApiCalls += 1
+        if (pat === 'pat-submitter-t49') return { login: author, name: 'Submitter T49' }
+        throw new Error('401')
+      },
+    })
+    const svc = new CommunityMcpGatewayService({ host: demoHost, auth })
+
+    // 1. Submitter gets immediate `submission_received` notification even with no labels/assignees yet
+    const feed = await svc.getRoleNotifications('pat-submitter-t49')
+    const submittedNotice = feed.items.find(n => n.targetNumber === issueNum && n.category === 'submission_received')
+    assert.ok(submittedNotice, 'submitter must receive submission_received notification immediately after submitting Issue/PR')
+    assert.match(submittedNotice!.title, /已收到你提交的 Issue #509/)
+
+    // 2. SA-configured token resolves directly without external API call; SA fallback grants maintainer (unless active candidate)
+    const callsBeforeSa = externalApiCalls
+    const baseCompiled = demoHost.hub.currentPolicy()
+    const compiledWithFallback = {
+      ...baseCompiled,
+      service: {
+        ...baseCompiled.service,
+        egress: {
+          ...baseCompiled.service.egress,
+          attention: {
+            ...baseCompiled.service.egress.attention,
+            moduleFallbacks: { '*': ['lsbtest_0001'] },
+          },
+        },
+      },
+    }
+    const saIdentity = await auth.resolveIdentity('sa-configured-pat', compiledWithFallback)
+    assert.equal(externalApiCalls, callsBeforeSa, 'SA-configured token must resolve without external /user API call')
+    assert.equal(saIdentity.login, 'lsbtest_0001')
+    assert.equal(saIdentity.role, 'maintainer')
+
+    // 3. HTTP /mcp handles GET Accept: text/event-stream -> 405, DELETE -> 204, and X-Community-Repo: __all__ cleanly
+    const handler = createGatewayRequestHandler({
+      service: svc,
+      listAvailableProjects: () => [
+        { id: 'repo-a', repository: demoHost.repository, platform: 'gitcode' },
+        { id: 'repo-b', repository: 'sunmao666/ops-math', platform: 'gitcode' },
+      ],
+      resolveRepoService: sel => sel.includes('ops-nn') ? { service: svc, dispatcher: new McpProtocolDispatcher(svc) } : undefined,
+    })
+    const invoke = async (method: string, path: string, headers: Record<string, string>, body?: string) => {
+      let statusCode = 0
+      let resHeaders: Record<string, string | string[] | undefined> = {}
+      let text = ''
+      const req = {
+        method,
+        url: path,
+        headers: { host: '127.0.0.1:3088', ...headers },
+        async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(body) },
+      }
+      const res = {
+        setHeader(k: string, v: string) { resHeaders[k.toLowerCase()] = v },
+        writeHead(code: number, hdrs?: Record<string, string>) { statusCode = code; if (hdrs) for (const [k, v] of Object.entries(hdrs)) resHeaders[k.toLowerCase()] = v },
+        end(chunk?: string) { text += chunk ?? '' },
+      }
+      await handler(req as never, res as never)
+      return { statusCode, headers: resHeaders, text }
+    }
+    const sseProbe = await invoke('GET', '/mcp', { accept: 'text/event-stream' })
+    assert.equal(sseProbe.statusCode, 405)
+    assert.match(String(sseProbe.headers.allow ?? ''), /POST/)
+    const delRes = await invoke('DELETE', '/mcp', {})
+    assert.equal(delRes.statusCode, 204)
+    const allReposInit = await invoke(
+      'POST',
+      '/mcp',
+      { 'content-type': 'application/json', authorization: 'Bearer pat-submitter-t49', 'x-community-repo': '__all__' },
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    )
+    assert.equal(allReposInit.statusCode, 200)
+    const parsedRpc = JSON.parse(allReposInit.text)
+    assert.ok(Array.isArray(parsedRpc.result?.tools), 'X-Community-Repo: __all__ must normalize to multi-repo mode without UNKNOWN_COMMUNITY_REPO')
+  })
+
+  it('T50 · Aggregated item_activity_digest notifies submitter & maintainer of comments, label edits, and state changes without spam', async () => {
+    const demoHost = await createThursdayDemoHost()
+    const author = 'submitter_t50'
+    const baseListItems = demoHost.listIndexedItems.bind(demoHost)
+    const baseGetStatuses = demoHost.getContributorStatuses.bind(demoHost)
+
+    const syntheticItems = Array.from({ length: 10 }, (_, idx) => {
+      const num = 601 + idx
+      return {
+        kind: 'issue' as const,
+        number: num,
+        title: `Active issue #${num}`,
+        body: 'body',
+        state: num === 601 ? 'open' as const : (num === 602 ? 'closed' as const : 'open' as const),
+        author,
+        labels: ['bug'],
+        assignees: [],
+        changedPaths: [],
+        stage: 'I1' as const,
+        updatedAt: `2026-12-15T01:${String(30 - idx).padStart(2, '0')}:00.000Z`,
+      }
+    })
+    demoHost.listIndexedItems = () => [...baseListItems(), ...syntheticItems]
+    demoHost.getContributorStatuses = async (login: string) => [
+      ...(await baseGetStatuses(login)),
+      ...(login === author ? syntheticItems.map(item => ({
+        number: item.number, kind: 'issue' as const, state: item.state, updatedAt: item.updatedAt,
+        title: item.title, author, stage: item.stage,
+        statusSummary: '在途推进中', waitingReason: '处理中', pendingApproverRoles: [],
+        missingVerificationReceipts: [], nextContributorAction: '等待推进',
+        appealEntry: { available: false, instruction: '' },
+      })) : []),
+    ]
+    demoHost.listCollaborationSignals = () => syntheticItems.map(item => ({
+      kind: 'issue' as const,
+      number: item.number,
+      activityDigest: {
+        updatedAt: item.updatedAt,
+        recentComments: item.number === 601
+          ? [
+              { actor: author, excerpt: '我自己的评论不应触发自己通知', at: '2026-12-15T01:09:00.000Z' },
+              { actor: 'east_yang', excerpt: '请补充 CANN 版本与复现日志', at: '2026-12-15T01:10:00.000Z' },
+              { actor: 'reviewer_b', excerpt: '已定位到算子边界问题', at: '2026-12-15T01:11:00.000Z' },
+            ]
+          : [{ actor: 'reviewer_b', excerpt: `更新 #${item.number}`, at: item.updatedAt }],
+        addedLabels: item.number === 601 ? ['bug', 'priority/high'] : ['triage'],
+        removedLabels: item.number === 601 ? ['needs-info'] : [],
+        ...(item.number === 602 ? { stateChange: { from: 'open' as const, to: 'closed' as const, at: item.updatedAt } } : {}),
+      },
+    }))
+
+    const svc = new CommunityMcpGatewayService({
+      host: demoHost,
+      auth: new GitcodeIdentityResolver({
+        repository: demoHost.repository,
+        allowDemoPersonas: true,
+        verifyPatWithApi: async pat => {
+          if (pat === 'pat-sub-t50') return { login: author, name: 'Submitter T50' }
+          throw new Error('401')
+        },
+      }),
+    })
+
+    // 1. Submitter sees aggregated single digest for #601 (2 non-self comments + label edits), quiet unread_dot, and 10 items capped to 8 + 1 overflow digest
+    const subFeed = await svc.getRoleNotifications('pat-sub-t50')
+    const subDigests = subFeed.items.filter(n => n.category === 'item_activity_digest')
+    assert.equal(subDigests.length, 9, '10 active items must cap to 8 individual digests + 1 folded overflow digest')
+    const sub601 = subDigests.find(n => n.targetNumber === 601)
+    assert.ok(sub601, 'submitter must receive aggregated digest for #601')
+    assert.equal(sub601!.deliveryLevel, 'unread_dot', 'aggregated activity digest must stay quiet unread_dot (never urgent_popup)')
+    assert.match(sub601!.title, /2 条新评论/)
+    assert.match(sub601!.title, /标签调整/)
+    assert.match(sub601!.summary, /\+bug、\+priority\/high、-needs-info/)
+    assert.doesNotMatch(sub601!.summary, /我自己的评论/, 'self-authored comments must be filtered out')
+    assert.ok(subDigests.some(n => n.targetKind === 'repo' && /另有 2 项/.test(n.title)), 'overflow items must fold into 1 compact digest')
+
+    // 2. Maintainer sees aggregated digest including state change on #602 (closed) and #601 comments (excluding own comment by east_yang)
+    const maintFeed = await svc.getRoleNotifications('demo-pat-east_yang')
+    const maintDigests = maintFeed.items.filter(n => n.category === 'item_activity_digest')
+    const maint601 = maintDigests.find(n => n.targetNumber === 601)
+    assert.ok(maint601, 'maintainer must receive aggregated digest for #601')
+    assert.match(maint601!.title, /2 条新评论/, 'maintainer sees submitter + reviewer_b comments, excluding east_yang own comment')
+    const maint602 = maintDigests.find(n => n.targetNumber === 602)
+    assert.ok(maint602, 'maintainer must receive state-change digest for closed #602')
+    assert.match(maint602!.title, /状态已关闭/)
+  })
+
+  it('T51: notifications explicitly classify actionIntent (fyi / decision / modify), omit next-step for fyi, support MCP intent filter, and reviewConclusion parses new review footer accurately', async () => {
+    const { reviewConclusion } = await import('../src/gateway/review-verdict.ts')
+    assert.equal(
+      reviewConclusion('This is by an automated agent, not a human.\n\n**correctness**\n\n逻辑清晰，未发现问题。\n\n---\n### 最终结论与下一步建议\n- **最终结论**：评审通过（未发现明显问题，具备合入条件）\n- **下一步动作建议**：提交者无需改动；请维护者核对门禁状态后推进合入。'),
+      'approved',
+      'approved review comment with structured conclusion footer must classify as approved',
+    )
+    assert.equal(
+      reviewConclusion('This is by an automated agent, not a human.\n\n**correctness**\n\n空列表没有拦住。\n\n---\n### 最终结论与下一步建议\n- **最终结论**：建议修改（需先修复上述 1 项评审意见）\n- **下一步动作建议**：请提交者按行级/汇总意见完成修改并推送新提交，系统将自动触发增量复审。'),
+      'changes_requested',
+      'findings review comment with structured conclusion footer must classify as changes_requested',
+    )
+
+    const demoHost = await createThursdayDemoHost()
+    const author = 'contrib_t51'
+    const baseListItems = demoHost.listIndexedItems.bind(demoHost)
+    const baseGetStatuses = demoHost.getContributorStatuses.bind(demoHost)
+    const now = '2026-12-15T02:00:00.000Z'
+    demoHost.listIndexedItems = () => [
+      ...baseListItems(),
+      {
+        kind: 'pr', number: 701, title: 'PR needs fix', body: 'body', state: 'open',
+        author, labels: [], assignees: ['east_yang'], changedPaths: ['src/a.ts'], stage: 'P5', updatedAt: now,
+      },
+      {
+        kind: 'pr', number: 702, title: 'PR approved ready', body: 'body', state: 'open',
+        author, labels: [], assignees: ['east_yang'], changedPaths: ['src/b.ts'], stage: 'P7', updatedAt: now,
+      },
+    ]
+    demoHost.getContributorStatuses = async (login: string) => [
+      ...(await baseGetStatuses(login)),
+      ...(login === author ? [
+        {
+          number: 701, kind: 'pr' as const, state: 'open' as const, updatedAt: now,
+          title: 'PR needs fix', author, stage: 'P5' as const,
+          statusSummary: '需按评审意见修改', waitingReason: '评审发现空指针风险',
+          pendingApproverRoles: [], missingVerificationReceipts: [],
+          nextContributorAction: '修复空指针后重新推送提交',
+          appealEntry: { available: false, instruction: '' },
+          prReviewFeedback: {
+            verdict: 'changes_requested' as const, verdictLabel: '需修改',
+            reviewers: ['Correctness'], findingCount: 1, summary: '空列表未校验导致异常',
+            findings: [{ id: 'f1', reviewer: 'Correctness', path: 'src/a.ts', line: 12, body: '未判空', updatedAt: now }],
+          },
+        },
+        {
+          number: 702, kind: 'pr' as const, state: 'open' as const, updatedAt: now,
+          title: 'PR approved ready', author, stage: 'P7' as const,
+          statusSummary: '评审通过等待合入', waitingReason: '等待维护者合入',
+          pendingApproverRoles: ['maintainer'], missingVerificationReceipts: [],
+          nextContributorAction: '无需修改，等待合入',
+          appealEntry: { available: false, instruction: '' },
+          prReviewFeedback: {
+            verdict: 'approved' as const, verdictLabel: '已通过',
+            reviewers: ['Correctness'], findingCount: 0, summary: '逻辑清晰，具备合入条件',
+            findings: [],
+          },
+        },
+      ] : []),
+    ]
+    demoHost.listCollaborationSignals = () => [
+      {
+        kind: 'pr', number: 702, mergeable: true,
+        prReviewFeedback: {
+          verdict: 'approved', verdictLabel: '已通过',
+          reviewers: ['Correctness'], findingCount: 0, summary: '逻辑清晰，具备合入条件',
+          findings: [],
+        },
+      },
+    ]
+
+    const svc = new CommunityMcpGatewayService({
+      host: demoHost,
+      auth: new GitcodeIdentityResolver({
+        repository: demoHost.repository,
+        allowDemoPersonas: true,
+        verifyPatWithApi: async pat => {
+          if (pat === 'pat-t51') return { login: author, name: 'Contrib T51' }
+          throw new Error('401')
+        },
+      }),
+    })
+
+    // Contributor view: changes_requested -> modify (with recommendedAction); approved & submission_received -> fyi (no recommendedAction)
+    const subFeed = await svc.getRoleNotifications('pat-t51')
+    const pr701Review = subFeed.items.find(n => n.category === 'pr_review_feedback' && n.targetNumber === 701)
+    assert.ok(pr701Review)
+    assert.equal(pr701Review!.actionIntent, 'modify')
+    assert.ok(pr701Review!.recommendedAction, 'modify notification must include concrete next-step action')
+    assert.match(pr701Review!.summary, /结论：.*评审方：.*要点：/)
+
+    const pr702Review = subFeed.items.find(n => n.category === 'pr_review_feedback' && n.targetNumber === 702)
+    assert.ok(pr702Review)
+    assert.equal(pr702Review!.actionIntent, 'fyi')
+    assert.equal(pr702Review!.recommendedAction, undefined, 'fyi notification must NOT carry recommendedAction')
+
+    const subReceived = subFeed.items.find(n => n.category === 'submission_received' && n.targetNumber === 701)
+    assert.ok(subReceived)
+    assert.equal(subReceived!.actionIntent, 'fyi')
+    assert.equal(subReceived!.recommendedAction, undefined)
+
+    // Maintainer view: pr_ready_to_merge -> decision (with recommendedAction)
+    const maintFeed = await svc.getRoleNotifications('demo-pat-east_yang')
+    const readyMerge = maintFeed.items.find(n => n.category === 'pr_ready_to_merge' && n.targetNumber === 702)
+    assert.ok(readyMerge)
+    assert.equal(readyMerge!.actionIntent, 'decision')
+    assert.ok(readyMerge!.recommendedAction, 'decision notification must include next decision action')
+
+    // MCP protocol tool supports actionIntent filter
+    const { McpProtocolDispatcher } = await import('../src/mcp/protocol.ts')
+    const mcp = new McpProtocolDispatcher(svc)
+    const rpcRes = await mcp.dispatch({
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'tools/call',
+      params: { name: 'community_my_notifications', arguments: { actionIntent: 'modify' } },
+    }, 'pat-t51')
+    assert.ok(rpcRes && !('error' in rpcRes))
+    const text = (rpcRes.result as { content: Array<{ text: string }> }).content[0]!.text
+    const parsed = JSON.parse(text) as { items: Array<{ actionIntent?: string; targetNumber?: number }> }
+    assert.ok(parsed.items.length >= 1)
+    assert.ok(parsed.items.every(i => i.actionIntent === 'modify'))
+    assert.ok(parsed.items.some(i => i.targetNumber === 701))
   })
 
 })

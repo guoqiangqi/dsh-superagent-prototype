@@ -49,7 +49,7 @@ function plain(text: string): string {
   return trimmed.startsWith(DISCLOSURE) ? trimmed.slice(DISCLOSURE.length).trim() : trimmed
 }
 
-function jsonOf(text: string): { summary?: unknown; comments?: unknown } | undefined {
+function jsonOf(text: string): { summary?: unknown; conclusion?: unknown; nextStep?: unknown; next_step?: unknown; comments?: unknown } | undefined {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text.trim())
   const raw = fenced?.[1] ?? text
   const start = raw.indexOf('{')
@@ -58,9 +58,60 @@ function jsonOf(text: string): { summary?: unknown; comments?: unknown } | undef
   try {
     const value = JSON.parse(raw.slice(start, end + 1)) as unknown
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-    const record = value as { summary?: unknown; comments?: unknown }
+    const record = value as { summary?: unknown; conclusion?: unknown; nextStep?: unknown; next_step?: unknown; comments?: unknown }
     return typeof record.summary === 'string' || Array.isArray(record.comments) ? record : undefined
   } catch { return undefined }
+}
+
+function classifyReviewVerdict(text: string, findingCount: number): 'approved' | 'changes_requested' | 'commented' {
+  if (findingCount > 0) return 'changes_requested'
+  const body = text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/^\s*>.*$/gm, '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/This is by an automated agent,\s*not a human\./gi, '')
+  const clauses = body.split(/[。！？!?；;，,\n]+|\bbut\b|但是|不过|然而|但/iu)
+  const unresolved = clauses.some(c => /部分.*(?:解决|修复)|(?:并非|并未).*(?:解决|修复)|(?:尚未|未完全|未全部|未)(?:被)?(?:解决|修复)|待处理/.test(c)
+    || (/(?:仍有|剩余)/.test(c) && !/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/.test(c)))
+  const defect = clauses.some(c => {
+    const remaining = c.replace(/(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/g, '')
+      .replace(/(?:未发现|未见|没有发现|没有|并无|暂无|无)(?:实质性问题|明显问题|明显缺陷|运行时或边界行为影响|安全漏洞|安全风险|漏洞|问题|缺陷|隐患|风险|错误)/g, '')
+      .replace(/(?:\b(?:not|never|no|without)\b|未|不|没有|并非).{0,20}(?:request[ _]?changes|changes[ _]?requested|要求修改|需要修改|需修复)/gi, '')
+    return /request[ _]?changes|changes[ _]?requested|要求修改|需要修改|缺陷|不一致|假陈述|漏|风险|建议修改|建议同时|请修改|需修复/i.test(remaining)
+  })
+  if (defect || unresolved) return 'changes_requested'
+  const cleanNoIssue = /(?:未发现|未见|没有发现|没有|并无|暂无|无|没)(?:任何|实质性|明显|新的)?(?:问题|缺陷|隐患|风险|异常|错误)|\bno\s+(?:issues?|bugs?|problems?|defects?)\s+found\b/i
+  const strippedForUncertain = body.replace(new RegExp(cleanNoIssue.source, 'gi'), '')
+  const uncertain = /\b(?:not|never|cannot|can't|don't|pending|await|wait|if|after|once|unless|until|provided|when|subject)\b|\bno\s+(?:approval|approve)|(?:不|未|没(?:有)?|并非)[^。！？；;，,\n]{0,24}(?:批准|通过|approve|lgtm|合入)|尚未|未能|未予|不予|不应|不能|不要|暂不|没有|并非|评审未|评审尚未|未.*评审通过|待.*(?:测试|修复|确认)|(?:通过|合入).*(?:之后|以后|后再|前提)|(?:如果|若|仅当)/i.test(strippedForUncertain)
+  if (uncertain) return 'commented'
+  return /\bAPPROVE(?:D)?\b|\bLGTM\b|评审通过|同意合入|looks good|(?:问题|缺陷|评审意见)(?:均|全部)?已(?:解决|修复)/i.test(body)
+    || cleanNoIssue.test(body)
+    ? 'approved'
+    : 'commented'
+}
+
+function buildReviewConclusionSection(
+  summaryText: string,
+  findingCount: number,
+  explicitConclusion?: string,
+  explicitNextStep?: string,
+): string {
+  const verdict = classifyReviewVerdict(summaryText, findingCount)
+  const conclusion = explicitConclusion?.trim() || (
+    verdict === 'changes_requested'
+      ? (findingCount > 0 ? `建议修改后再合入（共 ${findingCount} 条意见）` : '建议修改后再合入')
+      : verdict === 'approved'
+        ? '评审通过（未发现明显问题，具备合入条件）'
+        : '已评审（暂未发现明显问题，请维护者复核确认）'
+  )
+  const nextStep = explicitNextStep?.trim() || (
+    verdict === 'changes_requested'
+      ? '请提交者按上述评审意见修改代码并推送新提交，系统将自动触发增量复审；如某条意见属于误报，可在评论区说明理由供维护者核验。'
+      : verdict === 'approved'
+        ? '提交者无需改动；请维护者核对门禁状态后推进合入。'
+        : '请提交者核对上述说明并按需补充；维护者可在核对门禁后决定是否推进合入。'
+  )
+  return `---\n### 最终结论与下一步建议\n- **最终结论**：${conclusion}\n- **下一步动作建议**：${nextStep}`
 }
 
 function note(agent: ReviewAgent, body: string): string {
@@ -101,7 +152,16 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
   const summary = [summaryText, loose.join('\n')].filter(Boolean).join('\n\n').trim()
   if (!summary && !comments.length) return undefined
   const shown = summary || '具体意见写在对应的代码上。'
-  return { summary: shown, comments, body: `${DISCLOSURE}\n\n**${agent.name}**\n\n${shown.slice(0, 12_000)}\n\n${reviewMarker(agent.id, head)}` }
+  const explicitConclusion = typeof parsed?.conclusion === 'string' ? parsed.conclusion.trim() : undefined
+  const explicitNextStep = typeof parsed?.nextStep === 'string'
+    ? parsed.nextStep.trim()
+    : (typeof parsed?.next_step === 'string' ? parsed.next_step.trim() : undefined)
+  const footer = buildReviewConclusionSection(shown, comments.length + loose.length, explicitConclusion, explicitNextStep)
+  return {
+    summary: shown,
+    comments,
+    body: `${DISCLOSURE}\n\n**${agent.name}**\n\n${shown.slice(0, 11_500)}\n\n${footer}\n\n${reviewMarker(agent.id, head)}`,
+  }
 }
 
 function commentKey(comment: ReviewComment): string {
@@ -123,7 +183,8 @@ export function combineReviews(parts: readonly { agent: ReviewAgent; post: Revie
     comments[at] = { ...prior, body: `${prior.body}\n\n${comment.body}` }
   }
   const summary = sections.join('\n\n')
-  return { summary, comments, body: `${DISCLOSURE}\n\n${summary}\n\n${markers.join('\n')}` }
+  const footer = buildReviewConclusionSection(summary, comments.length)
+  return { summary, comments, body: `${DISCLOSURE}\n\n${summary}\n\n${footer}\n\n${markers.join('\n')}` }
 }
 
 const HISTORY_CHARS = 8_000

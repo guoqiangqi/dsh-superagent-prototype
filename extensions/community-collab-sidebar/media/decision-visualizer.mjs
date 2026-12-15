@@ -66,10 +66,65 @@ export function renderSwimlanesHtml(swimlanes = [], selectedCardId) {
   const safeLanes = Array.isArray(swimlanes) ? swimlanes : []
   const cards = safeLanes.flatMap(l => Array.isArray(l?.cards) ? l.cards : [])
   const selected = cards.find(c => c.id === selectedCardId) ?? pickDefaultSwimlaneCard(cards)
-  return `<div class="decision-lanes">${safeLanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${(lane.cards ?? []).map(card => `<button type="button" class="decision-node ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"><span class="tag">${esc(levelLabels[card.level] ?? card.level ?? '策略')}</span>${card.slotDisplayName ? `<span class="tag" title="${esc(card.slotId || '')}">${esc(card.slotDisplayName)}</span>` : ''}<strong>${esc(card.title)}</strong>${Array.isArray(card.maintainerLabels) && card.maintainerLabels.length ? `<span class="decision-maintainer-labels">${card.maintainerLabels.map(lbl => `<span class="tag decision" data-maintainer-label>${esc(lbl)}</span>`).join('')}</span>` : ''}<span class="decision-node-summary" title="${esc(readableSummary(card.summary))}">${esc(readableSummary(card.summary).slice(0, 100))}</span><span class="decision-status ${esc(card.status)}">● ${esc(statusLabels[card.status] ?? card.status ?? '未知')}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3>${selected.slotDisplayName ? `<p>标准槽位：<code>${esc(selected.slotId ?? '')}</code>（${esc(selected.slotDisplayName)}）</p>` : ''}${Array.isArray(selected.maintainerLabels) && selected.maintainerLabels.length ? `<p>维护者动作：${selected.maintainerLabels.map(lbl => `<span class="tag decision">${esc(lbl)}</span>`).join(' ')}</p>` : ''}<p>${esc(readableSummary(selected.summary))}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(readableTime(selected.updatedAt))}</p>${(selected.evidence ?? []).map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
+  return `<div class="decision-lanes">${safeLanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${(lane.cards ?? []).map(card => `<button type="button" class="decision-node ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"><span class="tag">${esc(levelLabels[card.level] ?? card.level ?? '策略')}</span><strong>${esc(card.title)}</strong>${Array.isArray(card.maintainerLabels) && card.maintainerLabels.length ? `<span class="decision-maintainer-labels">${card.maintainerLabels.map(lbl => `<span class="tag decision" data-maintainer-label>${esc(lbl)}</span>`).join('')}</span>` : ''}<span class="decision-node-summary" title="${esc(readableSummary(card.summary))}">${esc(readableSummary(card.summary).slice(0, 100))}</span><span class="decision-status ${esc(card.status)}">● ${esc(statusLabels[card.status] ?? card.status ?? '未知')}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3>${selected.slotDisplayName ? `<p>标准槽位：<code>${esc(selected.slotId ?? '')}</code>（${esc(selected.slotDisplayName)}）</p>` : ''}${Array.isArray(selected.maintainerLabels) && selected.maintainerLabels.length ? `<p>维护者动作：${selected.maintainerLabels.map(lbl => `<span class="tag decision">${esc(lbl)}</span>`).join(' ')}</p>` : ''}<p>${esc(readableSummary(selected.summary))}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(readableTime(selected.updatedAt))}</p>${(selected.evidence ?? []).map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
 }
 const breakdownAxes = candidate => ['moduleFit', 'loadHeadroom', 'roleFit', 'dutyBalance'].map((key, i) => ({ key, label: ['模块匹配', '负荷余量', '角色匹配', '职责均衡'][i], score: candidate?.scoreBreakdown?.[key] ?? null, isNa: candidate?.scoreBreakdown?.[key] == null, evidence: candidate?.rationale ?? '暂无推荐依据' }))
 const workloadLabels = { openIssuesAssigned: '在途 Issue', openPrsReviewing: '待审 PR', openPrsEngaged: '参与 PR', activeWipWeighted: '在途加权', maxActiveWip: '负荷上限', recent2dHandled: '近 2 日处理', recent7dHandled: '近 7 日处理', recent30dHandled: '近 30 日处理', medianResponseHours: '响应中位数（小时）', availability: '可用性', loadPressureRatio: '负荷压力' }
+const profileBadges = {
+  cold_start_newcomer: { text: '🌱 新人冷启动保护', cls: 'decision' },
+  trusted_contributor: { text: '⭐ 可信贡献者', cls: 'decision' },
+  needs_extra_care: { text: '⚠️ 建议人工核验', cls: 'p0' },
+  standard: { text: '👤 常规贡献者', cls: '' },
+}
+const verdictBadges = {
+  admit: { text: 'L2 建议放行 (ADMIT)', cls: 'decision' },
+  defer: { text: 'L2 建议降序暂缓 (DEFER)', cls: 'p1' },
+  intercept: { text: 'L2 建议拦截 (INTERCEPT)', cls: 'p0' },
+}
+const queueLabels = { normal: '常规队列', expedite: '优先队列', lowest_defer: '降序暂缓', rejected_at_gate: '暂不入队' }
+const compileLabels = { standard_queue: '常规编译', prioritize_compile: '优先编译', hold_manual_review: '等待人工核验', block_compile: '阻止编译' }
+function renderProfileAdvisory(trust) {
+  const prof = trust?.authorProfile
+  const hasL2 = Boolean(trust?.pluginVersion || trust?.verdict)
+  if (!prof && !hasL2) return ''
+  const badgeInfo = prof ? (profileBadges[prof.guidanceBadge] ?? profileBadges.standard) : null
+  const verdictInfo = trust?.verdict ? (verdictBadges[trust.verdict] ?? { text: `L2 ${String(trust.verdict).toUpperCase()}`, cls: 'shadow' }) : null
+  const riskParts = []
+  if (prof?.recentRiskHits?.guardHits) riskParts.push(`风控 ${prof.recentRiskHits.guardHits}`)
+  if (prof?.recentRiskHits?.duplicates) riskParts.push(`重复 ${prof.recentRiskHits.duplicates}`)
+  if (prof?.recentRiskHits?.checkFailures) riskParts.push(`检错 ${prof.recentRiskHits.checkFailures}`)
+  const submitted = prof ? prof.issuesOpened + prof.prsOpened : 0
+  const l1Meta = prof ? `@${prof.login} · 合入 ${prof.prsMerged} PR · 提交 ${submitted}${riskParts.length ? ` · ${riskParts.join(' / ')}` : ''}` : ''
+  const highlights = Array.isArray(trust?.dimensionHighlights) && trust.dimensionHighlights.length
+    ? trust.dimensionHighlights.join(' · ')
+    : (trust?.coldStartProtected ? '样本不足（<3）记 N/A，冷启动保护不误杀新人' : '')
+  const signals = Array.isArray(trust?.signals) ? trust.signals.slice(0, 4) : []
+  return `<div class="sub-evidence" data-profile-advisory="true">
+    <div class="sub-evidence-title"><span>开发者画像参考${hasL2 ? ` (L1 + L2 v${esc(trust.pluginVersion || '—')})` : ' (L1 实时)'}</span><span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">${badgeInfo ? `<span class="tag ${esc(badgeInfo.cls)}">${esc(badgeInfo.text)}</span>` : ''}${verdictInfo ? `<span class="tag ${esc(verdictInfo.cls)}">${esc(verdictInfo.text)}</span>` : ''}${trust?.redlineTriggered ? '<span class="tag p0">触发红线项</span>' : ''}${trust?.talentCultivation?.eligibleForCandidateCommitter ? '<span class="tag decision">🌟 高潜 Committer 培养</span>' : ''}${trust?.coldStartProtected ? '<span class="tag shadow">冷启动 N/A</span>' : ''}</span></div>
+    ${prof ? `<div style="font-size:11.5px;color:var(--text-muted);">${esc(l1Meta)}${prof.guidanceText ? ` — ${esc(prof.guidanceText)}` : ''}</div>` : ''}
+    ${hasL2 ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">L2 建议（仅供参考）：${esc(queueLabels[trust.queuePriority] ?? trust.queuePriority ?? '—')} · ${esc(compileLabels[trust.compileGateRecommendation] ?? trust.compileGateRecommendation ?? '—')}${trust.reviewDepthPolicy === 'determined_by_change_impact_only' ? ' · 检视深度仅由改动影响决定' : ''}${trust.trustScore != null ? ` · 综合分 <strong>${esc(Math.round(trust.trustScore))}</strong>` : ''}${highlights ? ` · ${esc(highlights)}` : ''}</div>${trust.talentCultivation?.eligibleForCandidateCommitter && trust.talentCultivation.reason ? `<div style="font-size:11.5px;color:var(--ca-emerald, #22c55e);margin-top:3px;" data-talent-cultivation="true">🌟 人才培养建议：${esc(trust.talentCultivation.reason)}</div>` : ''}${signals.length ? `<ul class="signal-list">${signals.map(s => `<li><strong>[${esc(s.severity)}] ${esc(s.code)}</strong>：${esc(s.evidence)}</li>`).join('')}</ul>` : ''}` : ''}
+  </div>`
+}
+function renderTriageAdvisory(triage) {
+  const candidates = Array.isArray(triage?.candidates) ? triage.candidates : []
+  const coReviewers = Array.isArray(triage?.coReviewers) ? triage.coReviewers : []
+  const avoided = Array.isArray(triage?.avoidedOverloaded) ? triage.avoidedOverloaded : []
+  if (!triage?.pluginVersion && !candidates.length && !coReviewers.length && !avoided.length) return ''
+  const primary = candidates.filter(p => ['A', 'B'].includes(p.tier) && ['maintainer', 'committer'].includes(p.role) && !avoided.includes(p.handle))
+  const rosterTag = triage?.rosterCommitSha ? ` · @${String(triage.rosterCommitSha).slice(0, 8)}` : ''
+  return `<div class="sub-evidence" data-triage-advisory="true">
+    <div class="sub-evidence-title"><span>L2 维护者分诊建议${triage?.pluginVersion ? ` (v${esc(triage.pluginVersion)}${esc(rosterTag)})` : ''}</span><span class="tag shadow">仅供参考，不自动派单</span></div>
+    <div data-primary-reviewers>${primary.length ? `主审推荐：${primary.map(p => `<strong>@${esc(p.handle)}</strong> (${esc(p.tier)}档${p.mentorPaired ? '·导师配对' : ''})`).join(' → ')}` : '无合适的主审推荐，请人工核对'}</div>
+    ${coReviewers.length ? `<div style="color:var(--ca-amber);">候补观察期陪审：${coReviewers.map(c => `<strong>@${esc(c.handle)}</strong> (导师 @${esc(c.mentor)} · 不独立计票)`).join(', ')}</div>` : ''}
+    ${avoided.length ? `<div style="color:var(--text-muted);">建议避让过载人员：@${esc(avoided.join(', @'))}</div>` : ''}
+  </div>`
+}
+function renderMaintainerAdvisories(view) {
+  if (view?.visibility !== 'maintainer_full') return ''
+  const evaluations = Array.isArray(view.evaluations) ? view.evaluations : []
+  const html = `${renderProfileAdvisory(evaluations.find(e => e.id === 'trust'))}${renderTriageAdvisory(evaluations.find(e => e.id === 'triage'))}`
+  return html ? `<div class="decision-advisories">${html}</div>` : ''
+}
 function renderEvaluation(view, ui) {
   const evaluations = Array.isArray(view.evaluations) ? view.evaluations : []
   const evaluation = evaluations.find(e => e.id === ui.evaluation) ?? evaluations[0]
@@ -78,13 +133,8 @@ function renderEvaluation(view, ui) {
   const rawAxes = evaluation.id === 'triage' ? breakdownAxes(candidate) : evaluation.axes
   const axes = Array.isArray(rawAxes) ? rawAxes.filter(axis => axis && typeof axis === 'object' && typeof axis.key === 'string' && typeof axis.label === 'string') : []
   return `<nav class="decision-tabs">${evaluations.map(e => `<button type="button" class="btn ${e.id === evaluation.id ? 'primary' : ''}" data-evaluation="${esc(e.id)}">${esc(e.title)}</button>`).join('')}</nav>${evaluation.id === 'triage' ? `<div class="decision-candidates">${(evaluation.candidates ?? []).map(c => `<button type="button" class="btn ${c === candidate ? 'primary' : ''}" data-candidate="${esc(c.handle)}">@${esc(c.handle)} · ${esc(c.tier)} · ${esc(c.totalScore ?? '—')}</button>`).join('') || '暂无候选人'}</div>` : ''}
-    ${evaluation.authorProfile ? `<p>@${esc(evaluation.authorProfile.login)} · ${esc(evaluation.authorProfile.guidanceText)} · L1 ${esc(evaluation.authorProfile.trustTier)} · 合入 ${esc(evaluation.authorProfile.prsMerged)} / 提交 ${esc(evaluation.authorProfile.prsOpened)}</p>` : ''}
-    ${evaluation.id === 'trust' && (evaluation.redlineTriggered || evaluation.reviewDepthPolicy) ? `<p>${evaluation.redlineTriggered ? '<span class="tag p0">触发红线项</span> ' : ''}${evaluation.reviewDepthPolicy ? `检视深度策略：<code>${esc(evaluation.reviewDepthPolicy)}</code>` : ''}</p>` : ''}
-    ${evaluation.id === 'trust' && evaluation.talentCultivation?.eligibleForCandidateCommitter ? `<p class="notice-box" data-talent-cultivation="true">🌟 高潜 Committer 培养推荐：${esc(evaluation.talentCultivation.reason)}</p>` : ''}
     ${renderRadarSvg(axes, { label: evaluation.title, evaluationType: evaluation.id })}<div class="decision-evidence">${axes.map(axis => `<details data-axis-evidence="${esc(axis.key)}" ${ui.evidence === axis.key ? 'open' : ''}><summary>${esc(axis.label)} <span>${missing(axis) ? 'N/A' : esc(axis.score)}</span></summary><p>${esc(readableRationale(axis.evidence))}</p></details>`).join('')}</div>
-    ${candidate ? `<p>${esc(readableRationale(candidate.rationale))}</p><p>负荷核验：${candidate.capacityVerified ? '已核验' : '未核验'} · 过载风险：${esc(({ low: '低', medium: '中', high: '高', critical: '严重', unknown: '未知' })[candidate.burnoutRisk] ?? '未知')}</p><dl class="decision-workload">${Object.entries(workloadLabels).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(candidate.workloadSnapshot?.[key] ?? '—')}</dd></div>`).join('')}</dl><p>匹配模块：${esc(candidate.matchedModules?.join('、') || '—')}</p><p>匹配路径：${esc(candidate.matchedPaths?.join('、') || '—')}</p>` : ''}
-    ${evaluation.id === 'triage' ? `<p>观察期陪审（非独立放行）：${(evaluation.coReviewers ?? []).map(c => `@${esc(c.handle)} / 导师 @${esc(c.mentor)} · ${esc(c.expiresAt)}`).join('；') || '—'}</p><p>过载避让：${esc(evaluation.avoidedOverloaded?.join('、') || '—')}</p>` : ''}
-    ${(evaluation.signals ?? []).map(s => `<details><summary>${esc(s.code)} · ${esc(s.severity)}</summary><p>${esc(s.evidence)}</p></details>`).join('')}`
+    ${candidate ? `<p>${esc(readableRationale(candidate.rationale))}</p><p>负荷核验：${candidate.capacityVerified ? '已核验' : '未核验'} · 过载风险：${esc(({ low: '低', medium: '中', high: '高', critical: '严重', unknown: '未知' })[candidate.burnoutRisk] ?? '未知')}</p><dl class="decision-workload">${Object.entries(workloadLabels).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(candidate.workloadSnapshot?.[key] ?? '—')}</dd></div>`).join('')}</dl><p>匹配模块：${esc(candidate.matchedModules?.join('、') || '—')}</p><p>匹配路径：${esc(candidate.matchedPaths?.join('、') || '—')}</p>` : ''}`
 }
 function renderReviewFeedback(feedback) {
   if (!feedback || typeof feedback !== 'object') return ''
@@ -104,7 +154,7 @@ function renderReviewFeedback(feedback) {
 export function renderDecisionViewHtml(view, ui = {}) {
   if (!view) return '<div class="decision-empty">选择具体事项，查看决策轨迹与依据</div>'
   const repoMeta = view.repository ? `<div class="decision-repo-meta">${renderPlatformTag(view.platform)}<span>${esc(view.repository)}</span></div>` : ''
-  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : `${renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}${renderReviewFeedback(view.reviewFeedback)}`}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
+  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">作业流泳道图</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">决策依据与雷达图</button></nav><div class="decision-content">${renderMaintainerAdvisories(view)}${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui) : `${renderSwimlanesHtml(view.swimlanes, ui.selectedCardId)}${renderReviewFeedback(view.reviewFeedback)}`}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
 }
 export function mountDecisionVisualizer(container, callbacks = {}) {
   let view = null; let ui = {}

@@ -167,8 +167,8 @@ function applyCorsHeaders(
     if (!allowed) return false
     res.setHeader('access-control-allow-origin', origin)
     res.setHeader('vary', 'Origin')
-    res.setHeader('access-control-allow-headers', 'authorization, content-type, x-community-token, x-community-repo, x-community-platform')
-    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
+    res.setHeader('access-control-allow-headers', 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, x-community-token, x-community-repo, x-community-platform')
+    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
   }
   return true
 }
@@ -386,6 +386,23 @@ export function createGatewayRequestHandler(
         const pendingItems: CrossRepoPendingItemSummary[] = [
           ...unresolvedCards.map(c => {
             const isPull = c.category === 'competing_pr_selection' || Boolean(c.heldDraft?.isPull)
+            const sr = c.heldDraft?.structuredReview
+            const rawPreview = (
+              sr?.analysis.parsedConclusion?.reason
+              || sr?.analysis.parsedConclusion?.nextStep
+              || (c.heldDraft?.proposedBody
+                ? c.heldDraft.proposedBody
+                    .replace(/<!--[\s\S]*?-->/g, ' ')
+                    .replace(/<details>[\s\S]*?<\/details>/gi, ' ')
+                    .replace(/[#*_`>|]/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                : '')
+            )
+            const approvalContentPreview = rawPreview
+              ? (rawPreview.length > 140 ? `${rawPreview.slice(0, 139)}…` : rawPreview)
+              : undefined
+            const targetTitle = sr?.target.title
             return {
               repository: item.repository,
               ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
@@ -396,9 +413,14 @@ export function createGatewayRequestHandler(
               summary: c.summary,
               targetKind: isPull ? 'pr' as const : 'issue' as const,
               targetNumbers: c.targetNumbers,
+              ...(targetTitle ? { targetTitle } : {}),
               ...(c.routingBucket ? { routingBucket: c.routingBucket } : {}),
               ...(c.scopeAccess ? { scopeAccess: c.scopeAccess } : {}),
               stage: c.stage,
+              ...(sr?.analysis.stepLabel ? { approvalStepLabel: sr.analysis.stepLabel } : {}),
+              ...(sr?.analysis.programVerdictLabel ? { approvalVerdictLabel: sr.analysis.programVerdictLabel } : {}),
+              ...(sr?.analysis.actionSummary ? { approvalActionSummary: sr.analysis.actionSummary } : {}),
+              ...(approvalContentPreview ? { approvalContentPreview } : {}),
             }
           }),
           ...openMyItems.map(st => {
@@ -413,6 +435,7 @@ export function createGatewayRequestHandler(
               summary: `${st.statusSummary} — ${st.waitingReason}`,
               targetKind: st.kind,
               targetNumbers: [st.number],
+              targetTitle: st.title,
               stage: st.stage,
               needsContributorAction: needsAction,
             }
@@ -924,14 +947,21 @@ export function createGatewayRequestHandler(
     }
 
     if (isMultiRepo) {
-      return {
-        jsonrpc: '2.0',
-        id,
-        error: {
-          code: -32602,
-          message: '当前网关同等托管多个仓库，不存在默认仓。请通过 X-Community-Repo 请求头、?repo= 查询参数或工具参数 repo 指定目标仓库（可先调用 community_list_repositories 获取完整仓库列表）。',
-          data: { code: 'REPO_SELECTOR_REQUIRED', availableRepositories: peerRepos },
-        },
+      const repoScoped = reqObj.method === 'tools/call'
+        || reqObj.method === 'resources/read'
+        || reqObj.method === 'prompts/get'
+        || reqObj.method === 'resources/subscribe'
+        || reqObj.method === 'resources/unsubscribe'
+      if (repoScoped) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32602,
+            message: '当前网关同等托管多个仓库，不存在默认仓。请通过 X-Community-Repo 请求头、?repo= 查询参数或工具参数 repo 指定目标仓库（可先调用 community_list_repositories 获取完整仓库列表）。',
+            data: { code: 'REPO_SELECTOR_REQUIRED', availableRepositories: peerRepos },
+          },
+        }
       }
     }
 
@@ -977,8 +1007,12 @@ export function createGatewayRequestHandler(
 
     const peerRepos = listPeerRepos()
     const isMultiRepo = Boolean(options.resolveRepoService) && peerRepos.length > 1
-    const repoSelectorHeader = typeof req.headers['x-community-repo'] === 'string' ? req.headers['x-community-repo'].trim() : ''
-    const repoSelectorQuery = url.searchParams.get('repo')?.trim() ?? ''
+    const normalizeAllReposSelector = (raw: string): string => {
+      const trimmed = raw.trim()
+      return (!trimmed || trimmed === '__all__' || trimmed === '__ALL_REPOS__' || trimmed === '*' || trimmed.toLowerCase() === 'all') ? '' : trimmed
+    }
+    const repoSelectorHeader = typeof req.headers['x-community-repo'] === 'string' ? normalizeAllReposSelector(req.headers['x-community-repo']) : ''
+    const repoSelectorQuery = normalizeAllReposSelector(url.searchParams.get('repo') ?? '')
     const rawRepoSelector = repoSelectorHeader || repoSelectorQuery
     const platformHeader = typeof req.headers['x-community-platform'] === 'string' ? req.headers['x-community-platform'].trim().toLowerCase() : ''
     const platformQuery = (url.searchParams.get('platform')?.trim() ?? '').toLowerCase()
@@ -1055,7 +1089,26 @@ export function createGatewayRequestHandler(
     try {
       // 1. Streamable HTTP MCP JSON-RPC 2.0 endpoint
       if (pathname === '/mcp') {
+        if (method === 'DELETE') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
         if (method === 'GET') {
+          const accept = String(req.headers.accept ?? '').toLowerCase()
+          const wantsSseOnly = accept.includes('text/event-stream') && !accept.includes('application/json')
+          if (wantsSseOnly) {
+            res.writeHead(405, {
+              allow: 'POST, DELETE, OPTIONS',
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            res.end(JSON.stringify({
+              error: 'This stateless Streamable HTTP MCP server does not expose a standalone GET SSE stream; send JSON-RPC requests via POST /mcp.',
+              code: 'SSE_STREAM_NOT_OFFERED',
+            }))
+            return
+          }
           sendJson(res, 200, {
             name: '@community-workflows/mcp-gateway',
             version: MCP_GATEWAY_VERSION,

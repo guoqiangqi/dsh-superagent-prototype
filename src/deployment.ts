@@ -50,7 +50,7 @@ export const GithubAccountsSchema = z.object({
 })
 export const GitcodeAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
-  login: z.string().trim().regex(/^([A-Za-z0-9][A-Za-z0-9-]{0,38})?$/).default(''),
+  login: z.string().trim().regex(/^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/).default(''),
   token: z.string().default(''),
   host: z.string().trim().default(''),
   apiBase: z.string().trim().default(''),

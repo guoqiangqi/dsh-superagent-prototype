@@ -176,6 +176,26 @@ describe('Governance adapters on live dispatch paths', () => {
     expect(stateStore.listShadows(forge.repository)[0]?.trace.reasonCode).toBe('PROFILE_SHADOW_DISAGREE')
   })
 
+  it('assigns the maintainer-triage recommendation when it stays inside the OWNERS pool', async () => {
+    const { policy, forge, item, settings } = setup()
+    vi.mocked(forge.maintainers).mockResolvedValue('- repository-owner\n- backup-owner')
+    vi.mocked(policy.evaluateExternalMaintainerTriage).mockResolvedValue({
+      recommendedAssignees: ['backup-owner'], evaluationSha256: 'a'.repeat(64),
+    } as never)
+    item.labels.push({ name: 'P0' })
+    const workflow = new WorkflowDispatch(
+      () => ({} as never), {
+        get: vi.fn(), set: vi.fn(), tickets: { open: () => [] },
+      } as never, () => settings, {} as never, () => 'bot', vi.fn(),
+      undefined, undefined, undefined, undefined, new ForgeRegistry({ github: () => forge }), undefined, undefined, policy,
+    )
+    await workflow.triageIssue(42)
+    expect(policy.evaluateExternalMaintainerTriage).toHaveBeenCalledWith(expect.objectContaining({
+      candidateOwners: ['repository-owner', 'backup-owner'],
+    }))
+    expect(forge.addAssignee).toHaveBeenCalledExactlyOnceWith(42, 'backup-owner', false)
+  })
+
   it('rejects partial GitHub API results, truncated pages and skipped-only jobs', async () => {
     const { item } = setup()
     const runs = { total_count: 1, check_runs: [{ name: 'unit', status: 'completed', conclusion: 'success' }] }

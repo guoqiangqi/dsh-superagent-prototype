@@ -10,7 +10,7 @@ import { acceptConfirmed, confirmationIntent, confirmDecision, delegatedMerge, d
 import { coverFiles, parseOwnership } from '../src/plugins/review/owners.ts'
 import { completeReview, rulesOf } from '../src/plugins/review/plugin.ts'
 import { anthropicBase, claudeProject, claudePrompt, claudeResult, claudeSections, discussionOf, profileName, providerRoute, reviewRepo, runClaude } from '../src/plugins/review/claude.ts'
-import { earlierReviews, type ReviewPost } from '../src/plugins/review/format.ts'
+import { combineReviews, earlierReviews, reviewPost, type ReviewPost } from '../src/plugins/review/format.ts'
 import { ReviewRegistry, inheritReviewModel, mentionedPull, reviewMarker, type ReviewAgent, type ReviewFile, type ReviewJob } from '../src/plugins/review/registry.ts'
 import { reviewerOf } from '../src/plugins/review/reviewer.ts'
 import { ReviewSettingsSchema, appliedReview } from '../src/plugins/review/settings.ts'
@@ -389,4 +389,62 @@ it('shows a posted review ahead of a failure, and a round cap as waiting', () =>
   expect(reviewProgress(false, false, [{ status: 'failed', reason: 'timed out' }])).toBe('failed')
   expect(reviewProgress(false, false, [{ status: 'skipped', reason: 'already-posted' }])).toBe('posted')
   expect(reviewProgress(false, false, [{ status: 'skipped', reason: 'not-covered' }])).toBe('skipped')
+})
+
+it('appends structured final conclusion and next-step advice to single and combined PR review comments', () => {
+  const patch = '@@ -1,2 +1,3 @@\n line\n-old\n+new\n'
+  const files: ReviewFile[] = [{ filename: 'src/a.ts', status: 'modified', patch }]
+
+  // 1. Findings present -> changes_requested conclusion + contributor fix advice
+  const fixPost = reviewPost(
+    agent('correctness'),
+    JSON.stringify({
+      summary: '空列表没有拦住。',
+      comments: [{ path: 'src/a.ts', line: 2, side: 'RIGHT', body: '新增行没有处理空列表。' }],
+    }),
+    'sha-1',
+    files,
+  )!
+  expect(fixPost.body).toContain('### 最终结论与下一步建议')
+  expect(fixPost.body).toContain('**最终结论**：建议修改后再合入（共 1 条意见）')
+  expect(fixPost.body).toContain('**下一步动作建议**：请提交者按上述评审意见修改代码并推送新提交')
+
+  // 2. Approved (clean) -> approved conclusion without defect keywords that would mislead reviewConclusion()
+  const okPost = reviewPost(
+    agent('correctness'),
+    JSON.stringify({ summary: '逻辑清晰，未发现问题。', comments: [] }),
+    'sha-2',
+    files,
+  )!
+  expect(okPost.body).toContain('### 最终结论与下一步建议')
+  expect(okPost.body).toContain('**最终结论**：评审通过（未发现明显问题，具备合入条件）')
+  expect(okPost.body).toContain('**下一步动作建议**：提交者无需改动；请维护者核对门禁状态后推进合入。')
+
+  // 3. Explicit conclusion/nextStep from model JSON are preserved
+  const customPost = reviewPost(
+    agent('testing'),
+    JSON.stringify({
+      summary: '核心逻辑正确，建议补充一条单测。',
+      conclusion: '建议修改（缺少空输入回归测试）',
+      nextStep: '请提交者在 tests/a.spec.ts 补充空数组用例并重新推送。',
+      comments: [],
+    }),
+    'sha-3',
+    files,
+  )!
+  expect(customPost.body).toContain('**最终结论**：建议修改（缺少空输入回归测试）')
+  expect(customPost.body).toContain('**下一步动作建议**：请提交者在 tests/a.spec.ts 补充空数组用例并重新推送。')
+
+  // 4. Combined multi-agent review merges conclusions into one unified footer
+  const combined = combineReviews(
+    [
+      { agent: agent('correctness'), post: okPost },
+      { agent: agent('security'), post: fixPost },
+    ],
+    'sha-4',
+  )!
+  expect(combined.body).toContain('### 最终结论与下一步建议')
+  expect(combined.body).toContain('**最终结论**：建议修改后再合入（共 1 条意见）')
+  expect(combined.body).toContain('<!-- dsh-superagent-review:correctness:sha-4 -->')
+  expect(combined.body).toContain('<!-- dsh-superagent-review:security:sha-4 -->')
 })

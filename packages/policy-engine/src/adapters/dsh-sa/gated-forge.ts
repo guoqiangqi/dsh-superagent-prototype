@@ -107,7 +107,7 @@ export interface SaForgeLike<
   maintainers(file?: string, signal?: AbortSignal): Promise<string>
   hasRepositoryWrite?(login: string, signal?: AbortSignal): Promise<boolean>
   comment(number: number, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
-  updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal): Promise<void>
+  updateComment(commentId: number | string, body: string, pull?: boolean, signal?: AbortSignal, itemNumber?: number): Promise<void>
   addAssignee(number: number, login: string, pull: boolean, signal?: AbortSignal): Promise<void>
   setLabels(number: number, add: string, remove: string, signal?: AbortSignal, pull?: boolean): Promise<void>
   closeIssue(number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal): Promise<void>
@@ -429,14 +429,16 @@ export class PolicyGatedForge<
     await this.inner.comment(number, body, pull, signal)
   }
 
-  async updateComment(commentId: number | string, body: string, pull = false, signal?: AbortSignal): Promise<void> {
+  async updateComment(commentId: number | string, body: string, pull = false, signal?: AbortSignal, itemNumber?: number): Promise<void> {
     const inferred = inferScenarioFromText(body)
+    const targetNumber = typeof itemNumber === 'number' && Number.isSafeInteger(itemNumber) && itemNumber > 0 ? itemNumber : undefined
     const decision = await this.evaluateWrite({
       kind: 'post_comment',
+      ...(targetNumber !== undefined ? { targetNumber } : {}),
       isPull: pull,
       fallbackScenarioId: inferred.scenarioId,
       fallbackPluginId: inferred.pluginId,
-      payload: { op: 'updateComment', commentId, pull, body },
+      payload: { op: 'updateComment', commentId, pull, body, ...(targetNumber !== undefined ? { number: targetNumber } : {}) },
     })
     if (decision.verdict !== 'send_auto') return
     await this.inner.updateComment(commentId, body, pull, signal)

@@ -23,7 +23,7 @@ const GitcodeConfigBaseSchema = GitcodeAccountsSchema.extend({
   observePulls: z.boolean().default(false),
   observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false),
-  trustedMirrorBots: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/)).optional(),
+  trustedMirrorBots: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)).optional(),
   webhookSecret: z.string().max(256).optional(),
 }).strict()
 
@@ -107,7 +107,7 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
   fields: [
     { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', label: { zh: 'GitCode 仓库', en: 'GitCode repository' },
       hint: { zh: '写作 owner/name。保存时检查令牌身份和推送权限，然后重启 dsh-superagent。', en: 'Written owner/name. Saving checks token identity and push access, then restarts dsh-superagent.' } },
-    { key: 'login', type: 'text', pattern: '[A-Za-z0-9][A-Za-z0-9\\-]{0,38}', label: { zh: '智能体的 GitCode 账号', en: 'Agent GitCode account' },
+    { key: 'login', type: 'text', pattern: '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,63}', label: { zh: '智能体的 GitCode 账号', en: 'Agent GitCode account' },
       hint: { zh: '用来识别 @ 与提交身份。不会把这个账号指派成负责人。', en: 'Used to recognize mentions and commit identity. This account is not assigned as the owner.' } },
     { key: 'token', type: 'text', secret: true, label: { zh: '个人访问令牌', en: 'Personal access token' },
       hint: { zh: '以密码框编辑并脱敏保存，不会暴露给模型上下文，仅用于 API 访问与 worker git 凭据。', en: 'Edited as a masked secret and redacted from model context; used only for API calls and worker git credentials.' } },
@@ -149,20 +149,20 @@ export const gitcodeKind: SourceKind<GitcodeConfig> = {
   },
   policy: {
     schema: z.object({
-      allowed: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]*$/) }).strict()).default([]),
-      fallback: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]*$/) }).strict()).optional(),
-      bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/) }).strict()).optional(),
+      allowed: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) }).strict()).default([]),
+      fallback: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) }).strict()).optional(),
+      bots: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9._-]+(\[bot\])?$/) }).strict()).optional(),
     }).strict(),
     fields: [
       { key: 'allowed', type: 'rows', label: { zh: '终极介入 / 管理员 GitCode 账号', en: 'Admin / override GitCode accounts' },
         hint: { zh: '名单里的账号拥有最高介入权限，任何阶段（含规范检查未通过、未分诊或非当前负责人）均可通过 @ 智能体直接介入、建单、转派、关闭、合入或拒绝。', en: 'Accounts on this list have full override authority and may @mention the agent at any stage (even before check/triage or without being assigned) to direct, open tickets, reassign, close, merge, or reject.' },
-        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] },
+        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9_.\\-]*' }] },
       { key: 'fallback', type: 'rows', label: { zh: '兜底负责人 GitCode 账号', en: 'Fallback GitCode owners' },
         hint: { zh: '当 MAINTAINERS 没有匹配到模块维护人时，按此名单指派为 Issue / PR 的负责人。', en: 'Assigned to issues and pull requests when MAINTAINERS matches no module owner.' },
-        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*' }] },
+        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9][A-Za-z0-9_.\\-]*' }] },
       { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
         hint: { zh: '名单里的机器人账号的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'Comments from listed bot accounts become inferred candidates when received (when mentioning the agent or with Receive comments in the repository on); they never make explicit requests or stop tickets.' },
-        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] },
+        columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9_.\\-]+(\\[bot\\])?' }] },
     ],
     explicit: { zh: '名单里的管理员账号在任意 Issue/PR 评论中 @ 智能体即可直接介入。', en: 'An admin account on this list mentions the agent in any issue or PR comment to intervene directly.' },
     rows(stored) {

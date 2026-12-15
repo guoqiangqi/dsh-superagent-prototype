@@ -1216,6 +1216,7 @@ export class PolicyEngineBridge {
       readonly bots?: readonly { readonly id: string }[]
       readonly fallback?: readonly { readonly id: string }[]
       readonly admins?: readonly { readonly id: string }[]
+      readonly maintainers?: readonly { readonly id: string }[]
     }> = {}
     for (const [srcId, srcPolicy] of Object.entries(settings.policy.sources)) {
       const rec = srcPolicy as Record<string, unknown>
@@ -1226,6 +1227,7 @@ export class PolicyEngineBridge {
         bots,
         fallback,
         admins: allowed.map(a => ({ id: a.id })),
+        ...(fallback.length > 0 ? { maintainers: fallback } : {}),
       }
     }
 
@@ -1408,9 +1410,15 @@ export class PolicyEngineBridge {
     const existing = this.panelOverlayRaw
     const patch: Record<string, unknown> = {}
     if (v2.service) {
+      const mergedMaintainers = [
+        ...new Set([
+          ...(existing.service?.rbac?.maintainers ?? []),
+          ...(v2.service.rbac?.maintainers ?? []),
+        ]),
+      ]
       patch.service = {
         ...v2.service,
-        ...(existing.service?.rbac?.maintainers ? { rbac: { ...v2.service.rbac, maintainers: existing.service.rbac.maintainers } } : {}),
+        ...(mergedMaintainers.length > 0 ? { rbac: { ...v2.service.rbac, maintainers: mergedMaintainers } } : {}),
         ...(existing.service?.egress ? { egress: existing.service.egress } : {}),
       }
     }
@@ -1794,13 +1802,16 @@ export class PolicyEngineBridge {
             ? target.withScope(activeScope, () => Promise.resolve((val as (...a: unknown[]) => unknown).apply(target, args)))
             : (val as (...a: unknown[]) => unknown).apply(target, args)
           // Capture the actual Forge arguments, including send_auto (which has no draft/shadow ledger entry).
-          // updateComment's first argument is a comment ID, never an item number.
+          // updateComment's first argument is a comment ID. The item number, when known, is the fifth argument.
           const method = String(prop)
+          const updateItemNumber = method === 'updateComment' && typeof args[4] === 'number' && Number.isSafeInteger(args[4]) && args[4] > 0
+            ? args[4]
+            : undefined
           const numbered = ['comment', 'addAssignee', 'setLabels', 'closeIssue', 'closePull', 'merge', 'publishReview'].includes(method)
-          const number = args[0]
+          const number = updateItemNumber ?? args[0]
           const pull = ['closePull', 'merge', 'publishReview'].includes(method)
-            || (method === 'setLabels' ? args[4] === true : ['comment', 'addAssignee'].includes(method) && args[2] === true)
-          const binding = numbered && typeof number === 'number' && Number.isSafeInteger(number) && number > 0
+            || (method === 'setLabels' ? args[4] === true : ['comment', 'addAssignee', 'updateComment'].includes(method) && args[2] === true)
+          const binding = (numbered || updateItemNumber !== undefined) && typeof number === 'number' && Number.isSafeInteger(number) && number > 0
             ? { targetSource: forge.source, targetRepo: repoKey, targetKind: pull ? 'pr' as const : 'issue' as const, targetNumber: number,
                 ...(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : {}) }
             : bridge.decisionBinding(activeScope?.ticketId ? { ticketId: activeScope.ticketId } : undefined)
@@ -2731,7 +2742,7 @@ export class PolicyEngineBridge {
       }
       const willCascade = input.decision === 'rejected' || isFlipUnblock || skipPublicWrite || input.override !== undefined
       const siblings = input.cascadeSiblings === false ? [] : findSiblingPending()
-      const isComment = op === 'comment' || (!op && existing.kind === 'post_comment')
+      const isComment = op === 'comment' || op === 'updateComment' || (!op && existing.kind === 'post_comment')
       const companionActions = input.decision === 'approved' && isComment && !isFlipUnblock && !skipPublicWrite
         && !input.override?.addLabels?.trim() && !input.override?.removeLabels?.trim()
         ? siblings.filter(sib => sib.payload.op === 'setLabels' || (!sib.payload.op && sib.kind === 'set_labels')
@@ -2782,6 +2793,73 @@ export class PolicyEngineBridge {
         if (op !== 'updateComment' && targetNumber === undefined) {
           return { ok: false, error: 'Cannot deliver approved draft: missing targetNumber' }
         }
+        const applyApprovedLabels = async (): Promise<boolean> => {
+          if (targetNumber === undefined) return false
+          const rawOverrideAdd = input.override?.addLabels?.trim() ?? ''
+          const rawOverrideRemove = input.override?.removeLabels?.trim() ?? ''
+          const contradictsBlockingOutcome = (
+            (outcome === 'confirm_block' && existing.scenarioId === 'issue_missing_info'
+              && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-passed')
+              && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-failed'))
+            || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && isPull
+              && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-passed')
+              && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-failed'))
+            || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
+              && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'guard-override')
+              && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'needs-human-review'))
+            || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
+              && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'dedup-override')
+              && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'duplicate'))
+          )
+          const overrideAdd = contradictsBlockingOutcome ? '' : rawOverrideAdd
+          const overrideRemove = contradictsBlockingOutcome ? '' : rawOverrideRemove
+          if (overrideAdd || overrideRemove) {
+            if (isFrozen()) return true
+            await forge.setLabels(targetNumber, overrideAdd, overrideRemove, undefined, isPull)
+            deliveredAddLabels = splitLabels(overrideAdd)
+            deliveredRemoveLabels = splitLabels(overrideRemove)
+            return false
+          }
+          let appliedCompanionLabel = false
+          for (const sib of companionActions) {
+            const sibOp = typeof sib.payload.op === 'string' ? sib.payload.op : undefined
+            if (sibOp === 'setLabels' || (!sibOp && sib.kind === 'set_labels')) {
+              const add = typeof sib.payload.add === 'string' ? sib.payload.add : ''
+              const remove = typeof sib.payload.remove === 'string' ? sib.payload.remove : ''
+              if (add || remove) {
+                if (isFrozen()) return true
+                await forge.setLabels(targetNumber, add, remove, undefined, isPull)
+                deliveredAddLabels = splitLabels(add)
+                deliveredRemoveLabels = splitLabels(remove)
+                appliedCompanionLabel = true
+              }
+            } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
+              const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
+              if (isFrozen()) return true
+              await forge.closeIssue(targetNumber, reason)
+            } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
+              if (isFrozen()) return true
+              await forge.closePull(targetNumber)
+            }
+          }
+          if (contradictsBlockingOutcome && !appliedCompanionLabel) {
+            const fallbackAdd = existing.scenarioId === 'issue_missing_info'
+              ? 'issue-check-failed'
+              : existing.scenarioId === 'intake_coarse_screening'
+                ? (isPull ? 'pr-check-failed' : 'needs-human-review')
+                : 'duplicate'
+            const fallbackRemove = existing.scenarioId === 'issue_missing_info'
+              ? 'issue-check-passed'
+              : existing.scenarioId === 'intake_coarse_screening'
+                ? (isPull ? 'pr-check-passed' : 'guard-override')
+                : 'dedup-override'
+            if (isFrozen()) return true
+            await forge.setLabels(targetNumber, fallbackAdd, fallbackRemove, undefined, isPull)
+            deliveredAddLabels = splitLabels(fallbackAdd)
+            deliveredRemoveLabels = splitLabels(fallbackRemove)
+          }
+          return false
+        }
         try {
           if (isFlipUnblock && targetNumber !== undefined) {
             // Maintainer explicitly overruled AI's blocking conclusion and chose to pass/allow this item.
@@ -2821,6 +2899,7 @@ export class PolicyEngineBridge {
               return { ok: false, error: 'Cannot deliver approved updateComment draft: missing commentId or body' }
             }
             await forge.updateComment(commentId, effectiveBody, isPull)
+            if (await applyApprovedLabels()) return frozen
           } else if (op === 'publishReview') {
             const headSha = existing.payload.headSha
             const rawPost = existing.payload.post as Record<string, unknown> | undefined
@@ -2851,70 +2930,7 @@ export class PolicyEngineBridge {
               return { ok: false, error: 'Cannot deliver approved comment draft: missing body' }
             }
             await forge.comment(targetNumber!, effectiveBody, isPull)
-            // Apply companion label override or execute sibling `setLabels` draft atomically when consolidated!
-            const rawOverrideAdd = input.override?.addLabels?.trim() ?? ''
-            const rawOverrideRemove = input.override?.removeLabels?.trim() ?? ''
-            const contradictsBlockingOutcome = (
-              (outcome === 'confirm_block' && existing.scenarioId === 'issue_missing_info'
-                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-passed')
-                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'issue-check-failed'))
-              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && isPull
-                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-passed')
-                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'pr-check-failed'))
-              || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
-                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'guard-override')
-                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'needs-human-review'))
-              || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
-                && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'dedup-override')
-                && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'duplicate'))
-            )
-            const overrideAdd = contradictsBlockingOutcome ? '' : rawOverrideAdd
-            const overrideRemove = contradictsBlockingOutcome ? '' : rawOverrideRemove
-            if (targetNumber !== undefined && (overrideAdd || overrideRemove)) {
-              if (isFrozen()) return frozen
-              await forge.setLabels(targetNumber, overrideAdd, overrideRemove, undefined, isPull)
-              deliveredAddLabels = splitLabels(overrideAdd)
-              deliveredRemoveLabels = splitLabels(overrideRemove)
-            } else if (targetNumber !== undefined) {
-              let appliedCompanionLabel = false
-              for (const sib of companionActions) {
-                const sibOp = typeof sib.payload.op === 'string' ? sib.payload.op : undefined
-                if (sibOp === 'setLabels' || (!sibOp && sib.kind === 'set_labels')) {
-                  const add = typeof sib.payload.add === 'string' ? sib.payload.add : ''
-                  const remove = typeof sib.payload.remove === 'string' ? sib.payload.remove : ''
-                  if (add || remove) {
-                    if (isFrozen()) return frozen
-                    await forge.setLabels(targetNumber, add, remove, undefined, isPull)
-                    deliveredAddLabels = splitLabels(add)
-                    deliveredRemoveLabels = splitLabels(remove)
-                    appliedCompanionLabel = true
-                  }
-                } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
-                  const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
-                  if (isFrozen()) return frozen
-                  await forge.closeIssue(targetNumber, reason)
-                } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
-                  if (isFrozen()) return frozen
-                  await forge.closePull(targetNumber)
-                }
-              }
-              if (contradictsBlockingOutcome && !appliedCompanionLabel) {
-                const fallbackAdd = existing.scenarioId === 'issue_missing_info'
-                  ? 'issue-check-failed'
-                  : existing.scenarioId === 'intake_coarse_screening'
-                    ? (isPull ? 'pr-check-failed' : 'needs-human-review')
-                    : 'duplicate'
-                const fallbackRemove = existing.scenarioId === 'issue_missing_info'
-                  ? 'issue-check-passed'
-                  : existing.scenarioId === 'intake_coarse_screening'
-                    ? (isPull ? 'pr-check-passed' : 'guard-override')
-                    : 'dedup-override'
-                if (isFrozen()) return frozen
-                await forge.setLabels(targetNumber, fallbackAdd, fallbackRemove, undefined, isPull)
-                deliveredAddLabels = splitLabels(fallbackAdd)
-                deliveredRemoveLabels = splitLabels(fallbackRemove)
-              }
-            }
+            if (await applyApprovedLabels()) return frozen
           } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
             const rawAdd = input.override?.addLabels !== undefined
               ? input.override.addLabels
@@ -2952,33 +2968,28 @@ export class PolicyEngineBridge {
           } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
             const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim()
             if (!targetLogin) {
-              return { ok: false, error: 'Cannot deliver approved addAssignee draft: missing login' }
-            }
-            const isPrivilegeErr = (err: unknown): boolean => {
-              const msg = err instanceof Error ? err.message : String(err)
-              return /matching operation privileges|not a collaborator|GitCode 40[03]|403 Forbidden|Unauthorized access|422|assignee/i.test(msg)
+              return {
+                ok: false,
+                code: 'DRAFT_DELIVERY_FAILED',
+                error: '责任人账号不能为空。当前评审项已保留，请填写有效的责任人账号后重新确认执行。',
+                details: { failedField: 'assigneeLogin', retryable: true },
+              }
             }
             try {
               await forge.addAssignee(targetNumber!, targetLogin, isPull)
             } catch (err) {
-              if (!isPrivilegeErr(err)) throw err
-              const fallbackLogin = input.operatorLogin.trim()
-              let assignedFallback = false
-              if (fallbackLogin && fallbackLogin.toLowerCase() !== targetLogin.toLowerCase() && fallbackLogin !== 'admin') {
-                try {
-                  if (isFrozen()) return frozen
-                  await forge.addAssignee(targetNumber!, fallbackLogin, isPull)
-                  assignedFallback = true
-                } catch (fallbackErr) {
-                  if (!isPrivilegeErr(fallbackErr)) throw fallbackErr
-                }
+              const rawMsg = err instanceof Error ? err.message : String(err)
+              const isPrivilegeErr = /matching operation privileges|not a collaborator|GitCode 40[03]|403 Forbidden|Unauthorized access|422|assignee/i.test(rawMsg)
+              const hint = isPrivilegeErr
+                ? `无法将责任人指派为 @${targetLogin}（平台拒绝：该账号缺少目标仓库成员/Assignee 权限或账号无效，原始信息：${rawMsg}）。当前评审项已保留，请修改为具备仓库权限的责任人后重新确认执行。`
+                : `指派责任人 @${targetLogin} 失败（${rawMsg}）。当前评审项已保留，请修改后重新确认执行。`
+              this.log(`draft ${existing.draftId} addAssignee #${targetNumber} (${targetLogin}) failed (kept pending for retry): ${rawMsg}`)
+              return {
+                ok: false,
+                code: 'DRAFT_DELIVERY_FAILED',
+                error: hint,
+                details: { failedField: 'assigneeLogin', failedLogin: targetLogin, retryable: true },
               }
-              // Keep platform privilege fallback diagnostics strictly internal (server log + private maintainer receipt),
-              // never posting operational error explanations as public repository comments.
-              deliveryNote = assignedFallback
-                ? `原推荐 @${targetLogin} 缺少仓库 Assignee 权限，已自动改派当前维护者 @${fallbackLogin}（未发多余评论）。`
-                : `已记录指派对象 @${targetLogin}（因平台仓库成员权限限制未能写入 Assignee 字段，已记入内部审计日志，未在仓库公开发帖）。`
-              this.log(`draft ${existing.draftId} addAssignee #${targetNumber} (${targetLogin}) fallback: ${deliveryNote}`)
             }
           } else if (op === 'closeIssue') {
             const reason = existing.payload.reason === 'completed' || existing.payload.reason === 'not_planned'
@@ -2991,13 +3002,24 @@ export class PolicyEngineBridge {
             const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
             const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha)
             if (mergeRes.unreadable || mergeRes.merged !== true) {
-              return { ok: false, error: `Draft merge delivery failed: ${mergeRes.message || 'host did not merge pull request'}` }
+              return {
+                ok: false,
+                code: 'DRAFT_DELIVERY_FAILED',
+                error: `合入执行失败（${mergeRes.message || 'host did not merge pull request'}）。当前评审项已保留，请处理后重新确认执行。`,
+                details: { retryable: true },
+              }
             }
           } else {
             return { ok: false, error: `Unsupported draft operation: ${op ?? existing.kind}` }
           }
         } catch (err) {
-          return { ok: false, error: `Draft delivery failed: ${err instanceof Error ? err.message : String(err)}` }
+          const rawMsg = err instanceof Error ? err.message : String(err)
+          return {
+            ok: false,
+            code: 'DRAFT_DELIVERY_FAILED',
+            error: `执行失败（${rawMsg}）。当前评审项已保留，请修改相关内容后重新确认执行。`,
+            details: { retryable: true },
+          }
         }
         if (this.onDraftDelivered && forge) {
           try {

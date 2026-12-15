@@ -13,7 +13,7 @@ import { CliError, type Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
-import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseMentionAction, parseMentionReading, parseModules, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
+import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseCodeUpdateDecline, parseMentionAction, parseMentionReading, parseModules, requestsCodeUpdate, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
 import { readMention } from '../src/app/intent.ts'
 
 const modules = parseModules(`
@@ -67,6 +67,13 @@ it('classifies a mention and leaves a bare mention undecided', () => {
   expect(parseMentionAction('assign')).toBe('assign')
   expect(classify('@SunMao666 增加一个负责人 sunmao666', 'pull')).toBe('assign')
   expect(classify('@SunMao666 请帮我分析一下这个需求应该怎么实现', 'issue')).toBe('design')
+  expect(classify('@SunMao666 请更新代码', 'pull')).toBe('explain')
+  expect(requestsCodeUpdate('@SunMao666 请更新代码')).toBe(true)
+  expect(requestsCodeUpdate('@SunMao666 根据评审意见调整实现')).toBe(true)
+  expect(requestsCodeUpdate('@SunMao666 解释一下这次改动')).toBe(false)
+  expect(requestsCodeUpdate('@SunMao666 如何更新代码')).toBe(false)
+  expect(parseCodeUpdateDecline('unsuitable: 这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。\ncode')).toBe('这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。')
+  expect(parseMentionReading('unsuitable: 这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。\ncode')).toBe('code')
   expect(classify('@SunMao666 拒绝关闭这条 PR', 'pull')).toBe('reject')
   expect(parseMentionReading('Action: `design`')).toBe('design')
   expect(parseMentionReading('**reject**')).toBe('reject')
@@ -114,6 +121,23 @@ it('throws on truncated/empty reasoning-model output in readMention instead of f
     },
   }
   await expect(readMention(semanticNoneLlm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'issue', '@SunMao666 谢谢')).resolves.toBeUndefined()
+
+  const unsuitableLlm = {
+    async prepareCall() {
+      return {
+        config: {},
+        async *stream() {
+          yield { type: 'text-delta', text: 'unsuitable: 这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。\ncode' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  await expect(readMention(unsuitableLlm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, 'pull', '@SunMao666 请把实现调整一下', undefined, { agent: 'SunMao666', author: 'compass-contributor-test' })).resolves.toMatchObject({
+    action: 'code',
+    declineCodeUpdate: '这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。',
+    source: 'model',
+  })
 })
 
 it('lets the author explain or close, and only an assignee design, change code, merge or reject', () => {
@@ -245,7 +269,7 @@ function mention(id: string, number: number, actor: string, text: string, pr = f
     at: '2026-09-09T00:00:00.000Z', text, channel: { source: 'github', thread: `github:${number}`, address: { number: String(number) } },
     meta: { number, isPr: pr, ...inReplyTo ? { inReplyTo } : {} } }
 }
-function world(options: { check?: boolean; fallback?: string[]; prByPath?: boolean; read?: (text: string, place: 'issue' | 'pull') => Promise<'explain' | 'design' | 'code' | 'assign' | 'close' | 'merge' | 'reject' | undefined> } = {}) {
+function world(options: { check?: boolean; fallback?: string[]; prByPath?: boolean; read?: (text: string, place: 'issue' | 'pull', context?: { agent?: string; author?: string }) => Promise<'explain' | 'design' | 'code' | 'assign' | 'close' | 'merge' | 'reject' | { action?: 'explain' | 'design' | 'code'; declineCodeUpdate?: string; source?: 'model' | 'fallback' } | undefined> } = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'workflow-')), 'db'))
   stores.push(store)
   const git = new Git()
@@ -311,6 +335,38 @@ describe('workflow dispatch', () => {
     git.items.set(12, { number: 12, title: 'Need moark', body: 'Add the gateway.', state: 'open', user: { login: 'author' }, assignees: [{ login: 'owner' }] })
     await workflow.mention(mention('m1', 12, 'owner', '@SunMao666 启动开发'))
     expect(started[0]?.mandate.basis).toMatchObject({ via: 'delegation', task: 'code' })
+  })
+
+  it('refuses a code update on a pull request the agent did not open and still accepts one on its own pull request', async () => {
+    const { git, workflow, started } = world({ read: async () => 'code' })
+    git.items.set(2, { number: 2, title: 'Docs wording', body: '', state: 'open', user: { login: 'compass-contributor-test' }, assignees: [{ login: 'owner' }], head: { sha: 'sha-2' } })
+    await workflow.mention(mention('m-pr', 2, 'owner', '@SunMao666 请更新代码', true))
+    expect(started).toEqual([])
+    expect(bodies(git, 2)).toContain('这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。')
+    git.items.set(9, { number: 9, title: 'Agent PR', body: '', state: 'open', user: { login: 'SunMao666' }, assignees: [{ login: 'owner' }], head: { sha: 'sha-9' } })
+    await workflow.mention(mention('m-agent', 9, 'owner', '@SunMao666 请更新代码', true))
+    expect(started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'code' })
+  })
+
+  it('uses the model reason when a code change on someone else\'s pull request is unsuitable', async () => {
+    const reason = '这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。'
+    const { git, workflow, started } = world({ read: async () => ({ action: 'code', declineCodeUpdate: reason, source: 'model' }) })
+    git.items.set(2, { number: 2, title: 'Docs wording', body: '', state: 'open', user: { login: 'compass-contributor-test' }, assignees: [{ login: 'owner' }], head: { sha: 'sha-2' } })
+    await workflow.mention(mention('m-model', 2, 'stranger', '@SunMao666 请把实现调整一下', true))
+    expect(started).toEqual([])
+    expect(bodies(git, 2)).toContain(reason)
+  })
+
+  it('trusts a model reading that the comment is an explanation and still refuses from the word list when no model is configured', async () => {
+    const explained = world({ read: async () => 'explain' })
+    explained.git.items.set(2, { number: 2, title: 'Docs wording', body: '', state: 'open', user: { login: 'compass-contributor-test' }, assignees: [{ login: 'owner' }], head: { sha: 'sha-2' } })
+    await explained.workflow.mention(mention('m-explain', 2, 'owner', '@SunMao666 请更新代码', true))
+    expect(explained.started.at(-1)?.mandate.basis).toMatchObject({ via: 'delegation', task: 'explain' })
+    const listed = world()
+    listed.git.items.set(3, { number: 3, title: 'Docs wording', body: '', state: 'open', user: { login: 'compass-contributor-test' }, assignees: [{ login: 'owner' }], head: { sha: 'sha-3' } })
+    await listed.workflow.mention(mention('m-list', 3, 'owner', '@SunMao666 请更新代码', true))
+    expect(listed.started).toEqual([])
+    expect(bodies(listed.git, 3)).toContain('这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。')
   })
 
   it('does not use the word list when a reading says the mention asks for nothing', async () => {

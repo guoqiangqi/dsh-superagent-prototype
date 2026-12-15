@@ -48,6 +48,8 @@ import {
   type IndexedCommunityItem,
   type McpGatewayHost,
   type OpenGoalTicketSummary,
+  type TargetActivityCommentSummary,
+  type TargetActivityDigest,
   type TargetCollaborationSignals,
   type SaRuntimeLike,
 } from './sa-runtime-host.ts'
@@ -387,7 +389,109 @@ export function createSaPolicyEngineBridgeGatewayHost(
     readonly reviewers?: readonly string[]
     readonly directMentions?: readonly DirectMentionSignal[]
     readonly latestCommentAtByActor?: Readonly<Record<string, string>>
+    readonly activityDigest?: TargetActivityDigest
   }>()
+  /** Tracks per-item baseline & accumulated activity diffs across cache refreshes (survives `liveItemMetaCache.clear()`). */
+  const observedActivityMap = new Map<string, {
+    baselineState: 'open' | 'closed' | 'merged'
+    baselineLabels: readonly string[]
+    addedLabels: string[]
+    removedLabels: string[]
+    stateChange?: { readonly from: 'open' | 'closed' | 'merged'; readonly to: 'open' | 'closed' | 'merged'; readonly at: string }
+    recentComments: readonly TargetActivityCommentSummary[]
+    updatedAt: string
+    touchedMs: number
+  }>()
+  const ACTIVITY_DIGEST_TTL_MS = 24 * 3_600_000
+  const updateObservedActivity = (
+    cacheKey: string,
+    input: {
+      readonly state?: 'open' | 'closed' | 'merged'
+      readonly labels?: readonly string[]
+      readonly seedState?: 'open' | 'closed' | 'merged'
+      readonly seedLabels?: readonly string[]
+      readonly recentComments?: readonly TargetActivityCommentSummary[]
+      readonly updatedAt?: string
+    },
+  ): TargetActivityDigest | undefined => {
+    const nowMs = Date.now()
+    const nowIso = input.updatedAt || new Date(nowMs).toISOString()
+    let rec = observedActivityMap.get(cacheKey)
+    if (rec && nowMs - rec.touchedMs > ACTIVITY_DIGEST_TTL_MS) {
+      observedActivityMap.delete(cacheKey)
+      rec = undefined
+    }
+    const normLabels = (arr?: readonly string[]): string[] =>
+      [...new Set((arr ?? []).map(s => s.trim()).filter(Boolean))]
+
+    if (!rec) {
+      const initState = input.seedState ?? input.state ?? 'open'
+      const initLabels = normLabels(input.seedLabels ?? input.labels)
+      rec = {
+        baselineState: initState,
+        baselineLabels: initLabels,
+        addedLabels: [],
+        removedLabels: [],
+        recentComments: input.recentComments ?? [],
+        updatedAt: nowIso,
+        touchedMs: nowMs,
+      }
+      if (observedActivityMap.size >= 400) {
+        const oldest = observedActivityMap.keys().next().value
+        if (oldest !== undefined) observedActivityMap.delete(oldest)
+      }
+      observedActivityMap.set(cacheKey, rec)
+    }
+
+    let changed = false
+    if (input.state && input.state !== rec.baselineState) {
+      if (!rec.stateChange || rec.stateChange.to !== input.state) {
+        rec.stateChange = { from: rec.baselineState, to: input.state, at: nowIso }
+        changed = true
+      }
+    } else if (input.state && rec.stateChange && input.state === rec.baselineState) {
+      // Returned to baseline state (e.g. closed -> reopened)
+      rec.stateChange = { from: rec.stateChange.to, to: input.state, at: nowIso }
+      changed = true
+    }
+
+    if (input.labels !== undefined) {
+      const baseSet = new Set(rec.baselineLabels.map(l => l.toLowerCase()))
+      const liveSet = new Set(normLabels(input.labels).map(l => l.toLowerCase()))
+      const added = normLabels(input.labels).filter(l => !baseSet.has(l.toLowerCase()))
+      const removed = rec.baselineLabels.filter(l => !liveSet.has(l.toLowerCase()))
+      if (added.join(',') !== rec.addedLabels.join(',') || removed.join(',') !== rec.removedLabels.join(',')) {
+        rec.addedLabels = added
+        rec.removedLabels = removed
+        changed = true
+      }
+    }
+
+    if (input.recentComments !== undefined) {
+      rec.recentComments = input.recentComments
+      if (input.recentComments.length > 0) changed = true
+    }
+
+    if (changed) {
+      rec.updatedAt = nowIso
+      rec.touchedMs = nowMs
+    }
+
+    const latestCommentAt = rec.recentComments.at(-1)?.at
+    const effectiveUpdatedAt = latestCommentAt && latestCommentAt > rec.updatedAt ? latestCommentAt : rec.updatedAt
+    const hasActivity = rec.recentComments.length > 0
+      || rec.addedLabels.length > 0
+      || rec.removedLabels.length > 0
+      || Boolean(rec.stateChange)
+    if (!hasActivity) return undefined
+    return {
+      updatedAt: effectiveUpdatedAt,
+      recentComments: rec.recentComments,
+      addedLabels: [...rec.addedLabels],
+      removedLabels: [...rec.removedLabels],
+      ...(rec.stateChange ? { stateChange: rec.stateChange } : {}),
+    }
+  }
   const isTerminalState = (state: string | undefined): state is 'closed' | 'merged' =>
     state === 'closed' || state === 'merged'
 
@@ -510,7 +614,13 @@ export function createSaPolicyEngineBridgeGatewayHost(
   const refreshLiveItemState = async (
     kind: 'issue' | 'pr',
     number: number,
-    opts?: { readonly force?: boolean; readonly authorLogin?: string; readonly includeComments?: boolean },
+    opts?: {
+      readonly force?: boolean
+      readonly authorLogin?: string
+      readonly includeComments?: boolean
+      readonly seedState?: 'open' | 'closed' | 'merged'
+      readonly seedLabels?: readonly string[]
+    },
   ): Promise<{
     readonly state?: 'open' | 'closed' | 'merged'
     readonly title?: string
@@ -563,6 +673,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     let reviewers: readonly string[] | undefined = hit?.reviewers
     let directMentions: readonly DirectMentionSignal[] | undefined = hit?.directMentions
     let latestCommentAtByActor: Readonly<Record<string, string>> | undefined = hit?.latestCommentAtByActor
+    let recentComments: readonly TargetActivityCommentSummary[] | undefined = hit?.activityDigest?.recentComments
     const effectiveState = liveState ?? hit?.state ?? 'open'
     const effectiveLabels = liveLabels ?? hit?.labels ?? []
     if (opts?.includeComments && effectiveState === 'open' && typeof forge.comments === 'function') {
@@ -587,7 +698,17 @@ export function createSaPolicyEngineBridgeGatewayHost(
       reviewers = collab.reviewers
       directMentions = collab.directMentions
       latestCommentAtByActor = collab.latestCommentAtByActor
+      recentComments = collab.recentComments
     }
+
+    const activityDigest = updateObservedActivity(cacheKey, {
+      ...(liveState ? { state: liveState } : {}),
+      ...(liveLabels ? { labels: liveLabels } : {}),
+      ...(opts?.seedState ? { seedState: opts.seedState } : {}),
+      ...(opts?.seedLabels ? { seedLabels: opts.seedLabels } : {}),
+      ...(recentComments !== undefined ? { recentComments } : {}),
+      ...(liveUpdatedAt ? { updatedAt: liveUpdatedAt } : {}),
+    })
 
     if (liveItemMetaCache.size > 300) {
       const oldest = liveItemMetaCache.keys().next().value
@@ -613,6 +734,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ...(reviewers && reviewers.length > 0 ? { reviewers } : {}),
       ...(directMentions && directMentions.length > 0 ? { directMentions } : {}),
       ...(latestCommentAtByActor && Object.keys(latestCommentAtByActor).length > 0 ? { latestCommentAtByActor } : {}),
+      ...(activityDigest ? { activityDigest } : {}),
     }
     liveItemMetaCache.set(cacheKey, entry)
 
@@ -750,6 +872,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     readonly reviewers: readonly string[]
     readonly directMentions: readonly DirectMentionSignal[]
     readonly latestCommentAtByActor: Readonly<Record<string, string>>
+    readonly recentComments: readonly TargetActivityCommentSummary[]
   } => {
     const authorLower = authorLogin.trim().toLowerCase()
     const botLower = (botLogin ?? '').trim().toLowerCase()
@@ -759,6 +882,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const latestCommentAtByActor: Record<string, string> = {}
     const reviewers = new Set<string>()
     const mentionsByTarget = new Map<string, DirectMentionSignal>()
+    const recentComments: TargetActivityCommentSummary[] = []
+    const recentCutoffMs = Date.now() - 7 * 24 * 3_600_000
     let latestAuthorActivityAt: string | undefined
     let latestReviewOrRemediationAt: string | undefined
     let latestReviewedHeadSha: string | undefined
@@ -768,13 +893,23 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const actor = (c.actor ?? '').trim()
       const actorLower = actor.toLowerCase()
       const text = (c.text ?? '').trim()
-      const at = c.at ?? new Date().toISOString()
+      const at = (c.at ?? '').trim()
       if (!actor || !text) continue
 
       const isAutomated = automatedCommentRx.test(text)
       if (!isAutomated) {
         if (!latestCommentAtByActor[actorLower] || at >= latestCommentAtByActor[actorLower]!) {
           latestCommentAtByActor[actorLower] = at
+        }
+        const atMs = parseTimestampMs(at)
+        if (!Number.isFinite(atMs) || atMs >= recentCutoffMs) {
+          const clean = redactDiagnosticText(
+            text.replace(/```[\s\S]*?```/g, '[代码]').replace(/<!--[\s\S]*?-->/g, ' ').replace(/\s+/g, ' ').trim(),
+            120,
+          )
+          if (clean) {
+            recentComments.push({ actor, excerpt: clean, at })
+          }
         }
       }
 
@@ -836,6 +971,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       reviewers: [...reviewers],
       directMentions: [...mentionsByTarget.values()],
       latestCommentAtByActor,
+      recentComments: recentComments.slice(-6),
     }
   }
 
@@ -1324,9 +1460,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const extracted = extractSaTicketThreadTargets(t)
       if (extracted.kind && extracted.numbers[0]) addTarget(extracted.kind, extracted.numbers[0])
     }
-    // 4. Open corpus items triggering static maintainer cards, open PRs, or assigned/remediation threads
-    for (const ci of mergedCorpus) {
-      if (ci.state !== 'open') continue
+    // 4. Open corpus items triggering static maintainer cards, open PRs, assigned/remediation threads, plus recently updated open issues
+    const openByRecency = [...mergedCorpus]
+      .filter(ci => ci.state === 'open')
+      .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+    for (const ci of openByRecency) {
       if (
         ci.kind === 'pr'
         || ci.assignees.length > 0
@@ -1338,18 +1476,25 @@ export function createSaPolicyEngineBridgeGatewayHost(
         addTarget(ci.kind, ci.number)
       }
     }
+    for (const ci of openByRecency) {
+      if (targets.size >= 15) break
+      addTarget(ci.kind, ci.number)
+    }
 
-    // Bounded live reconciliation (up to 15 targets per 15s cache window; top 10 also extract comment collaboration signals)
+    // Bounded live reconciliation (up to 15 targets per 15s cache window; top 12 also extract comment collaboration signals)
     const batch = [...targets.values()].slice(0, 15)
     if (batch.length > 0) {
-      const authorLookup = new Map(mergedCorpus.map(ci => [`${ci.kind}:${ci.number}`, ci.author]))
+      const corpusLookup = new Map(mergedCorpus.map(ci => [`${ci.kind}:${ci.number}`, ci]))
       await Promise.all(
-        batch.map((t, idx) =>
-          refreshLiveItemState(t.kind, t.number, {
-            authorLogin: authorLookup.get(`${t.kind}:${t.number}`),
-            includeComments: idx < 10,
-          }),
-        ),
+        batch.map((t, idx) => {
+          const seed = corpusLookup.get(`${t.kind}:${t.number}`)
+          return refreshLiveItemState(t.kind, t.number, {
+            authorLogin: seed?.author,
+            ...(seed?.state ? { seedState: seed.state } : {}),
+            ...(seed?.labels ? { seedLabels: seed.labels } : {}),
+            includeComments: idx < 12,
+          })
+        }),
       )
     }
   }
@@ -1368,6 +1513,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       readonly reviewers?: readonly string[]
       readonly directMentions?: readonly DirectMentionSignal[]
       readonly latestCommentAtByActor?: Readonly<Record<string, string>>
+      readonly activityDigest?: TargetActivityDigest
     },
   ): TargetCollaborationSignals => ({
     kind: entry.kind,
@@ -1382,6 +1528,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     ...(entry.reviewers && entry.reviewers.length > 0 ? { reviewers: entry.reviewers } : {}),
     ...(entry.directMentions && entry.directMentions.length > 0 ? { directMentions: entry.directMentions } : {}),
     ...(entry.latestCommentAtByActor ? { latestCommentAtByActor: entry.latestCommentAtByActor } : {}),
+    ...(entry.activityDigest ? { activityDigest: entry.activityDigest } : {}),
   })
 
   return {
@@ -1711,14 +1858,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const out: TargetCollaborationSignals[] = []
       for (const [key, entry] of liveItemMetaCache.entries()) {
         if (!key.startsWith(repoPrefix)) continue
-        if (isTerminalState(entry.state)) continue
+        if (isTerminalState(entry.state) && !entry.activityDigest?.stateChange) continue
         out.push(toCollaborationSignal(entry))
       }
       return out
     },
     getCollaborationSignals: (kind: 'issue' | 'pr', number: number): TargetCollaborationSignals | undefined => {
       const hit = liveItemMetaCache.get(makeLiveCacheKey(kind, number))
-      if (!hit || isTerminalState(hit.state)) return undefined
+      if (!hit || (isTerminalState(hit.state) && !hit.activityDigest?.stateChange)) return undefined
       return toCollaborationSignal(hit)
     },
     listApprovedAssignments: () => {
@@ -1765,11 +1912,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
           const dedupKey = `${extracted.kind}:${extracted.numbers[0]}:${login.toLowerCase()}`
           if (seen.has(dedupKey)) continue
           seen.add(dedupKey)
+          const cachedItem = liveItemMetaCache.get(makeLiveCacheKey(extracted.kind, extracted.numbers[0]))
           out.push({
             kind: extracted.kind,
             number: extracted.numbers[0],
             assigneeLogin: login,
-            assignedAt: new Date().toISOString(),
+            assignedAt: cachedItem?.updatedAt || '',
             source: 'sa_ticket',
           })
         }
@@ -2035,6 +2183,15 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const primaryCorpus = matchingCorpus.find(ci => ci.number === primaryNum)
         // Drop static decision card immediately once the underlying community Issue/PR is closed or merged!
         if (isTargetKnownClosed(extracted.kind, primaryNum) || isTerminalState(primaryCorpus?.state)) continue
+        // A running worker ticket is not a reviewer-selection decision once the platform already has an assignee.
+        // Real competing-PR choices are synthesized later from overlapping open PRs.
+        if (isPull && extracted.numbers.length === 1) {
+          const live = await refreshLiveItemState('pr', primaryNum, {
+            ...(primaryCorpus?.author ? { authorLogin: primaryCorpus.author } : {}),
+          })
+          const assignees = [...(live?.assignees ?? []), ...(primaryCorpus?.assignees ?? [])]
+          if (assignees.length > 0) continue
+        }
 
         const targetRef = formatCommunityTargetRef(isPull ? 'pr' : 'issue', primaryNum)
         const displayRef = formatCommunityDisplayRef(isPull ? 'pr' : 'issue', primaryNum)
@@ -2579,6 +2736,7 @@ export interface SaMcpProjectMountTarget {
   readonly getRepository: () => string
   readonly getPrimarySource?: () => 'gitcode' | 'github'
   readonly getGitcodeApiBase?: () => string | undefined
+  readonly resolveSaConfiguredToken?: (token: string) => { readonly login: string; readonly name?: string } | undefined
   readonly getIndexedItem?: McpGatewayHost['getIndexedItem']
   readonly getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']
   readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
@@ -2650,6 +2808,7 @@ export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOption
       repository: target.getRepository() || 'default/repo',
       getRepository: target.getRepository,
       ...(target.getGitcodeApiBase ? { getGitcodeApiBase: target.getGitcodeApiBase } : {}),
+      ...(target.resolveSaConfiguredToken ? { resolveSaConfiguredToken: target.resolveSaConfiguredToken } : {}),
       ...(options.allowGithubAuth ? { allowGithubAuth: true } : {}),
       ...(target.getPrimarySource ? { getPrimarySource: target.getPrimarySource } : {}),
       allowDemoPersonas: allowDemo,

@@ -69,6 +69,14 @@ function laneIndex(value: string, kind: 'issue' | 'pr', stage?: string): number 
   return undefined
 }
 function recordLane(item: IndexedCommunityItem, record: { plugin?: string; scenarioId?: string; actionKind?: string; kind?: string }): number {
+  const action = record.actionKind ?? record.kind
+  // Validity verdict labels share the first-response egress scenario, but they belong on the verify capability.
+  if (record.scenarioId === 'issue_auto_response' && (action === 'set_labels' || action === 'setLabels')) {
+    return laneIndex('issue-verify', item.kind, item.stage) ?? (item.kind === 'issue' ? 1 : 0)
+  }
+  if (record.scenarioId === 'issue_auto_response' && !record.plugin) {
+    return laneIndex('auto-responder', item.kind, item.stage) ?? (item.kind === 'issue' ? 1 : 0)
+  }
   for (const value of [record.plugin, record.scenarioId, record.actionKind, record.kind]) {
     const lane = value ? laneIndex(value, item.kind, item.stage) : undefined
     if (lane !== undefined) return lane
@@ -85,14 +93,14 @@ const capabilityTitles: Record<string, string> = {
   'assisted-fix': '辅助修复',
   'workflow-dispatch': '辅助修复',
   'merge-acceptance': '合入验收',
-  'label-governance': '标签治理',
-  'lifecycle-close': '事项闭环',
+  'label-governance': '自动分类打标',
+  'lifecycle-close': '生命周期追踪',
 }
 function resolveCapabilityMeta(
   record: { plugin?: string; scenarioId?: string; actionKind?: string; kind?: string },
   itemKind: 'issue' | 'pr',
-  lane: number,
-): { key: string; title: string; slotPlugin?: string } {
+  _lane: number,
+): { key: string; title: string; slotPlugin?: string } | undefined {
   const rawPlugin = record.plugin?.trim()
   if (rawPlugin) {
     const key = rawPlugin === 'reviewer' ? 'review'
@@ -100,10 +108,18 @@ function resolveCapabilityMeta(
         : rawPlugin === 'ci-orchestrator' ? 'ci-doctor'
           : rawPlugin === 'vit' ? 'eval-dispatch'
             : rawPlugin === 'workflow-dispatch' || rawPlugin === 'code' ? 'assisted-fix'
-              : rawPlugin
+              : rawPlugin === 'assign' || rawPlugin === 'assign_reviewer' || rawPlugin === 'request_review' ? 'dsh-maintainer-triage'
+                : rawPlugin === 'close' || rawPlugin === 'close_or_merge' ? 'stale-lifecycle'
+                  : rawPlugin === 'merge' ? 'merge-acceptance'
+                    : rawPlugin === 'set_labels' ? (itemKind === 'pr' ? 'pr-check' : 'issue-triage-label')
+                      : rawPlugin
     return { key, title: capabilityTitles[key] ?? capabilityTitles[rawPlugin] ?? rawPlugin, slotPlugin: rawPlugin }
   }
   const sc = record.scenarioId?.trim()
+  const actEarly = (record.actionKind ?? record.kind ?? '').trim()
+  if (sc === 'issue_auto_response' && (actEarly === 'set_labels' || actEarly === 'setLabels')) {
+    return { key: 'issue-verify', title: '有效性核验', slotPlugin: 'issue-verify' }
+  }
   if (sc === 'issue_missing_info') return { key: 'issue-check', title: 'Issue 规范检查', slotPlugin: 'issue-check' }
   if (sc === 'issue_root_cause_dedup') return { key: 'intake-dedup', title: '同根查重与归并', slotPlugin: 'intake-dedup' }
   if (sc === 'issue_auto_response') return { key: 'auto-responder', title: '首响自动回复', slotPlugin: 'auto-responder' }
@@ -112,24 +128,20 @@ function resolveCapabilityMeta(
       ? { key: 'pr-check', title: 'PR 规范检查', slotPlugin: 'pr-check' }
       : { key: 'intake-guard', title: '准入风控检查', slotPlugin: 'intake-guard' }
   }
-  if (sc === 'reviewer_recommendation') return { key: 'dsh-maintainer-triage', title: '分诊指派', slotPlugin: 'dsh-maintainer-triage' }
+  if (sc === 'reviewer_recommendation') return { key: 'dsh-maintainer-triage', title: '维护者分诊推荐', slotPlugin: 'dsh-maintainer-triage' }
   if (sc === 'pr_incremental_review' || sc === 'pr_competing_selection') return { key: 'review', title: 'AI 代码评审', slotPlugin: 'review' }
   if (sc === 'pr_ci_diagnosis') return { key: 'ci-doctor', title: 'CI 故障诊断', slotPlugin: 'ci-doctor' }
   if (sc === 'stale_lifecycle') return { key: 'stale-lifecycle', title: '生命周期追踪', slotPlugin: 'stale-lifecycle' }
 
   const act = (record.actionKind ?? record.kind ?? '').trim()
-  if (act === 'assign_reviewer' || act === 'assign' || act === 'request_review') return { key: 'dsh-maintainer-triage', title: '分诊指派', slotPlugin: 'dsh-maintainer-triage' }
+  if (act === 'assign_reviewer' || act === 'assign' || act === 'request_review') return { key: 'dsh-maintainer-triage', title: '维护者分诊推荐', slotPlugin: 'dsh-maintainer-triage' }
   if (act === 'publish_review' || act === 'review') return { key: 'review', title: 'AI 代码评审', slotPlugin: 'review' }
   if (act === 'sync_check_status') return { key: 'ci-doctor', title: 'CI 故障诊断', slotPlugin: 'ci-doctor' }
   if (act === 'push_branch') return { key: 'assisted-fix', title: '辅助修复', slotPlugin: 'assisted-fix' }
   if (act === 'merge') return { key: 'merge-acceptance', title: '合入验收', slotPlugin: 'merge-acceptance' }
-  if (act === 'close' || act === 'close_or_merge') return { key: 'lifecycle-close', title: '事项闭环', slotPlugin: 'stale-lifecycle' }
-  if (act === 'set_labels') return { key: 'label-governance', title: itemKind === 'pr' ? 'PR 标签治理' : 'Issue 标签治理', slotPlugin: itemKind === 'pr' ? 'pr-check' : 'issue-triage-label' }
-
-  const fallbackTitles = itemKind === 'pr'
-    ? ['PR 规范检查', 'PR 评估调度', 'AI 代码评审', 'CI 故障诊断', '合入与交付闭环']
-    : ['Issue 规范检查', '有效性核验与复现', '分诊指派', '辅助修复', '验收与交付闭环']
-  return { key: `lane-${lane}-capability`, title: fallbackTitles[lane] ?? '自动化检查' }
+  if (act === 'close' || act === 'close_or_merge') return { key: 'lifecycle-close', title: '生命周期追踪', slotPlugin: 'stale-lifecycle' }
+  if (act === 'set_labels') return { key: 'label-governance', title: itemKind === 'pr' ? 'PR 规范检查' : '自动分类打标', slotPlugin: itemKind === 'pr' ? 'pr-check' : 'issue-triage-label' }
+  return undefined
 }
 function mergeMaintainerLabels(existing: readonly string[] | undefined, incoming: readonly string[]): readonly string[] | undefined {
   const merged = [...(existing ?? [])]
@@ -207,10 +219,31 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
   const latestEvents = [...events].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id)
     .filter((event, index, all) => all.findIndex(e => e.plugin === event.plugin) === index)
   const laneCardIndex = new Map<string, number>()
+  const sameCapability = (laneIdx: number, capKey: string, title: string): number | undefined => {
+    const keyed = laneCardIndex.get(`${laneIdx}:${capKey}`)
+    if (keyed !== undefined) return keyed
+    if (!title || title === '尚未观测' || title === '检查记录') return undefined
+    const titled = result[laneIdx]!.cards.findIndex(card => card.title === title)
+    return titled >= 0 ? titled : undefined
+  }
   const registerCard = (laneIdx: number, capKey: string, card: DecisionSwimlaneCard): number => {
-    const idx = result[laneIdx]!.cards.push(card) - 1
     const mapKey = `${laneIdx}:${capKey}`
-    if (!laneCardIndex.has(mapKey)) laneCardIndex.set(mapKey, idx)
+    const existingIdx = sameCapability(laneIdx, capKey, card.title)
+    if (existingIdx !== undefined) {
+      const cur = result[laneIdx]!.cards[existingIdx]!
+      result[laneIdx]!.cards[existingIdx] = {
+        ...cur,
+        status: cur.status === 'unknown' || cur.status === 'idle' ? card.status : cur.status,
+        ...(mergeMaintainerLabels(cur.maintainerLabels, card.maintainerLabels ?? [])
+          ? { maintainerLabels: mergeMaintainerLabels(cur.maintainerLabels, card.maintainerLabels ?? []) }
+          : {}),
+        evidence: [...cur.evidence, ...card.evidence, { key: card.id, label: card.title, evidence: card.summary }],
+      }
+      laneCardIndex.set(mapKey, existingIdx)
+      return existingIdx
+    }
+    const idx = result[laneIdx]!.cards.push(card) - 1
+    laneCardIndex.set(mapKey, idx)
     return idx
   }
   for (const event of latestEvents) {
@@ -224,7 +257,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     const resolvedDraft = full && outcome === 'held_draft' && (trace.drafts ?? []).some(d =>
       recordLane(item, d) === targetLane && d.status !== 'pending' && epoch(d.resolvedAt) >= epoch(event.createdAt))
     const meta = resolveCapabilityMeta({ plugin: event.plugin }, item.kind, targetLane)
-    registerCard(targetLane, meta.key, { id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? meta.title, ...slot, level: 'plugin', authority: 'System',
+    registerCard(targetLane, meta?.key ?? event.plugin, { id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? meta?.title ?? '检查记录', ...slot, level: 'plugin', authority: 'System',
       status: (newerFeedback ? outcome === 'changes_requested' : event.blocked) || /^(failed|partial_failed)$/.test(outcome) ? 'blocked' : outcome === 'held_draft' ? (item.state === 'open' && !resolvedDraft ? 'pending_approval' : 'skipped') : /skip/.test(outcome) ? 'skipped' : /running|pending/.test(outcome) ? 'running' : 'done',
       summary: resolvedDraft ? '历史评审草稿已处理' : full ? outcomeSummary(outcome, newerFeedback ? feedback.summary : event.detail) : publicText(outcomeSummary(outcome)),
       updatedAt: newerFeedback ? new Date(feedbackTime).toISOString() : event.createdAt,
@@ -257,7 +290,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       if (index >= 0) lane.cards[index] = { ...lane.cards[index]!, evidence: [...lane.cards[index]!.evidence, ...evidence] }
       else {
         const meta = resolveCapabilityMeta({ plugin: cache.plugin }, item.kind, targetLane)
-        registerCard(targetLane, meta.key, { id: `cache-${cache.plugin}`, title: pluginTitles[cache.plugin] ?? meta.title, ...slot, level: 'plugin', authority: 'System', status: 'idle', summary: '已保存检查依据，尚无执行回执', updatedAt: cache.updatedAt, evidence })
+        registerCard(targetLane, meta?.key ?? cache.plugin, { id: `cache-${cache.plugin}`, title: pluginTitles[cache.plugin] ?? meta?.title ?? '检查记录', ...slot, level: 'plugin', authority: 'System', status: 'idle', summary: '已保存检查依据，尚无执行回执', updatedAt: cache.updatedAt, evidence })
       }
     }
     const upsertCapabilityUpdate = (
@@ -277,7 +310,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     ): void => {
       const lane = result[targetLane]!
       const mapKey = `${targetLane}:${meta.key}`
-      const existingIdx = laneCardIndex.get(mapKey)
+      const existingIdx = sameCapability(targetLane, meta.key, meta.title)
       if (existingIdx !== undefined) {
         const cur = lane.cards[existingIdx]!
         const nextStatus: DecisionSwimlaneCard['status'] =
@@ -324,8 +357,10 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     }
 
     for (const d of trace.drafts ?? []) {
+      if (d.resolvedBy === 'system:assignment-already-complete') continue
       const targetLane = recordLane(item, d)
       const meta = resolveCapabilityMeta(d, item.kind, targetLane)
+      if (!meta) continue
       const actLabel = formatActionLabel(d, item.kind)
       const stateLabel = ({ pending: '待维护者审发', approved: '维护者已批准', rejected: '维护者已否决', discarded: '维护者已丢弃', expired: '草稿已过期' } as Record<string, string>)[d.status] ?? '历史状态'
       const badgeText = item.state !== 'open' && d.status === 'pending'
@@ -366,6 +401,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       const disposition = pending ? '待维护者审发' : d.verdict === 'hold_draft' ? '历史审发已收敛' : shadow ? '仅影子观察，不阻断主流程' : blocked ? '策略门禁拦截' : '策略放行'
       const targetLane = recordLane(item, d)
       const meta = resolveCapabilityMeta({ ...d, actionKind: action }, item.kind, targetLane)
+      if (!meta) continue
       const actLabel = !d.scenarioId && !d.actionKind && !d.plugin ? '历史审批' : formatActionLabel({ ...d, actionKind: action }, item.kind)
       const maintainerLabel = pending
         ? `待维护者审发 · ${actLabel}`
@@ -464,12 +500,16 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
     const slot = slotMeta(pluginId, item.kind, item.stage)
     return { id, title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId, ...slot, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] }
   }
-  swimlanes[0] = { ...swimlanes[0]!, cards: [...swimlanes[0]!.cards,
-    ...(swimlanes[0]!.cards.some(c => c.title === pluginTitles['intake-guard']) ? [] : [advisory('intake-guard', 'intake-guard')])] }
+  const placeAdvisory = (laneIdx: number, card: DecisionSwimlaneCard): void => {
+    const lane = swimlanes[laneIdx]!
+    if (lane.cards.some(existing => existing.title === card.title)) return
+    swimlanes[laneIdx] = { ...lane, cards: [...lane.cards, card] }
+  }
+  placeAdvisory(0, advisory('intake-guard', 'intake-guard'))
   const trustLane = laneIndex('dsh-contributor-trust-gate', item.kind, item.stage) ?? 0
-  swimlanes[trustLane] = { ...swimlanes[trustLane]!, cards: [...swimlanes[trustLane]!.cards, advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict)] }
+  placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trust?.verdict))
   const triageLane = item.kind === 'issue' ? 2 : 4
-  swimlanes[triageLane] = { ...swimlanes[triageLane]!, cards: [...swimlanes[triageLane]!.cards, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary)] }
+  placeAdvisory(triageLane, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary))
   const platformPrefix = platform ? `platform=${platform}，` : ''
   const pendingDraftCount = (trace.drafts ?? []).filter(d => d.status === 'pending').length
   const maintainerNextActions = item.state !== 'open'
@@ -481,8 +521,8 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
           : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库一致，再调用 community_get_item_journey 复核变更内容、验证证据与历史评审闭环，协助给出下一步推进或评审结论。`,
       }]
   return { ...base, title: internalTitle ?? base.title, visibility: 'maintainer_full', swimlanes: fillEmptyLanes(swimlanes), takeover: trace.takeover, nextActions: maintainerNextActions, evaluations: [
-    { id: 'trust', title: '贡献者可信画像', authorProfile, trustScore: trust?.trustScore, ...(trust?.redlineTriggered !== undefined ? { redlineTriggered: trust.redlineTriggered } : {}), ...(trust?.reviewDepthPolicy ? { reviewDepthPolicy: trust.reviewDepthPolicy } : {}), ...(trust?.talentCultivation ? { talentCultivation: trust.talentCultivation } : {}), axes: (trust?.radarDimensions ?? DEFAULT_TRUST_AXES.map(([key, label]) => ({ key, label, score: null, isNa: true, evidence: '暂无样本' }))).map(d => ({ key: d.key, label: d.label, score: d.score, isNa: d.isNa, evidence: d.evidence })), signals: trust?.triggeredSignals ?? [] },
-    { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: triage?.recommendedPrimary ?? [], coReviewers: triage?.coReviewers ?? [], avoidedOverloaded: triage?.avoidedOverloaded ?? [] },
+    { id: 'trust', title: '贡献者可信画像', authorProfile, trustScore: trust?.trustScore, ...(trust?.redlineTriggered !== undefined ? { redlineTriggered: trust.redlineTriggered } : {}), ...(trust?.reviewDepthPolicy ? { reviewDepthPolicy: trust.reviewDepthPolicy } : {}), ...(trust?.talentCultivation ? { talentCultivation: trust.talentCultivation } : {}), ...(trust ? { pluginVersion: trust.pluginVersion, verdict: trust.verdict, queuePriority: trust.queuePriority, compileGateRecommendation: trust.compileGateRecommendation, coldStartProtected: trust.coldStartProtected, dimensionHighlights: trust.dimensionHighlights ?? [] } : {}), axes: (trust?.radarDimensions ?? DEFAULT_TRUST_AXES.map(([key, label]) => ({ key, label, score: null, isNa: true, evidence: '暂无样本' }))).map(d => ({ key: d.key, label: d.label, score: d.score, isNa: d.isNa, evidence: d.evidence })), signals: trust?.triggeredSignals ?? [] },
+    { id: 'triage', title: '维护者分诊推荐', axes: [], candidates: triage?.recommendedPrimary ?? [], coReviewers: triage?.coReviewers ?? [], avoidedOverloaded: triage?.avoidedOverloaded ?? [], ...(triage ? { pluginVersion: triage.pluginVersion, rosterCommitSha: triage.rosterCommitSha ?? null } : {}) },
     ...base.evaluations,
   ] }
 }

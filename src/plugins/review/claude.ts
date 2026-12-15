@@ -50,8 +50,8 @@ export function claudePrompt(input: { number: number; head: string; base: string
     'Stay inside this checkout. Do not install dependencies, run the test suite, read node_modules, or inspect anything outside this checkout.',
     'Do not edit files, push, or post to GitHub.',
     'For an earlier finding in a concern, say whether it is resolved, still present, or no longer applicable, and do not repeat a resolved finding.',
-    `Reply with one JSON object and no other text: {"agents":[{"id":"${input.agents.length === 1 ? input.agents[0]!.id : '<concern id>'}","summary":"","comments":[{"path":"","line":0,"side":"RIGHT","body":""}]}]}`,
-    'id is exactly the concern id above. summary is one to four sentences in the language of the title and body. comments cite a line you actually saw; leave comments empty when nothing in that concern is material.',
+    `Reply with one JSON object and no other text: {"agents":[{"id":"${input.agents.length === 1 ? input.agents[0]!.id : '<concern id>'}","summary":"","conclusion":"","nextStep":"","comments":[{"path":"","line":0,"side":"RIGHT","body":""}]}]}`,
+    'id is exactly the concern id above. summary is one to four sentences in the language of the title and body. conclusion is a concise one-line final verdict and nextStep is the recommended next action for the contributor or maintainer. comments cite a line you actually saw; leave comments empty when nothing in that concern is material.',
     talk,
   ].filter(Boolean).join('\n')
 }
@@ -92,7 +92,7 @@ export function discussionOf(bodies: readonly string[]): string {
 export function claudeSections(text: string, ids: readonly string[]): { id: string; text: string }[] {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text)?.[1] ?? text
   const start = fenced.indexOf('{'), end = fenced.lastIndexOf('}')
-  let agents: { id?: unknown; summary?: unknown; comments?: unknown }[] = []
+  let agents: { id?: unknown; summary?: unknown; conclusion?: unknown; nextStep?: unknown; next_step?: unknown; comments?: unknown }[] = []
   try { agents = (JSON.parse(fenced.slice(start, end + 1)) as { agents?: typeof agents }).agents ?? [] }
   catch { agents = [] }
   const seen = new Set<string>()
@@ -102,7 +102,19 @@ export function claudeSections(text: string, ids: readonly string[]): { id: stri
     const id = ids.includes(named) ? named : only && !named.trim() ? only : ''
     if (!id || seen.has(id)) return []
     seen.add(id)
-    return [{ id, text: JSON.stringify({ summary: typeof agent.summary === 'string' ? agent.summary : '', comments: Array.isArray(agent.comments) ? agent.comments : [] }) }]
+    const conclusion = typeof agent.conclusion === 'string' && agent.conclusion.trim() ? agent.conclusion.trim() : undefined
+    const nextStep = typeof agent.nextStep === 'string' && agent.nextStep.trim()
+      ? agent.nextStep.trim()
+      : (typeof agent.next_step === 'string' && agent.next_step.trim() ? agent.next_step.trim() : undefined)
+    return [{
+      id,
+      text: JSON.stringify({
+        summary: typeof agent.summary === 'string' ? agent.summary : '',
+        ...(conclusion ? { conclusion } : {}),
+        ...(nextStep ? { nextStep } : {}),
+        comments: Array.isArray(agent.comments) ? agent.comments : [],
+      }),
+    }]
   })
 }
 

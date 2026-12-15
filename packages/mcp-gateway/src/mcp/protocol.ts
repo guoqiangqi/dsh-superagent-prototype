@@ -64,9 +64,35 @@ export const WORKSPACE_SUMMARY_TOOL: McpToolDescriptor = {
   },
 }
 
+const NOTIFICATION_CATEGORIES = [
+  'assigned_to_me',
+  'co_review_paired',
+  'contributor_appeal',
+  'appeal_resolved',
+  'author_updated_ready_for_rereview',
+  'pr_review_feedback',
+  'pr_ready_to_merge',
+  'pr_merge_conflict',
+  'direct_mention_reply',
+  'linked_item_progress',
+  'check_remediation_required',
+  'triage_assigned_author',
+  'submission_received',
+  'item_activity_digest',
+  'ci_failure_alert',
+  'gate_unblocked_progress',
+  'sla_timeout_escalation',
+  'quota_overflow_reroute',
+  'lifecycle_terminal',
+  'governance_decision_sync',
+  'ops_health_alert',
+] as const
+
+const NotificationCategorySchema = z.enum(NOTIFICATION_CATEGORIES)
+
 const MCP_TOOLS: readonly McpToolDescriptor[] = [
   { name: 'community_get_item_journey', description: '读取具体 Issue/PR 的协作轨迹与当前角色可见的决策依据。', minRole: 'contributor',
-    inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['issue', 'pr'] }, number: { type: 'integer', minimum: 1 } }, required: ['kind', 'number'], additionalProperties: false } },
+    inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['issue', 'pr'], description: '事项类型：issue 或 pr' }, number: { type: 'integer', minimum: 1, description: 'Issue 或 PR 编号' } }, required: ['kind', 'number'], additionalProperties: false } },
   {
     name: 'community_whoami',
     description: '查看当前 GitCode 认证身份、在目标仓的统一治理角色（contributor / committer / maintainer，及只读 isAdmin 标记）与原位协同权限边界（与管理员运维后台物理隔离）。',
@@ -119,35 +145,20 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
   },
   {
     name: 'community_my_notifications',
-    description: '主动拉取当前账号的「动态知会」信息流：包含指派给我跟进的 Issue/PR、陪审结对通知、PR 代码评审结论、规范检查整改/放行提醒、CI 失败诊断、工单合入/关闭终态同步及同仓治理协同动态。',
+    description: '主动拉取当前账号的「动态知会」信息流，每条消息均携带核心摘要与 actionIntent 性质标签（fyi=仅知会无需下一步动作；decision=需维护者决策；modify=需修改或补充处理），支持按事件类型或 actionIntent 筛选。',
     minRole: 'contributor',
     inputSchema: {
       type: 'object',
       properties: {
         category: {
           type: 'string',
-          enum: [
-            'assigned_to_me',
-            'co_review_paired',
-            'contributor_appeal',
-            'appeal_resolved',
-            'author_updated_ready_for_rereview',
-            'pr_review_feedback',
-            'pr_ready_to_merge',
-            'pr_merge_conflict',
-            'direct_mention_reply',
-            'linked_item_progress',
-            'check_remediation_required',
-            'triage_assigned_author',
-            'ci_failure_alert',
-            'gate_unblocked_progress',
-            'sla_timeout_escalation',
-            'quota_overflow_reroute',
-            'lifecycle_terminal',
-            'governance_decision_sync',
-            'ops_health_alert',
-          ],
+          enum: [...NOTIFICATION_CATEGORIES],
           description: '可选按知会事件类型筛选',
+        },
+        actionIntent: {
+          type: 'string',
+          enum: ['fyi', 'decision', 'modify'],
+          description: '可选按动作性质筛选：fyi（仅知会，无需操作）、decision（需维护者决策）、modify（需修改/处理）',
         },
       },
       additionalProperties: false,
@@ -312,12 +323,16 @@ export function listMcpToolsForRank(
       const origProps = (inputSchema.properties && typeof inputSchema.properties === 'object')
         ? inputSchema.properties as Record<string, unknown>
         : {}
+      const origRequired = Array.isArray(inputSchema.required)
+        ? inputSchema.required.filter((item): item is string => typeof item === 'string' && item !== 'repo')
+        : []
       return {
         name,
         description,
         inputSchema: {
           ...inputSchema,
           properties: { ...repoProp, ...origProps },
+          required: ['repo', ...origRequired],
         },
       }
     })
@@ -655,9 +670,15 @@ export class McpProtocolDispatcher {
 
       case 'community_my_notifications': {
         const feed = await this.service.getRoleNotifications(token)
-        const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : undefined
-        if (!category) return feed
-        const filtered = feed.items.filter(item => item.category === category)
+        const rawCategory = typeof args.category === 'string' ? args.category.trim() : ''
+        const rawIntent = typeof args.actionIntent === 'string' ? args.actionIntent.trim() : ''
+        if (!rawCategory && !rawIntent) return feed
+        const category = rawCategory ? NotificationCategorySchema.parse(rawCategory) : undefined
+        const actionIntent = rawIntent ? z.enum(['fyi', 'decision', 'modify']).parse(rawIntent) : undefined
+        const filtered = feed.items.filter(item =>
+          (!category || item.category === category)
+          && (!actionIntent || (item.actionIntent ?? 'fyi') === actionIntent),
+        )
         return {
           ...feed,
           totalCount: filtered.length,

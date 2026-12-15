@@ -1525,6 +1525,7 @@ locked_floors:
     }))
 
     const updatedComments: Array<{ id: number | string; body: string; pull?: boolean }> = []
+    const labelWrites: Array<{ number: number; add: string; remove: string; pull?: boolean }> = []
     const closedIssues: Array<{ number: number; reason?: string }> = []
     const closedPulls: number[] = []
     const assignedUsers: Array<{ number: number; login: string; pull: boolean }> = []
@@ -1532,6 +1533,7 @@ locked_floors:
 
     const rawForge = makeFakeForge({
       async updateComment(id, body, pull) { updatedComments.push({ id, body, pull }) },
+      async setLabels(number, add, remove, _signal, pull) { labelWrites.push({ number, add, remove, pull }) },
       async closeIssue(number, reason) { closedIssues.push({ number, reason }) },
       async closePull(number) { closedPulls.push(number) },
       async addAssignee(number, login, pull) { assignedUsers.push({ number, login, pull }) },
@@ -1646,6 +1648,18 @@ locked_floors:
     expect(updatedComments).toHaveLength(1)
     expect(updatedComments[0]?.id).toBe(999)
     expect(publishedReviews).toEqual([{ number: 60, headSha: 'head_60', summary: 'Looks good' }])
+
+    await gated.updateComment(1001, 'Updated check again\n<!-- dsh-superagent-issue-check -->', false, undefined, 74)
+    const labeledDraft = bridge.listDrafts('pending').find(d => d.payload.commentId === 1001)
+    expect(labeledDraft?.payload.targetNumber).toBe(74)
+    const labeled = await bridge.resolveDraft({
+      draftId: labeledDraft!.draftId,
+      decision: 'approved',
+      operatorLogin: 'admin-alice',
+      override: { addLabels: 'issue-check-passed', removeLabels: 'issue-check-failed' },
+    })
+    expect(labeled.ok).toBe(true)
+    expect(labelWrites).toEqual([{ number: 74, add: 'issue-check-passed', remove: 'issue-check-failed', pull: false }])
 
     // 4. Observe mode (`gate3Enforced: false`) STILL enforces emergency circuit trips to `draft` and `shadow`!
     bridge.setGate3Enforced(false)
@@ -4894,7 +4908,7 @@ it('resolveDraft refuses contradictory issue-check-passed label override when ou
   }
 })
 
-it('resolveDraft addAssignee gracefully handles GitCode 403 Forbidden unauthorized collaborator errors', async () => {
+it('resolveDraft addAssignee keeps draft pending on GitCode 403 error so maintainer can edit assignee and retry', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sa-policy-assignee-403-'))
   const store = new Store(join(dir, 'test.sqlite'))
   const attemptedLogins: string[] = []
@@ -4903,7 +4917,9 @@ it('resolveDraft addAssignee gracefully handles GitCode 403 Forbidden unauthoriz
     repository: 'sunmao666/ops-math',
     async addAssignee(_number, login) {
       attemptedLogins.push(login)
-      throw new Error('GitCode 403: {"error_code":403,"error_code_name":"UN_KNOW","error_message":"403 Forbidden - Unauthorized access"}')
+      if (login === 'guoqiangqi') {
+        throw new Error('GitCode 403: {"error_code":403,"error_code_name":"UN_KNOW","error_message":"403 Forbidden - Unauthorized access"}')
+      }
     },
   })
   let bridgeRef: PolicyEngineBridge | undefined
@@ -4921,15 +4937,70 @@ it('resolveDraft addAssignee gracefully handles GitCode 403 Forbidden unauthoriz
     const gated = forges.require('gitcode')
     await gated.addAssignee(5, 'guoqiangqi', false)
     const draft = bridge.listDrafts('pending').find(d => d.kind === 'assign_reviewer')!
-    const res = await bridge.resolveDraft({
+    const failed = await bridge.resolveDraft({
       draftId: draft.draftId,
       decision: 'approved',
       operatorLogin: 'maint-alice',
     })
-    expect(res.ok).toBe(true)
-    expect(attemptedLogins).toEqual(['guoqiangqi', 'maint-alice'])
-    expect(res.deliveryNote).toMatch(/已记录指派对象 @guoqiangqi/)
+    expect(failed.ok).toBe(false)
+    expect(failed.code).toBe('DRAFT_DELIVERY_FAILED')
+    expect(failed.error).toMatch(/当前评审项已保留/)
+    expect(bridge.listDrafts('pending').some(d => d.draftId === draft.draftId)).toBe(true)
+
+    // Maintainer changes assigneeLogin to a valid repo member and retries -> succeeds
+    const retried = await bridge.resolveDraft({
+      draftId: draft.draftId,
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+      override: { assigneeLogin: 'sunmao666' },
+    })
+    expect(retried.ok).toBe(true)
+    expect(attemptedLogins).toEqual(['guoqiangqi', 'sunmao666'])
+    expect(bridge.listDrafts('pending').some(d => d.draftId === draft.draftId)).toBe(false)
   } finally {
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('CommunityManager forwards child project relays into primary default runtime main session', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'sa-cm-relay-'))
+  const ctx = new Context()
+  const machine: Machine = {
+    stateDir: rootDir,
+    promptMaxChars: { get: () => 100_000 },
+    admissionContextMaxPages: { get: () => 10 },
+    admissionContextTimeoutMs: { get: () => 15_000 },
+  }
+  const primaryRelays: Array<{ id: string; text: string }> = []
+  const childForwarders = new Map<string, (id: string, text: string) => void>()
+
+  const manager = new CommunityManager(ctx, machine, () => {}, {
+    runtimeFactory: (_c, m, _restart, extra) => {
+      const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
+      const bridge = new PolicyEngineBridge({ store, getRepository: () => 'sunmao666/ops-math', isChildRuntime: extra?.isChildRuntime })
+      if (extra?.forwardPrimaryRelay) childForwarders.set(m.stateDir, extra.forwardPrimaryRelay)
+      return {
+        store,
+        policyEngine: bridge,
+        sources: { declarations: () => [], kind: () => undefined, register: () => {} },
+        ready: Promise.resolve(),
+        health: { runtime: { state: 'ready', detail: 'ok' } },
+        configured: () => true,
+        httpHost: () => ({ ready: Promise.resolve(), store, policyEngine: bridge, executor: { activeCount: () => 0 } }),
+        relayExternal: (id: string, text: string) => { primaryRelays.push({ id, text }) },
+        stop: async () => { bridge.dispose(); store.close() },
+      } as never
+    },
+  })
+  try {
+    await manager.ready
+    await manager.createProject({ id: 'ops-math', name: 'Ops Math', gitcodeRepository: 'sunmao666/ops-math' })
+    const forward = childForwarders.get(join(rootDir, 'projects', 'ops-math'))
+    expect(forward).toBeTypeOf('function')
+    forward!('gitcode-check:6', '[gitcode:sunmao666/ops-math] Issue #6 check passed')
+    expect(primaryRelays).toEqual([{ id: 'project:ops-math:gitcode-check:6', text: '[gitcode:sunmao666/ops-math] Issue #6 check passed' }])
+  } finally {
+    await manager.stop()
+    rmSync(rootDir, { recursive: true, force: true })
   }
 })

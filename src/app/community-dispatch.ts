@@ -472,7 +472,11 @@ export class CommunityDispatch {
       catch { sandbox = { status: 'error' } }
     }
     const inputSha256 = copy?.sha256
-    const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, current.labels, config.sourceAttribution,
+    const verifyLabels = current.labels
+      .map(l => l.trim().toLowerCase())
+      .filter(l => l && !/^(?:(?:kind|area|priority|sig|triage)\/|good-first-issue$|issue-check-(?:passed|failed)$|pr-check-(?:passed|failed)$|needs-more-info$|needs-human-review$|guard-override$|dedup-override$|duplicate$|stale$|verified$|already-fixed$|out-of-scope$|invalid$)/i.test(l))
+      .sort()
+    const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, verifyLabels, config.sourceAttribution,
       sandboxEnabled, config.sandboxCommand, config.sandboxTimeoutSeconds, inputSha256])).digest('hex')
     try {
       const cached = this.corpus.getPluginCache<{ done: boolean; draft?: IssueVerificationDraft }>(forge.source, forge.repository, 'issue-verify', 'issue', current.number)

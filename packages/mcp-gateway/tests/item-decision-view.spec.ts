@@ -200,17 +200,19 @@ test('structured routing folds drafts and decisions into capability cards with m
   const cards = view.swimlanes.flatMap(l => l.cards)
   // No standalone "待审草稿 · ..." or "策略门禁 · ..." blocks; all cards represent concrete capabilities with maintainerLabels
   assert.ok(cards.every(c => !/^待审草稿|^策略门禁/.test(c.title)))
-  const issueCheckCard = cards.find(c => c.title === 'Issue 规范检查')!
+  const issueCheckCards = cards.filter(c => c.title === 'Issue 规范检查')
+  assert.equal(issueCheckCards.length, 1)
+  const issueCheckCard = issueCheckCards[0]!
   assert.equal(laneOf(c => c === issueCheckCard).id, 'lane-0')
   assert.equal(issueCheckCard.status, 'done')
   assert.ok(issueCheckCard.maintainerLabels?.some(l => l.includes('发布回复')))
   assert.ok(issueCheckCard.maintainerLabels?.some(l => l.includes('更新标签')))
-  const triageCard = cards.find(c => c.title === '分诊指派')!
+  const triageCard = cards.find(c => c.title === '维护者分诊推荐' && c.evidence.some(e => e.evidence.includes('old')))!
   assert.equal(laneOf(c => c === triageCard).id, 'lane-2')
   assert.match(JSON.stringify(triageCard.evidence), /old/)
   assert.equal(laneOf(c => c.title === '有效性核验').id, 'lane-1')
   assert.equal(laneOf(c => c.title === 'AI 代码评审').id, 'lane-3')
-  assert.equal(laneOf(c => c.title === '事项闭环').id, 'lane-4')
+  assert.equal(laneOf(c => c.title === '生命周期追踪').id, 'lane-4')
   const terminal = buildFullItemDecisionView(item, 'org/repo', current, {})
   assert.ok(terminal.swimlanes.flatMap(l => l.cards).every(c => c.status !== 'pending_approval'))
   for (const status of ['approved', 'rejected', 'discarded', 'expired']) {
@@ -258,8 +260,8 @@ test('F4: legacy holds retire without matching pending drafts and never swallow 
       { draftId: 'labels', actionId: 'labels', kind: 'set_labels', status: 'pending', routedMaintainers: [], createdAt: '' }],
       decisions: [legacy, { ...legacy, id: 'label-hold', trigger: 'egress:set_labels' }] }, {})
     const cards = view.swimlanes.flatMap(l => l.cards)
-    const old = cards.find(c => c.evidence.some(e => e.key === 'decision-old-comment'))!
-    assert.notEqual(old.status, 'pending_approval', status)
+    const old = cards.find(c => c.evidence.some(e => e.key === 'decision-old-comment'))
+    assert.equal(old, undefined, status)
     const labelCard = cards.find(c => c.evidence.some(e => e.key === 'decision-label-hold'))!
     assert.equal(labelCard.status, 'pending_approval')
     assert.ok(labelCard.maintainerLabels?.some(l => l.includes('待维护者审发')))
@@ -568,6 +570,52 @@ test('dual-host same-slug ambiguity (400/MCP -32602), wrong-platform rejection (
   assert.equal(ghHost.listActiveTakeovers?.().length, 0, 'GitCode takeover must NOT appear in GitHub active takeovers')
 })
 
+test('maintainer decision view carries profile and triage advisories for the evidence panel', () => {
+  const current: IndexedCommunityItem = { ...item, state: 'open', stage: 'P3' }
+  const full = buildFullItemDecisionView(current, 'org/repo', { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }, {
+    authorProfile: { login: 'zhangyujia77', trustTier: 'newcomer', prsMerged: 0, prsOpened: 1, issuesOpened: 1, recentRiskHits: { duplicates: 0, checkFailures: 0, guardHits: 0 }, guidanceBadge: 'cold_start_newcomer', guidanceText: '首次贡献', source: 'sa_corpus_plus_cann_l2' },
+    cannTrustAdvisory: { pluginId: 'dsh-community-contributor-trust-gate', pluginVersion: '0.2.1', authority: 'Hypothesis', egressMode: 'shadow', verdict: 'admit', queuePriority: 'normal', compileGateRecommendation: 'standard_queue', contributorArchetype: 'cold_start_newcomer', coldStartProtected: true, triggeredSignals: [], reviewDepthPolicy: 'determined_by_change_impact_only', dimensionHighlights: ['身份清晰度 N/A'] },
+    cannTriageAdvisory: { pluginId: 'dsh-community-maintainer-triage', pluginVersion: '0.6.1', authority: 'Hypothesis', egressMode: 'shadow', rosterCommitSha: 'abcdef1234567890', recommendedPrimary: [], coReviewers: [], avoidedOverloaded: [], executiveSummary: '无' },
+  })
+  const trust = full.evaluations.find(entry => entry.id === 'trust')
+  const triage = full.evaluations.find(entry => entry.id === 'triage')
+  assert.equal(trust?.verdict, 'admit')
+  assert.equal(trust?.pluginVersion, '0.2.1')
+  assert.equal(trust?.coldStartProtected, true)
+  assert.deepEqual(trust?.dimensionHighlights, ['身份清晰度 N/A'])
+  assert.equal(trust?.authorProfile?.login, 'zhangyujia77')
+  assert.equal(triage?.pluginVersion, '0.6.1')
+  assert.equal(triage?.rosterCommitSha, 'abcdef1234567890')
+  const pub = buildPublicItemDecisionView(current, 'org/repo', { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] })
+  assert.equal(pub.evaluations.some(entry => entry.id === 'trust' || entry.id === 'triage'), false)
+  assert.doesNotMatch(JSON.stringify(pub), /pluginVersion|rosterCommitSha|coldStartProtected/)
+})
+
+test('a validity label charged to first-response egress stays on the verify card', () => {
+  const current: IndexedCommunityItem = { ...item, kind: 'issue', state: 'open', stage: 'I2', title: 'docs gap' }
+  const view = buildFullItemDecisionView(current, 'org/repo', {
+    pipelineEvents: { truncated: false, events: [
+      { id: 1, plugin: 'issue-verify', outcome: 'valid', blocked: false, savedWork: true, detail: '文档与脚本不一致', createdAt: '2026-12-15T01:19:10.634Z' },
+      { id: 2, plugin: 'auto-responder', outcome: 'verified_reply', blocked: false, savedWork: true, detail: '已回复', createdAt: '2026-12-14T12:28:40.772Z' },
+    ] },
+    pluginCaches: [],
+    drafts: [{
+      draftId: 'labels', actionId: 'labels', scenarioId: 'issue_auto_response', kind: 'set_labels', actionKind: 'set_labels',
+      status: 'approved', routedMaintainers: [], createdAt: '2026-12-15T01:19:10.627Z', resolvedAt: '2026-12-15T01:19:20.000Z',
+    }],
+    decisions: [{
+      id: 'label-decision', source: 'runtime', scenarioId: 'issue_auto_response', actionKind: 'set_labels', trigger: 'egress:set_labels',
+      verdict: 'hold_draft', allowed: false, reasonCode: 'held', gateChain: [], summary: '外发动作 set_labels 进入人工草稿队列', recordedAt: '2026-12-15T01:19:10.627Z', draftId: 'labels',
+    }],
+  }, {})
+  const titles = view.swimlanes.flatMap(lane => lane.cards.map(card => card.title))
+  assert.equal(titles.filter(title => title === '首响自动回复').length, 1)
+  const verify = view.swimlanes[1]!.cards.find(card => card.title === '有效性核验')
+  assert.ok(verify)
+  assert.ok(verify!.evidence.some(entry => entry.key === 'draft-labels'))
+  assert.equal(view.swimlanes[1]!.cards.filter(card => card.title === '有效性核验').length, 1)
+})
+
 test('Issue and PR lanes follow topology sequence with exact event, cache, draft, decision and advisory placement', () => {
   const issueTitles = ['Issue 准入查重', 'Issue 沙箱复现', 'Issue 分诊派单', 'Issue 辅助修复', '验收与交付闭环']
   const prTitles = ['PR 准入查重', 'PR 评估调度', 'AI 代码检视', 'CI 智能编排', 'PR 合入验收与交付闭环']
@@ -591,16 +639,18 @@ test('Issue and PR lanes follow topology sequence with exact event, cache, draft
     for (const [lane, group] of plugins.entries()) {
       for (const plugin of group) {
         const laneCards = full.swimlanes[lane]!.cards
-        const evCard = laneCards.find(c => c.id === `event-${names.indexOf(plugin)}`)
+        const eventKey = `event-${names.indexOf(plugin)}`
+        const evCard = laneCards.find(c => c.id === eventKey || c.evidence.some(e => e.key === eventKey))
         assert.ok(evCard, `${kind}/event-${plugin} -> ${lane}`)
+        assert.equal(laneCards.filter(c => c.title === evCard!.title).length, 1, `${kind}/${plugin} capability is shown once`)
         assert.ok(laneCards.some(c => c.evidence.some(e => e.key === `draft-${plugin}`)), `${kind}/draft-${plugin} folded into lane ${lane}`)
         assert.ok(laneCards.some(c => c.evidence.some(e => e.key === `decision-${plugin}`)), `${kind}/decision-${plugin} folded into lane ${lane}`)
         assert.ok(laneCards.every(c => !/^待审草稿|^策略门禁/.test(c.title)), `${kind} lane ${lane} only renders capability cards`)
-        assert.ok(cacheOnly.swimlanes[lane]!.cards.some(c => c.id === `cache-${plugin}`), `${kind}/cache ${plugin}`)
+        assert.ok(cacheOnly.swimlanes[lane]!.cards.some(c => c.id === `cache-${plugin}` || c.evidence.some(e => e.key === `cache-${plugin}`)), `${kind}/cache ${plugin}`)
       }
     }
-    assert.ok(full.swimlanes[kind === 'issue' ? 0 : 1]!.cards.some(c => c.id === 'trust'))
-    assert.ok(full.swimlanes[kind === 'issue' ? 2 : 4]!.cards.some(c => c.id === 'triage'))
+    assert.equal(full.swimlanes[kind === 'issue' ? 0 : 1]!.cards.filter(c => c.title === '贡献者可信画像').length, 1)
+    assert.equal(full.swimlanes[kind === 'issue' ? 2 : 4]!.cards.filter(c => c.title === '维护者分诊推荐').length, 1)
     if (kind === 'pr') {
       const p0 = buildFullItemDecisionView({ ...current, stage: 'P0' }, 'org/repo', emptyTrace, {})
       assert.ok(p0.swimlanes[0]!.cards.some(c => c.id === 'trust'))

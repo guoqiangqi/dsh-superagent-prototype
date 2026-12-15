@@ -59,6 +59,17 @@
           </div>
         </div>
 
+        <div id="targetFilterRow" class="target-filter-row" style="display:none;">
+          <div class="segmented target-kind-seg" role="group" aria-label="按 Issue 或 PR 筛选">
+            <button type="button" class="seg-btn active" data-target-kind="all">全部</button>
+            <button type="button" class="seg-btn" data-target-kind="issue">Issue</button>
+            <button type="button" class="seg-btn" data-target-kind="pr">PR</button>
+          </div>
+          <select id="targetItemSelect" class="target-item-select" aria-label="按具体 Issue 或 PR 筛选">
+            <option value="">全部 Issue / PR</option>
+          </select>
+        </div>
+
         <div class="identity-box">
           <div class="identity-line">
             <div class="identity-user">

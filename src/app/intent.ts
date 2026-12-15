@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-llm'
 import { intentYes, type ConfirmAction } from '../plugins/review/confirm.ts'
-import { parseMentionReading, type MentionAction, type ModuleOwner } from '../workflow/task.ts'
+import { parseCodeUpdateDecline, parseMentionReading, type MentionAction, type MentionReading, type ModuleOwner } from '../workflow/task.ts'
 
 const SYSTEM = [
   'You decide whether one message from a repository maintainer authorizes one action.',
@@ -21,10 +21,14 @@ const ACTION: Record<ConfirmAction, string> = {
 
 const MENTION = [
   'You semantically classify one comment that mentions the agent on an issue or a pull request.',
-  'Reply with exactly one lowercase word on the last line: explain, design, code, assign, close, merge, reject, stop, or none.',
+  'Reply with exactly one lowercase word on the last line: explain, design, code, assign, close, merge, reject, stop, or none. A code-change refusal may add one unsuitable line before that word.',
   'explain: explaining existing code/behavior, root cause analysis, status checks, or factual questions about how the repository currently works. A question is not a request to edit code.',
   'design: proposing a design/plan, analyzing how a requirement/feature/fix should be implemented (e.g. 请帮我分析一下这个需求应该怎么实现, 这个需求如何实现, 给出方案, 方案设计, 补充要求, 修改方案), without asking the agent to write code yet.',
-  'code: explicitly asking to start, continue, or adjust code implementation / open a PR (e.g. 启动开发, 代码开发, 直接修改代码并提 PR, implement this).',
+  'code: asking the agent to start, continue, adjust, fix, or update code or its implementation, in any wording (e.g. 启动开发, 请更新代码, 根据评审意见调整实现, 修复代码, implement this). A question about how code works is explain, not code.',
+  'When the comment asks for a code change, also decide whether the agent should make that change itself.',
+  'The agent may change code on an issue, and on a pull request whose author is the agent.',
+  'The agent must not change code on a pull request opened by someone else. Then write a line before the action word: unsuitable: <one sentence, in the comment language, naming the pull request author as the person who must update the code>. The last line is still code.',
+  'Do not write unsuitable for an explanation, a design, a merge, a close, or any comment that does not ask for a code change.',
   'assign: add or reassign a named account as an assignee (e.g. 转派, 改派, 分配给, 指定负责人, reassign). This is not triage and not starting development.',
   'close: close an issue. On a pull request, naming an issue closes that issue.',
   'merge: merge the pull request. reject: close or reject the pull request without merging (e.g. 拒绝关闭这条 PR, 关闭这条 PR, 撤回 PR).',
@@ -34,13 +38,28 @@ const MENTION = [
 ].join('\n')
 
 /** The action the comment asks for, or undefined when it semantically asks for none. Throws on empty/truncated/unreadable output so callers can fall back safely. */
-export async function readMention(llm: Context['llm'], model: { provider: string; model: string }, place: 'issue' | 'pull', text: string, signal?: AbortSignal): Promise<MentionAction | undefined> {
+export async function readMention(
+  llm: Context['llm'],
+  model: { provider: string; model: string },
+  place: 'issue' | 'pull',
+  text: string,
+  signal?: AbortSignal,
+  context?: { readonly agent?: string; readonly author?: string },
+): Promise<MentionAction | MentionReading | undefined> {
   // Use a generous token ceiling so reasoning-capable models (e.g. deepseek-v4.1-flash) never exhaust maxTokens on thinking before emitting the final label.
   const prepared = await llm.prepareCall({ provider: model.provider, model: model.model, maxTokens: 2048 }, signal)
   let written = ''
   let finishKind = 'unknown'
+  const facts = [
+    `Place: ${place}`,
+    ...(context?.agent ? [`Agent: ${context.agent}`] : []),
+    ...(context?.author ? [`Pull request author: ${context.author}`] : []),
+    '',
+    'Comment:',
+    text,
+  ].join('\n')
   for await (const chunk of prepared.stream({ ...prepared.config,
-    system: MENTION, messages: [{ role: 'user', content: [{ type: 'text', text: `Place: ${place}\n\nComment:\n${text}` }] }], signal })) {
+    system: MENTION, messages: [{ role: 'user', content: [{ type: 'text', text: facts }] }], signal })) {
     if (chunk.type === 'text-delta') written += chunk.text
     if (chunk.type === 'finish') {
       finishKind = chunk.reason.kind
@@ -48,10 +67,12 @@ export async function readMention(llm: Context['llm'], model: { provider: string
     }
   }
   const parsed = parseMentionReading(written)
-  if (!parsed) {
+  const declineCodeUpdate = parseCodeUpdateDecline(written)
+  if (!parsed && !declineCodeUpdate) {
     throw new Error(`Mention reading produced empty or unreadable output (finish=${finishKind}, length=${written.trim().length})`)
   }
-  return parsed === 'none' ? undefined : parsed
+  if (declineCodeUpdate) return { action: parsed && parsed !== 'none' ? parsed : 'code', declineCodeUpdate, source: 'model' }
+  return parsed === 'none' || !parsed ? undefined : parsed
 }
 
 /** True when the model says the message authorizes `action`. An empty or failed reading is not a yes. */

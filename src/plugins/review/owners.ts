@@ -14,10 +14,10 @@ export interface Coverage {
   agents?: string[]
 }
 
-const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/
 const AGENT = /^[a-z][a-z0-9-]{0,40}$/
 const KEY = /^(approvers|reviewers|maintainers|owners|committers|agents)\s*:\s*(.*)$/i
-const SIG_ID_LINE = /^[-*]?\s*(?:gitcode_id|github_id|gitee_id)\s*:\s*["']?@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)["']?\s*$/i
+const SIG_ID_LINE = /^[-*]?\s*(?:gitcode_id|github_id|gitee_id)\s*:\s*["']?@?([A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?)["']?\s*$/i
 const OTHER_YAML_KEY = /^[A-Za-z_][A-Za-z0-9_-]*\s*:/
 
 /** Paths of `name` from the changed file's directory up to the repository root, nearest first. External repo specs (`owner/repo:path[@ref]`) apply globally as-is. */
@@ -35,7 +35,7 @@ function unique(values: string[]): string[] {
 }
 
 function loginOf(text: string): string | undefined {
-  const mentioned = /(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9-]+)/.exec(text)?.[1]
+  const mentioned = /(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9_-]+)/.exec(text)?.[1]
   const word = (mentioned ?? text.replace(/^[-*]\s+/, '').split(/\s+/)[0] ?? '').replace(/[<>,"']/g, '')
   return LOGIN.test(word) ? word : undefined
 }
@@ -90,7 +90,7 @@ export function parseOwnership(text: string): OwnershipFile {
       continue
     }
     if (section === 'skip') {
-      const mentions = [...line.matchAll(/(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/g)].map(m => m[1]!)
+      const mentions = [...line.matchAll(/(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?)/g)].map(m => m[1]!)
       if (mentions.length) {
         people.push(...mentions)
         continue

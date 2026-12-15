@@ -8,7 +8,7 @@ import { KV } from '../kv.ts'
 import { allowedSender, workflowFallback, type Settings } from '../policy.ts'
 import { checkBlocksAccept } from '../plugins/issue-check/decide.ts'
 import { parseOwnership } from '../plugins/review/owners.ts'
-import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, resolveOwners, withoutModulesSection, type MentionAction, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
+import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseModules, requestsCodeUpdate, resolveOwners, withoutModulesSection, type MentionAction, type MentionReading, type ModuleOwner, type TaskContext } from '../workflow/task.ts'
 import { workflowRelay } from './notices.ts'
 import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
@@ -36,7 +36,7 @@ export class WorkflowDispatch {
     private readonly agent: () => string, private readonly log: (message: string) => void,
     private readonly reviewPull?: (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => void,
     private readonly tell?: (id: string, text: string) => void,
-    private readonly read?: (text: string, place: 'issue' | 'pull') => Promise<MentionAction | undefined>,
+    private readonly read?: (text: string, place: 'issue' | 'pull', context?: { readonly agent?: string; readonly author?: string }) => Promise<MentionAction | MentionReading | undefined>,
     gitcode?: () => Forge | undefined,
     forges?: ForgeRegistry,
     private readonly matchModules?: (modules: readonly ModuleOwner[], title: string, body: string) => Promise<string[]>,
@@ -137,7 +137,9 @@ export class WorkflowDispatch {
       }
       return
     }
-    const action = await this.actionOf(trigger.text, place)
+    const mentionFacts = pull ? await this.pullAuthorFacts(source, number) : undefined
+    const reading = await this.actionOf(trigger.text, place, mentionFacts)
+    const action = reading.action
     if (!action) {
       // Under PolicyEngine RBAC, silently ignore unclear chitchat mentions from unauthorized users (no public spam);
       // reply with usage guidance to admins/maintainers (and preserve legacy standalone behavior when no PolicyEngine is attached).
@@ -153,6 +155,7 @@ export class WorkflowDispatch {
       this.progress(number, 'refused', { reason: 'check', actor, trigger: trigger.id, said }, source)
       return
     }
+    if (pull && await this.refuseForeignCodeUpdate(number, source, said, actor, trigger.id, trigger.text, reading, mentionFacts)) return
     const assigned = exemptFromCheck ? [] : pull ? await this.assign(number, true, source, true) : await this.assignIssue(number, source)
     const forge = this.forges.require(source)
     const loaded = await forge.load(number, pull)
@@ -311,12 +314,12 @@ export class WorkflowDispatch {
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
       : rawChosen
     const builtInOwners = nonAuthorChosen.length ? nonAuthorChosen : rawChosen
-    const chosen = !pull && !existingResponsible.length && this.policyEngine?.getFeatureFlags().thirdPartySlotManifestLoader
+    let chosen = !pull && !existingResponsible.length && this.policyEngine?.getFeatureFlags().thirdPartySlotManifestLoader
       ? await this.policyEngine.slotAdapters.chooseIssueOwners(this.policyEngine, {
           repoKey: forge.repository, source: forge.source, number, owners: builtInOwners,
         }) : builtInOwners
-    // Optional external maintainer-triage plugin (`dsh-maintainer-triage` v0.6.1) behind `COMMUNITY_ENABLE_PROFILE_PLUGINS` (default OFF).
-    if (!existingResponsible.length && this.policyEngine?.getFeatureFlags().externalProfilePlugins && chosen.length > 0) {
+    // `dsh-maintainer-triage` may reorder or narrow the OWNERS pool. Handles outside that pool are ignored.
+    if (!existingResponsible.length && this.policyEngine?.getFeatureFlags().externalProfilePlugins && builtInOwners.length > 0) {
       const extTriage = await this.policyEngine.evaluateExternalMaintainerTriage({
         platform: forge.source, number,
         repository: forge.repository,
@@ -325,20 +328,24 @@ export class WorkflowDispatch {
         title: item.title,
         changedPaths: paths,
         labels,
-        // The shadow comparator must see the original pool, not the production plugin selection.
         candidateOwners: builtInOwners,
       }).catch(() => undefined)
       if (extTriage) {
-        // The first rollout is shadow-only. No external recommendation may replace the OWNERS decision.
+        const recommended = extTriage.recommendedAssignees
+          .map(handle => builtInOwners.find(owner => sameName(owner, handle)))
+          .filter((owner): owner is string => Boolean(owner))
+          .filter((owner, index, all) => all.findIndex(other => sameName(other, owner)) === index)
+        if (recommended.length) chosen = recommended
         recordProfileShadow(this.policyEngine, forge, item, pull, {
           plugin: 'maintainer-triage', evaluationSha256: extTriage.evaluationSha256,
           agrees: chosen.length === extTriage.recommendedAssignees.length
-            && chosen.every(owner => extTriage.recommendedAssignees.includes(owner)),
+            && chosen.every(owner => extTriage.recommendedAssignees.some(handle => sameName(handle, owner))),
         })
       }
     }
     const assigned: string[] = []
     let assignmentDeferred = false
+    let placedOnPlatform = false
     let lastAssignError = ''
     if (!saved?.login && chosen.length) {
       for (const candidate of chosen) {
@@ -348,6 +355,7 @@ export class WorkflowDispatch {
           const state = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: pull ? 'pull' : 'issue', number, scenarioId: 'reviewer_recommendation' })
           if (state && state.deliveryState !== 'executed') { assignmentDeferred = true; continue }
           assigned.push(candidate)
+          placedOnPlatform = true
         } catch (error) {
           lastAssignError = error instanceof Error ? error.message : String(error)
           this.log(`assign #${number} to ${candidate} failed: ${lastAssignError}`)
@@ -357,7 +365,8 @@ export class WorkflowDispatch {
     const login = saved?.login || assigned[0] || ''
     const mentions = assigned.map(person => `@${person}`).join(' ')
     const placeLabel = pull ? 'PR' : 'issue'
-    if (!saved && (!assignmentDeferred || assigned.length)) {
+    const noticeAlreadyDone = assigned.length > 0 && !placedOnPlatform && !assignmentDeferred && Boolean(this.policyEngine?.isGate3Enforced())
+    if (!noticeAlreadyDone && !saved && (!assignmentDeferred || assigned.length)) {
       const selfAssignRejected = pull
         && chosen.length > 0
         && chosen.every(candidate => sameName(candidate, item.user.login))
@@ -396,7 +405,7 @@ export class WorkflowDispatch {
         ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}),
         ...(!assigned.length && lastAssignError ? { reason: lastAssignError.slice(0, 200) } : {}),
       }, source)
-    } else if (saved && assigned.length && !saved.login) {
+    } else if (!noticeAlreadyDone && saved && assigned.length && !saved.login) {
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',
         checkName: '分诊与负责人指派（workflow-triage）',
@@ -564,14 +573,56 @@ export class WorkflowDispatch {
     this.progress(number, 'merged', { actor, trigger, said, ...(closed.length ? { issues: closed.join(',') } : {}) }, forge.source)
   }
   private said(text: string): string { return text.replace(/\s+/g, ' ').trim().slice(0, 180) }
-  private async actionOf(text: string, place: 'issue' | 'pull'): Promise<MentionAction | undefined> {
-    const spoken = text.replace(/@[A-Za-z0-9-]+/g, '').trim()
-    if (!spoken || !/[A-Za-z0-9\u4e00-\u9fff]/.test(spoken)) return undefined
-    if (!this.read) return classify(text, place)
-    try { return await this.read(text, place) }
-    catch (error) {
+  private async pullAuthorFacts(source: 'github' | 'gitcode', number: number): Promise<{ agent: string; author: string } | undefined> {
+    try {
+      const forge = this.forges.require(source)
+      const item = await forge.load(number, true)
+      return { agent: this.account(forge), author: item.user.login }
+    } catch (error) {
+      this.log(`pull author lookup failed: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+  }
+  /** A code change on someone else's pull request stays with its author. The model supplies the reason; the word list covers a missing model. */
+  private async refuseForeignCodeUpdate(
+    number: number,
+    source: 'github' | 'gitcode',
+    said: string,
+    actor: string,
+    triggerId: string,
+    text: string,
+    reading: MentionReading,
+    facts?: { agent: string; author: string },
+  ): Promise<boolean> {
+    const forge = this.forges.require(source)
+    const author = facts?.author ?? (await forge.load(number, true)).user.login
+    if (sameName(author, this.account(forge))) return false
+    const asksCode = reading.source === 'model'
+      ? Boolean(reading.declineCodeUpdate) || reading.action === 'code'
+      : reading.action === 'code' || requestsCodeUpdate(text)
+    if (!asksCode) return false
+    const fallback = `这条 PR 不是智能体提交的，代码更新应由提交者 @${author} 本人完成。`
+    const modelReason = reading.declineCodeUpdate?.includes(author) ? reading.declineCodeUpdate : undefined
+    await this.reply(number, modelReason ?? fallback, undefined, said, source, true)
+    this.progress(number, 'refused', { reason: 'not_agent_pull', action: 'code', actor, trigger: triggerId, said }, source)
+    return true
+  }
+  private async actionOf(text: string, place: 'issue' | 'pull', context?: { readonly agent?: string; readonly author?: string }): Promise<MentionReading> {
+    const spoken = text.replace(/@[A-Za-z0-9_-]+/g, '').trim()
+    const fallback = (): MentionReading => {
+      const action = classify(text, place)
+      return { ...(action ? { action } : {}), source: 'fallback' }
+    }
+    if (!spoken || !/[A-Za-z0-9\u4e00-\u9fff]/.test(spoken)) return { source: 'fallback' }
+    if (!this.read) return fallback()
+    try {
+      const read = await this.read(text, place, context)
+      if (!read) return { source: 'model' }
+      if (typeof read === 'string') return { action: read, source: 'model' }
+      return { ...read, source: 'model' }
+    } catch (error) {
       this.log(`mention reading failed, using the word list: ${error instanceof Error ? error.message : String(error)}`)
-      return classify(text, place)
+      return fallback()
     }
   }
   private progress(number: number, event: string, fields: Record<string, string | number | boolean> = {}, source = 'github'): void {

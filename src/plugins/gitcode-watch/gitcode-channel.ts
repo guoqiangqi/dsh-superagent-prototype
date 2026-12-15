@@ -61,7 +61,12 @@ export async function sendGitcode(host: { config?: Record<string, unknown> }, me
     if (alreadyPosted(comments, marker, login)) return 'sent'
     const wanted = message.channel.address.commentId
     const prior = wanted ? findNote(comments, wanted) : undefined
-    const discussion = message.channel.address.discussionId || (prior?.discussion_id && findNote(pullNotes, wanted ?? '') ? prior.discussion_id : undefined)
+    // GitCode assigns a discussion id to every note, but the merge request page only renders
+    // replies posted to pulls/<n>/comments. Keep the discussion endpoint for inline review notes.
+    const inline = Boolean(prior?.path)
+    const discussion = inline
+      ? (message.channel.address.discussionId || prior?.discussion_id)
+      : undefined
     if (discussion) {
       try {
         await client.json('POST', `pulls/${number}/discussions/${encodeURIComponent(discussion)}/comments`, { body: `${message.text}\n\n${marker}` })

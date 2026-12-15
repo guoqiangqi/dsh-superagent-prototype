@@ -373,19 +373,23 @@ export function activate(context) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('communityCollab.copyMcpConfig', async () => {
-      const gatewayUrl = provider.getGatewayUrl()
+      const gatewayUrl = provider.getGatewayUrl().replace(/\/+$/, '')
+      const savedToken = (provider.savedToken || '').trim()
       const snippet = JSON.stringify({
         mcpServers: {
           'community-collab-gateway': {
             url: `${gatewayUrl}/mcp`,
             headers: {
-              Authorization: 'Bearer ${env:GITCODE_PERSONAL_TOKEN}',
+              Authorization: savedToken ? `Bearer ${savedToken}` : 'Bearer <YOUR_PERSONAL_ACCESS_TOKEN>',
             },
           },
         },
       }, null, 2)
       await vscode.env.clipboard.writeText(snippet)
-      vscode.window.showInformationMessage('已复制 MCP Server 接入配置（兼容 Antigravity / VS Code / Cursor / OpenCode）。')
+      const hint = savedToken
+        ? '已复制 MCP Server 接入配置（已填入当前已认证令牌，直接粘贴即可使用，注意勿提交到代码库）。'
+        : '已复制 MCP Server 接入配置，请将 <YOUR_PERSONAL_ACCESS_TOKEN> 替换为你的个人访问令牌后再保存。'
+      vscode.window.showInformationMessage(hint)
     }),
   )
 

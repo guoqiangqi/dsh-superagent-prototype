@@ -78,14 +78,25 @@ export function buildWorkspaceAlertSnapshot(summary = {}) {
   for (const [repo, ids] of Object.entries(summary.acknowledgedByRepo ?? {})) {
     for (const id of (ids ?? [])) acknowledgedIds.push(`${repo}:${id}`)
   }
-  return { repository: '__all__', cards, items, acknowledgedIds }
+  const erroredRepoPrefixes = (summary.repositories ?? [])
+    .filter(r => Boolean(r.error))
+    .map(r => `${repoKey(r)}:`)
+  return { repository: '__all__', cards, items, acknowledgedIds, erroredRepoPrefixes }
 }
 
-export function evaluateAlerts(previous = {}, { repository = '', platform = '', cards = [], items = [], acknowledgedIds = [] }) {
+export function evaluateAlerts(previous = {}, { repository = '', platform = '', cards = [], items = [], acknowledgedIds = [], erroredRepoPrefixes = [] }) {
   const read = new Set(acknowledgedIds)
   const events = []
   const activeCardIds = []
   const cardEpochs = { ...(previous.cardEpochs ?? {}) }
+  // Preserve prior activeCardIds for repositories that transiently failed (e.g. during service restart) so recovery does not bump cardEpochs and re-popup old cards.
+  if (erroredRepoPrefixes.length > 0) {
+    for (const prevId of (previous.activeCardIds ?? [])) {
+      if (erroredRepoPrefixes.some(pref => String(prevId).startsWith(pref)) && !activeCardIds.includes(prevId)) {
+        activeCardIds.push(prevId)
+      }
+    }
+  }
   for (const card of cards) {
     if (card.authorityStatus !== 'Hypothesis_Pending_Human_Decision'
       || card.scopeAccess === 'out_of_scope_readonly' || !(card.availableActions?.length > 0)) continue

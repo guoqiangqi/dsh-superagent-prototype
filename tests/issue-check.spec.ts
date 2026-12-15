@@ -373,10 +373,10 @@ it('preserves unchanged answered sections via AssessmentSnapshot and relays main
 
 it('updates marked governance comments in-place only when newest, and appends chronologically after intervening discussion', async () => {
   const created: string[] = []
-  const updated: { id: number | string; body: string }[] = []
+  const updated: { id: number | string; body: string; itemNumber?: number }[] = []
   const forge = {
     comment: async (_n: number, body: string) => { created.push(body) },
-    updateComment: async (id: number | string, body: string) => { updated.push({ id, body }) },
+    updateComment: async (id: number | string, body: string, _pull?: boolean, _signal?: AbortSignal, itemNumber?: number) => { updated.push({ id, body, itemNumber }) },
   }
   const marker = '<!-- dsh-superagent-issue-check -->'
 
@@ -385,7 +385,7 @@ it('updates marked governance comments in-place only when newest, and appends ch
     { id: 101, actor: 'bot', text: `未通过\n${marker}`, at: '2026-12-07T12:44:02Z' },
   ]
   expect(await publishMarkedComment({ forge, number: 74, pull: false, comments: solo, marker, body: `通过\n${marker}` })).toBe('updated')
-  expect(updated).toEqual([{ id: 101, body: `通过\n${marker}` }])
+  expect(updated).toEqual([{ id: 101, body: `通过\n${marker}`, itemNumber: 74 }])
   expect(created).toHaveLength(0)
 
   // 2. Identical content -> skipped (no redundant write)

@@ -130,7 +130,7 @@ export class CommunityManager {
         ctx: Context,
         machine: Machine,
         restart: () => void,
-        extra?: { initialCommunityYaml?: string; isChildRuntime?: boolean },
+        extra?: { initialCommunityYaml?: string; isChildRuntime?: boolean; forwardPrimaryRelay?: (requestId: string, payload: string) => void },
       ) => Runtime
     } = {},
   ) {
@@ -292,9 +292,20 @@ export class CommunityManager {
       return out
     }
 
+    const forwardPrimaryRelay = project.id !== DEFAULT_PROJECT_ID
+      ? (requestId: string, payload: string) => {
+          const primaryRt = this.runtimes.get(DEFAULT_PROJECT_ID)
+          if (!primaryRt) return
+          try {
+            primaryRt.relayExternal(`project:${project.id}:${requestId}`, payload)
+          } catch { /* never disrupt child runtime on cross-project relay failure */ }
+        }
+      : undefined
+
     const extraPolicyOpts = {
       ...(this.communityPolicyYaml.trim() ? { initialCommunityYaml: this.communityPolicyYaml } : {}),
       ...(project.id !== DEFAULT_PROJECT_ID ? { isChildRuntime: true } : {}),
+      ...(forwardPrimaryRelay ? { forwardPrimaryRelay } : {}),
     }
     const runtime = this.options.runtimeFactory
       ? this.options.runtimeFactory(runtimeCtx, machine, restart, extraPolicyOpts)

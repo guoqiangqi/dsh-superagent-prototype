@@ -37,6 +37,15 @@ const CODE = new RegExp(`代码开发|${IMPLEMENT_START.source}|开始改|按讨
 const DESIGN_HOW = /(?:怎么|如何|怎样).{0,6}(?:实现|设计|改造|落地)|方案设计|出个方案|设计方案|做个方案|给出方案/
 const DESIGN = /方案设计|出个方案|设计方案|做个方案|方案|设计/
 const EXPLAIN = /解释|分析/
+const CODE_UPDATE_REQUEST = /(?:更新|修改|调整|修复|完善|重写).{0,16}(?:代码|实现|补丁)|(?:代码|实现|补丁).{0,12}(?:更新|修改|调整|修复)|改代码|写代码|代码开发|直接修改代码|\b(?:update|fix|change|patch|implement)\b[^.\n]{0,40}\b(?:code|implementation|patch)\b/i
+
+/** True when a comment asks the agent to change code, including wording the action classifier reads as an explanation. */
+export function requestsCodeUpdate(text: string): boolean {
+  const spoken = text.replace(/\[?@[A-Za-z0-9_-]+\]?(?:\([^)]+\))?/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!spoken || !CODE_UPDATE_REQUEST.test(spoken)) return false
+  if (/(?:怎么|如何|怎样|为什么|为啥)/.test(spoken) && !/(?:请|麻烦|帮我|帮忙).{0,12}(?:更新|修改|调整|修复|改)/.test(spoken)) return false
+  return true
+}
 
 /** Strips the `## Modules` section from MAINTAINERS so root-level maintainer parsing does not mix in module-specific owners. */
 export function withoutModulesSection(text: string): string {
@@ -202,9 +211,33 @@ export function parseMentionAction(answer: string): MentionAction | undefined {
   return parsed && parsed !== 'none' ? parsed : undefined
 }
 
+/** One mention reading. `declineCodeUpdate` is the model's reason for refusing to edit the code itself. */
+export interface MentionReading {
+  action?: MentionAction
+  declineCodeUpdate?: string
+  /** `model` when a reading succeeded. `fallback` when the word list decided. */
+  source: 'model' | 'fallback'
+}
+
+/**
+ * The sentence after `unsuitable:` when the model says the agent should not edit the code.
+ * The action word stays on the last line, so an ordinary one-word reading is unchanged.
+ */
+export function parseCodeUpdateDecline(answer: string): string | undefined {
+  const lines = answer.split(/[\r\n]/).map(line => line.trim()).filter(Boolean)
+  for (const line of lines) {
+    const cleaned = line.replace(/^[-*•>\s]+/, '')
+    const matched = /^(?:unsuitable|不合适)\s*[:：]\s*(.+)$/i.exec(cleaned)
+    if (!matched) continue
+    const reason = matched[1]!.replace(/\s+/g, ' ').trim()
+    if (reason.length >= 8 && reason.length <= 240 && !reason.includes('<!--')) return reason
+  }
+  return undefined
+}
+
 /** The action a mention asks for, or undefined when the text is only the mention. Used when no model is configured. */
 export function classify(text: string, place: 'issue' | 'pull'): MentionAction | undefined {
-  const spoken = text.replace(/@[A-Za-z0-9-]+/g, '').trim()
+  const spoken = text.replace(/@[A-Za-z0-9_-]+/g, '').trim()
   if (!spoken || !/[A-Za-z0-9\u4e00-\u9fff]/.test(spoken)) return undefined
   if (/停止|取消(?:工单|任务|开发|分析|设计|执行)?|中止|中断|\b(?:stop|cancel|abort)\b/i.test(spoken)) return 'stop'
   if (place === 'pull' && /拒绝/.test(spoken)) return 'reject'
@@ -252,13 +285,13 @@ export function allowed(action: MentionAction, place: 'issue' | 'pull', actor: s
   }
   return false
 }
-const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/
 /** Logins a mention names as people to add/reassign. The leading @ of the agent is the address, not an assignee. */
 export function namedAssignees(text: string, agent: string): string[] {
   const spoken = text.replace(new RegExp(`@${agent}\\b`, 'i'), ' ')
-  const marked = [...spoken.matchAll(/@([A-Za-z0-9-]+)/g)].map(match => match[1]!)
+  const marked = [...spoken.matchAll(/@([A-Za-z0-9_-]+)/g)].map(match => match[1]!)
   const tail = /(?:负责人|转派给?|改派给?|分配给|交给|assignee|reassign\s+to)\s*[:：]?\s*([^\n。！？?!]*)/i.exec(spoken)?.[1] ?? ''
-  const words = tail.split(/[,，、\s]+/).map(word => word.replace(/^@/, '').replace(/[^A-Za-z0-9-].*$/, ''))
+  const words = tail.split(/[,，、\s]+/).map(word => word.replace(/^@/, '').replace(/[^A-Za-z0-9_-].*$/, ''))
   const seen = new Set<string>()
   return [...marked, ...words].filter(login => {
     const key = login.toLowerCase()
