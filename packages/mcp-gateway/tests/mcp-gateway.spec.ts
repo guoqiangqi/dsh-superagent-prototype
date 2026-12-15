@@ -5461,7 +5461,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       const f = await liveFixFixture(comments)
       const item = (await f.host.getContributorStatuses('zhangyujia77'))[0]!
       assert.equal(item.prReviewFeedback?.verdict, expected, bodies.join(' -> '))
-      assert.equal(item.statusSummary, expected === 'changes_requested' ? '收到 PR 代码评审意见（待你修改处理）' : expected === 'approved' ? 'PR 代码评审已通过' : '收到 PR 评审意见（已评论）')
+      assert.equal(item.statusSummary, expected === 'changes_requested' ? '收到 PR 代码评审意见（待你修改处理）' : expected === 'approved' ? 'PR 代码评审已通过（知会）' : '收到 PR 评审意见（已评论·知会）')
       const notice = (await f.service.getRoleNotifications('demo-pat-zhangyujia77')).items.find(n => n.category === 'pr_review_feedback')!
       assert.equal(notice.severity, expected === 'changes_requested' ? 'action_needed' : expected === 'approved' ? 'success' : 'info')
       assert.equal(notice.deliveryLevel, expected === 'changes_requested' ? 'urgent_popup' : 'unread_dot')

@@ -64,7 +64,7 @@ import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
 import { PolicyEngineBridge, type DraftResolutionEvent } from './policy-engine-bridge.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
-import { classifyModules, judgeIntent, readMention } from './intent.ts'
+import { classifyModules, classifyReviewComment, judgeIntent, readMention } from './intent.ts'
 import { classify } from '../workflow/task.ts'
 import { IssueConfirmation } from './issue-confirm.ts'
 import { ReviewDispatch } from './review-dispatch.ts'
@@ -661,6 +661,11 @@ export class Runtime extends Service implements SourceHost {
         },
         getRepository: () => getActiveRepo(sourceOverride),
         getPrimarySource: () => getActiveSource(sourceOverride),
+        classifyReviewComment: async (input: { readonly text: string }) => {
+          const model = await evalOrDefaultModel()
+          if (!model) return undefined
+          return classifyReviewComment(ctx.llm, model, input.text, this.lifetime)
+        },
         getGitcodeApiBase,
         resolveSaConfiguredToken: (candidateToken: string) => {
           const trimmed = candidateToken.trim()

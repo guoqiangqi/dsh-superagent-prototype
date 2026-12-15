@@ -520,7 +520,7 @@ function bindThreadClose(container) {
 function contributorNeedsAction(item) {
   if (item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')) return false
   return Boolean(item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested')
-    || ['out_of_scope', 'invalid', 'needs_info'].includes(item.issueVerification?.verdict)
+    || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(item.issueVerification?.verdict)
     || /待补充|待整改|未通过|复核|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
     || (item.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(item.statusSummary || ''))
 }
@@ -1744,12 +1744,12 @@ function renderMaintainerInbox(container) {
     const isOutOfScope = card.scopeAccess === 'out_of_scope_readonly' && !isCandidate
     const authTagClass = isResolved ? 'decision' : isFrozen ? 'p0' : 'hypothesis'
     const authLabel = isResolved
-      ? 'Confirmed Decision (已拍板留痕)'
+      ? '已拍板'
       : isFrozen
-        ? 'Frozen by Human Takeover'
+        ? '人工接管中'
         : isOutOfScope
           ? '非本人目录 · 只读参考'
-          : 'AI Hypothesis (待人拍板)'
+          : '初步判断（待维护者确认）'
 
     const hasStructuredReview = Boolean(card.heldDraft?.structuredReview)
     cardHtml += `<article data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`

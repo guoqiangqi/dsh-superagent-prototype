@@ -6,6 +6,14 @@ export const reviewMarker = (id: string, head: string): string => `<!-- dsh-supe
 
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 const COMMENT_CAP = 10
+const PUBLIC_REVIEW_HEADING: Readonly<Record<string, string>> = {
+  Correctness: '正确性', Security: '安全性', Maintainability: '可维护性',
+  Performance: '性能', Architecture: '架构', Style: '规范',
+}
+/** User-facing review section title. Internal agent ids stay in the HTML marker. */
+export function publicReviewHeading(name: string): string {
+  return PUBLIC_REVIEW_HEADING[name] ?? name
+}
 
 /** A comment on one changed line. GitHub's create-review call rejects a file-level comment, so a line outside the diff stays in the summary. */
 export type ReviewComment = { path: string; body: string; line: number; side: 'LEFT' | 'RIGHT' }
@@ -111,7 +119,7 @@ function buildReviewConclusionSection(
 }
 
 function note(agent: ReviewAgent, body: string): string {
-  return `**${agent.name}**\n\n${body.trim().slice(0, 4_000)}`
+  return `**${publicReviewHeading(agent.name)}**\n\n${body.trim().slice(0, 4_000)}`
 }
 
 /**
@@ -167,7 +175,7 @@ export function reviewPost(agent: ReviewAgent, text: string, head: string, files
     summary: shown,
     assessment,
     comments,
-    body: `${DISCLOSURE}\n\n**${agent.name}**\n\n${shown.slice(0, 11_500)}\n\n${footer}\n\n${reviewMarker(agent.id, head)}`,
+    body: `${DISCLOSURE}\n\n**${publicReviewHeading(agent.name)}**\n\n${shown.slice(0, 11_500)}\n\n${footer}\n\n${reviewMarker(agent.id, head)}`,
   }
 }
 
@@ -177,7 +185,7 @@ function commentKey(comment: ReviewComment): string {
 
 /** One pull-request review for every agent that produced a result. The same line keeps one comment. */
 export function combineReviews(parts: readonly { agent: ReviewAgent; post: ReviewPost }[], head: string): ReviewPost {
-  const sections = parts.map(({ agent, post }) => `**${agent.name}**\n\n${post.summary}`)
+  const sections = parts.map(({ agent, post }) => `**${publicReviewHeading(agent.name)}**\n\n${post.summary}`)
   const markers = parts.map(({ agent }) => reviewMarker(agent.id, head))
   const comments: ReviewComment[] = []
   const index = new Map<string, number>()

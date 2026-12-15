@@ -14,7 +14,7 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
 import { allowed, classify, contextFor, matchModulesByText, namedAssignees, parseCodeUpdateDecline, parseMentionAction, parseMentionReading, parseModules, requestsCodeUpdate, resolveOwner, resolveOwners } from '../src/workflow/task.ts'
-import { readMention } from '../src/app/intent.ts'
+import { classifyReviewComment, parseReviewCommentJudgment, readMention } from '../src/app/intent.ts'
 
 const modules = parseModules(`
 - guoqiangqi
@@ -138,6 +138,32 @@ it('throws on truncated/empty reasoning-model output in readMention instead of f
     declineCodeUpdate: '这条 PR 不是智能体提交的，代码更新应由提交者 @compass-contributor-test 本人完成。',
     source: 'model',
   })
+})
+
+it('reads a model review judgment and rejects an unreadable reading', async () => {
+  expect(parseReviewCommentJudgment('thinking\nchanges_requested')).toEqual({ review: true, verdict: 'changes_requested' })
+  expect(parseReviewCommentJudgment('none')).toEqual({ review: false })
+  expect(parseReviewCommentJudgment('commented.')).toEqual({ review: true, verdict: 'commented' })
+  expect(parseReviewCommentJudgment('')).toBeUndefined()
+  const llm = {
+    async prepareCall(opts: { maxTokens: number }) {
+      expect(opts.maxTokens).toBeGreaterThanOrEqual(2048)
+      return {
+        config: opts,
+        async *stream() {
+          yield { type: 'text-delta', text: 'approved' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  await expect(classifyReviewComment(llm as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, '评审通过')).resolves.toEqual({ review: true, verdict: 'approved' })
+  const empty = {
+    async prepareCall() {
+      return { config: {}, async *stream() { yield { type: 'finish', reason: { kind: 'length' } } } }
+    },
+  }
+  await expect(classifyReviewComment(empty as never, { provider: 'moark', model: 'deepseek-v4.1-flash' }, '看看')).rejects.toThrow(/unreadable/i)
 })
 
 it('lets the author explain or close, and only an assignee design, change code, merge or reject', () => {

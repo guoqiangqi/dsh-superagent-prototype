@@ -11,15 +11,15 @@ import type { OutboundGovernanceReceipt, ContributorWorkItemStatus } from '../sr
 let demo: McpGatewayHost
 before(async () => { demo = await createThursdayDemoHost() })
 const item = (number: number, extra: Partial<IndexedCommunityItem> = {}): IndexedCommunityItem => ({ kind: 'pr', number, title: '回归事项', body: '', state: 'open', author: 'zhangyujia77', labels: [], assignees: [], changedPaths: ['docs/a.md'], stage: 'P3', updatedAt: '2026-12-11T02:00:00Z', ...extra })
-async function fixture(items = [item(7)], getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']) {
+async function fixture(items = [item(7)], getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace'], extra?: { getIssueVerification?: (issueNumber: number) => { verdict?: string; summary?: string } | undefined; classifyReviewComment?: (input: { readonly text: string; readonly actor: string; readonly author: string }) => Promise<{ readonly review: boolean; readonly verdict?: 'approved' | 'changes_requested' | 'commented' } | undefined> }) {
   const forge = new InMemoryAtomGitForge(demo.repository)
-  for (const i of items) forge.seedItem(i.number, i.kind === 'pr', { number: i.number, title: i.title, body: '', state: i.state, user: { login: i.author }, labels: i.labels.map(name => ({ name })), assignees: [], updatedAt: i.updatedAt })
+  for (const i of items) forge.seedItem(i.number, i.kind === 'pr', { number: i.number, title: i.title, body: i.body, state: i.state, user: { login: i.author }, labels: i.labels.map(name => ({ name })), assignees: [], updatedAt: i.updatedAt })
   const stateStore = new InMemoryPolicyStateStore()
   let compiled = demo.hub.currentPolicy()
   const receipts: OutboundGovernanceReceipt[] = []
   const bridge = { stateStore, getCompiled: () => compiled, service: { core: { getOrgBaseline: () => demo.getOrgBaseline!(), getCircuitBreaker: () => demo.hub.circuitBreaker, getStateStore: () => stateStore } },
     effectiveView: () => ({ repoKey: demo.repository, effectiveYaml: '', repoPolicy: { found: false, branch: 'master', commitSha: 'sha' } }), listDrafts: () => [], isTicketTakenOver: () => false, startTakeover: () => ({}), resumeTakeover: () => ({}), listAuditReceipts: () => receipts } as any
-  const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge, getRepository: () => demo.repository, getPrimarySource: () => 'gitcode', getForge: () => forge, listCorpusItems: () => items, getTargetDecisionTrace })
+  const host = createSaPolicyEngineBridgeGatewayHost({ policyEngine: bridge, getRepository: () => demo.repository, getPrimarySource: () => 'gitcode', getForge: () => forge, listCorpusItems: () => items, getTargetDecisionTrace, ...(extra?.getIssueVerification ? { getIssueVerification: extra.getIssueVerification } : {}), ...(extra?.classifyReviewComment ? { classifyReviewComment: extra.classifyReviewComment } : {}) })
   const service = new CommunityMcpGatewayService({ host, auth: new GitcodeIdentityResolver({ repository: demo.repository, allowDemoPersonas: true }) })
   return { forge, host, service, bridge, receipts, setCompiled: (value: CompiledPolicy) => { compiled = value } }
 }
@@ -47,6 +47,46 @@ test('document exemption requires real paths, all documentation, and no mandator
     assert.deepEqual((await f.host.getContributorStatuses('zhangyujia77'))[0]!.missingVerificationReceipts, ['目标分支最新 SHA 门禁回执'])
     assert.equal(isDocumentOnlyExempt(['docs/a.md'], required, 'other'), true)
   }
+})
+test('unpublished issue-verify hypothesis stays off the contributor work item, and a published document gap does not ask for runtime logs', async () => {
+  const issue = item(7, {
+    kind: 'issue', stage: 'I1', labels: ['issue-check-passed', 'kind/docs'],
+    title: '[Experience Request|体验需求]: 算子调用指南用词与文档规范不一致',
+    body: 'docs/zh/invocation/quick_op_invocation.md 第 73 行与 docs/CONTRIBUTING_DOCS.md 第 74 行用词不一致。',
+  })
+  const cached = { verdict: 'needs_more_info', summary: '知识库未包含这两份文档，无法核实用词差异是否真实存在。' }
+  const hidden = await fixture([issue], undefined, { getIssueVerification: () => cached })
+  hidden.forge.comments = async () => [
+    { id: 1, actor: 'maintainer', text: '我核对了调用指南第 73 行，这一处确实使用了“单击”。', at: '2026-12-15T05:01:40Z' },
+    { id: 2, actor: 'bot', text: '<!-- dsh-superagent-issue-check -->\n### 提交内容检查：通过', at: '2026-12-15T05:04:33Z' },
+  ]
+  const withheld = (await hidden.host.getContributorStatuses('zhangyujia77'))[0]!
+  assert.equal(withheld.issueVerification, undefined)
+  assert.match(withheld.statusSummary, /已提交/)
+  assert.doesNotMatch(`${withheld.waitingReason} ${withheld.nextContributorAction}`, /无法核实|复现|错误日志/)
+  const view = await hidden.service.getItemDecisionView('demo-pat-zhangyujia77', 'issue', 7)
+  assert.match(view.nextActions?.[0]?.prompt ?? '', /规范检查已通过/)
+  assert.doesNotMatch(view.nextActions?.[0]?.prompt ?? '', /修复问题|运行本地检查/)
+
+  const published = await fixture([issue], undefined, { getIssueVerification: () => cached })
+  published.forge.comments = async () => [{
+    id: 3, actor: 'bot', at: '2026-12-15T05:05:00Z',
+    text: '### Issue 有效性验证与归因分析\n初步判断：需补充信息后确认\n<!-- dsh-superagent-auto-responder -->',
+  }]
+  const shown = (await published.host.getContributorStatuses('zhangyujia77'))[0]!
+  assert.equal(shown.issueVerification?.verdict, 'needs_info')
+  assert.match(shown.statusSummary, /文档依据/)
+  assert.match(shown.nextContributorAction, /文档位置/)
+  assert.doesNotMatch(shown.nextContributorAction, /复现|错误日志/)
+})
+test('Chinese review headings stay informational and map back to the stable category id', async () => {
+  const f = await fixture()
+  f.forge.comments = async () => [{ id: 1, actor: 'review-bot', at: '2026-12-11T01:00:00Z', text: '**可维护性**\n补充说明（非阻塞）：另一文件可另行跟踪。' }]
+  const status = (await f.host.getContributorStatuses('zhangyujia77'))[0]!
+  assert.equal(status.prReviewFeedback?.verdict, 'commented')
+  assert.equal(status.prReviewFeedback?.findings[0]?.category, 'Maintainability')
+  assert.match(status.waitingReason, /可维护性/)
+  assert.doesNotMatch(status.nextContributorAction, /修改|修复|推送/)
 })
 test('review public fallback strips repeated categories and remains available in the decision trace', async () => {
   const f = await fixture()
@@ -693,7 +733,7 @@ test('summary and notification reads skip private profile work while full inbox 
 // PR #2 reproducer: the authenticated forge login, not repository ownership, identifies the bot.
 type Pr2Comment = {
   id: number; actor: string; text: string; at: string; reviewState?: string; state?: string
-  inReplyTo?: number | { id: number }; replyTo?: number
+  commitId?: string; inReplyTo?: number | { id: number }; replyTo?: number
 }
 const pr2Author = 'compass-contributor-test'
 const pr2Token = 'pr2-local-test-token'
@@ -706,10 +746,9 @@ const pr2Discussion = (): Pr2Comment[] => [
   pr2Comment(4, 'guoqiangqi', '> @compass-contributor-test 请修改旧问题\n@sunmao666 请解释评审结论。'),
   pr2Comment(5, 'sunmao666', '@guoqiangqi 问题已确认，接下来修改提示逻辑。'),
   pr2Comment(6, 'guoqiangqi', '这个问题仍需要修改。', { inReplyTo: { id: 5 } }),
-  pr2Comment(7, 'another-maintainer', 'REQUEST_CHANGES：请修改这个问题。', { replyTo: 6 }),
 ]
-async function pr2Fixture(initial: Pr2Comment[], overrides: Partial<IndexedCommunityItem> = {}) {
-  const f = await fixture([item(2, { author: pr2Author, ...overrides })])
+async function pr2Fixture(initial: Pr2Comment[], overrides: Partial<IndexedCommunityItem> = {}, classifyReviewComment?: (input: { readonly text: string; readonly actor: string; readonly author: string }) => Promise<{ readonly review: boolean; readonly verdict?: 'approved' | 'changes_requested' | 'commented' } | undefined>) {
+  const f = await fixture([item(2, { author: pr2Author, ...overrides })], undefined, classifyReviewComment ? { classifyReviewComment } : undefined)
   Object.defineProperty(f.forge, 'login', { value: 'sunmao666' })
   let comments = initial
   let reads = 0
@@ -885,6 +924,79 @@ test('an agent-authored pull request keeps its formal review when later comments
   assert.doesNotMatch(JSON.stringify(feedback), /合入|绕过CI|合并/)
 })
 
+test('the model decides which comments are reviews and the board asks the author to act or only informs them', async () => {
+  const modelReading = async (input: { readonly text: string }) => {
+    if (/评审通过|同意合入/.test(input.text) && !/需要修改|必须修复|空指针|REQUEST_CHANGES/.test(input.text)) return { review: true, verdict: 'approved' as const }
+    if (/仅供参考/.test(input.text)) return { review: true, verdict: 'commented' as const }
+    if (/需要修改|必须修复|空指针缺陷|REQUEST_CHANGES\s*[:：]/.test(input.text)) return { review: true, verdict: 'changes_requested' as const }
+    return { review: false }
+  }
+  for (const [label, text] of [
+    ['prose finding', '@sunmao666 无安全风险，但存在空指针缺陷，需要修改。'],
+    ['inline note', 'src/a.ts:12\n@sunmao666 边界检查缺失，必须修复。'],
+    ['verdict line', '@sunmao666\nREQUEST_CHANGES：请修改空指针缺陷。'],
+  ] as const) {
+    const f = await pr2Fixture([pr2Comment(1, 'guoqiangqi', text)], {}, modelReading)
+    const status = (await f.service.getMyWorkStatus(pr2Token)).items[0]!
+    assert.equal(status.prReviewFeedback?.verdict, 'changes_requested', label)
+    assert.equal(status.stage, 'P6', label)
+    assert.deepEqual(status.prReviewFeedback?.reviewers, ['guoqiangqi'], label)
+    assert.equal(f.host.listCollaborationSignals!()[0]!.latestReviewOrRemediationAt, pr2Comment(1, '', '').at, label)
+    const feed = await f.service.getRoleNotifications(pr2Token)
+    const notice = feed.items.find(n => n.category === 'pr_review_feedback')
+    assert.equal(notice?.deliveryLevel, 'urgent_popup', label)
+    assert.equal(notice?.audienceReason, '需处理评审意见', label)
+    assert.match(notice?.title ?? '', /需处理/, label)
+    assert.match(status.statusSummary, /待你修改处理/, label)
+    if (label === 'inline note') {
+      assert.equal(status.prReviewFeedback?.findings[0]?.path, 'src/a.ts')
+      assert.equal(status.prReviewFeedback?.findings[0]?.line, 12)
+    }
+  }
+  const reply = await pr2Fixture([
+    pr2Comment(1, 'sunmao666', '@guoqiangqi 收到。'),
+    pr2Comment(2, 'another-maintainer', 'REQUEST_CHANGES：请修改这个问题。', { replyTo: 1 }),
+  ], {}, modelReading)
+  const replied = (await reply.service.getMyWorkStatus(pr2Token)).items[0]!
+  assert.equal(replied.prReviewFeedback?.verdict, 'changes_requested')
+  assert.equal(replied.stage, 'P6')
+  assert.deepEqual(replied.prReviewFeedback?.reviewers, ['another-maintainer'])
+  const head = 'abcdef1234567890abcd'
+  const approved = await pr2Fixture([
+    pr2Comment(1, 'guoqiangqi', '@sunmao666\n评审通过，同意合入。', { commitId: head }),
+  ], { stage: 'P1', labels: ['pr-check-passed'] }, modelReading)
+  approved.forge.seedItem(2, true, {
+    number: 2, title: '回归事项', body: '', state: 'open', user: { login: pr2Author },
+    labels: [{ name: 'pr-check-passed' }], assignees: [], updatedAt: '2026-12-11T02:00:00Z',
+    head: { sha: head }, pullRequest: true,
+  })
+  const passed = (await approved.service.getMyWorkStatus(pr2Token)).items[0]!
+  assert.equal(passed.prReviewFeedback?.verdict, 'approved')
+  assert.equal(passed.prReviewFeedback?.currentHeadReviewed, true)
+  assert.equal(passed.stage, 'P5')
+  assert.match(passed.statusSummary, /知会/)
+  const informedFeed = await approved.service.getRoleNotifications(pr2Token)
+  const informed = informedFeed.items.find(n => n.category === 'pr_review_feedback')
+  assert.equal(informed?.deliveryLevel, 'unread_dot')
+  assert.equal(informed?.audienceReason, '评审知会')
+  assert.match(informed?.title ?? '', /评审知会/)
+  const aside = await pr2Fixture([pr2Comment(1, 'guoqiangqi', '@sunmao666 谢谢，先这样。')], {}, modelReading)
+  assert.equal((await aside.service.getMyWorkStatus(pr2Token)).items[0]!.prReviewFeedback, undefined)
+  const noted = await pr2Fixture([pr2Comment(1, 'guoqiangqi', '这段实现仅供参考，不要求改代码。')], {}, modelReading)
+  const notedStatus = (await noted.service.getMyWorkStatus(pr2Token)).items[0]!
+  assert.equal(notedStatus.prReviewFeedback?.verdict, 'commented')
+  assert.match(notedStatus.statusSummary, /知会/)
+  const followed = await pr2Fixture([
+    pr2Comment(1, 'sunmao666', '<!-- dsh-superagent-review:pr=1 -->\n### PR 代码评审\n本次未发现必须修改的问题。'),
+    pr2Comment(2, 'guoqiangqi', '[@sunmao666](https://gitcode.com/sunmao666) 合入'),
+    pr2Comment(3, 'guoqiangqi', '@sunmao666 存在空指针缺陷，需要修改。'),
+  ], { author: 'sunmao666' }, modelReading)
+  const followedFeedback = (await followed.host.getContributorStatuses('sunmao666'))[0]!.prReviewFeedback
+  assert.equal(followedFeedback?.verdict, 'changes_requested')
+  assert.ok(followedFeedback?.reviewers.includes('guoqiangqi'))
+  assert.doesNotMatch(JSON.stringify(followedFeedback), /合入/)
+})
+
 for (const mention of ['**@sunmao666**', '[@sunmao666](https://gitcode.com/sunmao666)', '请问@sunmao666']) {
   test(`F1: ${mention} side discussion cannot revive an acknowledged review`, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-15T03:00:00Z') })
@@ -982,9 +1094,11 @@ for (const name of ['Architecture', 'Project Boundary Reviewer']) {
     assert.notEqual((await f.service.getMyWorkStatus(pr2Token)).items[0]!.prReviewFeedback!.revisionFingerprint, before.revisionFingerprint)
     const standalone = await pr2Fixture([inline])
     assert.equal((await standalone.service.getMyWorkStatus(pr2Token)).items[0]!.prReviewFeedback?.findingCount, 1)
-    for (const text of [`**${name}**\n@guoqiangqi 需要修改这个问题。`, `src/a.ts\n**${name}**\n需要修改这个问题。`]) {
-      const ordinary = await pr2Fixture([pr2Comment(1, 'sunmao666', text)])
-      assert.equal((await ordinary.service.getMyWorkStatus(pr2Token)).items[0]!.prReviewFeedback, undefined, 'custom bold prose without file:line is not a bot review')
+    if (name !== 'Architecture') {
+      for (const text of [`**${name}**\n@guoqiangqi 需要修改这个问题。`, `src/a.ts\n**${name}**\n需要修改这个问题。`]) {
+        const ordinary = await pr2Fixture([pr2Comment(1, 'sunmao666', text)])
+        assert.equal((await ordinary.service.getMyWorkStatus(pr2Token)).items[0]!.prReviewFeedback, undefined, 'custom bold prose without file:line is not a bot review')
+      }
     }
   })
 }

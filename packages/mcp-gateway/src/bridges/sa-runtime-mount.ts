@@ -179,6 +179,14 @@ export interface SaDeveloperProfileLike {
   readonly updatedAt?: string
 }
 
+export type ReviewCommentVerdict = 'approved' | 'changes_requested' | 'commented'
+
+/** Model reading of one comment: a code review, and whether the author must change code. */
+export type ReviewCommentJudgment = {
+  readonly review: boolean
+  readonly verdict?: ReviewCommentVerdict
+}
+
 export interface CreateSaPolicyEngineBridgeHostOptions {
   readonly platform?: 'gitcode' | 'github' | 'atomgit'
   readonly targetBranch?: string
@@ -203,6 +211,16 @@ export interface CreateSaPolicyEngineBridgeHostOptions {
   /** Optional L2 CANN profile enhancer (`dsh-contributor-trust-gate` + `dsh-maintainer-triage`), enabled by default unless `false` or `COMMUNITY_MCP_PROFILE_ENHANCER=0`. */
   readonly profileEnhancer?: CannProfileEnhancer | false
   /** Optional write-through sync back into SA `corpus` & `policyEngine` when MCP live checks detect closed/merged/reopened/updated items. */
+  /**
+   * Model reading for a comment that is not already a published review.
+   * Review-shaped notes and ordinary comments are both decided here.
+   * `changes_requested` asks the author to handle the review; other review verdicts only inform them.
+   */
+  readonly classifyReviewComment?: (input: {
+    readonly text: string
+    readonly actor: string
+    readonly author: string
+  }) => Promise<ReviewCommentJudgment | undefined>
   readonly syncObservedItemState?: (item: {
     readonly kind: 'issue' | 'pr'
     readonly number: number
@@ -346,6 +364,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
   let fallbackGatedForge: PolicyGatedForge | undefined
   let cachedRecentItems: { readonly expiresAt: number; readonly items: readonly IndexedCommunityItem[] } | undefined
   let cachedIssueTemplates: { readonly repoKey: string; readonly expiresAt: number; readonly items: readonly RepoIssueTemplateSummary[] } | undefined
+  const reviewJudgmentCache = new Map<string, ReviewCommentJudgment>()
   const liveItemMetaCache = new Map<string, {
     readonly expiresAt: number
     readonly kind: 'issue' | 'pr'
@@ -359,6 +378,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
     readonly conflictEpoch?: string
     readonly updatedAt?: string
     readonly commentsLoaded?: boolean
+    /** False once live comments were read and none publish an issue-verify conclusion. */
+    readonly issueVerificationPublished?: boolean
     readonly platformReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
     readonly remediationSummary?: string
     readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
@@ -647,6 +668,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const headChanged = Boolean(liveHeadSha && hit?.headSha && liveHeadSha !== hit.headSha)
     let prReviewFeedback = isTerminalState(liveState) ? undefined : hit?.platformReviewFeedback
     let commentsLoaded = !headChanged && Boolean(hit?.commentsLoaded)
+    let issueVerificationPublished = hit?.issueVerificationPublished
     let latestAuthorActivityAt: string | undefined = hit?.latestAuthorActivityAt
     let latestReviewOrRemediationAt: string | undefined = hit?.latestReviewOrRemediationAt
     let authorPushedNewCommit = headChanged || hit?.authorPushedNewCommit
@@ -665,14 +687,18 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const loadedComments = await forge.comments(number, kind === 'pr').catch(() => undefined)
       const comments = loadedComments ?? []
       commentsLoaded = loadedComments !== undefined
+      if (loadedComments) {
+        issueVerificationPublished = loadedComments.some(comment => publishesIssueVerification(comment.text ?? ''))
+      }
       const author = liveAuthor ?? ''
       if (needsRemediation) {
         remediationSummary = extractGovernanceRemediationSummary(comments, author)
       }
+      const reviewJudgments = kind === 'pr' ? await reviewJudgmentsFor(comments, author, forge.login) : new Map<string, ReviewCommentJudgment>()
       if (kind === 'pr') {
-        prReviewFeedback = extractPublishedPrReviewFeedback(number, comments, author, forge.login, liveHeadSha)
+        prReviewFeedback = extractPublishedPrReviewFeedback(number, comments, author, forge.login, liveHeadSha, reviewJudgments)
       }
-      const collab = extractCollaborationCommentSignals(comments, author, liveHeadSha, forge.login)
+      const collab = extractCollaborationCommentSignals(comments, author, liveHeadSha, forge.login, reviewJudgments)
       latestAuthorActivityAt = collab.latestAuthorActivityAt
       latestReviewOrRemediationAt = collab.latestReviewOrRemediationAt
       // Legacy comments have no commit_id. After observing a push, do not recycle an
@@ -711,6 +737,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ...(typeof liveMergeable === 'boolean' ? { mergeable: liveMergeable } : {}),
       ...(liveUpdatedAt ? { updatedAt: liveUpdatedAt } : {}),
       ...(commentsLoaded ? { commentsLoaded } : {}),
+      ...(issueVerificationPublished !== undefined ? { issueVerificationPublished } : {}),
       ...(prReviewFeedback ? { platformReviewFeedback: prReviewFeedback } : {}),
       ...(remediationSummary ? { remediationSummary } : {}),
       ...(prReviewFeedback && !authorPushedNewCommit ? { prReviewFeedback } : {}),
@@ -753,7 +780,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
 
   // Only published platform states and standalone review markers bypass discussion filtering.
   const publishedReviewStates = new Set(['approved', 'approve', 'changes_requested', 'commented', 'comment', 'request_changes', 'dismissed'])
-  const aiReviewRx = /<!--\s*dsh-superagent-review(?::[^>]*|\s*)-->|^\s*\*\*(?:Correctness|Security|Maintainability|Performance|Style)\*\*\s*$|^\s*###\s+(?:PR\s*)?(?:增量)?代码评审[^\n]*$|^\s*(?:#{1,6}\s+)?(?:\*\*)?REVIEW\s+SUMMARY(?:\*\*)?\s*[:：]?\s*$/im
+  const aiReviewRx = /<!--\s*dsh-superagent-review(?::[^>]*|\s*)-->|^\s*\*\*(?:Correctness|Security|Maintainability|Performance|Architecture|Style|正确性|安全性|可维护性|性能|架构|规范)\*\*\s*$|^\s*###\s+(?:PR\s*)?(?:增量)?代码评审[^\n]*$|^\s*(?:#{1,6}\s+)?(?:\*\*)?REVIEW\s+SUMMARY(?:\*\*)?\s*[:：]?\s*$/im
+  const publishesIssueVerification = (text: string): boolean =>
+    /<!--\s*dsh-superagent-(?:issue-verify|auto-responder)\b/i.test(text)
+    && /Issue 有效性验证|issue-verify/i.test(text)
   const stripCommentExamples = (text: string): string => text
     .replace(/^\s*>[^\n]*(?:\n|$)/gm, '')
     .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm, ' ')
@@ -765,7 +795,40 @@ export function createSaPolicyEngineBridgeGatewayHost(
   // Forge flattens a published line comment into file:line + the reviewer's standalone heading.
   const inlineAiReviewRx = /^[\p{L}\p{N}_.\-/ ]+\.[A-Za-z0-9_+-]+:\d+\r?\n\*\*[^*\r\n]+\*\*\s+\S/u
 
-  const classifyCollaborationComments = (comments: readonly CollaborationComment[], authorLogin: string, botLogin?: string, channel: 'review' | 'collaboration' = 'review') => {
+  const reviewJudgmentsFor = async (
+    comments: readonly CollaborationComment[],
+    authorLogin: string,
+    botLogin?: string,
+  ): Promise<Map<string, ReviewCommentJudgment>> => {
+    const classify = options.classifyReviewComment
+    const judgments = new Map<string, ReviewCommentJudgment>()
+    if (!classify) return judgments
+    const author = authorLogin.trim().toLowerCase()
+    const bot = botLogin?.trim().toLowerCase()
+    for (const comment of comments) {
+      if (comment.id == null) continue
+      const actor = comment.actor.trim().toLowerCase()
+      if (!actor || actor === author || (bot && actor === bot)) continue
+      const text = stripCommentExamples(comment.text ?? '').trim()
+      if (!text) continue
+      const state = (comment.reviewState ?? comment.state)?.trim().toLowerCase()
+      if ((state && publishedReviewStates.has(state)) || aiReviewRx.test(text) || /^\s*\/(?:lgtm|approve)\s*$/im.test(text)) continue
+      const key = `${comment.id}:${createHash('sha256').update(text).digest('hex').slice(0, 16)}`
+      let judgment = reviewJudgmentCache.get(key)
+      if (!judgment) {
+        try {
+          judgment = await classify({ text, actor: comment.actor, author: authorLogin }) ?? undefined
+        } catch {
+          judgment = undefined
+        }
+        if (judgment) reviewJudgmentCache.set(key, judgment)
+      }
+      if (judgment) judgments.set(String(comment.id), judgment)
+    }
+    return judgments
+  }
+
+  const classifyCollaborationComments = (comments: readonly CollaborationComment[], authorLogin: string, botLogin?: string, channel: 'review' | 'collaboration' = 'review', judgments?: ReadonlyMap<string, ReviewCommentJudgment>) => {
     const author = authorLogin.trim().toLowerCase()
     const bot = botLogin?.trim().toLowerCase()
     const rows = comments.map(comment => {
@@ -779,13 +842,17 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const mentions = commentMentions(text).map(login => login.toLowerCase())
       const addressesAuthor = actor !== bot && mentions.includes(author)
       const command = /^\s*\/(?:lgtm|approve)\s*$/im.test(text)
+      const judgment = comment.id != null ? judgments?.get(String(comment.id)) : undefined
+      const modelReview = judgment?.review === true
       // Author replies to reviewers are part of the review loop, not third-party side discussion.
+      // The model, not a keyword list, decides whether a mention or a direct comment is a review.
       const excluded = state === 'pending' || (!formal && (
         Boolean(bot && actor === bot)
-        || (actor !== author && mentions.some(login => login !== author) && !mentions.includes(author) && !command)
+        || judgment?.review === false
+        || (actor !== author && mentions.some(login => login !== author) && !mentions.includes(author) && !command && !modelReview)
       ))
       const commit = reviewedCommit(text, comment.commitId)
-      return { comment, text, commit, reviewState, isAiReview, isRemediationReceipt, addressesAuthor, formal, excluded }
+      return { comment, text, commit, reviewState, isAiReview, isRemediationReceipt, addressesAuthor, formal, modelReview, judgment, excluded }
     })
     // Resolve reply chains independently of endpoint order or missing timestamps.
     const excludedIds = new Set(rows.filter(r => r.excluded && r.comment.id != null).map(r => String(r.comment.id)))
@@ -793,7 +860,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     while (changed) {
       changed = false
       for (const row of rows) {
-        if (row.excluded || row.formal || row.addressesAuthor || row.comment.actor.trim().toLowerCase() === author) continue
+        if (row.excluded || row.formal || row.modelReview || row.addressesAuthor || row.comment.actor.trim().toLowerCase() === author) continue
         const targets = [row.comment.inReplyTo, row.comment.replyTo]
           .map(target => typeof target === 'object' ? target?.id : target)
         if (!targets.some(target => target != null && excludedIds.has(String(target)))) continue
@@ -810,6 +877,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
     Correctness: '正确性', Security: '安全性', Maintainability: '可维护性',
     Performance: '性能', Architecture: '架构', Style: '规范',
   }
+  const reviewCategoryPattern = Object.entries(reviewCategoryLabels).flatMap(([en, zh]) => [en, zh]).join('|')
+  const canonicalReviewCategory = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined
+    const trimmed = raw.trim()
+    const english = Object.keys(reviewCategoryLabels).find(key => key.toLowerCase() === trimmed.toLowerCase())
+    if (english) return english
+    return Object.entries(reviewCategoryLabels).find(([, label]) => label === trimmed)?.[0]
+  }
 
   const extractPublishedPrReviewFeedback = (
     prNumber: number,
@@ -817,6 +892,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     authorLogin: string,
     botLogin?: string,
     liveHeadSha?: string,
+    judgments?: ReadonlyMap<string, ReviewCommentJudgment>,
   ): ContributorWorkItemStatus['prReviewFeedback'] | undefined => {
     const boilerplateRx = /###\s*(?:维护者分诊与指派|PR\s*评审指派确认|负责人指派确认|维护者确认跟踪|同根问题归并确认)/
     const revisionSource: unknown[] = []
@@ -824,7 +900,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     let verdict: 'changes_requested' | 'commented' | 'approved' = 'commented'
 
     let currentHeadReviewed = false
-    for (const { comment: c, text: signalText, commit, reviewState, isAiReview, isRemediationReceipt } of classifyCollaborationComments(comments, authorLogin, botLogin)) {
+    for (const { comment: c, text: signalText, commit, reviewState, isAiReview, isRemediationReceipt, judgment } of classifyCollaborationComments(comments, authorLogin, botLogin, 'review', judgments)) {
       if (commit && liveHeadSha && !matchesReviewedHead(commit, liveHeadSha)) continue
       const text = (c.text ?? '').replace(/^\s*>[^\n]*(?:\n|$)/gm, '').trim()
       if (isRemediationReceipt || (!signalText && !reviewState) || boilerplateRx.test(text)) continue
@@ -832,11 +908,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
       // Ignore non-review bot comments (e.g. issue-check / pr-check / guard / dedup / auto-responder / delegation acks)
       const isNonReviewPlugin = /<!--\s*dsh-superagent-(?:issue-check|pr-check|guard|dedup|auto-responder|issue-verify|triage|delegation|stale)/i.test(text)
       if (isNonReviewPlugin && !isAiReview && !reviewState) continue
-      // A later instruction to the agent is not a new review, even when the agent opened the pull request.
+      // Without a model reading, an @agent instruction stays out of the review. A reading can keep a real review.
       const bot = botLogin?.trim().toLowerCase()
       const mentionsBot = Boolean(bot && commentMentions(signalText).some(name => name.toLowerCase() === bot))
       const approvalCommand = /^\s*\/(?:lgtm|approve)\s*$/im.test(signalText)
-      if (mentionsBot && !isAiReview && !reviewState && !approvalCommand) continue
+      if (mentionsBot && !isAiReview && !reviewState && !approvalCommand && !judgment?.review) continue
       if (!isAiReview && !reviewState && !isOtherHuman) continue
 
       const leadingLoc = /^([\p{L}\p{N}_.\-/ ]+\.[A-Za-z0-9_+-]+)(?::(\d+))?\r?\n/u.exec(text)
@@ -845,9 +921,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const rawLine = leadingLoc?.[2] ?? inlineLoc?.[2]
       const findingLine = rawLine && /^\d+$/.test(rawLine) ? Number(rawLine) : undefined
       const bodyWithoutLeadingLoc = leadingLoc ? text.slice(leadingLoc[0].length) : text
-      const catMatch = /\*\*(Correctness|Security|Maintainability|Performance|Architecture|Style)\*\*|^\s*\[?(Correctness|Security|Maintainability|Performance|Architecture|Style)\]?(?:[:：]|\s)/i.exec(bodyWithoutLeadingLoc)
-      const rawCategory = catMatch?.[1] ?? catMatch?.[2]
-      const category = rawCategory ? rawCategory[0]!.toUpperCase() + rawCategory.slice(1).toLowerCase() : undefined
+      const catMatch = new RegExp(`\\*\\*(${reviewCategoryPattern})\\*\\*|^\\s*\\[?(${reviewCategoryPattern})\\]?(?:[:：]|\\s)`, 'i').exec(bodyWithoutLeadingLoc)
+      const category = canonicalReviewCategory(catMatch?.[1] ?? catMatch?.[2])
       const cleaned = bodyWithoutLeadingLoc
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/>\s*This is by an automated agent,\s*not a human\./gi, ' ')
@@ -859,8 +934,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
         .trim()
       if (!cleaned && !reviewState) continue
 
-      if (commit && liveHeadSha && (isAiReview || reviewState) && reviewState !== 'dismissed') currentHeadReviewed = true
-      const conclusion = reviewConclusion(signalText, reviewState)
+      if (commit && liveHeadSha && reviewState !== 'dismissed' && (isAiReview || reviewState || judgment?.review || approvalCommand)) currentHeadReviewed = true
+      const conclusion = judgment?.review && judgment.verdict ? judgment.verdict : reviewConclusion(signalText, reviewState)
       // When dates are missing or equal, endpoint order alone cannot resolve a change request.
       if (verdict === 'changes_requested' && conclusion === 'approved') {
         const previousAt = parseTimestampMs(reviewFindings.at(-1)?.updatedAt)
@@ -873,7 +948,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (conclusion !== 'commented' || verdict === 'approved' || reviewState === 'dismissed') verdict = conclusion
 
       revisionSource.push([c.id ?? null, c.at ?? null, c.actor, c.text, reviewState, commit])
-      const plainExcerpt = (category ? cleaned.replace(/^(?:\[?(?:Correctness|Security|Maintainability|Performance|Architecture|Style)\]?\s*[:：]?\s*)+/i, '') : cleaned)
+      const plainExcerpt = (category ? cleaned.replace(new RegExp(`^(?:\\[?(?:${reviewCategoryPattern})\\]?\\s*[:：]?\\s*)+`, 'i'), '') : cleaned)
         .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
       reviewFindings.push({
         reviewer: isAiReview && !isOtherHuman ? 'AI 评审专家' : c.actor,
@@ -940,6 +1015,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     authorLogin: string,
     liveHeadSha?: string,
     botLogin?: string,
+    judgments?: ReadonlyMap<string, ReviewCommentJudgment>,
   ): {
     readonly latestAuthorActivityAt?: string
     readonly latestReviewOrRemediationAt?: string
@@ -963,7 +1039,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     let sawOlderCommit = false
     let sawCurrentCommit = false
 
-    for (const { comment: c, text, formal, commit } of classifyCollaborationComments(comments, authorLogin, botLogin, 'collaboration')) {
+    for (const { comment: c, text, formal, commit, judgment } of classifyCollaborationComments(comments, authorLogin, botLogin, 'collaboration', judgments)) {
       const actor = (c.actor ?? '').trim()
       const actorLower = actor.toLowerCase()
       const at = (c.at ?? '').trim()
@@ -1000,7 +1076,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
         else sawOlderCommit = true
       }
 
-      if (formal || reviewOrRemediationRx.test(text) || (authorLower && actorLower !== authorLower && !isAutomated && /LGTM|建议修改|需要修改|请修改|问题|bug|nit/i.test(text))) {
+      const modelConversation = judgment?.review === false && !formal
+      if (!modelConversation && (formal || judgment?.review || reviewOrRemediationRx.test(text) || (authorLower && actorLower !== authorLower && !isAutomated && /LGTM|建议修改|需要修改|请修改|问题|bug|nit/i.test(text)))) {
         if (!latestReviewOrRemediationAt || at >= latestReviewOrRemediationAt) {
           latestReviewOrRemediationAt = at
         }
@@ -2040,10 +2117,18 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const isQuarantined = lowerLabels.includes('needs-human-review')
         const checkFailed = lowerLabels.includes('issue-check-failed') || lowerLabels.includes('pr-check-failed')
         const isDuplicate = lowerLabels.includes('duplicate')
-        const issueVerifyRaw = item.kind === 'issue' ? options.getIssueVerification?.(item.number) : undefined
-        const issueVerifyVerdict = issueVerifyRaw?.verdict?.trim().toLowerCase()
+        const verificationPublished = liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.issueVerificationPublished
+        const issueVerifyRaw = item.kind === 'issue' && verificationPublished !== false
+          ? options.getIssueVerification?.(item.number)
+          : undefined
+        const rawVerifyVerdict = issueVerifyRaw?.verdict?.trim().toLowerCase()
+        const issueVerifyVerdict = rawVerifyVerdict === 'needs_more_info' ? 'needs_info' : rawVerifyVerdict
         const isOutOfScope = issueVerifyVerdict === 'out_of_scope'
         const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
+        const documentationIssue = item.kind === 'issue' && (
+          item.labels.some(label => /(?:^|[/:-])(?:docs?|documentation|文档)(?:$|[/:-])/i.test(label) || /kind\/docs|area\/docs/i.test(label))
+          || /文档|指南|用词|措辞|体验需求|\.md\b/i.test(`${item.title}\n${item.body}`)
+        )
         if (item.kind === 'pr') prReviewFeedback = await resolveLiveReview(item.number)
         const effectiveStage = effectiveItemStage({ ...item, state: effectiveState, labels: effectiveLabels }, prReviewFeedback?.verdict, prReviewFeedback?.currentHeadReviewed)
         const checkStatus = item.kind === 'pr' && forge?.checkStatus
@@ -2089,13 +2174,13 @@ export function createSaPolicyEngineBridgeGatewayHost(
                 ? '疑似重复单（待确认归并或复议）'
                 : isOutOfScope
                   ? '有效性验证：已判定超出本仓范围（待核对归属）'
-                  : isVerifyInvalid
-                    ? '有效性验证：待补充有效复现依据'
+              : isVerifyInvalid
+                ? (documentationIssue ? '有效性验证：待补充文档依据' : '有效性验证：待补充有效复现依据')
                     : hasPrReviewAction
                       ? '收到 PR 代码评审意见（待你修改处理）'
                       : hasPrReviewApproved
-                        ? 'PR 代码评审已通过'
-                        : prReviewFeedback ? '收到 PR 评审意见（已评论）'
+                        ? 'PR 代码评审已通过（知会）'
+                        : prReviewFeedback ? '收到 PR 评审意见（已评论·知会）'
                           : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突` : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
           waitingReason: isQuarantined
             ? (remediationSummary
@@ -2136,7 +2221,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
               : isOutOfScope
                 ? '请核对归属仓库并在对应项目提交，或补充证明属于本仓代码的复现依据'
                 : isVerifyInvalid
-                  ? '请按原帖有效性验证说明补充本仓可复现环境与代码证据'
+                  ? (documentationIssue
+                    ? '请按原帖说明补充尚缺的文档位置、章节或原文片段，不必提供运行日志'
+                    : '请按原帖有效性验证说明补充本仓可复现环境与代码证据')
                   : hasPrReviewAction
                     ? '请查看下方 PR 评审意见并在本地修改后推送更新，或一键发送至本地 Coding Agent 原位修复'
                     : redactedLogSummary
@@ -2149,9 +2236,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
             instruction: '若确认属于误拦或存在独立根因反例，可通过 MCP 提交结构化复议依据，请求维护者添加 guard-override / dedup-override 标签放行。',
           },
           linkedGoalTicketId: publicRef,
-          ...(issueVerifyRaw?.verdict ? {
+          ...(issueVerifyVerdict ? {
             issueVerification: {
-              verdict: issueVerifyRaw.verdict,
+              verdict: issueVerifyVerdict,
               ...(issueVerifyRaw.summary ? { summary: redactDiagnosticText(issueVerifyRaw.summary, 240) } : {}),
             },
           } : {}),
@@ -2805,6 +2892,7 @@ export interface SaMcpProjectMountTarget {
   readonly getPrecheckRules?: () => HostPrecheckRules
   readonly getDeveloperProfile?: (login: string) => SaDeveloperProfileLike | undefined
   readonly profileEnhancer?: CannProfileEnhancer | false
+  readonly classifyReviewComment?: CreateSaPolicyEngineBridgeHostOptions['classifyReviewComment']
   readonly syncObservedItemState?: CreateSaPolicyEngineBridgeHostOptions['syncObservedItemState']
 }
 
@@ -2861,6 +2949,7 @@ export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOption
       ...(target.getPrecheckRules ? { getPrecheckRules: target.getPrecheckRules } : {}),
       ...(target.getDeveloperProfile ? { getDeveloperProfile: target.getDeveloperProfile } : {}),
       ...(target.profileEnhancer !== undefined ? { profileEnhancer: target.profileEnhancer } : {}),
+      ...(target.classifyReviewComment ? { classifyReviewComment: target.classifyReviewComment } : {}),
       ...(target.syncObservedItemState ? { syncObservedItemState: target.syncObservedItemState } : {}),
     })
     const targetAuth = new GitcodeIdentityResolver({

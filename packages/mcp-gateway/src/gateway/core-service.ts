@@ -441,11 +441,14 @@ export class CommunityMcpGatewayService {
       }
 
       if (prRules.issueVerifyEnabled) {
+        const documentationSubmission = /文档|指南|用词|措辞|体验需求|\.md\b|kind\/docs/i.test(combinedText)
         findings.push({
           severity: 'info',
           code: 'ISSUE_VERIFY_ACTIVE',
           message: `本仓已开启远端有效性验证${prRules.sourceAttributionEnabled ? '与源码归因' : ''}（issue-verify）。`,
-          remediation: '建议明确指明本仓受影响的模块、文件路径或命令输出，避免被误判为超出本仓范围（out_of_scope）。',
+          remediation: documentationSubmission
+            ? '请在正文保留文档路径、章节或行号。若仍无法定位，只补充原文片段，不必提供运行日志。'
+            : '建议写明受影响的模块、文件路径或关键报错，避免被误判为不属于本仓库。',
         })
       }
     } else {
@@ -2067,13 +2070,13 @@ export class CommunityMcpGatewayService {
           category: 'pr_review_feedback',
           severity: needFix ? 'action_needed' : fb.verdict === 'approved' ? 'success' : 'info',
           actionIntent: needFix ? 'modify' : 'fyi',
-          audienceReason: '你是作者',
+          audienceReason: needFix ? '需处理评审意见' : '评审知会',
           targetKind: 'pr',
           targetNumber: st.number,
           targetTitle: st.title,
           title: needFix
-            ? `PR #${st.number} 收到 ${fb.findingCount} 条评审意见 · ${fb.verdictLabel}`
-            : fb.verdict === 'approved' ? `PR #${st.number} 评审已通过` : `PR #${st.number} 收到评审意见 · 已评论`,
+            ? `PR #${st.number} 评审要求修改，需处理`
+            : `PR #${st.number} 评审知会 · ${fb.verdictLabel}`,
           summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条评审意见`,
           ...(needFix ? { recommendedAction: st.nextContributorAction || '请按评审意见修改代码并推送新提交，系统将自动触发增量复审。' } : {}),
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
@@ -2138,7 +2141,7 @@ export class CommunityMcpGatewayService {
         || lowerLabels.includes('needs-human-review')
         || lowerLabels.includes('duplicate')
       const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
-      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info'
+      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info' || verifyVerdict === 'needs_more_info'
       const auditSource = ctx.recentAuditReceipts.length > 0 ? ctx.recentAuditReceipts : this.host.listAuditReceipts()
       const targetReceipts = auditSource
         .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))

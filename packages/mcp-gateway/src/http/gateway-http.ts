@@ -369,7 +369,7 @@ export function createGatewayRequestHandler(
           Boolean(i.ciDiagnosis)
           || Boolean(i.mergeConflict)
           || Boolean(i.prReviewFeedback && i.prReviewFeedback.verdict === 'changes_requested')
-          || ['out_of_scope', 'invalid', 'needs_info'].includes(i.issueVerification?.verdict ?? '')
+          || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(i.issueVerification?.verdict ?? '')
           || /待补充|待整改|未通过|复核|重复|待你修改|待你核对|待核对|超出本仓范围/.test(i.statusSummary)
           || (i.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(i.statusSummary)),
         )

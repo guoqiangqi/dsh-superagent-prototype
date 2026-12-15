@@ -477,11 +477,16 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
         })),
       }
     : undefined
+  const issueCheckPassed = item.kind === 'issue'
+    && item.labels.some(label => /^issue-check-passed$/i.test(label))
+    && !item.labels.some(label => /^(?:issue-check-failed|needs-human-review|duplicate)$/i.test(label))
   const contributorPrompt = item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested'
     ? `目标 ${platformPrefix}repository=${repository}，kind=pr，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 获取结构化 reviewFeedback（共 ${reviewFeedback.findingCount} 条评审意见），逐项定位对应文件与行号修复并跑通本地检查后推送更新。`
     : reviewFeedback?.verdict === 'commented'
       ? `目标 ${platformPrefix}repository=${repository}，kind=pr，number=${item.number}。请调用 community_get_item_journey 核对最新评审评论和对应行号，区分本次要求与可另行跟踪的建议。`
-      : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`
+      : issueCheckPassed
+        ? `目标 ${platformPrefix}repository=${repository}，kind=issue，number=${item.number}。规范检查已通过。请阅读原帖已发布说明，只处理维护者明确点名且原文尚未提供的事项。`
+        : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`
   const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: effectiveItemStage(item, feedback?.verdict, feedback?.currentHeadReviewed), visibility: 'contributor_public', swimlanes, ...(reviewFeedback ? { reviewFeedback } : {}),
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
       const event = [...eventsList].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id).find(e => (e.plugin === plugins[i] || (plugins[i] === 'review' && e.plugin === 'reviewer')) && PUBLIC_PLUGINS.has(e.plugin))
@@ -495,7 +500,7 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
       const evidence = passed ? '已记录明确通过的检查结果' : review && verdict === 'changes_requested' ? (item.state === 'open' ? '评审要求修改，尚未闭环' : '历史评审曾要求修改，事项已结束') : review && verdict === 'commented' ? '已观测到评审评论，尚无明确批准记录' : review && item.state === 'merged' ? '已合入，尚无明确批准记录' : '缺少可量化的公开验证结果'
       return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence }
     }) }],
-    nextActions: item.state !== 'open' ? [] : [{ label: item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
+    nextActions: item.state !== 'open' ? [] : [{ label: item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : reviewFeedback?.verdict === 'commented' ? '交给 Coding Agent 核对评审' : issueCheckPassed ? '交给 Coding Agent 核对公开说明' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
   const safe = sanitizeStrings(view)
   if (process.env.NODE_ENV !== 'production' && detectPublicDesensitizationViolation(JSON.stringify(safe)).violated) throw new Error('Public decision view contains internal metrics')
   return safe

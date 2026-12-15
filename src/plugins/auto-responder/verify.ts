@@ -64,11 +64,11 @@ export function verdictLabel(verdict: ValidityVerdict): string {
 }
 
 const VERDICT_TITLE: Record<ValidityVerdict, string> = {
-  valid: '已确认有效（Confirmed）',
-  already_fixed: '疑似已在最新代码修复（Already Fixed）',
-  expected_behavior: '属于预期行为或配置问题（Expected Behavior）',
-  out_of_scope: '超出本仓库职责范围（Out of Scope）',
-  needs_more_info: '需补充信息确认（Needs Confirmation）',
+  valid: '已确认有效',
+  already_fixed: '疑似已在最新代码修复',
+  expected_behavior: '属于预期行为或配置问题',
+  out_of_scope: '超出本仓库职责范围',
+  needs_more_info: '需补充信息后确认',
 }
 
 type IssueContext = Pick<CorpusItem, 'title' | 'body' | 'labels'>
