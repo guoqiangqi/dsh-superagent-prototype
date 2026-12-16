@@ -107,6 +107,21 @@ test('twin demo stage repo slugs map read-only ONLY via explicit repoAliases or 
   })
   assert.equal(res?.redlineTriggered, false)
   assert.equal(res?.trustScore, 100)
+
+  // 3. When the external JSON snapshot already has an authoritative record for (repo, author),
+  // a sparse local inlineProfile must NOT clobber the snapshot history.
+  const preserved = await aliasedEnhancer.evaluateContributor({
+    platform: 'gitcode',
+    repository: 'oss-compass-cann-demo/ops-nn-stage-b',
+    kind: 'pr',
+    number: 10,
+    author: 'wangpengbo26',
+    title: 'Fix ForeachAdd',
+    body: '',
+    changedFiles: ['ops/foreach_add.cc'],
+    inlineProfile: { handle: 'wangpengbo26', total_prs_submitted: 0, closed_prs_total: 0, merged_prs_count: 0 },
+  })
+  assert.equal(preserved?.trustScore, 100)
 })
 
 test('3088 gateway HTTP handler rejects text/plain and form-urlencoded simple-CORS POST requests with 415 (B3)', async t => {

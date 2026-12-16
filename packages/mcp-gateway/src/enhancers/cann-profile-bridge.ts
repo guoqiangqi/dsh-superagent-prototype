@@ -15,7 +15,7 @@
  * - Optional enhancer worker failures degrade gracefully (`undefined` or exact pinned fixture) and never block core collaboration service startup.
  */
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -791,6 +791,7 @@ export class CannProfileEnhancer {
   private readonly repoAliases?: Readonly<Record<string, string>>
   private readonly cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
+  private readonly jsonStoreHandleIndex = new Map<string, { readonly mtimeMs: number; readonly byRepo: Map<string, Set<string>> }>()
 
   private trustFnPromise?: Promise<TrustGateFn | null>
   private triageFnPromise?: Promise<TriageFn | null>
@@ -880,6 +881,44 @@ export class CannProfileEnhancer {
     return this.triageFnPromise
   }
 
+  private jsonStoreHasAuthor(storePath: string, normalizedRepo: string, author: string): boolean {
+    if (!storePath.toLowerCase().endsWith('.json')) return false
+    const cleanAuthor = author.trim().replace(/^@+/, '').toLowerCase()
+    const cleanRepo = normalizedRepo.trim().toLowerCase()
+    if (!cleanAuthor || !cleanRepo) return false
+    const absPath = resolve(storePath)
+    let mtimeMs: number
+    try {
+      mtimeMs = statSync(absPath).mtimeMs
+    } catch {
+      return false
+    }
+    let entry = this.jsonStoreHandleIndex.get(absPath)
+    if (!entry || entry.mtimeMs !== mtimeMs) {
+      const byRepo = new Map<string, Set<string>>()
+      try {
+        const parsed = JSON.parse(readFileSync(absPath, 'utf8')) as Record<string, any>
+        const repos = parsed?.repositories && typeof parsed.repositories === 'object'
+          ? parsed.repositories as Record<string, any>
+          : {}
+        for (const [repoKey, repoVal] of Object.entries(repos)) {
+          const set = new Set<string>()
+          const list = Array.isArray(repoVal?.profiles) ? repoVal.profiles : []
+          for (const item of list) {
+            const h = typeof item?.handle === 'string' ? item.handle.trim().replace(/^@+/, '').toLowerCase() : ''
+            if (h) set.add(h)
+          }
+          byRepo.set(repoKey.trim().toLowerCase(), set)
+        }
+      } catch {
+        // Leave empty on malformed JSON; worker will report cleanly.
+      }
+      entry = { mtimeMs, byRepo }
+      this.jsonStoreHandleIndex.set(absPath, entry)
+    }
+    return entry.byRepo.get(cleanRepo)?.has(cleanAuthor) ?? false
+  }
+
   /**
    * Evaluates contributor trust & anti-spam signals using `dsh-contributor-trust-gate` v0.3.0.
    * Supports both persisted store (`store_path`) and live inline `profile` projection from SA `corpus.sqlite`.
@@ -911,12 +950,17 @@ export class CannProfileEnhancer {
         : undefined
       if (!fn || (!canUseStore && !hasInline)) return fallback()
 
+      const normalizedRepo = normalizeRepoSlug(workItem.repository, this.repoAliases)
+      // When the external read-only snapshot already has an authoritative record for (repo, author),
+      // avoid overlaying sparse local-only inlineProfile counts that would overwrite real history.
+      const storeAuthoritative = canUseStore && this.jsonStoreHasAuthor(storePath, normalizedRepo, workItem.author)
+
       let raw: Record<string, any>
       try {
         raw = await fn({
           work_item: {
             platform,
-            repository: normalizeRepoSlug(workItem.repository, this.repoAliases),
+            repository: normalizedRepo,
             kind: workItem.kind,
             number: workItem.number,
             author: workItem.author,
@@ -926,7 +970,7 @@ export class CannProfileEnhancer {
             ...(workItem.changedFiles ? { changed_files: [...workItem.changedFiles] } : {}),
           },
           ...(canUseStore ? { store_path: resolve(storePath), require_repository_match: true } : {}),
-          ...(hasInline ? { profile: workItem.inlineProfile } : {}),
+          ...(hasInline && !storeAuthoritative ? { profile: workItem.inlineProfile } : {}),
           evaluated_at: evaluatedAt,
           llm_mode: 'deterministic',
         }, undefined, { pythonPath: this.pythonPath, timeoutMs: this.timeoutMs })
