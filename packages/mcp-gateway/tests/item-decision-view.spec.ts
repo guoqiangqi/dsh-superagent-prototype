@@ -749,3 +749,65 @@ test('short-circuited and policy-disabled capabilities render as muted placehold
   assert.equal(assistedFixCard.enabled, false)
   assert.equal(assistedFixCard.executionState, 'disabled')
 })
+
+test('guard-override upgrades 准入风控检查 to done, unlabeled set_labels does not leak into disabled 自动分类打标, and markdown summary is sanitized', () => {
+  const overriddenIssue: IndexedCommunityItem = {
+    ...item,
+    kind: 'issue',
+    number: 46,
+    state: 'open',
+    stage: 'I1',
+    title: 'Bug report after guard-override',
+    labels: ['guard-override', 'issue-check-failed'],
+  }
+  const trace: TargetDecisionTrace = {
+    ...emptyTrace,
+    pipelineEvents: {
+      truncated: false,
+      events: [
+        { id: 1, plugin: 'intake-guard', outcome: 'rate_limited', blocked: true, savedWork: true, detail: '提交频率超出限额', createdAt: '2026-12-16T10:49:09Z' },
+        { id: 2, plugin: 'issue-check', outcome: 'failed', blocked: true, savedWork: false, detail: '### 提交内容检查：未通过\n| 检查项 | 检查结果 |\n| --- | --- |\n| 复现步骤 | 缺失 |', createdAt: '2026-12-16T10:50:12Z' },
+      ],
+    },
+    decisions: [
+      {
+        id: 10,
+        decisionKey: 'dk-set-labels-only',
+        action: 'set_labels',
+        targetKind: 'issue',
+        targetNumber: 46,
+        outcome: 'executed',
+        reason: 'issue-check applied issue-check-failed label',
+        createdAt: '2026-12-16T10:50:12Z',
+        updatedAt: '2026-12-16T10:50:12Z',
+      },
+    ],
+  }
+  const view = buildFullItemDecisionView(
+    overriddenIssue,
+    'oss-compass-cann-demo/ops-nn',
+    trace,
+    {},
+    undefined,
+    'gitcode',
+    {
+      'intake-guard': true,
+      'intake-dedup': true,
+      'issue-check': true,
+      'dsh-contributor-trust-gate': true,
+      'issue-triage-label': false,
+    },
+  )
+  const guardCard = view.swimlanes[0]!.cards.find(c => c.title === '准入风控检查')!
+  assert.equal(guardCard.status, 'done')
+  assert.match(guardCard.summary, /guard-override|核验放行/)
+
+  const checkCard = view.swimlanes[0]!.cards.find(c => c.title === 'Issue 规范检查')!
+  assert.equal(checkCard.status, 'blocked')
+  assert.doesNotMatch(checkCard.summary, /###|\|\s*---/)
+
+  const labelCard = view.swimlanes[2]!.cards.find(c => c.title === '自动分类打标')!
+  assert.equal(labelCard.enabled, false)
+  assert.equal(labelCard.executionState, 'disabled')
+  assert.equal(labelCard.status, 'skipped')
+})

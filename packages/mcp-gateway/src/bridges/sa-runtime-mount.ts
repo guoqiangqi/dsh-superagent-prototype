@@ -697,7 +697,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
       const author = liveAuthor ?? ''
       if (needsRemediation) {
-        remediationSummary = extractGovernanceRemediationSummary(comments, author)
+        remediationSummary = extractGovernanceRemediationSummary(comments, author, lowerLabels)
       }
       const reviewJudgments = kind === 'pr' ? await reviewJudgmentsFor(comments, author, forge.login) : new Map<string, ReviewCommentJudgment>()
       if (kind === 'pr') {
@@ -1020,12 +1020,38 @@ export function createSaPolicyEngineBridgeGatewayHost(
   }
 
   const extractGovernanceRemediationSummary = (
-    comments: readonly { readonly actor: string; readonly text: string }[],
+    comments: readonly { readonly actor: string; readonly text: string; readonly at?: string }[],
     authorLogin: string,
+    lowerLabels: readonly string[] = [],
   ): string | undefined => {
-    const markerRx = /<!--\s*(?:dsh-superagent-(?:issue-check|pr-check|guard|dedup)|community-collab:)/i
-    const candidate = [...comments].reverse().find(c => markerRx.test(c.text))
-      ?? [...comments].reverse().find(c => c.actor.toLowerCase() !== authorLogin.toLowerCase() && c.text.trim().length > 0)
+    // Sort newest-first regardless of platform API sort direction (GitCode returns newest-first, GitHub oldest-first).
+    const sorted = [...comments].sort((a, b) => {
+      const ta = Date.parse(a.at ?? '')
+      const tb = Date.parse(b.at ?? '')
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+      return 0
+    })
+    const preferredRx: RegExp[] = []
+    if (lowerLabels.includes('issue-check-failed')) {
+      preferredRx.push(/<!--\s*dsh-superagent-issue-check\b|###\s*提交内容检查|Issue\s*规范性?检查/i)
+    }
+    if (lowerLabels.includes('pr-check-failed')) {
+      preferredRx.push(/<!--\s*dsh-superagent-pr-check\b|PR\s*规范性?检查/i)
+    }
+    if (lowerLabels.includes('duplicate')) {
+      preferredRx.push(/<!--\s*dsh-superagent-dedup\b|同根查重|疑似重复/i)
+    }
+    const genericMarkerRx = /<!--\s*(?:dsh-superagent-(?:issue-check|pr-check|guard|dedup)|community-collab:)/i
+    let candidate: { readonly actor: string; readonly text: string; readonly at?: string } | undefined
+    for (const rx of preferredRx) {
+      candidate = sorted.find(c => rx.test(c.text))
+      if (candidate) break
+    }
+    if (!candidate) {
+      candidate = sorted.find(c => genericMarkerRx.test(c.text) && !/已核验放行|已通过（维护者放行）|判为独立单放行/.test(c.text))
+        ?? sorted.find(c => genericMarkerRx.test(c.text))
+        ?? sorted.find(c => c.actor.toLowerCase() !== authorLogin.toLowerCase() && c.text.trim().length > 0)
+    }
     if (!candidate) return undefined
     const cleaned = candidate.text
       .replace(/<details[\s\S]*?<\/details>/gi, ' ')

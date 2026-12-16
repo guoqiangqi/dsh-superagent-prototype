@@ -552,7 +552,7 @@ export class Runtime extends Service implements SourceHost {
           issueVerifyEnabled: biz.issue.autoResponder.verifyValidity ?? s.autoResponder.verifyValidity,
           autoResponderEnabled: biz.issue.autoResponder.enabled ?? s.autoResponder.enabled,
           triageLabelEnabled: biz.issue.triageLabel.enabled ?? s.triageLabel.enabled,
-          reviewEnabled: biz.review.enabled ?? s.review.enabled,
+          reviewEnabled: biz.review.enabled ?? s.review.agents.some(a => a.enabled),
           ciDoctorEnabled: biz.ciDoctor.enabled ?? s.ciDoctor.enabled,
           staleLifecycleEnabled: biz.stale.enabled ?? s.stale.enabled,
           assistedFixEnabled: Boolean(flags.assistedFixAutoClaim),
@@ -736,7 +736,7 @@ export class Runtime extends Service implements SourceHost {
             ...(item.title ? { title: item.title } : {}),
             ...(item.labels ? { replaceLabels: item.labels } : {}),
           })
-          if (!patched && item.title && item.state) {
+          if (!patched && item.title && item.state === 'open') {
             corpus.upsert(primarySource, repo, [{
               number: item.number,
               pull: isPull,
@@ -1040,6 +1040,9 @@ export class Runtime extends Service implements SourceHost {
         checkIssue: async (number, source) => {
           if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
+          // Always invalidate short-TTL cache before reading an updated Issue so freshly edited bodies
+          // (e.g. right after a draft resolution) are never masked by a stale cached snapshot.
+          this.itemCache.delete(`${host}:issue:${number}`)
           const item = await loadCachedItem(number, false, host)
           await runItemGate(number, host, false, item, async () => {
             await checks.run(number, false, host)

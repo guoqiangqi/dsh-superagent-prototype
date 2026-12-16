@@ -1135,13 +1135,20 @@ export class CommunityMcpGatewayService {
       } else {
         stepId = 'intake-guard'
         stepLabel = '入口安全风控'
-        programVerdictLabel = parsedComment?.verdict || '命中风控·建议隔离'
+        const isRateLimitedDraft = /提交频控|频率超限|提交频率/.test(bodyText)
+        programVerdictLabel = parsedComment?.verdict || (isRateLimitedDraft ? '已暂缓（提交频率超限）' : '命中风控·建议隔离')
         defaultOutcome = 'confirm_block'
-        options = [
-          { value: 'confirm_block', label: '维持隔离', shortLabel: '维持隔离', description: '打 needs-human-review 隔离复核', recommendedByAi: true },
-          { value: 'allow_bypass', label: '误判放行', shortLabel: '误判放行', description: '打 guard-override 并立即续跑后续流程', unblocksFlow: true },
-          { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
-        ]
+        options = isRateLimitedDraft
+          ? [
+              { value: 'confirm_block', label: '确认暂缓', shortLabel: '确认暂缓', description: '发布提交频控暂缓说明，暂不进入后续检查', recommendedByAi: true },
+              { value: 'allow_bypass', label: '核验放行', shortLabel: '核验放行', description: '打 guard-override 并立即续跑同根查重与规范检查', unblocksFlow: true },
+              { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+            ]
+          : [
+              { value: 'confirm_block', label: '维持隔离', shortLabel: '维持隔离', description: '打 needs-human-review 隔离复核', recommendedByAi: true },
+              { value: 'allow_bypass', label: '误判放行', shortLabel: '误判放行', description: '打 guard-override 并立即续跑后续流程', unblocksFlow: true },
+              { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
+            ]
       }
       if (!isPull) pushStructuredCommentFields('触发风控隔离')
       editableFields.push(
@@ -2108,8 +2115,6 @@ export class CommunityMcpGatewayService {
         lowerLabels.includes('issue-check-passed')
         || lowerLabels.includes('pr-check-passed')
         || lowerLabels.includes('passed')
-        || lowerLabels.includes('guard-override')
-        || lowerLabels.includes('dedup-override')
       )
 
       // Legacy hosts may include the stage suffix in the summary as well.

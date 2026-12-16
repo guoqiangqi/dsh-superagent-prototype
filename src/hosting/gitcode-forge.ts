@@ -322,7 +322,11 @@ export class GitcodeForge implements Forge {
     const perPage = Math.min(100, Math.max(10, Math.ceil((options.perPage ?? 100) / 2)))
     const page = Math.max(1, options.page ?? 1)
     const sort = options.sort ?? 'updated'
-    const direction = options.direction ?? 'desc'
+    // GitCode's `/issues` & `/pulls` endpoints may ignore `since`; when `since` is set,
+    // request newest-first (`desc`) and enforce client-side `updatedAt >= since` filtering
+    // so incremental sync never misses recent updates or re-ingests stale historical items.
+    const sinceMs = options.since ? Date.parse(options.since) : Number.NaN
+    const direction = Number.isFinite(sinceMs) ? 'desc' : (options.direction ?? 'desc')
     const params = new URLSearchParams({
       state: 'all',
       sort,
@@ -363,11 +367,20 @@ export class GitcodeForge implements Forge {
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }
     }
-    const items = [
+    const allItems = [
       ...issues.map(row => toItem(row, false)),
       ...pulls.map(row => toItem(row, true)),
     ].filter(item => item.number > 0)
-    return { items, hasMore: issues.length >= perPage || pulls.length >= perPage }
+    const items = Number.isFinite(sinceMs)
+      ? allItems.filter(item => {
+          if (!item.updatedAt) return true
+          const itemMs = Date.parse(item.updatedAt)
+          return !Number.isFinite(itemMs) || itemMs >= sinceMs
+        })
+      : allItems
+    const reachedBeforeSince = Number.isFinite(sinceMs) && items.length < allItems.length
+    const hasMore = !reachedBeforeSince && (issues.length >= perPage || pulls.length >= perPage)
+    return { items, hasMore }
   }
   async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
     const { items } = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)

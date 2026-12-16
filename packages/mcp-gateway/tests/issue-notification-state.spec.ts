@@ -131,3 +131,23 @@ test('prior guard rate-limit notice is retained as historical FYI after transiti
   assert.equal(retainedGuard!.deliveryLevel, 'unread_dot')
   assert.equal(retainedGuard!.recommendedAction, undefined)
 })
+
+test('guard-override alone does not emit fake gate_unblocked_progress before issue-check-passed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const f = issueFixture()
+  f.labels.push('guard-override')
+  const first = await f.read()
+  assert.equal(
+    first.items.some(n => n.category === 'gate_unblocked_progress'),
+    false,
+    'guard-override alone must not claim norm-check passed',
+  )
+  f.labels.push('issue-check-passed')
+  t.mock.timers.tick(16_000)
+  const second = await f.read()
+  assert.equal(
+    second.items.some(n => n.category === 'gate_unblocked_progress'),
+    true,
+    'issue-check-passed should emit gate_unblocked_progress',
+  )
+})

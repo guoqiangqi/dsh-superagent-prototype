@@ -170,7 +170,17 @@ function decisionAction(d: TargetDecisionTrace['decisions'][number]): string | u
   return d.actionKind ?? (/^egress:([a-z_]+)$/.exec(d.trigger)?.[1])
 }
 function outcomeSummary(outcome: string, detail?: string): string {
-  if (detail?.trim() && !/^(ok|pass|passed|success)$/i.test(detail.trim())) return detail
+  if (detail?.trim() && !/^(ok|pass|passed|success)$/i.test(detail.trim())) {
+    const cleaned = detail
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<details[\s\S]*?<\/details>/gi, ' ')
+      .replace(/\|[^\n]*\|/g, ' ')
+      .replace(/^#+\s*/gm, '')
+      .replace(/\*\*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (cleaned) return cleaned
+  }
   const norm = outcome.trim().toLowerCase()
   const known: Record<string, string> = {
     passed: '检查已通过', pass: '检查已通过', success: '检查已通过', valid: '核验有效',
@@ -416,6 +426,12 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
       const targetLane = recordLane(item, d)
       const meta = resolveCapabilityMeta({ ...d, actionKind: action }, item.kind, targetLane)
       if (!meta) continue
+      // Skip attributing unlabeled/generic `set_labels` egress decisions to `issue-triage-label` when
+      // `issue-triage-label` itself has no pipeline event (e.g. `issue-check` or `guard-override` label writes).
+      if (meta.key === 'label-governance' && !d.plugin && !d.scenarioId && item.kind === 'issue'
+        && !events.some(e => e.plugin === 'issue-triage-label')) {
+        continue
+      }
       const actLabel = !d.scenarioId && !d.actionKind && !d.plugin ? '历史审批' : formatActionLabel({ ...d, actionKind: action }, item.kind)
       const maintainerLabel = pending
         ? `待维护者审发 · ${actLabel}`
@@ -589,6 +605,34 @@ export function buildFullItemDecisionView(
         ['ci-doctor'],
         ['dsh-maintainer-triage', 'stale-lifecycle'],
       ]
+  const hasGuardOverride = item.labels.some(l => l.toLowerCase() === 'guard-override')
+  if (hasGuardOverride) {
+    const lane0 = swimlanes[0]
+    if (lane0) {
+      swimlanes[0] = {
+        ...lane0,
+        cards: lane0.cards.map(c => c.title === '准入风控检查' && c.status === 'blocked'
+          ? {
+              ...c,
+              status: 'done',
+              authority: 'Decision',
+              summary: c.summary
+                ? `维护者已核验放行（原触发：${c.summary}）`
+                : '维护者已核验放行（guard-override）',
+              maintainerLabels: mergeMaintainerLabels(
+                (c.maintainerLabels ?? []).filter(lbl => !/待维护者审发/.test(lbl)),
+                ['维护者已核验放行 · guard-override'],
+              ),
+              evidence: [
+                ...c.evidence,
+                { key: 'guard-override', label: '人工放行回执', evidence: '已添加 guard-override 标签解除准入风控阻断，流程已恢复续跑' },
+              ],
+            }
+          : c),
+      }
+    }
+  }
+
   let firstBlockerTitle: string | undefined
   for (let laneIdx = 0; laneIdx < swimlanes.length; laneIdx += 1) {
     const lane = swimlanes[laneIdx]!
