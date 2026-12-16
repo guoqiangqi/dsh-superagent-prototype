@@ -617,11 +617,10 @@ const PINNED_OPS_NN_18305_PROFILES_SIG = canonicalizeValue([
   },
 ])
 
-const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
-
 function parseProfileRepoAliases(
   raw?: string | Readonly<Record<string, string>>,
 ): ReadonlyMap<string, string> {
+  const repoSlugRe = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
   const map = new Map<string, string>()
   if (!raw) return map
   let obj: unknown = raw
@@ -639,7 +638,7 @@ function parseProfileRepoAliases(
       if (typeof v !== 'string') continue
       const key = k.trim().toLowerCase()
       const val = v.trim().toLowerCase()
-      if (REPO_SLUG_RE.test(key) && REPO_SLUG_RE.test(val)) {
+      if (repoSlugRe.test(key) && repoSlugRe.test(val)) {
         map.set(key, val)
       }
     }
