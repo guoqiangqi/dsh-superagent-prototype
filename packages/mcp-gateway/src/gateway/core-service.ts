@@ -129,6 +129,7 @@ export class CommunityMcpGatewayService {
   private readonly auth: GitcodeIdentityResolver
   private readonly startedAtMs = Date.now()
   private readonly conflictStates = new Map<number, { active: boolean; epoch: number }>()
+  private readonly contributorNoticeHistory = new Map<string, Map<string, RoleNotificationItem>>()
   private quotaState = { active: false, epoch: 0 }
 
   constructor(params: {
@@ -2074,14 +2075,23 @@ export class CommunityMcpGatewayService {
         .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
         .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
       const latestReviewReceipt = targetReceipts.find(r => typeof r.action === 'string' && r.action.startsWith('review_decision:'))
+      const isGuardConfirmBlockReceipt = Boolean(
+        latestReviewReceipt
+        && latestReviewReceipt.action === 'review_decision:confirm_block'
+        && /风控|频控|guard/i.test(latestReviewReceipt.stepLabel ?? ''),
+      )
       const hasActiveConfirmBlockReceipt = Boolean(
         latestReviewReceipt
+        && !isGuardConfirmBlockReceipt
         && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
         && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
       )
-      const isGuardRateLimited = /频控|频率超限/.test(st.statusSummary) || /提交频控/.test(st.waitingReason)
-      const isGuardOnlyHold = (
+      const isGuardRateLimited = !lowerLabels.includes('guard-override') && (
+        /频控|频率超限/.test(st.statusSummary) || /提交频控/.test(st.waitingReason)
+      )
+      const isGuardOnlyHold = !lowerLabels.includes('guard-override') && (
         isGuardRateLimited
+        || isGuardConfirmBlockReceipt
         || lowerLabels.includes('needs-human-review')
         || /安全复核|安全风控/.test(st.statusSummary)
       ) && !lowerLabels.includes('issue-check-failed')
@@ -2199,8 +2209,9 @@ export class CommunityMcpGatewayService {
       }
 
       if (isGuardOnlyHold) {
+        const confirmedByMaintainer = isGuardConfirmBlockReceipt || /维护者已确认/.test(st.statusSummary)
         pushNotice({
-          notificationId: `guard-fyi:${st.kind}:${st.number}:${isGuardRateLimited ? 'rate_limited' : 'guard_hold'}`,
+          notificationId: `guard-fyi:${st.kind}:${st.number}:${isGuardRateLimited ? 'rate_limited' : 'guard_hold'}${confirmedByMaintainer ? ':confirmed' : ''}`,
           category: 'check_remediation_required',
           severity: 'info',
           deliveryLevel: 'unread_dot',
@@ -2210,8 +2221,8 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: isGuardRateLimited
-            ? `${label} 触发准入提交频控暂缓（知会）`
-            : `${label} 触发入口安全风控，已转交维护者复核（知会）`,
+            ? `${label} 触发准入提交频控暂缓（${confirmedByMaintainer ? '维护者已确认' : '知会'}）`
+            : `${label} 触发入口安全风控，${confirmedByMaintainer ? '维护者已确认暂缓' : '已转交维护者复核（知会）'}`,
           summary: st.waitingReason,
           timestamp: ts,
           repository: repo,
@@ -2251,6 +2262,29 @@ export class CommunityMcpGatewayService {
           title: `${label} 前置检查已通过，正在推进中`,
           summary: `前置规范检查已通过并放行，当前处于阶段 ${st.stage}，后续流程将自动同步`,
           timestamp: ts,
+          repository: repo,
+        })
+      }
+
+      // Also surface historical guard-override release when the service restarted after release
+      // so the contributor keeps a clean timeline from rate-limit/guard hold -> maintainer release -> subsequent checks.
+      const guardReleaseReceipt = targetReceipts.find(
+        r => r.action === 'review_decision:allow_bypass' || r.action === 'grant_guard_override',
+      )
+      if (guardReleaseReceipt) {
+        pushNotice({
+          notificationId: `guard-released:${st.kind}:${st.number}:${guardReleaseReceipt.receiptId}`,
+          category: 'governance_decision_sync',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `${label} 准入风控已由维护者核验放行`,
+          summary: `维护者 @${guardReleaseReceipt.operatorLogin} 已放行先前的准入风控暂缓，本单已进入后续自动化处理流程。`,
+          timestamp: guardReleaseReceipt.timestamp,
           repository: repo,
         })
       }
@@ -2890,6 +2924,63 @@ export class CommunityMcpGatewayService {
       }
     }
 
+    // Retain prior milestone notices per contributor/target so newer phase notices (e.g. norm check)
+    // do not erase earlier timeline notices (e.g. intake rate-limit hold). Superseded notices are
+    // downgraded to historical read-only FYI entries so they never produce stale urgent popups.
+    const isRetainableMilestone = (n: RoleNotificationItem): boolean => Boolean(
+      n.targetKind !== 'repo'
+      && n.targetNumber
+      && (
+        n.notificationId.startsWith('guard-fyi:')
+        || n.notificationId.startsWith('guard-released:')
+        || n.notificationId.startsWith('remediate:')
+        || n.notificationId.startsWith('unblocked:')
+        || n.notificationId.startsWith('author-triaged:')
+        || n.notificationId.startsWith('appeal-resolved:')
+      ),
+    )
+    const historyKey = `${repo.toLowerCase()}::${viewer.role}::${viewer.login.toLowerCase()}`
+    let viewerHistory = this.contributorNoticeHistory.get(historyKey)
+    if (!viewerHistory) {
+      viewerHistory = new Map<string, RoleNotificationItem>()
+      this.contributorNoticeHistory.set(historyKey, viewerHistory)
+    }
+    const activeTargetKeys = new Set<string>()
+    for (const n of byId.values()) {
+      if (n.targetKind !== 'repo' && n.targetNumber) {
+        activeTargetKeys.add(`${n.targetKind}:${n.targetNumber}`)
+      }
+      if (isRetainableMilestone(n)) {
+        viewerHistory.set(n.notificationId, n)
+      }
+    }
+    // Cap history size per viewer to prevent unbounded growth.
+    if (viewerHistory.size > 120) {
+      const oldestKeys = [...viewerHistory.entries()]
+        .sort((a, b) => Date.parse(a[1].timestamp) - Date.parse(b[1].timestamp))
+        .slice(0, viewerHistory.size - 120)
+        .map(([k]) => k)
+      for (const k of oldestKeys) viewerHistory.delete(k)
+    }
+    for (const [histId, prev] of viewerHistory.entries()) {
+      if (byId.has(histId)) continue
+      if (prev.targetKind === 'repo' || !prev.targetNumber) continue
+      const tKey = `${prev.targetKind}:${prev.targetNumber}`
+      if (!activeTargetKeys.has(tKey)) continue
+      const hasNewerMilestoneForTarget = [...byId.values()].some(
+        cur => cur.targetKind === prev.targetKind && cur.targetNumber === prev.targetNumber && cur.notificationId !== histId,
+      )
+      if (!hasNewerMilestoneForTarget) continue
+      const { recommendedAction: _dropAction, localCodingAgentCommand: _dropCmd, ...restPrev } = prev
+      byId.set(histId, {
+        ...restPrev,
+        category: 'governance_decision_sync',
+        severity: 'info',
+        deliveryLevel: 'unread_dot',
+        actionIntent: 'fyi',
+      })
+    }
+
     return [...byId.values()]
       .sort(compareNotifications)
       .slice(0, 50)
@@ -3004,26 +3095,100 @@ export class CommunityMcpGatewayService {
             ...(params.skipPublicWrite !== undefined ? { skipPublicWrite: params.skipPublicWrite } : {}),
           }
         : undefined
+      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
+      const isFlipUnblock = Boolean(override?.finalOutcome && UNBLOCK_OUTCOMES.has(override.finalOutcome))
+      const rawDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
+      const parsedOriginalDraft = rawDraftBody ? this.parseStructuredGovernanceComment(rawDraftBody) : undefined
+      const normField = (v: string | undefined) => (v ?? '').replace(/\s+/g, ' ').trim()
+      const buildUnblockConclusion = (
+        outcome: string,
+        scenarioId: string | undefined,
+        pull: boolean,
+      ): { heading: string; checkName: string; verdict: string; reason: string; nextStep: string } => {
+        if (outcome === 'allow_bypass') {
+          return {
+            heading: '准入安全风控：维护者已核验放行',
+            checkName: '准入安全风控（intake-guard）',
+            verdict: '已核验放行（guard-override）',
+            reason: '经维护者人工核验，已添加 `guard-override` 标签解除准入提交频控/安全风控暂缓，本单恢复进入后续自动化处理队列。',
+            nextStep: '系统将自动续跑后续同根查重与规范性检查，请留意原帖与动态知会进展。',
+          }
+        }
+        if (outcome === 'keep_independent') {
+          return {
+            heading: '同根查重与归并：维护者判为独立单放行',
+            checkName: '同根查重（intake-dedup）',
+            verdict: '独立事项（dedup-override）',
+            reason: '经维护者人工核对，本单与历史单存在独立根因或差异，已添加 `dedup-override` 标签按独立事项放行。',
+            nextStep: '系统将按独立事项继续后续检查与分诊流程。',
+          }
+        }
+        if (outcome === 'keep_open') {
+          return {
+            heading: '生命周期追踪：维护者确认保持开启',
+            checkName: '生命周期追踪（stale-lifecycle）',
+            verdict: '保持开启',
+            reason: '经维护者确认，本事项仍在跟进中，已移除 `stale` 标签保持开启状态。',
+            nextStep: '后续进展将按正常流程持续跟踪。',
+          }
+        }
+        if (pull || scenarioId === 'intake_coarse_screening') {
+          return {
+            heading: 'PR 前置规范检查：维护者改判放行',
+            checkName: 'PR 规范检查（pr-check）',
+            verdict: '已通过（维护者放行）',
+            reason: '经维护者人工核验，本 PR 已改判放行并恢复后续代码评审与门禁流程。',
+            nextStep: '系统将自动继续触发代码评审与门禁检查。',
+          }
+        }
+        return {
+          heading: 'Issue 规范检查：维护者改判放行',
+          checkName: 'Issue 规范检查（issue-check）',
+          verdict: '已通过（维护者放行）',
+          reason: '经维护者人工核验，本 Issue 已满足推进条件，已添加 `issue-check-passed` 标签放行。',
+          nextStep: '系统将自动继续执行后续处理与分诊流程。',
+        }
+      }
+      const submittedMatchesOriginalBlockedDraft = Boolean(
+        isFlipUnblock
+        && parsedOriginalDraft
+        && (!params.verdictResult?.trim() || normField(params.verdictResult) === normField(parsedOriginalDraft.verdict))
+        && (!params.conclusionReason?.trim() || normField(params.conclusionReason) === normField(parsedOriginalDraft.reason || parsedOriginalDraft.cleanPlainText))
+        && (!params.nextStep?.trim() || normField(params.nextStep) === normField(parsedOriginalDraft.nextStep)),
+      )
       const hasStructuredConclusionEdits = Boolean(
         (params.verdictResult !== undefined && params.verdictResult.trim())
         || (params.conclusionReason !== undefined && params.conclusionReason.trim())
         || (params.nextStep !== undefined && params.nextStep.trim()),
       )
-      const rawDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
       // If maintainer edited structured conclusion fields without manually overriding raw Markdown, rebuild clean standardized Markdown!
+      // When flipping a blocked draft to an unblock outcome without editing the old blocked text, auto-generate the release conclusion so we never post stale "blocked" text on a released item.
       const effectiveEditedBody = (params.editedBody !== undefined && params.editedBody.trim())
         ? params.editedBody
-        : (hasStructuredConclusionEdits
-            ? this.rebuildGovernanceCommentFromFields(rawDraftBody, {
-                verdictResult: params.verdictResult,
-                conclusionReason: params.conclusionReason,
-                nextStep: params.nextStep,
-              })
-            : undefined)
+        : (isFlipUnblock && (submittedMatchesOriginalBlockedDraft || !hasStructuredConclusionEdits)
+            ? (() => {
+                const u = buildUnblockConclusion(override!.finalOutcome!, entry.scenarioId, isPull)
+                return [
+                  `### ${u.heading}`,
+                  '',
+                  '| 检查项 | 结论 |',
+                  '| --- | --- |',
+                  `| **${u.checkName}** | **${u.verdict}** |`,
+                  '',
+                  `- **结论说明**：${u.reason}`,
+                  '',
+                  `**下一步建议**：${u.nextStep}`,
+                ].join('\n')
+              })()
+            : (hasStructuredConclusionEdits
+                ? this.rebuildGovernanceCommentFromFields(rawDraftBody, {
+                    verdictResult: params.verdictResult,
+                    conclusionReason: params.conclusionReason,
+                    nextStep: params.nextStep,
+                  })
+                : undefined))
       const noteSuffix = params.note?.trim() ? `（维护者备注：${params.note.trim()}）` : ''
       const isSkipPublic = Boolean(override?.skipPublicWrite || override?.finalOutcome === 'skip_publish')
-      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
-      const isFlipUnblock = Boolean(override?.finalOutcome && UNBLOCK_OUTCOMES.has(override.finalOutcome))
 
       if (params.decision === 'discard') {
         let discardNote = `维护者已否决并跳过该步骤草稿，平台保持零发帖${noteSuffix}。`

@@ -2188,20 +2188,32 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || lowerLabels.includes('conflict')
         )
         const conflictTargetBranch = options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch
-        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'public')).catch(() => undefined)
+        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'full')).catch(() => undefined)
         const pendingTargetDrafts = options.policyEngine.listDrafts('pending', 100).filter(d => {
           const dNum = Number(d.payload?.targetNumber)
           const dIsPull = Boolean(d.payload?.isPull)
           return dNum === item.number && dIsPull === (item.kind === 'pr') && matchesDraftScope(d.payload?.source, d.repoKey)
         })
+        const hasGuardOverride = lowerLabels.includes('guard-override')
         const guardCacheEntry = targetTrace?.pluginCaches?.find(c => c.plugin === 'intake-guard')?.result as
           | { readonly outcome?: string; readonly blocked?: boolean; readonly reason?: string }
           | undefined
+        const latestGuardEvent = [...(targetTrace?.pipelineEvents?.events ?? [])]
+          .filter(e => e.plugin === 'intake-guard')
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0]
         const guardDraft = pendingTargetDrafts.find(d => d.scenarioId === 'intake_coarse_screening')
         const guardDraftBody = typeof guardDraft?.payload?.body === 'string' ? guardDraft.payload.body : ''
-        const isGuardRateLimited = guardCacheEntry?.blocked === true && guardCacheEntry.outcome === 'rate_limited'
+        const isGuardRateLimited = !hasGuardOverride && (
+          (guardCacheEntry?.blocked === true && guardCacheEntry.outcome === 'rate_limited')
+          || (latestGuardEvent?.blocked === true && latestGuardEvent.outcome === 'rate_limited')
           || (Boolean(guardDraft) && /提交频控|频率超限|提交频率/.test(guardDraftBody))
-        const isGuardBlocked = Boolean(guardCacheEntry?.blocked) || isGuardRateLimited
+        )
+        const isGuardBlocked = !hasGuardOverride && (
+          Boolean(guardCacheEntry?.blocked)
+          || Boolean(latestGuardEvent?.blocked)
+          || isGuardRateLimited
+        )
+        const guardHoldSuffix = guardDraft ? '（待维护者复核）' : '（维护者已确认暂缓）'
         const scenarioDisplayName = (scenarioId?: string): string => {
           switch (scenarioId) {
             case 'intake_coarse_screening': return '入口安全风控与预检'
@@ -2233,9 +2245,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
           statusSummary: isQuarantined
             ? '等待人工安全复核'
             : isGuardRateLimited
-              ? '触发提交频控暂缓（待维护者复核）'
+              ? `触发提交频控暂缓${guardHoldSuffix}`
               : isGuardBlocked
-                ? '触发入口安全风控拦截（待维护者复核）'
+                ? `触发入口安全风控拦截${guardHoldSuffix}`
                 : checkFailed
                   ? '前置规范检查未通过（待整改补充）'
                   : isDuplicate

@@ -1570,19 +1570,25 @@ test('notifications tab distinguishes decision / modify / fyi pills, hides next-
     assert.match(bodyHtml, /下一步修改：.*请按评审意见修改代码并重新推送/)
     assert.doesNotMatch(bodyHtml, /不应渲染的提示/, 'fyi notifications must never display next-step box')
 
-    // Click '仅知会' filter -> only Issue #14 remains
-    h.document.querySelector('[data-notice-filter="fyi"]').click()
-    const fyiText = h.document.querySelector('#sidebarBody').textContent
-    assert.match(fyiText, /Issue #14/)
-    assert.doesNotMatch(fyiText, /PR #12/)
-    assert.doesNotMatch(fyiText, /PR #13/)
+    // Click '已读' filter -> initially empty before acking any item
+    h.document.querySelector('[data-notice-filter="read"]').click()
+    assert.match(h.document.querySelector('#sidebarBody').textContent, /暂无已读知会/)
 
-    // Click '需决策' filter -> only PR #12 remains
-    h.document.querySelector('[data-notice-filter="decision"]').click()
-    const decText = h.document.querySelector('#sidebarBody').textContent
-    assert.match(decText, /PR #12/)
-    assert.doesNotMatch(decText, /PR #13/)
-    assert.doesNotMatch(decText, /Issue #14/)
+    // Click '未读' filter -> all 3 unread notices shown; mark Issue #14 as read
+    h.document.querySelector('[data-notice-filter="unread"]').click()
+    const unreadText = h.document.querySelector('#sidebarBody').textContent
+    assert.match(unreadText, /PR #12/)
+    assert.match(unreadText, /PR #13/)
+    assert.match(unreadText, /Issue #14/)
+    h.document.querySelector('[data-mark-notice-read="n-fyi"]').click()
+    assert.doesNotMatch(h.document.querySelector('#sidebarBody').textContent, /Issue #14/)
+
+    // Click '已读' filter -> Issue #14 now appears in read view
+    h.document.querySelector('[data-notice-filter="read"]').click()
+    const readText = h.document.querySelector('#sidebarBody').textContent
+    assert.match(readText, /Issue #14/)
+    assert.doesNotMatch(readText, /PR #12/)
+    assert.doesNotMatch(readText, /PR #13/)
   } finally { h.dom.window.close() }
 })
 

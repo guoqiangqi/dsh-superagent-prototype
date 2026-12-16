@@ -92,3 +92,42 @@ test('a second ordinary comment by the same person at the same instant and label
   assert.match(digest.summary, /\+documentation/)
   assert.doesNotMatch(digest.summary, /请确认链接/)
 })
+
+test('prior guard rate-limit notice is retained as historical FYI after transitioning to norm-check block', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const f = issueFixture()
+  let stageMode: 'rate_limited' | 'check_failed' = 'rate_limited'
+  const origGetStatuses = f.host.getContributorStatuses.bind(f.host)
+  f.host.getContributorStatuses = async login => {
+    const base = await origGetStatuses(login)
+    return base.map(st => stageMode === 'rate_limited'
+      ? {
+          ...st,
+          statusSummary: '触发提交频控暂缓（待维护者复核）',
+          waitingReason: '触发准入提交频控限制，已暂缓进入后续自动化处理。',
+          nextContributorAction: '当前无需额外操作，进展变更将自动同步',
+        }
+      : {
+          ...st,
+          statusSummary: '前置规范检查未通过（待整改补充）',
+          waitingReason: '规范检查未通过（已打标 issue-check-failed）：缺少复现步骤',
+          nextContributorAction: '请补充复现步骤后编辑原帖',
+        })
+  }
+  const first = await f.read()
+  assert.equal(first.items.length, 1)
+  assert.match(first.items[0]!.notificationId, /^guard-fyi:issue:7:rate_limited/)
+  assert.equal(first.items[0]!.actionIntent, 'fyi')
+
+  stageMode = 'check_failed'
+  f.labels.push('guard-override', 'issue-check-failed')
+  t.mock.timers.tick(16_000)
+  const second = await f.read()
+  assert.ok(second.items.some(n => n.category === 'check_remediation_required' && n.actionIntent === 'modify'), 'new norm-check notice is active')
+  const retainedGuard = second.items.find(n => n.notificationId.startsWith('guard-fyi:issue:7:rate_limited'))
+  assert.ok(retainedGuard, 'prior guard rate-limit notice must be retained in history')
+  assert.equal(retainedGuard!.actionIntent, 'fyi')
+  assert.equal(retainedGuard!.severity, 'info')
+  assert.equal(retainedGuard!.deliveryLevel, 'unread_dot')
+  assert.equal(retainedGuard!.recommendedAction, undefined)
+})

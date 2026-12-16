@@ -1546,15 +1546,14 @@ function renderAllReposNotificationsTab(container) {
     (!state.allReposRepoFilter || repoSelector(n) === state.allReposRepoFilter)
     && matchesTargetFilter(n.targetKind, n.targetNumber),
   )
-  const intentCounts = { all: repoMatched.length, decision: 0, modify: 0, fyi: 0 }
-  for (const n of repoMatched) intentCounts[resolveNoticeIntent(n)] += 1
-  const items = repoMatched.filter(n =>
-    state.allReposNoticeIntentFilter === 'all' || resolveNoticeIntent(n) === state.allReposNoticeIntentFilter,
-  )
-  const unread = items.filter(n => !isSilent(n) && !isAcked(n))
+  const allUnread = repoMatched.filter(n => !isSilent(n) && !isAcked(n))
+  const allRead = repoMatched.filter(n => isSilent(n) || isAcked(n))
+  const readFilter = ['all', 'unread', 'read'].includes(state.allReposNoticeIntentFilter) ? state.allReposNoticeIntentFilter : 'all'
+  const items = readFilter === 'unread' ? allUnread : readFilter === 'read' ? allRead : repoMatched
+  const unread = readFilter === 'read' ? [] : allUnread
   const urgent = unread.filter(n => noticeIsUrgent(n) || resolveNoticeIntent(n) !== 'fyi')
   const normal = unread.filter(n => !noticeIsUrgent(n) && resolveNoticeIntent(n) === 'fyi')
-  const read = items.filter(n => isSilent(n) || isAcked(n))
+  const read = readFilter === 'unread' ? [] : allRead
   const filterRepos = (ws.repositories ?? []).filter(r =>
     allNotifications.some(n => repoSelector(n) === repoSelector(r)) || state.allReposRepoFilter === repoSelector(r),
   )
@@ -1588,11 +1587,10 @@ function renderAllReposNotificationsTab(container) {
     })
   }
 
-  const intentFilters = [
-    { id: 'all', label: '全部', count: intentCounts.all },
-    { id: 'decision', label: '需决策', count: intentCounts.decision },
-    { id: 'modify', label: '需修改', count: intentCounts.modify },
-    { id: 'fyi', label: '仅知会', count: intentCounts.fyi },
+  const readFilters = [
+    { id: 'all', label: '全部', count: repoMatched.length },
+    { id: 'unread', label: '未读', count: allUnread.length },
+    { id: 'read', label: '已读', count: allRead.length },
   ]
   let html = `
     <div class="list-toolbar">
@@ -1607,20 +1605,24 @@ function renderAllReposNotificationsTab(container) {
     </div>
     <div class="intent-filter-bar">
       <div class="segmented">
-        ${intentFilters.map(f => `
-          <button type="button" class="seg-btn ${state.allReposNoticeIntentFilter === f.id ? 'active' : ''}" data-cross-intent-filter="${esc(f.id)}">${esc(f.label)}${f.count > 0 ? `<span class="seg-count">${esc(f.count)}</span>` : ''}</button>
+        ${readFilters.map(f => `
+          <button type="button" class="seg-btn ${readFilter === f.id ? 'active' : ''}" data-cross-intent-filter="${esc(f.id)}">${esc(f.label)}${f.count > 0 ? `<span class="seg-count">${esc(f.count)}</span>` : ''}</button>
         `).join('')}
       </div>
     </div>
   `
   if (items.length === 0) {
-    html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和状态变化会自动出现在这里</div>'
+    html += `<div class="empty-state"><strong>${readFilter === 'unread' ? '暂无未读知会' : readFilter === 'read' ? '暂无已读知会' : '暂无知会'}</strong>指派、评审结论和状态变化会自动出现在这里</div>`
   } else {
     const isMaintainerView = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
     if (urgent.length > 0) html += renderSectionHead(isMaintainerView ? '需要处理（决策 / 修改）' : '重要知会', urgent.length) + `<div class="inbox-list">${urgent.map(n => row(n, false)).join('')}</div>`
     if (normal.length > 0) html += renderSectionHead(isMaintainerView ? '未读知会（无需操作）' : '未读', normal.length) + `<div class="inbox-list">${normal.map(n => row(n, false)).join('')}</div>`
-    if (unread.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
-    if (read.length > 0) html += renderReadSection('已读', read.slice(0, 15).map(n => row(n, true)).join(''), read.length, false)
+    if (readFilter === 'all' && unread.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
+    if (read.length > 0) {
+      html += readFilter === 'read'
+        ? `<div class="inbox-list">${read.slice(0, 30).map(n => row(n, true)).join('')}</div>`
+        : renderReadSection('已读', read.slice(0, 15).map(n => row(n, true)).join(''), read.length, false)
+    }
   }
   container.innerHTML = html
   container.querySelectorAll('[data-cross-repo-filter]').forEach(btn => {
@@ -1878,7 +1880,7 @@ function renderMaintainerInbox(container) {
             return `
               <div class="form-field">
                 <label for="${esc(fieldId)}">${esc(f.label)}</label>
-                <textarea rows="3" id="${esc(fieldId)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''}>${esc(f.value)}</textarea>
+                <textarea rows="3" id="${esc(fieldId)}" data-default-value="${esc(f.value)}" placeholder="${esc(f.placeholder ?? '')}" ${isOutOfScope ? 'readonly' : ''}>${esc(f.value)}</textarea>
               </div>
             `
           }
@@ -2142,25 +2144,58 @@ function bindMaintainerEvents(container) {
       const outcome = radio.value
       const addInput = document.getElementById(`draftField_${actionId}_addLabels`)
       const rmInput = document.getElementById(`draftField_${actionId}_removeLabels`)
-      if (!addInput && !rmInput) return
+      const verdictInput = document.getElementById(`draftField_${actionId}_verdictResult`)
+      const reasonInput = document.getElementById(`draftField_${actionId}_conclusionReason`)
+      const nextStepInput = document.getElementById(`draftField_${actionId}_nextStep`)
+      const syncStructuredPreview = (nextFields) => {
+        if (verdictInput) verdictInput.value = nextFields ? nextFields.verdict : (verdictInput.dataset.defaultValue ?? '')
+        if (reasonInput) reasonInput.value = nextFields ? nextFields.reason : (reasonInput.dataset.defaultValue ?? '')
+        if (nextStepInput) nextStepInput.value = nextFields ? nextFields.nextStep : (nextStepInput.dataset.defaultValue ?? '')
+      }
       if (outcome === 'pass_and_continue') {
         if (scenario === 'issue_missing_info') {
           if (addInput) addInput.value = 'issue-check-passed'
           if (rmInput) rmInput.value = 'issue-check-failed'
+          syncStructuredPreview({
+            verdict: '已通过（维护者放行）',
+            reason: '经维护者人工核验，本 Issue 已满足推进条件，已添加 `issue-check-passed` 标签放行。',
+            nextStep: '系统将自动继续执行后续处理与分诊流程。',
+          })
         } else if (scenario === 'intake_coarse_screening' && isPull) {
           if (addInput) addInput.value = 'pr-check-passed'
           if (rmInput) rmInput.value = 'pr-check-failed'
+          syncStructuredPreview({
+            verdict: '已通过（维护者放行）',
+            reason: '经维护者人工核验，本 PR 已改判放行并恢复后续代码评审与门禁流程。',
+            nextStep: '系统将自动继续触发代码评审与门禁检查。',
+          })
         }
       } else if (outcome === 'allow_bypass') {
         if (addInput) addInput.value = 'guard-override'
         if (rmInput) rmInput.value = 'needs-human-review'
+        syncStructuredPreview({
+          verdict: '已核验放行（guard-override）',
+          reason: '经维护者人工核验，已添加 `guard-override` 标签解除准入提交频控/安全风控暂缓，本单恢复进入后续自动化处理队列。',
+          nextStep: '系统将自动续跑后续同根查重与规范性检查，请留意原帖与动态知会进展。',
+        })
       } else if (outcome === 'keep_independent') {
         if (addInput) addInput.value = 'dedup-override'
         if (rmInput) rmInput.value = 'duplicate'
+        syncStructuredPreview({
+          verdict: '独立事项（dedup-override）',
+          reason: '经维护者人工核对，本单与历史单存在独立根因或差异，已添加 `dedup-override` 标签按独立事项放行。',
+          nextStep: '系统将按独立事项继续后续检查与分诊流程。',
+        })
       } else if (outcome === 'keep_open') {
         if (addInput) addInput.value = ''
         if (rmInput) rmInput.value = 'stale'
+        syncStructuredPreview({
+          verdict: '保持开启',
+          reason: '经维护者确认，本事项仍在跟进中，已移除 `stale` 标签保持开启状态。',
+          nextStep: '后续进展将按正常流程持续跟踪。',
+        })
       } else if (outcome === 'confirm_block' || outcome === 'confirm_duplicate' || outcome === 'publish' || outcome === 'skip_publish') {
+        syncStructuredPreview(null)
         const defaultAdd = addInput?.dataset.defaultValue ?? ''
         const defaultRm = rmInput?.dataset.defaultValue ?? ''
         let nextAdd = defaultAdd
@@ -2406,9 +2441,12 @@ function bindMaintainerEvents(container) {
 function noticeCategoryLabel(catOrNotice) {
   const notice = catOrNotice && typeof catOrNotice === 'object' ? catOrNotice : null
   const cat = notice ? notice.category : catOrNotice
-  if (cat === 'check_remediation_required' && notice && (resolveNoticeIntent(notice) === 'fyi' || String(notice.notificationId || '').startsWith('guard-fyi:'))) {
+  const nid = String(notice?.notificationId || '')
+  if (nid.startsWith('guard-fyi:') || (cat === 'check_remediation_required' && notice && resolveNoticeIntent(notice) === 'fyi')) {
     return '准入风控知会'
   }
+  if (nid.startsWith('guard-released:')) return '准入风控放行'
+  if (cat === 'governance_decision_sync' && nid.startsWith('remediate:')) return '规范检查留痕'
   switch (cat) {
     case 'assigned_to_me': return '指派给我'
     case 'co_review_paired': return '陪审结对'
@@ -2478,24 +2516,23 @@ function renderNotificationsTab(container) {
   }
   const readIds = getReadNoticeIds()
   const allItems = (feed.items ?? []).filter(item => matchesTargetFilter(item.targetKind, item.targetNumber))
-  const intentCounts = { all: allItems.length, decision: 0, modify: 0, fyi: 0 }
-  for (const item of allItems) intentCounts[resolveNoticeIntent(item)] += 1
-  const filtered = allItems.filter(item => noticeFilterMatch(item, state.noticeFilter))
-  const unreadItems = filtered.filter(item => item.deliveryLevel !== 'silent' && !readIds.has(item.notificationId))
-  const readItems = filtered.filter(item => item.deliveryLevel === 'silent' || readIds.has(item.notificationId))
+  const allUnread = allItems.filter(item => item.deliveryLevel !== 'silent' && !readIds.has(item.notificationId))
+  const allRead = allItems.filter(item => item.deliveryLevel === 'silent' || readIds.has(item.notificationId))
+  const activeFilter = ['all', 'unread', 'read'].includes(state.noticeFilter) ? state.noticeFilter : 'all'
+  const unreadItems = activeFilter === 'read' ? [] : allUnread
+  const readItems = activeFilter === 'unread' ? [] : allRead
 
   const filters = [
-    { id: 'all', label: '全部', count: intentCounts.all },
-    { id: 'decision', label: '需决策', count: intentCounts.decision },
-    { id: 'modify', label: '需修改', count: intentCounts.modify },
-    { id: 'fyi', label: '仅知会', count: intentCounts.fyi },
+    { id: 'all', label: '全部', count: allItems.length },
+    { id: 'unread', label: '未读', count: allUnread.length },
+    { id: 'read', label: '已读', count: allRead.length },
   ]
 
   let html = `
     <div class="list-toolbar">
       <div class="segmented">
         ${filters.map(f => `
-          <button type="button" class="seg-btn ${state.noticeFilter === f.id ? 'active' : ''}" data-notice-filter="${esc(f.id)}">${esc(f.label)}${f.count > 0 ? `<span class="seg-count">${esc(f.count)}</span>` : ''}</button>
+          <button type="button" class="seg-btn ${activeFilter === f.id ? 'active' : ''}" data-notice-filter="${esc(f.id)}">${esc(f.label)}${f.count > 0 ? `<span class="seg-count">${esc(f.count)}</span>` : ''}</button>
         `).join('')}
       </div>
       ${unreadItems.length > 0 ? `<button type="button" class="btn ghost compact" id="btnMarkAllNoticesRead">${ICONS.check}全部已读</button>` : ''}
@@ -2531,16 +2568,18 @@ function renderNotificationsTab(container) {
   }
 
   if (unreadItems.length === 0 && readItems.length === 0) {
-    html += '<div class="empty-state"><strong>暂无知会</strong>指派、评审结论和工单状态变化会每 15 秒自动同步到这里</div>'
+    html += `<div class="empty-state"><strong>${activeFilter === 'unread' ? '暂无未读知会' : activeFilter === 'read' ? '暂无已读知会' : '暂无知会'}</strong>指派、评审结论和工单状态变化会每 15 秒自动同步到这里</div>`
   } else {
     const isMaintainerView = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
     const urgentItems = unreadItems.filter(n => isMaintainerView ? (noticeIsUrgent(n) || resolveNoticeIntent(n) !== 'fyi') : noticeIsUrgent(n))
     const normalItems = unreadItems.filter(n => isMaintainerView ? (!noticeIsUrgent(n) && resolveNoticeIntent(n) === 'fyi') : !noticeIsUrgent(n))
     if (urgentItems.length > 0) html += renderSectionHead(isMaintainerView ? '需要处理（决策 / 修改）' : '重要知会', urgentItems.length) + `<div class="inbox-list">${urgentItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
     if (normalItems.length > 0) html += renderSectionHead(isMaintainerView ? '未读知会（无需操作）' : '未读', normalItems.length) + `<div class="inbox-list">${normalItems.map(n => renderNoticeCard(n, false)).join('')}</div>`
-    if (unreadItems.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
+    if (activeFilter === 'all' && unreadItems.length === 0) html += '<div class="empty-state"><strong>全部已读</strong>没有新的知会</div>'
     if (readItems.length > 0) {
-      html += renderReadSection('已读', readItems.map(n => renderNoticeCard(n, true)).join(''), readItems.length, unreadItems.length === 0)
+      html += activeFilter === 'read'
+        ? `<div class="inbox-list">${readItems.map(n => renderNoticeCard(n, true)).join('')}</div>`
+        : renderReadSection('已读', readItems.map(n => renderNoticeCard(n, true)).join(''), readItems.length, unreadItems.length === 0)
     }
   }
 
