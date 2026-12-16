@@ -270,10 +270,18 @@ export class DedupDispatch {
     }
     const relatedTargets = [...new Set(decision.related.map(r => r.number))].sort((a, b) => a - b)
     const priorRelated = [...new Set(prior?.relatedTargets ?? [])].sort((a, b) => a - b)
-    const sameRelatedHint = decision.verdict === 'related'
+    const sameRelatedHint = (
+      decision.verdict === 'related'
       && prior?.verdict === 'related'
       && relatedTargets.length > 0
       && relatedTargets.every(num => priorRelated.includes(num))
+    ) || (
+      decision.verdict === 'duplicate'
+      && !decision.closeCurrent
+      && prior?.verdict === 'duplicate'
+      && Boolean(decision.target?.number)
+      && prior?.target === decision.target?.number
+    )
     if (decision.comment && !sameRelatedHint) {
       const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
       await this.publishComment(forge, number, pull, comments, decision.comment)

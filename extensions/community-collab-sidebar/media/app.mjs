@@ -485,31 +485,69 @@ async function loadThreadModal(kind, number, id = `${kind}:${number}`) {
   const anchorKey = threadAnchorKey(id, kind, number)
   if (state.threadModal?.anchorKey === anchorKey) { closeThreadModal(); return }
   const requestSeq = ++state.threadRequestSeq
-  state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), loading: true, comments: [] }
+  state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), loading: true, thread: null, comments: [] }
   renderActiveTab()
   const isCurrent = () => requestSeq === state.threadRequestSeq && state.repo === repo && state.token === token
     && state.activeTab === activeTab && state.threadModal?.anchorKey === anchorKey
   try {
     const response = await apiFetch(`/gateway/api/threads/${kind}/${number}/comments`, { tokenOverride: token, repoOverride: repo })
     if (!isCurrent()) return
-    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), comments: response.comments ?? [] }
+    state.threadModal = {
+      anchorKey,
+      repo,
+      activeTab,
+      kind,
+      number: Number(number),
+      thread: response.thread ?? null,
+      comments: response.comments ?? [],
+    }
     renderActiveTab()
   } catch (err) {
     if (!isCurrent()) return
-    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), comments: [], error: err.message }
+    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), thread: null, comments: [], error: err.message }
     renderActiveTab()
   }
+}
+
+function cleanThreadBody(raw) {
+  return String(raw || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\[Twin Mirror[^\]]*\]\s*\n?/g, '')
+    .trim()
 }
 
 function renderThreadPanel(id, kind, number) {
   const modal = state.threadModal
   if (!modal || modal.anchorKey !== threadAnchorKey(id, kind, number)) return ''
+  const t = modal.thread
+  const stateLabel = t?.state === 'merged' ? '已合入' : t?.state === 'closed' ? '已关闭' : t?.state === 'open' ? '开启中' : ''
+  const threadDetailHtml = t ? `
+    <div class="sub-evidence">
+      <div class="card-meta-row">
+        <strong>${esc(t.title || `${kind.toUpperCase()} #${number}`)}</strong>
+        <span class="meta-line">
+          ${stateLabel ? `<span class="badge ${t.state === 'merged' ? 'ok' : t.state === 'open' ? 'warn' : ''}">${esc(stateLabel)}</span>` : ''}
+          ${t.author ? `<span>@${esc(t.author)}</span>` : ''}
+          ${t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">打开原帖 ↗</a>` : ''}
+        </span>
+      </div>
+      ${(t.labels?.length || t.assignees?.length) ? `<div class="meta-line" style="margin:4px 0">
+        ${(t.labels || []).map(l => `<span class="badge">${esc(l)}</span>`).join(' ')}
+        ${(t.assignees || []).length ? `<span>责任人：${t.assignees.map(a => '@' + esc(a)).join('、')}</span>` : ''}
+      </div>` : ''}
+      ${(t.changedPaths || []).length ? `<div class="meta-line" style="margin:4px 0">变更路径：<code>${esc(t.changedPaths.slice(0, 8).join(', '))}${t.changedPaths.length > 8 ? ' ...' : ''}</code></div>` : ''}
+      <pre>${esc(cleanThreadBody(t.body) || '（原帖无正文）')}</pre>
+    </div>
+  ` : ''
+  const commentsSectionHtml = modal.comments.length === 0
+    ? '<div class="meta-line">当前原帖尚无公开评论。</div>'
+    : `<div class="sub-evidence-title" style="margin-top:6px">公开评论与回执（共 ${modal.comments.length} 条）</div>`
+      + modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}${c.at ? ` · ${esc(c.at)}` : ''}</div><pre>${esc(cleanThreadBody(c.text) || c.text)}</pre></div>`).join('')
+
   return `<section class="thread-panel" data-thread-anchor="${esc(modal.anchorKey)}">
-    <div class="card-meta-row"><strong>原帖评论与详情 (${esc(kind.toUpperCase())} #${esc(number)})</strong>
+    <div class="card-meta-row"><strong>原帖内容与回执 (${esc(kind.toUpperCase())} #${esc(number)})</strong>
       <button class="btn compact" type="button" data-close-thread>关闭</button></div>
-    ${modal.loading ? '<div>正在加载评论...</div>' : modal.error ? `<div>${esc(modal.error)}</div>` : modal.comments.length === 0
-      ? '<div>当前原帖尚无公开评论。</div>'
-      : modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}</div><pre>${esc(c.text)}</pre></div>`).join('')}
+    ${modal.loading ? '<div>正在加载原帖内容与评论...</div>' : modal.error ? `<div>${esc(modal.error)}</div>` : `${threadDetailHtml}${commentsSectionHtml}`}
   </section>`
 }
 
@@ -519,9 +557,10 @@ function bindThreadClose(container) {
 
 function contributorNeedsAction(item) {
   if (item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')) return false
+  if (/触发提交频控|等待人工安全复核|触发入口安全风控|等待维护者确认/.test(item.statusSummary || '')) return false
   return Boolean(item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested')
     || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(item.issueVerification?.verdict)
-    || /待补充|待整改|未通过|复核|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
+    || /待补充|待整改|未通过|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
     || (item.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(item.statusSummary || ''))
 }
 
@@ -1041,7 +1080,7 @@ function renderTabs() {
         {
           id: 'my-work',
           label: '待办追踪',
-          count: (state.contributorOverview?.items ?? []).filter(i => i.state !== 'closed' && i.state !== 'merged').length,
+          count: (state.contributorOverview?.items ?? []).filter(contributorNeedsAction).length,
         },
         {
           id: 'notices',
@@ -2669,7 +2708,9 @@ function renderContributorWorkTab(container) {
   const openItems = ov.items.filter(item => !isTerminalItem(item) && matchesTargetFilter(item.kind, item.number))
   const closedItems = ov.items.filter(item => isTerminalItem(item) && matchesTargetFilter(item.kind, item.number))
 
-  const actionItemsCount = openItems.filter(contributorNeedsAction).length
+  const actionOpenItems = openItems.filter(contributorNeedsAction)
+  const fyiOpenItems = openItems.filter(item => !contributorNeedsAction(item))
+  const actionItemsCount = actionOpenItems.length
 
   let html = `
     <div class="quota-banner">
@@ -2709,8 +2750,12 @@ function renderContributorWorkTab(container) {
     `
   }
 
-  if (openItems.length === 0 && closedItems.length === 0) {
-    html += '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
+  if (actionOpenItems.length === 0) {
+    html += fyiOpenItems.length > 0
+      ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与频控/审核状态已归入「动态知会」，也可展开下方在途跟踪查看）。</div>'
+      : (closedItems.length === 0
+          ? '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
+          : '<div class="notice-box">当前暂无需要你处理的待办事项。</div>')
   }
 
   const repairLabel = vscodeApi ? '交给 Agent 修复' : '复制修复指令'
@@ -2850,8 +2895,21 @@ function renderContributorWorkTab(container) {
     return cardHtml
   }
 
-  for (const item of openItems) {
+  for (const item of actionOpenItems) {
     html += renderWorkCard(item)
+  }
+
+  if (fyiOpenItems.length > 0) {
+    const keepFyiOpen = container.querySelector('[data-fyi-open-items]')?.open
+      || fyiOpenItems.some(item => state.threadModal?.anchorKey === threadAnchorKey(`${item.kind}:${item.number}`, item.kind, item.number))
+    html += `
+      <details data-fyi-open-items class="compact-details" style="margin-top:8px;" ${keepFyiOpen ? 'open' : ''}>
+        <summary>仅知会 / 等待维护者处理（无需你操作，${esc(fyiOpenItems.length)}）</summary>
+        <div style="margin-top:6px;">
+          ${fyiOpenItems.map(item => renderWorkCard(item)).join('')}
+        </div>
+      </details>
+    `
   }
 
   if (closedItems.length > 0) {

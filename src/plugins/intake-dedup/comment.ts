@@ -26,7 +26,7 @@ export function duplicateComment(input: {
     ? `为减少重复跟踪，当前 ${kind} 已自动关闭，请移步至 ${refLabel(input.target)} 继续讨论与跟进。若认为属于误判，请重新打开并由维护者添加 \`dedup-override\` 标签豁免查重，或由维护者/管理员 @ 智能体介入。`
     : input.pull
       ? `当前 PR 已标记为重复并暂缓自动评审；若属于误判，可由维护者添加 \`dedup-override\` 标签放行，或由负责人/管理员 @ 智能体处理。`
-      : `当前 ${kind} 已标记为重复；若确认为同一问题，可关闭此单并移步至 ${refLabel(input.target)} 继续跟进；若属于误判，维护者可添加 \`dedup-override\` 标签豁免查重。`
+      : `当前 ${kind} 已标记为疑似重复且未阻断后续检查；请维护者判断是否需要合并关闭并移步至 ${refLabel(input.target)} 跟进，或保持独立跟踪（添加 \`dedup-override\` 豁免查重）。`
   return formatGovernanceReport({
     heading: `重复内容检测：与 #${input.target.number} 重复`,
     checkName: '查重与归并检测（intake-dedup）',
@@ -81,16 +81,27 @@ export function relatedComment(input: {
   pull: boolean
   items: readonly { item: CorpusItem; note?: string }[]
   reason: string
+  confidence?: 'high' | 'medium' | 'low'
 }): string {
-  const heading = input.pull ? '关联上下文提示（可能相关或存在改动重叠）' : '关联上下文提示'
+  const highConfidenceIssue = !input.pull && input.confidence === 'high'
+  const heading = input.pull
+    ? '关联上下文提示（可能相关或存在改动重叠）'
+    : highConfidenceIssue
+      ? '同根关联研判（高置信度 · 请维护者判断是否合并）'
+      : '关联上下文提示'
   const details = input.items.map(({ item, note }) => `- ${refLabel(item)}（状态：${item.state}）${note ? `：${note}` : ''}`)
+  const result = highConfidenceIssue
+    ? '高置信度同根关联（已放行后续检查，待维护者判断是否合并）'
+    : '存在关联上下文（已放行）'
   const nextStep = input.pull
     ? '当前 PR 未受阻断，将正常进入后续门禁与代码评审。请作者与维护者核对是否与上述关联条目存在改动重叠或方案冲突，如需合并或关闭请由维护者决策执行。'
-    : '当前 Issue 已保留开放并继续正常处理（未自动关闭）。若关联条目属于重复提交，系统将优先在较新单上自动归并/关闭，或由维护者人工合并；若关联 PR 已覆盖本诉求，欢迎前往对应 PR 协作。'
+    : highConfidenceIssue
+      ? '当前 Issue 未受阻断，将继续推进后续规范性检查与治理流程；鉴于与上述历史/在途同根条目高度相似，请维护者判断是否需要合并/归并至主跟踪单（确认合并执行，或保持独立跟踪）。'
+      : '当前 Issue 已保留开放并继续正常处理（未自动关闭）。若关联条目属于重复提交，系统将优先在较新单上自动归并/关闭，或由维护者人工合并；若关联 PR 已覆盖本诉求，欢迎前往对应 PR 协作。'
   return formatGovernanceReport({
     heading,
     checkName: '查重与关联检测（intake-dedup）',
-    result: '存在关联上下文（已放行）',
+    result,
     summary: input.reason || '检测到与当前条目相关的历史或进行中上下文，供协同参考。',
     details,
     nextStep,

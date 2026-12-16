@@ -2188,6 +2188,40 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || lowerLabels.includes('conflict')
         )
         const conflictTargetBranch = options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch
+        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'public')).catch(() => undefined)
+        const pendingTargetDrafts = options.policyEngine.listDrafts('pending', 100).filter(d => {
+          const dNum = Number(d.payload?.targetNumber)
+          const dIsPull = Boolean(d.payload?.isPull)
+          return dNum === item.number && dIsPull === (item.kind === 'pr') && matchesDraftScope(d.payload?.source, d.repoKey)
+        })
+        const guardCacheEntry = targetTrace?.pluginCaches?.find(c => c.plugin === 'intake-guard')?.result as
+          | { readonly outcome?: string; readonly blocked?: boolean; readonly reason?: string }
+          | undefined
+        const guardDraft = pendingTargetDrafts.find(d => d.scenarioId === 'intake_coarse_screening')
+        const guardDraftBody = typeof guardDraft?.payload?.body === 'string' ? guardDraft.payload.body : ''
+        const isGuardRateLimited = guardCacheEntry?.blocked === true && guardCacheEntry.outcome === 'rate_limited'
+          || (Boolean(guardDraft) && /提交频控|频率超限|提交频率/.test(guardDraftBody))
+        const isGuardBlocked = Boolean(guardCacheEntry?.blocked) || isGuardRateLimited
+        const scenarioDisplayName = (scenarioId?: string): string => {
+          switch (scenarioId) {
+            case 'intake_coarse_screening': return '入口安全风控与预检'
+            case 'issue_root_cause_dedup': return '同根查重研判（判断是否合并）'
+            case 'issue_missing_info': return '规范性检查整改提示'
+            case 'issue_auto_response': return 'AI 首响与根因分析'
+            case 'reviewer_recommendation': return '分诊与责任人指派'
+            case 'pr_ci_diagnosis': return 'CI 门禁失败诊断'
+            case 'pr_incremental_review': return 'PR 代码评审'
+            case 'pr_competing_selection': return '竞争 PR 选优'
+            default: return 'AI 治理分析'
+          }
+        }
+        const pendingDraftWaitingReason = (() => {
+          if (pendingTargetDrafts.length === 0) return undefined
+          const labels = [...new Set(pendingTargetDrafts.map(d => scenarioDisplayName(d.scenarioId)))]
+          const maintainers = [...new Set(pendingTargetDrafts.flatMap(d => d.routedMaintainers ?? []).filter(Boolean))]
+          const who = maintainers.length > 0 ? `维护者（${maintainers.slice(0, 3).map(m => `@${m}`).join('、')}）` : '维护者'
+          return `已完成「${labels.join(' / ')}」，处理意见已暂存，正等待${who}确认执行。`
+        })()
         results.push({
           number: item.number,
           kind: item.kind,
@@ -2198,45 +2232,61 @@ export function createSaPolicyEngineBridgeGatewayHost(
           stage: effectiveStage,
           statusSummary: isQuarantined
             ? '等待人工安全复核'
-            : checkFailed
-              ? '前置规范检查未通过（待整改补充）'
-              : isDuplicate
-                ? '疑似重复单（待确认归并或复议）'
-                : isOutOfScope
-                  ? '有效性验证：可能超出本仓范围（待核对归属）'
-              : isVerifyInvalid
-                ? (documentationIssue ? '有效性验证：待补充文档依据' : '有效性验证：待补充有效复现依据')
-                    : hasPrReviewAction
-                      ? '收到 PR 代码评审意见（待你修改处理）'
-                      : hasPrReviewApproved
-                        ? 'PR 代码评审已通过（知会）'
-                        : prReviewFeedback ? '收到 PR 评审意见（已评论·知会）'
-                          : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突` : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
+            : isGuardRateLimited
+              ? '触发提交频控暂缓（待维护者复核）'
+              : isGuardBlocked
+                ? '触发入口安全风控拦截（待维护者复核）'
+                : checkFailed
+                  ? '前置规范检查未通过（待整改补充）'
+                  : isDuplicate
+                    ? '疑似重复单（待确认归并或复议）'
+                    : isOutOfScope
+                      ? '有效性验证：可能超出本仓范围（待核对归属）'
+                      : isVerifyInvalid
+                        ? (documentationIssue ? '有效性验证：待补充文档依据' : '有效性验证：待补充有效复现依据')
+                        : hasPrReviewAction
+                          ? '收到 PR 代码评审意见（待你修改处理）'
+                          : hasPrReviewApproved
+                            ? 'PR 代码评审已通过（知会）'
+                            : prReviewFeedback ? '收到 PR 评审意见（已评论·知会）'
+                              : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突`
+                                : pendingTargetDrafts.length > 0 ? `等待维护者确认（${scenarioDisplayName(pendingTargetDrafts[0]?.scenarioId)}）`
+                                  : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
           waitingReason: isQuarantined
             ? (remediationSummary
                 ? `触发自动准入保护阈值，已转交维护者核验：${remediationSummary}`
                 : '触发自动准入保护阈值，已转交模块维护者人工核验（无需重复发帖催办）')
-            : checkFailed
-              ? (remediationSummary
-                  ? `规范检查未通过（已打标 ${lowerLabels.includes('pr-check-failed') ? 'pr-check-failed' : 'issue-check-failed'}）：${remediationSummary}`
-                  : '缺少必填环境/复现信息或模板字段，按模板编辑原帖正文后系统将自动复检')
-              : isDuplicate
-                ? (remediationSummary
-                    ? `命中相似历史单（duplicate）：${remediationSummary}`
-                    : '检测到与已有社区单据高度相似，请确认是否同根或提交独立根因说明')
-                : (isOutOfScope || isVerifyInvalid) && issueVerifyRaw?.summary
-                  ? redactDiagnosticText(issueVerifyRaw.summary, 240)
-                  : hasPrReviewAction
-                    ? `已发布 ${prReviewFeedback!.findingCount} 条 PR 评审意见（${prReviewFeedback!.reviewers.join('、')}）：${prReviewFeedback!.summary}`
-                    : hasPrReviewApproved
-                      ? `评审结论已通过（${prReviewFeedback!.reviewers.join('、')}），等待维护者最终合入`
-                      : prReviewFeedback?.verdict === 'commented'
-                        ? `已收到评审评论：${prReviewFeedback.summary}`
-                        : hasMergeConflict
-                          ? `当前分支与目标分支 ${conflictTargetBranch} 存在冲突，无法自动合并。`
-                          : checkStatus?.state === 'pending'
-                            ? '平台检查仍在进行中。'
-                            : openItemWaitingReason(effectiveAssignees),
+            : isGuardRateLimited
+              ? '触发准入提交频控限制（短时间内提交频率超出限额），已暂缓进入后续自动化处理，等待维护者核验放行或稍后编辑重检。'
+              : isGuardBlocked
+                ? '触发入口安全风控拦截，已暂缓自动化处理并转交维护者人工核验放行。'
+                : checkFailed
+                  ? (remediationSummary
+                      ? `规范检查未通过（已打标 ${lowerLabels.includes('pr-check-failed') ? 'pr-check-failed' : 'issue-check-failed'}）：${remediationSummary}`
+                      : '缺少必填环境/复现信息或模板字段，按模板编辑原帖正文后系统将自动复检')
+                  : isDuplicate
+                    ? (remediationSummary
+                        ? `命中相似历史单（duplicate）：${remediationSummary}`
+                        : '检测到与已有社区单据高度相似，请确认是否同根或提交独立根因说明')
+                    : (isOutOfScope || isVerifyInvalid) && issueVerifyRaw?.summary
+                      ? redactDiagnosticText(issueVerifyRaw.summary, 240)
+                      : targetTrace?.takeover?.active
+                        ? `已由维护者 @${targetTrace.takeover.takenOverBy} 人工接管处理${targetTrace.takeover.reason ? `（${targetTrace.takeover.reason}）` : ''}。`
+                        : hasPrReviewAction
+                          ? `已发布 ${prReviewFeedback!.findingCount} 条 PR 评审意见（${prReviewFeedback!.reviewers.join('、')}）：${prReviewFeedback!.summary}`
+                          : hasPrReviewApproved
+                            ? `评审结论已通过（${prReviewFeedback!.reviewers.join('、')}），等待维护者最终合入`
+                            : prReviewFeedback?.verdict === 'commented'
+                              ? `已收到评审评论：${prReviewFeedback.summary}`
+                              : hasMergeConflict
+                                ? `当前分支与目标分支 ${conflictTargetBranch} 存在冲突，无法自动合并。`
+                                : redactedLogSummary
+                                  ? `CI 门禁执行失败，等待开发者根据门禁诊断修复并重推分支。`
+                                  : pendingDraftWaitingReason
+                                    ? pendingDraftWaitingReason
+                                    : checkStatus?.state === 'pending'
+                                      ? '平台 CI 门禁检查仍在进行中，等待最新回执返回。'
+                                      : openItemWaitingReason(effectiveAssignees, item.kind, effectiveLabels),
           pendingApproverRoles: effectiveAssignees.length > 0
             ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
@@ -2264,7 +2314,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
                         ? `请在本地同步 ${conflictTargetBranch} 分支、解决合并冲突并验证后推送更新。`
                         : '当前无需额外操作，进展变更将自动同步',
           appealEntry: {
-            available: isQuarantined || isDuplicate,
+            available: isQuarantined || isGuardBlocked || isDuplicate,
             instruction: '若确认属于误拦或存在独立根因反例，可通过 MCP 提交结构化复议依据，请求维护者添加 guard-override / dedup-override 标签放行。',
           },
           linkedGoalTicketId: publicRef,

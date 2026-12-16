@@ -127,7 +127,7 @@ export function decideDedup(input: {
     const reason = judgment.reason || '检测到可能相关的历史条目，供参考。'
     return {
       verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
-      comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),
+      comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
       reason,
     }
   }
@@ -146,7 +146,7 @@ export function decideDedup(input: {
         : `与 #${target.number} 高度相关，${suffix}`
       return {
         verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
-        comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),
+        comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
         reason,
       }
     }
@@ -169,7 +169,7 @@ export function decideDedup(input: {
       const reason = judgment.reason || `与 #${target.number} 高度相关，建议结合查看。`
       return {
         verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
-        comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),
+        comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
         reason,
       }
     }
@@ -187,7 +187,7 @@ export function decideDedup(input: {
   const reason = judgment.reason || '检测到可能相关的历史 Issue/PR，供上下文参考。'
   return {
     verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
-    comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason }),
+    comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
     reason,
   }
 }

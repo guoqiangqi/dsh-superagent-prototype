@@ -2146,7 +2146,34 @@ export class CommunityMcpGatewayService {
         && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
         && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
       )
-      if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
+      const isGuardRateLimited = /频控|频率超限/.test(st.statusSummary) || /提交频控/.test(st.waitingReason)
+      const isGuardOnlyHold = (
+        isGuardRateLimited
+        || lowerLabels.includes('needs-human-review')
+        || /安全复核|安全风控/.test(st.statusSummary)
+      ) && !lowerLabels.includes('issue-check-failed')
+        && !lowerLabels.includes('pr-check-failed')
+        && !lowerLabels.includes('duplicate')
+        && !verifyNeedsAttention
+      if (isGuardOnlyHold) {
+        pushNotice({
+          notificationId: `guard-fyi:${st.kind}:${st.number}:${isGuardRateLimited ? 'rate_limited' : 'guard_hold'}`,
+          category: 'check_remediation_required',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: isGuardRateLimited
+            ? `${label} 触发准入提交频控暂缓（知会）`
+            : `${label} 触发入口安全风控，已转交维护者复核（知会）`,
+          summary: st.waitingReason,
+          timestamp: ts,
+          repository: repo,
+        })
+      } else if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
         const verificationOnly = verifyNeedsAttention && !hasBlockingLabel && !hasActiveConfirmBlockReceipt
         const blockedTitle = lowerLabels.includes('duplicate')
           ? `${label} 已标记为重复事项`
@@ -3899,6 +3926,42 @@ export class CommunityMcpGatewayService {
   async getThreadComments(token: string | undefined, number: number, isPull: boolean) {
     await this.authenticate(token)
     return this.host.listPlatformThreadComments(number, isPull)
+  }
+
+  async getThreadDetail(token: string | undefined, number: number, isPull: boolean) {
+    await this.authenticate(token)
+    const kind: 'issue' | 'pr' = isPull ? 'pr' : 'issue'
+    const [detailFromHost, comments] = await Promise.all([
+      this.host.getPlatformThreadDetail?.(number, isPull).catch(() => undefined),
+      this.host.listPlatformThreadComments(number, isPull),
+    ])
+    let thread = detailFromHost
+    if (!thread) {
+      const indexed = this.host.listIndexedItems().find(item => item.kind === kind && item.number === number)
+      if (indexed) {
+        const cleanRepo = this.host.repository.replace(/^(?:github|gitcode|atomgit):/i, '')
+        const url = cleanRepo
+          ? (this.host.platform === 'github'
+              ? `https://github.com/${cleanRepo}/${isPull ? 'pull' : 'issues'}/${number}`
+              : `https://gitcode.com/${cleanRepo}/${isPull ? 'pulls' : 'issues'}/${number}`)
+          : undefined
+        thread = {
+          kind,
+          number,
+          repository: this.host.repository,
+          title: indexed.title,
+          body: indexed.body,
+          state: indexed.state,
+          author: indexed.author,
+          labels: indexed.labels,
+          assignees: indexed.assignees,
+          changedPaths: indexed.changedPaths,
+          updatedAt: indexed.updatedAt,
+          ...(url ? { url } : {}),
+        }
+      }
+    }
+    return { thread: thread ?? null, comments }
   }
 
   async resetDemo(token: string | undefined) {

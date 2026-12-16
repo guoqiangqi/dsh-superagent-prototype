@@ -123,6 +123,25 @@ describe('intake-dedup decision guardrails', () => {
     expect(decision).toMatchObject({ verdict: 'duplicate', blocked: true, closeCurrent: false, addDuplicateLabel: true })
     expect(decision.comment).toContain('暂缓自动评审')
   })
+
+  it('pushes high-confidence same-root related Issues for maintainer merge judgment without blocking', () => {
+    const decision = decideDedup({
+      current, candidates,
+      settings: DedupSettingsSchema.parse({ enabled: true, autoCloseDuplicateIssue: false, autoConsolidateIssue: false }),
+      judgment: { verdict: 'related', confidence: 'high', relatedNumbers: [10, 11], reason: '与 #10、#11 属于同一根因缺陷' },
+    })
+    expect(decision).toMatchObject({ verdict: 'related', confidence: 'high', blocked: false, closeCurrent: false, addDuplicateLabel: false })
+    expect(decision.comment).toContain('请维护者判断是否合并')
+    expect(decision.comment).toContain('未受阻断')
+
+    const nonBlockingDup = decideDedup({
+      current, candidates,
+      settings: DedupSettingsSchema.parse({ enabled: true, autoCloseDuplicateIssue: false, autoConsolidateIssue: false }),
+      judgment: { verdict: 'duplicate', confidence: 'high', targetNumber: 11, relatedNumbers: [10], reason: '与 #11 高度同根' },
+    })
+    expect(nonBlockingDup).toMatchObject({ verdict: 'duplicate', confidence: 'high', blocked: false, closeCurrent: false })
+    expect(nonBlockingDup.comment).toContain('请维护者判断是否需要合并关闭')
+  })
 })
 
 describe('DedupDispatch integration across GitHub and GitCode', () => {

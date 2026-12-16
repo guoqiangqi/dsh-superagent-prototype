@@ -384,12 +384,15 @@ export function createGatewayRequestHandler(
 
         const openMyItems = (myWork.items ?? []).filter(i => i.state !== 'closed' && i.state !== 'merged' && !/已合入|已关闭/.test(i.statusSummary))
         const actionMyItems = openMyItems.filter(i =>
-          Boolean(i.ciDiagnosis)
-          || Boolean(i.mergeConflict)
-          || Boolean(i.prReviewFeedback && i.prReviewFeedback.verdict === 'changes_requested')
-          || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(i.issueVerification?.verdict ?? '')
-          || /待补充|待整改|未通过|复核|重复|待你修改|待你核对|待核对|超出本仓范围/.test(i.statusSummary)
-          || (i.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(i.statusSummary)),
+          !/触发提交频控|等待人工安全复核|触发入口安全风控|等待维护者确认/.test(i.statusSummary)
+          && (
+            Boolean(i.ciDiagnosis)
+            || Boolean(i.mergeConflict)
+            || Boolean(i.prReviewFeedback && i.prReviewFeedback.verdict === 'changes_requested')
+            || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(i.issueVerification?.verdict ?? '')
+            || /待补充|待整改|未通过|重复|待你修改|待你核对|待核对|超出本仓范围/.test(i.statusSummary)
+            || (i.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(i.statusSummary))
+          ),
         )
 
         const resolvedPlatform = item.platform ?? (viewer.platform as 'gitcode' | 'github' | 'atomgit' | undefined)
@@ -433,21 +436,20 @@ export function createGatewayRequestHandler(
               ...(approvalContentPreview ? { approvalContentPreview } : {}),
             }
           }),
-          ...openMyItems.map(st => {
-            const needsAction = actionMyItems.some(a => a.kind === st.kind && a.number === st.number)
+          ...actionMyItems.map(st => {
             return {
               repository: item.repository,
               ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
               kind: 'contributor_work' as const,
               id: `${st.kind}#${st.number}`,
-              priority: needsAction ? 'P1' as const : 'P2' as const,
+              priority: 'P1' as const,
               title: `${st.kind === 'pr' ? 'PR' : 'Issue'} #${st.number} ${st.title}`,
               summary: `${st.statusSummary} — ${st.waitingReason}`,
               targetKind: st.kind,
               targetNumbers: [st.number],
               targetTitle: st.title,
               stage: st.stage,
-              needsContributorAction: needsAction,
+              needsContributorAction: true,
             }
           }),
         ]
@@ -1326,8 +1328,8 @@ export function createGatewayRequestHandler(
         if (threadMatch && method === 'GET') {
           const isPull = threadMatch[1] === 'pr'
           const num = Number(threadMatch[2])
-          const comments = await activeSvc.getThreadComments(token, num, isPull)
-          sendJson(res, 200, { kind: threadMatch[1], number: num, comments })
+          const { thread, comments } = await activeSvc.getThreadDetail(token, num, isPull)
+          sendJson(res, 200, { kind: threadMatch[1], number: num, thread, comments })
           return
         }
 
