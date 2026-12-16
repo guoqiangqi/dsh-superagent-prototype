@@ -384,7 +384,7 @@ export function createGatewayRequestHandler(
 
         const openMyItems = (myWork.items ?? []).filter(i => i.state !== 'closed' && i.state !== 'merged' && !/已合入|已关闭/.test(i.statusSummary))
         const actionMyItems = openMyItems.filter(i =>
-          !/触发提交频控|等待人工安全复核|触发入口安全风控|等待维护者确认/.test(i.statusSummary)
+          !/触发提交频控|等待人工安全复核|触发入口安全风控|待维护者复核|待维护者核验|等待维护者/.test(i.statusSummary)
           && (
             Boolean(i.ciDiagnosis)
             || Boolean(i.mergeConflict)

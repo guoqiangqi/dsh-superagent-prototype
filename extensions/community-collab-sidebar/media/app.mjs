@@ -557,11 +557,33 @@ function bindThreadClose(container) {
 
 function contributorNeedsAction(item) {
   if (item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')) return false
-  if (/触发提交频控|等待人工安全复核|触发入口安全风控|等待维护者确认/.test(item.statusSummary || '')) return false
+  if (/触发提交频控|等待人工安全复核|触发入口安全风控|待维护者复核|待维护者核验|等待维护者/.test(item.statusSummary || '')) return false
   return Boolean(item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested')
     || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(item.issueVerification?.verdict)
     || /待补充|待整改|未通过|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
     || (item.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(item.statusSummary || ''))
+}
+
+function describeContributorActionItem(item) {
+  if (item.prReviewFeedback?.verdict === 'changes_requested') {
+    return { kindLabel: 'PR 评审意见', cardBadge: '收到 PR 评审意见', boxTitle: '待你处理 PR 评审意见', hintType: 'pr' }
+  }
+  if (item.mergeConflict) {
+    return { kindLabel: 'PR 合并冲突', cardBadge: '需解决合并冲突', boxTitle: '待你解决 PR 合并冲突', hintType: 'pr' }
+  }
+  if (item.ciDiagnosis) {
+    return { kindLabel: 'CI 门禁失败', cardBadge: 'CI 门禁待修复', boxTitle: '待你修复 CI 门禁失败', hintType: 'pr' }
+  }
+  if (/重复/.test(item.statusSummary || '')) {
+    return { kindLabel: '重复事项待核对', cardBadge: '疑似重复待核对', boxTitle: '疑似重复，待你核对或提交复议', hintType: item.kind === 'pr' ? 'pr' : 'issue' }
+  }
+  if (item.issueVerification?.verdict === 'out_of_scope' || /超出本仓范围/.test(item.statusSummary || '')) {
+    return { kindLabel: '归属范围待核对', cardBadge: '归属范围待核对', boxTitle: '可能超出本仓范围，待你核对', hintType: 'issue' }
+  }
+  if (item.kind === 'issue') {
+    return { kindLabel: 'Issue 信息补充 / 规范修正', cardBadge: '待补充 / 规范修正', boxTitle: '待你补充信息 / 修正原帖规范', hintType: 'issue' }
+  }
+  return { kindLabel: 'PR 规范检查整改', cardBadge: '待整改补充', boxTitle: '待你按检查要求整改', hintType: 'pr' }
 }
 
 function actionKey(id) { return `${state.repo || state.viewer?.repository || ''}::${id}` }
@@ -1551,7 +1573,7 @@ function renderAllReposNotificationsTab(container) {
         renderNoticeIntentPill(n),
         showRepo ? renderRepoWithPlatformHtml(n.repository, n.platform, { short: true }) : renderPlatformBadge(resolveRepoPlatform(n.repository, n.platform)),
         n.targetKind && n.targetKind !== 'repo' && n.targetNumber ? `<span class="tag">${esc(n.targetKind === 'pr' ? 'PR' : 'Issue')} #${esc(n.targetNumber)}</span>` : '',
-        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
+        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n))}</span>`,
       ],
       summary: n.summary,
       detailHtml: renderNoticeNextStepHtml(n),
@@ -2381,7 +2403,12 @@ function bindMaintainerEvents(container) {
 // ============================================================================
 // View 1B: Proactive Role Notifications Feed (动态知会 — All Roles)
 // ============================================================================
-function noticeCategoryLabel(cat) {
+function noticeCategoryLabel(catOrNotice) {
+  const notice = catOrNotice && typeof catOrNotice === 'object' ? catOrNotice : null
+  const cat = notice ? notice.category : catOrNotice
+  if (cat === 'check_remediation_required' && notice && (resolveNoticeIntent(notice) === 'fyi' || String(notice.notificationId || '').startsWith('guard-fyi:'))) {
+    return '准入风控知会'
+  }
   switch (cat) {
     case 'assigned_to_me': return '指派给我'
     case 'co_review_paired': return '陪审结对'
@@ -2494,7 +2521,7 @@ function renderNotificationsTab(container) {
       meta: [
         renderNoticeIntentPill(n),
         renderRepoWithPlatformHtml(noticeRepo, noticePlatform, { short: true }),
-        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n.category))}</span>`,
+        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n))}</span>`,
         targetRef ? esc(targetRef) : '',
       ],
       summary: n.summary,
@@ -2742,10 +2769,19 @@ function renderContributorWorkTab(container) {
   }
 
   if (actionItemsCount > 0) {
+    const actionDescs = actionOpenItems.map(describeContributorActionItem)
+    const uniqueLabels = [...new Set(actionDescs.map(d => d.kindLabel))]
+    const hasPrHint = actionDescs.some(d => d.hintType === 'pr')
+    const hasIssueHint = actionDescs.some(d => d.hintType === 'issue')
+    const guidance = hasPrHint && hasIssueHint
+      ? '请查看下方高亮卡片中的具体说明，按需编辑原帖或推送新 commit 即可自动续跑。'
+      : hasPrHint
+        ? '请查看下方高亮卡片中的评审意见或门禁诊断，修改后推送新 commit 即可自动续跑。'
+        : '请查看下方高亮卡片中的具体说明，编辑原帖补充或核对后系统将自动续跑。'
     html += `
       <div class="notice-box amber" style="font-size:12px;">
-        <strong>待处理通知：你有 ${esc(actionItemsCount)} 项待处理的整改 / PR 评审反馈</strong>
-        <div style="font-size:11px;margin-top:2px;color:var(--ca-fg-secondary);">请查看下方高亮卡片中的评审意见与整改要求，完成后推送新 commit 或编辑原帖即可自动续跑。</div>
+        <strong>待处理事项：你有 ${esc(actionItemsCount)} 项待处理的${esc(uniqueLabels.join(' / '))}</strong>
+        <div style="font-size:11px;margin-top:2px;color:var(--ca-fg-secondary);">${esc(guidance)}</div>
       </div>
     `
   }
@@ -2765,6 +2801,7 @@ function renderContributorWorkTab(container) {
     const hasPrReview = !isClosed && Boolean(item.prReviewFeedback)
     const hasPrReviewAction = !isClosed && Boolean(item.prReviewFeedback && item.prReviewFeedback.verdict === 'changes_requested')
     const needsAction = !isClosed && contributorNeedsAction(item)
+    const actionDesc = needsAction ? describeContributorActionItem(item) : null
     const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
     const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
@@ -2777,7 +2814,7 @@ function renderContributorWorkTab(container) {
             ${isClosed
               ? `<span class="tag ${isMerged ? 'decision' : ''}">${isMerged ? '已合入' : '已关闭'}</span>`
               : `<span class="stage-pill">${esc(formatStageBadge(item.stage))}</span>`}
-            ${hasPrReviewAction ? '<span class="tag p0">收到 PR 评审意见</span>' : needsAction ? '<span class="tag p0">需整改补充</span>' : ''}
+            ${needsAction && actionDesc ? `<span class="tag p0">${esc(actionDesc.cardBadge)}</span>` : ''}
             ${hasPrReview && !hasPrReviewAction ? `<span class="tag ${reviewApproved ? 'decision' : ''}">${reviewApproved ? 'PR 评审已通过' : 'PR 评审已评论'}</span>` : ''}
             ${item.linkedGoalTicketId && item.linkedGoalTicketId.toLowerCase() !== `${item.kind}#${item.number}` ? `<span class="tag">${esc(formatTargetRefLabel(item.linkedGoalTicketId))}</span>` : ''}
           </div>
@@ -2808,9 +2845,9 @@ function renderContributorWorkTab(container) {
               </div>
             ` : ''}
           </div>
-        ` : needsAction ? `
+        ` : needsAction && actionDesc ? `
           <div class="notice-box amber" style="font-size:11.5px;padding:7px 9px;margin-top:6px;">
-            <div style="font-weight:600;margin-bottom:3px;">待你整改 / 补充说明</div>
+            <div style="font-weight:600;margin-bottom:3px;">${esc(actionDesc.boxTitle)}</div>
             <div>${esc(item.waitingReason)}</div>
             <div style="margin-top:4px;"><strong>建议操作：</strong>${esc(item.nextContributorAction)}</div>
           </div>

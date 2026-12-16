@@ -2036,25 +2036,70 @@ export class CommunityMcpGatewayService {
         continue
       }
 
+      const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
+      const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
+      const hasBlockingLabel = lowerLabels.includes('issue-check-failed')
+        || lowerLabels.includes('pr-check-failed')
+        || lowerLabels.includes('needs-human-review')
+        || lowerLabels.includes('duplicate')
+      const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
+      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info' || verifyVerdict === 'needs_more_info'
+      const auditSource = ctx.recentAuditReceipts.length > 0 ? ctx.recentAuditReceipts : this.host.listAuditReceipts()
+      const targetReceipts = auditSource
+        .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
+        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      const latestReviewReceipt = targetReceipts.find(r => typeof r.action === 'string' && r.action.startsWith('review_decision:'))
+      const hasActiveConfirmBlockReceipt = Boolean(
+        latestReviewReceipt
+        && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
+        && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
+      )
+      const isGuardRateLimited = /频控|频率超限/.test(st.statusSummary) || /提交频控/.test(st.waitingReason)
+      const isGuardOnlyHold = (
+        isGuardRateLimited
+        || lowerLabels.includes('needs-human-review')
+        || /安全复核|安全风控/.test(st.statusSummary)
+      ) && !lowerLabels.includes('issue-check-failed')
+        && !lowerLabels.includes('pr-check-failed')
+        && !lowerLabels.includes('duplicate')
+        && !verifyNeedsAttention
+      const willEmitRemediate = !isGuardOnlyHold && (
+        hasBlockingLabel
+        || verifyNeedsAttention
+        || hasActiveConfirmBlockReceipt
+        || (!/待维护者复核|待维护者核验|等待维护者/.test(st.statusSummary) && /待补充|待整改|未通过|重复|超出本仓范围/.test(st.statusSummary))
+      )
+      const willEmitUnblocked = !isGuardOnlyHold && !willEmitRemediate && (
+        lowerLabels.includes('issue-check-passed')
+        || lowerLabels.includes('pr-check-passed')
+        || lowerLabels.includes('passed')
+        || lowerLabels.includes('guard-override')
+        || lowerLabels.includes('dedup-override')
+      )
+
       // Legacy hosts may include the stage suffix in the summary as well.
       const statusSummary = st.statusSummary.replace(/\s*[（(](?:当前阶段\s*)?[IP]\d+[)）]\s*$/, '')
-      pushNotice({
-        notificationId: `submitted:${st.kind}:${st.number}`,
-        category: 'submission_received',
-        severity: 'info',
-        audienceReason: '你是作者',
-        targetKind: st.kind,
-        targetNumber: st.number,
-        targetTitle: st.title,
-        title: `已收到你提交的 ${label}：${st.title}`,
-        // Keep receipt text distinct from the dedicated review notice, including after a refresh.
-        summary: st.prReviewFeedback
-          ? `PR 已提交（当前阶段 ${st.stage}）。`
-          : `${statusSummary}（当前阶段 ${st.stage}）。${st.waitingReason}`,
-        ...(!st.prReviewFeedback ? { recommendedAction: st.nextContributorAction } : {}),
-        timestamp: ts,
-        repository: repo,
-      })
+      // Avoid emitting a duplicate receipt card when a more specific intake/gate status notice
+      // (guard hold, remediation block, or gate unblocked) already reports the exact same state.
+      if (st.prReviewFeedback || (!isGuardOnlyHold && !willEmitRemediate && !willEmitUnblocked)) {
+        pushNotice({
+          notificationId: `submitted:${st.kind}:${st.number}`,
+          category: 'submission_received',
+          severity: 'info',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          title: `已收到你提交的 ${label}：${st.title}`,
+          // Keep receipt text distinct from the dedicated review notice, including after a refresh.
+          summary: st.prReviewFeedback
+            ? `PR 已提交（当前阶段 ${st.stage}）。`
+            : `${statusSummary}（当前阶段 ${st.stage}）。${st.waitingReason}`,
+          ...(!st.prReviewFeedback ? { recommendedAction: st.nextContributorAction } : {}),
+          timestamp: ts,
+          repository: repo,
+        })
+      }
 
       if (st.prReviewFeedback) {
         const fb = st.prReviewFeedback
@@ -2098,8 +2143,6 @@ export class CommunityMcpGatewayService {
         })
       }
 
-      const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
-      const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
       const hasMergeConflict = st.kind === 'pr' && (
         Boolean(st.mergeConflict)
         || rawItem?.mergeable === false
@@ -2130,31 +2173,6 @@ export class CommunityMcpGatewayService {
         })
       }
 
-      const hasBlockingLabel = lowerLabels.includes('issue-check-failed')
-        || lowerLabels.includes('pr-check-failed')
-        || lowerLabels.includes('needs-human-review')
-        || lowerLabels.includes('duplicate')
-      const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
-      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info' || verifyVerdict === 'needs_more_info'
-      const auditSource = ctx.recentAuditReceipts.length > 0 ? ctx.recentAuditReceipts : this.host.listAuditReceipts()
-      const targetReceipts = auditSource
-        .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
-        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-      const latestReviewReceipt = targetReceipts.find(r => typeof r.action === 'string' && r.action.startsWith('review_decision:'))
-      const hasActiveConfirmBlockReceipt = Boolean(
-        latestReviewReceipt
-        && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
-        && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
-      )
-      const isGuardRateLimited = /频控|频率超限/.test(st.statusSummary) || /提交频控/.test(st.waitingReason)
-      const isGuardOnlyHold = (
-        isGuardRateLimited
-        || lowerLabels.includes('needs-human-review')
-        || /安全复核|安全风控/.test(st.statusSummary)
-      ) && !lowerLabels.includes('issue-check-failed')
-        && !lowerLabels.includes('pr-check-failed')
-        && !lowerLabels.includes('duplicate')
-        && !verifyNeedsAttention
       if (isGuardOnlyHold) {
         pushNotice({
           notificationId: `guard-fyi:${st.kind}:${st.number}:${isGuardRateLimited ? 'rate_limited' : 'guard_hold'}`,
@@ -2173,7 +2191,7 @@ export class CommunityMcpGatewayService {
           timestamp: ts,
           repository: repo,
         })
-      } else if (hasBlockingLabel || verifyNeedsAttention || hasActiveConfirmBlockReceipt || /待补充|待整改|未通过|复核|重复|超出本仓范围/.test(st.statusSummary)) {
+      } else if (willEmitRemediate) {
         const verificationOnly = verifyNeedsAttention && !hasBlockingLabel && !hasActiveConfirmBlockReceipt
         const blockedTitle = lowerLabels.includes('duplicate')
           ? `${label} 已标记为重复事项`
@@ -2196,13 +2214,7 @@ export class CommunityMcpGatewayService {
           timestamp: ts,
           repository: repo,
         })
-      } else if (
-        lowerLabels.includes('issue-check-passed')
-        || lowerLabels.includes('pr-check-passed')
-        || lowerLabels.includes('passed')
-        || lowerLabels.includes('guard-override')
-        || lowerLabels.includes('dedup-override')
-      ) {
+      } else if (willEmitUnblocked) {
         pushNotice({
           notificationId: `unblocked:${st.kind}:${st.number}`,
           category: 'gate_unblocked_progress',
