@@ -122,6 +122,41 @@ test('twin demo stage repo slugs map read-only ONLY via explicit repoAliases or 
     inlineProfile: { handle: 'wangpengbo26', total_prs_submitted: 0, closed_prs_total: 0, merged_prs_count: 0 },
   })
   assert.equal(preserved?.trustScore, 100)
+
+  // 4. Opt-in CANN_PROFILE_AUTHOR_ALIASES_FILE maps a demo contributor handle read-only to a real snapshot profile
+  // and immediately invalidates cache when the file updates.
+  const aliasFile = join(dir, 'author-aliases.json')
+  writeFileSync(aliasFile, JSON.stringify({ 'compass-contributor-test': 'wangpengbo26' }))
+  const prevFileEnv = process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE
+  process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE = aliasFile
+  try {
+    const hotAliased = new CannProfileEnhancer({
+      liveMode: true,
+      contributorStorePath: path,
+      githubContributorStorePath: '',
+      repoAliases: { 'oss-compass-cann-demo/ops-nn-stage-b': 'cann/ops-nn' },
+      cacheTtlMs: 300_000,
+    })
+    const demoReq = {
+      platform: 'gitcode',
+      repository: 'oss-compass-cann-demo/ops-nn-stage-b',
+      kind: 'issue' as const,
+      number: 41,
+      author: 'compass-contributor-test',
+      title: 'Demo issue',
+      body: '',
+      inlineProfile: { handle: 'compass-contributor-test', total_prs_submitted: 0, closed_prs_total: 0, merged_prs_count: 0 },
+    }
+    const mapped = await hotAliased.evaluateContributor(demoReq)
+    assert.equal(mapped?.trustScore, 100)
+    // Clearing the alias file immediately falls back to local inlineProfile without waiting for TTL.
+    writeFileSync(aliasFile, JSON.stringify({}))
+    const unaliased = await hotAliased.evaluateContributor(demoReq)
+    assert.equal(unaliased?.coldStartProtected, true)
+  } finally {
+    if (prevFileEnv === undefined) delete process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE
+    else process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE = prevFileEnv
+  }
 })
 
 test('3088 gateway HTTP handler rejects text/plain and form-urlencoded simple-CORS POST requests with 415 (B3)', async t => {

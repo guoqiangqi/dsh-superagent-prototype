@@ -658,6 +658,73 @@ function normalizeRepoSlug(
   return aliases.get(clean) ?? clean
 }
 
+const handleAliasRe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const authorAliasFileCache = new Map<string, { readonly mtimeMs: number; readonly map: Map<string, string> }>()
+
+/**
+ * Parses an explicit opt-in `demoAuthor -> snapshotAuthor` alias dictionary (JSON string or object).
+ * Production environments leave this unset so all contributor handles pass through untouched.
+ */
+export function parseProfileAuthorAliases(raw?: string | Readonly<Record<string, string>>): ReadonlyMap<string, string> {
+  const map = new Map<string, string>()
+  if (!raw) return map
+  let obj: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return map
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      return map
+    }
+  }
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v !== 'string') continue
+      const key = k.trim().replace(/^@+/, '').toLowerCase()
+      const val = v.trim().replace(/^@+/, '')
+      if (handleAliasRe.test(key) && handleAliasRe.test(val)) {
+        map.set(key, val)
+      }
+    }
+  }
+  return map
+}
+
+function readAuthorAliasesFromFile(filePath: string): ReadonlyMap<string, string> {
+  const abs = resolve(filePath)
+  try {
+    const mtimeMs = statSync(abs).mtimeMs
+    const cached = authorAliasFileCache.get(abs)
+    if (cached && cached.mtimeMs === mtimeMs) return cached.map
+    const raw = readFileSync(abs, 'utf8')
+    const parsed = new Map(parseProfileAuthorAliases(raw))
+    authorAliasFileCache.set(abs, { mtimeMs, map: parsed })
+    return parsed
+  } catch {
+    return new Map()
+  }
+}
+
+export function resolveProfileAuthorAlias(
+  author: string,
+  explicitAliases?: Readonly<Record<string, string>>,
+): string {
+  const clean = author.trim().replace(/^@+/, '')
+  if (!clean) return clean
+  const key = clean.toLowerCase()
+  if (explicitAliases !== undefined) {
+    return parseProfileAuthorAliases(explicitAliases).get(key) ?? clean
+  }
+  const aliasFile = process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE?.trim()
+  if (aliasFile) {
+    const fromFile = readAuthorAliasesFromFile(aliasFile).get(key)
+    if (fromFile) return fromFile
+  }
+  const fromEnv = parseProfileAuthorAliases(process.env.CANN_PROFILE_AUTHOR_ALIASES_JSON).get(key)
+  return fromEnv ?? clean
+}
+
 // The input includes the platform, content, changed files, workload, roster and policy
 // revision. Keep only the digest in the TTL cache, not issue bodies or inline profiles.
 function cacheDigest(input: unknown): string {
@@ -767,6 +834,8 @@ export interface CannProfileEnhancerOptions {
   readonly timeoutMs?: number
   /** Explicit opt-in `twinStageRepo -> upstreamCanonicalRepo` map for read-only Twin Studio profile lookups (`P1-8`). */
   readonly repoAliases?: Readonly<Record<string, string>>
+  /** Explicit opt-in `demoAuthor -> snapshotAuthor` map for Twin Studio read-only trust-gate persona switching. */
+  readonly authorAliases?: Readonly<Record<string, string>>
   /** In-memory LRU/TTL cache duration in ms (default: 300_000 in liveMode, 0 otherwise). */
   readonly cacheTtlMs?: number
 }
@@ -789,6 +858,7 @@ export class CannProfileEnhancer {
   private readonly timeoutMs: number
   private readonly cacheTtlMs: number
   private readonly repoAliases?: Readonly<Record<string, string>>
+  private readonly authorAliases?: Readonly<Record<string, string>>
   private readonly cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
   private readonly jsonStoreHandleIndex = new Map<string, { readonly mtimeMs: number; readonly byRepo: Map<string, Set<string>> }>()
@@ -817,6 +887,7 @@ export class CannProfileEnhancer {
     this.timeoutMs = Math.max(500, Math.round(options.timeoutMs ?? (liveMode ? 3_000 : 15_000)))
     this.cacheTtlMs = Math.max(0, Math.round(options.cacheTtlMs ?? (liveMode ? 300_000 : 0)))
     this.repoAliases = options.repoAliases
+    this.authorAliases = options.authorAliases
   }
 
   private currentEvaluatedAt(): string {
@@ -938,7 +1009,9 @@ export class CannProfileEnhancer {
   }): Promise<CannTrustAdvisorySummary | undefined> {
     const platform = resolvePlatform(workItem)
     if (!platform) return undefined
-    const cacheKey = 'trust:' + cacheDigest(workItem)
+    const normalizedRepo = normalizeRepoSlug(workItem.repository, this.repoAliases)
+    const effectiveAuthor = resolveProfileAuthorAlias(workItem.author, this.authorAliases)
+    const cacheKey = 'trust:' + cacheDigest({ ...workItem, normalizedRepo, effectiveAuthor })
     return this.runCached(cacheKey, async () => {
       const evaluatedAt = this.currentEvaluatedAt()
       const fn = await this.loadTrustFn()
@@ -946,14 +1019,13 @@ export class CannProfileEnhancer {
       const canUseStore = Boolean(storePath && existsSync(storePath))
       const hasInline = Boolean(workItem.inlineProfile)
       const fallback = () => this.allowPortableSnapshots && platform !== 'github' && !hasInline
-        ? portableFallbackTrustAdvisory(workItem.repository, workItem.author, evaluatedAt)
+        ? portableFallbackTrustAdvisory(workItem.repository, effectiveAuthor, evaluatedAt)
         : undefined
       if (!fn || (!canUseStore && !hasInline)) return fallback()
 
-      const normalizedRepo = normalizeRepoSlug(workItem.repository, this.repoAliases)
       // When the external read-only snapshot already has an authoritative record for (repo, author),
       // avoid overlaying sparse local-only inlineProfile counts that would overwrite real history.
-      const storeAuthoritative = canUseStore && this.jsonStoreHasAuthor(storePath, normalizedRepo, workItem.author)
+      const storeAuthoritative = canUseStore && this.jsonStoreHasAuthor(storePath, normalizedRepo, effectiveAuthor)
 
       let raw: Record<string, any>
       try {
@@ -963,7 +1035,7 @@ export class CannProfileEnhancer {
             repository: normalizedRepo,
             kind: workItem.kind,
             number: workItem.number,
-            author: workItem.author,
+            author: effectiveAuthor,
             title: workItem.title,
             body: workItem.body,
             ...(workItem.labels ? { labels: [...workItem.labels] } : {}),

@@ -4,7 +4,7 @@
  * repository-bound snapshots can produce shadow advice. Failure leaves L1 rules intact.
  */
 import type { DeliveryProfile } from './delivery-profile.ts'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -68,6 +68,51 @@ const workerTypes = {
 } as const
 
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const AUTHOR_HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const authorAliasFileCache = new Map<string, { readonly mtimeMs: number; readonly map: Map<string, string> }>()
+
+export function parseProfileAuthorAliases(raw?: string | Readonly<Record<string, string>>): ReadonlyMap<string, string> {
+  const map = new Map<string, string>()
+  if (!raw) return map
+  let obj: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return map
+    try { obj = JSON.parse(trimmed) } catch { return map }
+  }
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v !== 'string') continue
+      const key = k.trim().replace(/^@+/, '').toLowerCase()
+      const val = v.trim().replace(/^@+/, '')
+      if (AUTHOR_HANDLE_RE.test(key) && AUTHOR_HANDLE_RE.test(val)) map.set(key, val)
+    }
+  }
+  return map
+}
+
+export function resolveUpstreamProfileAuthorAlias(authorLogin: string): string {
+  const clean = authorLogin.trim().replace(/^@+/, '')
+  if (!clean) return clean
+  const key = clean.toLowerCase()
+  const aliasFile = process.env.CANN_PROFILE_AUTHOR_ALIASES_FILE?.trim()
+  if (aliasFile) {
+    const abs = resolve(aliasFile)
+    try {
+      const mtimeMs = statSync(abs).mtimeMs
+      let cached = authorAliasFileCache.get(abs)
+      if (!cached || cached.mtimeMs !== mtimeMs) {
+        cached = { mtimeMs, map: new Map(parseProfileAuthorAliases(readFileSync(abs, 'utf8'))) }
+        authorAliasFileCache.set(abs, cached)
+      }
+      const mapped = cached.map.get(key)
+      if (mapped) return mapped
+    } catch {
+      // Ignore missing/unreadable alias file and fall back to env/raw handle.
+    }
+  }
+  return parseProfileAuthorAliases(process.env.CANN_PROFILE_AUTHOR_ALIASES_JSON).get(key) ?? clean
+}
 
 /**
  * Parses an explicit `twinStageRepo -> upstreamCanonicalRepo` alias dictionary (from JSON string or object).
@@ -155,9 +200,12 @@ async function runWorker(
     || !manifest.canonical_slots?.includes(slotId)) return undefined
 
   const worker = (await import(pathToFileURL(resolve(dir, 'bridge.mjs')).href))[entry]
+  const effectiveAuthor = kind === 'contributor'
+    ? resolveUpstreamProfileAuthorAlias(input.authorLogin)
+    : input.authorLogin
   const result = await worker({
     work_item: {
-      repository: queryRepository, platform, kind: itemType, number, author: input.authorLogin, title: input.title,
+      repository: queryRepository, platform, kind: itemType, number, author: effectiveAuthor, title: input.title,
       ...('body' in input ? { body: input.body } : { labels: input.labels }),
       changed_files: input.changedPaths ?? [],
     },
