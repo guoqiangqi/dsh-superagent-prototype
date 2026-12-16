@@ -2008,11 +2008,17 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
 .lane-number { color:var(--accent); font:600 18px var(--font-mono); }
 .lane-cards { display:flex; align-items:stretch; gap:10px; padding:12px; flex-wrap:wrap; }
 .decision-node { color:var(--text-main); background:var(--bg-card); border:1px solid var(--border-strong); border-radius:8px; padding:12px; text-align:left; display:flex; flex-direction:column; gap:8px; cursor:pointer; flex:1 1 155px; min-width:0; overflow-wrap:anywhere; }
-.decision-node.selected { border-color:var(--accent); background:var(--accent-soft); }
+.decision-node.is-muted { opacity:0.68; border-style:dashed; border-color:var(--border); background:var(--bg-panel); }
+.decision-node.is-muted:hover { opacity:0.9; }
+.decision-node.selected { opacity:1; border-style:solid; border-color:var(--accent); background:var(--accent-soft); }
+.decision-node-badges { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.cap-toggle.cap-enabled { color:var(--green); border-color:rgba(63,185,80,0.45); background:rgba(63,185,80,0.1); }
+.cap-toggle.cap-disabled { color:var(--text-muted); border-color:var(--border); background:transparent; }
 .decision-status { color:var(--text-muted); font-size:12px; }
 .decision-status.done { color:var(--green); }
 .decision-status.blocked { color:var(--red); }
 .decision-status.pending_approval, .decision-status.running { color:var(--amber); }
+.decision-status.muted { color:var(--text-muted); }
 .decision-inspection { margin:18px 0; padding:16px; border:1px solid var(--border); border-radius:8px; background:var(--bg-panel); }
 .decision-content details { padding:9px 0; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
 .decision-content summary { cursor:pointer; }

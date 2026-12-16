@@ -706,17 +706,22 @@ test('P1-2/P1-4/P2-7 real DOM: three review tones, verification warnings and ter
     h.app.renderActiveTab()
     const cards = [...h.document.querySelectorAll('article')]
     assert.equal(cards.length, 8)
-    assert.match(cards[0].textContent, /PR 评审已评论/)
-    assert.doesNotMatch(cards[0].textContent, /待你修改|评审已通过|Maintainability/)
-    assert.match(cards[0].textContent, /可维护性/)
-    assert.equal(cards[0].querySelector('code').textContent, 'docs/指南.md:73')
-    assert.equal(cards[0].textContent.split('可另行跟踪').length, 2)
-    assert.match(cards[0].querySelector('.sub-evidence-title').getAttribute('style'), /ca-blue/)
-    assert.match(cards[1].textContent, /PR 评审已通过/)
-    for (const i of [2, 3, 4, 5]) assert.match(cards[i].getAttribute('style'), /240,136,62/)
+    const cardByPr = num => cards.find(c => c.textContent.includes(`PR #${num}`))
+    const pr1 = cardByPr(1)
+    const pr2 = cardByPr(2)
+    assert.ok(h.document.querySelector('[data-fyi-open-items]')?.contains(pr1))
+    assert.ok(h.document.querySelector('[data-fyi-open-items]')?.contains(pr2))
+    assert.match(pr1.textContent, /PR 评审已评论/)
+    assert.doesNotMatch(pr1.textContent, /待你修改|评审已通过|Maintainability/)
+    assert.match(pr1.textContent, /可维护性/)
+    assert.equal(pr1.querySelector('code').textContent, 'docs/指南.md:73')
+    assert.equal(pr1.textContent.split('可另行跟踪').length, 2)
+    assert.match(pr1.querySelector('.sub-evidence-title').getAttribute('style'), /ca-blue/)
+    assert.match(pr2.textContent, /PR 评审已通过/)
+    for (const num of [3, 4, 5, 6]) assert.match(cardByPr(num).getAttribute('style'), /240,136,62/)
     assert.match(h.document.querySelector('#sidebarBody').textContent, /你有 4 项待处理/)
-    assert.match(cards[6].innerHTML, /var\(--ca-blue\)/)
-    assert.match(cards[7].innerHTML, /var\(--ca-green\)/)
+    assert.match(cardByPr(7).innerHTML, /var\(--ca-blue\)/)
+    assert.match(cardByPr(8).innerHTML, /var\(--ca-green\)/)
   } finally { h.dom.window.close() }
 })
 
@@ -1403,6 +1408,37 @@ test('renderSwimlanesHtml displays maintainer action labels inside concrete capa
   assert.match(html, /data-maintainer-label>待维护者审发 · 发布回复/)
   assert.match(html, /data-maintainer-label>待维护者审发 · 更新标签/)
   assert.match(html, /维护者动作：/)
+})
+
+test('renderSwimlanesHtml renders muted placeholders with toggle and short-circuited/disabled execution states', () => {
+  const html = visualizer.renderSwimlanesHtml([
+    {
+      id: 'lane-0', title: 'Issue 准入查重', subtitle: '社区准入',
+      cards: [
+        {
+          id: 'event-45', title: '准入风控检查', level: 'plugin', status: 'blocked',
+          enabled: true, executionState: 'executed', authority: 'Hypothesis',
+          summary: '触发频控限额', evidence: [],
+        },
+        {
+          id: 'placeholder-intake-dedup', title: '同根查重与归并', level: 'plugin', status: 'skipped',
+          enabled: true, executionState: 'short_circuited', authority: 'System',
+          summary: '前置能力「准入风控检查」触发门禁阻断，已被前置拦截短路（未执行）', evidence: [],
+        },
+        {
+          id: 'placeholder-issue-verify', title: '有效性核验', level: 'plugin', status: 'skipped',
+          enabled: false, executionState: 'disabled', authority: 'System',
+          summary: '当前策略已关闭该能力，本次未执行', evidence: [],
+        },
+      ],
+    },
+  ], 'placeholder-intake-dedup')
+  assert.match(html, /decision-node is-muted/)
+  assert.match(html, /data-capability-toggle="enabled">已开启/)
+  assert.match(html, /data-capability-toggle="disabled">已关闭/)
+  assert.match(html, /● 未执行 \/ 已被前置拦截短路/)
+  assert.match(html, /● 未执行（能力已关闭）/)
+  assert.match(html, /开关状态：已开启 · 执行状态：未执行 \/ 已被前置拦截短路/)
 })
 
 test('secondary Issue/PR filter filters pending items, renders approval content & human-readable stage, and guards restart flicker', async () => {

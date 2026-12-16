@@ -512,7 +512,15 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
   return safe
 }
 
-export function buildFullItemDecisionView(item: IndexedCommunityItem, repository: string, trace: TargetDecisionTrace, profiles: { authorProfile?: AuthorProfileSummary; cannTrustAdvisory?: CannTrustAdvisorySummary; cannTriageAdvisory?: CannTriageAdvisorySummary }, internalTitle?: string, platform?: CommunityRepoPlatform): ItemDecisionView {
+export function buildFullItemDecisionView(
+  item: IndexedCommunityItem,
+  repository: string,
+  trace: TargetDecisionTrace,
+  profiles: { authorProfile?: AuthorProfileSummary; cannTrustAdvisory?: CannTrustAdvisorySummary; cannTriageAdvisory?: CannTriageAdvisorySummary },
+  internalTitle?: string,
+  platform?: CommunityRepoPlatform,
+  capabilityEnabled?: Readonly<Record<string, boolean>>,
+): ItemDecisionView {
   const base = buildPublicItemDecisionView(item, repository, trace, platform)
   const raw = trace.authorProfileRaw && typeof trace.authorProfileRaw === 'object' ? trace.authorProfileRaw as Record<string, unknown> : {}
   const count = (key: string) => typeof raw[key] === 'number' ? raw[key] as number : 0
@@ -527,23 +535,137 @@ export function buildFullItemDecisionView(item: IndexedCommunityItem, repository
   const prReviewFeedback = item.kind === 'pr' ? resolveReviewFeedback(trace.prReviewFeedback, trace.pipelineEvents.events,
     { number: item.number, repository, platform, reviewPendingForHead: trace.reviewPendingForHead }) : undefined
   const swimlanes = lanes(item, { ...trace, prReviewFeedback }, true)
+  const isCapabilityEnabled = (pluginId: string): boolean => {
+    if (capabilityEnabled && typeof capabilityEnabled[pluginId] === 'boolean') return capabilityEnabled[pluginId]!
+    if (pluginId === 'assisted-fix' || pluginId === 'stale-lifecycle') return false
+    return true
+  }
   const advisory = (id: string, pluginId: string, summary?: string): DecisionSwimlaneCard => {
     const slot = slotMeta(pluginId, item.kind, item.stage)
-    return { id, title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId, ...slot, summary: summary ?? '尚无评估结果', level: 'plugin', status: summary ? 'done' : 'unknown', authority: 'Hypothesis', egressMode: 'shadow', evidence: [] }
+    const enabled = isCapabilityEnabled(pluginId)
+    return {
+      id,
+      title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId,
+      ...slot,
+      summary: summary ?? (enabled ? '尚无评估结果' : '当前策略已关闭该能力，本次未执行'),
+      level: 'plugin',
+      status: summary ? 'done' : (enabled ? 'unknown' : 'skipped'),
+      enabled,
+      executionState: summary ? 'executed' : (enabled ? 'not_run' : 'disabled'),
+      authority: 'Hypothesis',
+      egressMode: 'shadow',
+      evidence: [],
+    }
   }
   const placeAdvisory = (laneIdx: number, card: DecisionSwimlaneCard): void => {
     const lane = swimlanes[laneIdx]!
     if (lane.cards.some(existing => existing.title === card.title)) return
     swimlanes[laneIdx] = { ...lane, cards: [...lane.cards, card] }
   }
-  placeAdvisory(0, advisory('intake-guard', 'intake-guard'))
   const trustLane = laneIndex('dsh-contributor-trust-gate', item.kind, item.stage) ?? 0
   const trustSummary = trust?.verdict
-    ? ({ admit: '建议正常受理', review: '建议人工复核', deny: '建议拒绝', hold: '建议暂缓' } as Record<string, string>)[trust.verdict] ?? trust.verdict
+    ? ({ admit: '建议正常受理', defer: '建议降序暂缓', intercept: '建议拦截', review: '建议人工复核', deny: '建议拒绝', hold: '建议暂缓' } as Record<string, string>)[trust.verdict] ?? trust.verdict
     : undefined
   placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trustSummary))
   const triageLane = item.kind === 'issue' ? 2 : 4
   placeAdvisory(triageLane, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary))
+
+  // Populate canonical workflow capabilities per lane so short-circuited, unexecuted,
+  // or policy-disabled capabilities remain visible as muted placeholders with clear toggle & execution state.
+  const canonicalLanes: readonly (readonly string[])[] = item.kind === 'issue'
+    ? [
+        ['intake-guard', 'intake-dedup', 'issue-check', 'dsh-contributor-trust-gate'],
+        ['issue-verify', 'auto-responder'],
+        ['issue-triage-label', 'dsh-maintainer-triage'],
+        ['assisted-fix'],
+        ['stale-lifecycle'],
+      ]
+    : [
+        item.stage === 'P0'
+          ? ['intake-guard', 'intake-dedup', 'pr-check', 'dsh-contributor-trust-gate']
+          : ['intake-guard', 'intake-dedup', 'pr-check'],
+        item.stage === 'P0' ? [] : ['dsh-contributor-trust-gate'],
+        ['review'],
+        ['ci-doctor'],
+        ['dsh-maintainer-triage', 'stale-lifecycle'],
+      ]
+  let firstBlockerTitle: string | undefined
+  for (let laneIdx = 0; laneIdx < swimlanes.length; laneIdx += 1) {
+    const lane = swimlanes[laneIdx]!
+    const roster = canonicalLanes[laneIdx] ?? []
+    const existingCards = [...lane.cards]
+    const usedIndices = new Set<number>()
+    const orderedCards: DecisionSwimlaneCard[] = []
+
+    for (const pluginId of roster) {
+      const capTitle = capabilityTitles[pluginId] ?? pluginTitles[pluginId] ?? pluginId
+      const enabled = isCapabilityEnabled(pluginId)
+      const matchIdx = existingCards.findIndex((c, idx) => !usedIndices.has(idx) && c.title === capTitle)
+      if (matchIdx >= 0) {
+        usedIndices.add(matchIdx)
+        const existing = existingCards[matchIdx]!
+        const inferredExec: DecisionSwimlaneCard['executionState'] = existing.executionState
+          ?? (existing.status === 'unknown' || existing.id === 'awaiting-review'
+            ? (enabled ? 'not_run' : 'disabled')
+            : 'executed')
+        const enriched: DecisionSwimlaneCard = {
+          ...existing,
+          enabled: existing.enabled ?? enabled,
+          executionState: inferredExec,
+        }
+        orderedCards.push(enriched)
+        if (enriched.status === 'blocked' && !firstBlockerTitle) {
+          firstBlockerTitle = enriched.title
+        }
+      } else {
+        const slot = slotMeta(pluginId, item.kind, item.stage)
+        const isShortCircuited = enabled && Boolean(firstBlockerTitle) && item.state === 'open'
+        const executionState: DecisionSwimlaneCard['executionState'] = !enabled
+          ? 'disabled'
+          : isShortCircuited
+            ? 'short_circuited'
+            : 'not_run'
+        const status: DecisionSwimlaneCard['status'] = !enabled || isShortCircuited ? 'skipped' : 'idle'
+        const summary = !enabled
+          ? '当前策略已关闭该能力，本次未执行'
+          : isShortCircuited
+            ? `前置能力「${firstBlockerTitle}」触发门禁阻断，已被前置拦截短路（未执行）`
+            : (item.state !== 'open' ? '事项已结束，该能力未触发执行' : '能力已开启，尚未触发执行')
+        orderedCards.push({
+          id: `placeholder-${pluginId}`,
+          title: capTitle,
+          ...slot,
+          level: 'plugin',
+          authority: 'System',
+          status,
+          enabled,
+          executionState,
+          summary,
+          evidence: [],
+        })
+      }
+    }
+
+    // Preserve any non-canonical cards (e.g. extra plugins, terminal state cards) after canonical ones.
+    for (let idx = 0; idx < existingCards.length; idx += 1) {
+      if (usedIndices.has(idx)) continue
+      const extra = existingCards[idx]!
+      const enrichedExtra: DecisionSwimlaneCard = extra.level === 'plugin'
+        ? {
+            ...extra,
+            enabled: extra.enabled ?? true,
+            executionState: extra.executionState ?? (extra.status === 'unknown' ? 'not_run' : 'executed'),
+          }
+        : extra
+      orderedCards.push(enrichedExtra)
+      if (enrichedExtra.status === 'blocked' && !firstBlockerTitle) {
+        firstBlockerTitle = enrichedExtra.title
+      }
+    }
+
+    swimlanes[laneIdx] = { ...lane, cards: orderedCards }
+  }
+
   const platformPrefix = platform ? `platform=${platform}，` : ''
   const pendingDraftCount = (trace.drafts ?? []).filter(d => d.status === 'pending').length
   const maintainerNextActions = item.state !== 'open'

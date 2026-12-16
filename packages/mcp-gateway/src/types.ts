@@ -675,6 +675,10 @@ export interface DecisionSwimlaneCard {
   readonly slotDisplayName?: string
   readonly level: 'community' | 'repository' | 'plugin'
   readonly status: 'done' | 'running' | 'pending_approval' | 'blocked' | 'skipped' | 'unknown' | 'idle'
+  /** Whether this capability is enabled in the effective repository policy/runtime settings. */
+  readonly enabled?: boolean
+  /** Execution state distinguishing actual runs from short-circuited, not-yet-run, or disabled placeholders. */
+  readonly executionState?: 'executed' | 'short_circuited' | 'not_run' | 'disabled'
   readonly authority: 'Hypothesis' | 'Decision' | 'System'
   readonly egressMode?: string
   readonly maintainerLabels?: readonly string[]

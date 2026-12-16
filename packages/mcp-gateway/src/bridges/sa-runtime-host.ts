@@ -222,6 +222,8 @@ export interface HostPolicyCompileContext {
 }
 
 export interface HostPrecheckRules {
+  readonly intakeGuardEnabled?: boolean
+  readonly dedupEnabled?: boolean
   readonly prCheckEnabled?: boolean
   readonly requireLinkedIssue?: boolean
   readonly minDescriptionChars?: number
@@ -237,6 +239,12 @@ export interface HostPrecheckRules {
   readonly issueCheckPassedLabel?: string
   readonly issueCheckFailedLabel?: string
   readonly issueVerifyEnabled?: boolean
+  readonly autoResponderEnabled?: boolean
+  readonly triageLabelEnabled?: boolean
+  readonly reviewEnabled?: boolean
+  readonly ciDoctorEnabled?: boolean
+  readonly staleLifecycleEnabled?: boolean
+  readonly assistedFixEnabled?: boolean
   readonly sourceAttributionEnabled?: boolean
   readonly sandboxVerifyEnabled?: boolean
 }

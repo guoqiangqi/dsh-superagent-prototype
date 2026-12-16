@@ -215,7 +215,32 @@ export class CommunityMcpGatewayService {
     const seed: MaintainerInboxCard = card ?? { cardId: `trace-${kind}-${number}`, category: 'held_draft', priority: 'P2', stage: item.stage,
       title: item.title, summary: '', rawEventsCondensed: 0, savedDownstreamRuns: 0, savedNpuJobs: 0, targetNumbers: [number], routedMaintainers: [], pairedCoReviewers: [], authorityStatus: 'Hypothesis_Pending_Human_Decision', availableActions: [] }
     const profiles = await this.host.enrichDecisionCardProfiles?.({ card: seed, ...item, includeTriage: true }) ?? seed
-    return buildFullItemDecisionView(item, this.host.repository, trace, profiles, internalTitle, this.host.platform)
+    const hostRules = this.host.getPrecheckRules?.()
+    const pluginFlag = (pluginId: string, hostVal: boolean | undefined, fallback: boolean): boolean => {
+      if (compiled.orchestration.floorPlugins.has(pluginId)) return true
+      if (typeof hostVal === 'boolean') return hostVal
+      const pol = compiled.orchestration.plugins[pluginId]
+      return typeof pol?.enabled === 'boolean' ? pol.enabled : fallback
+    }
+    const capabilityEnabled: Readonly<Record<string, boolean>> = {
+      'intake-guard': pluginFlag('intake-guard', hostRules?.intakeGuardEnabled, true),
+      'intake-dedup': pluginFlag('intake-dedup', hostRules?.dedupEnabled, true),
+      'issue-check': pluginFlag('issue-check', hostRules?.issueCheckEnabled, true),
+      'pr-check': pluginFlag('pr-check', hostRules?.prCheckEnabled, true),
+      'dsh-contributor-trust-gate': pluginFlag('dsh-contributor-trust-gate', undefined, true),
+      'issue-verify': pluginFlag('issue-verify', hostRules?.issueVerifyEnabled, true),
+      'auto-responder': pluginFlag('auto-responder', hostRules?.autoResponderEnabled, true),
+      'issue-triage-label': pluginFlag('issue-triage-label', hostRules?.triageLabelEnabled, true),
+      'dsh-maintainer-triage': pluginFlag('dsh-maintainer-triage', undefined, true),
+      'assisted-fix': hostRules?.assistedFixEnabled
+        ?? compiled.orchestration.plugins['workflow-dispatch']?.enabled
+        ?? compiled.orchestration.plugins['dsh-sandbox-fixer']?.enabled
+        ?? false,
+      review: pluginFlag('review', hostRules?.reviewEnabled, true),
+      'ci-doctor': pluginFlag('ci-doctor', hostRules?.ciDoctorEnabled, true),
+      'stale-lifecycle': pluginFlag('stale-lifecycle', hostRules?.staleLifecycleEnabled, false),
+    }
+    return buildFullItemDecisionView(item, this.host.repository, trace, profiles, internalTitle, this.host.platform, capabilityEnabled)
   }
 
   // ==========================================================================

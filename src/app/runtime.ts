@@ -531,7 +531,10 @@ export class Runtime extends Service implements SourceHost {
       const getPrecheckRules = () => {
         const s = store.settings()
         const biz = policyEngine.businessRules()
+        const flags = policyEngine.getFeatureFlags()
         return {
+          intakeGuardEnabled: s.guard.enabled,
+          dedupEnabled: biz.dedup.enabled ?? s.dedup.enabled,
           prCheckEnabled: biz.prCheck.enabled ?? s.prCheck.enabled,
           requireLinkedIssue: biz.prCheck.requireLinkedIssue ?? s.prCheck.requireIssueRef,
           minDescriptionChars: s.prCheck.minDescriptionLength,
@@ -547,6 +550,12 @@ export class Runtime extends Service implements SourceHost {
           issueCheckPassedLabel: s.issueCheck.passedLabel,
           issueCheckFailedLabel: s.issueCheck.failedLabel,
           issueVerifyEnabled: biz.issue.autoResponder.verifyValidity ?? s.autoResponder.verifyValidity,
+          autoResponderEnabled: biz.issue.autoResponder.enabled ?? s.autoResponder.enabled,
+          triageLabelEnabled: biz.issue.triageLabel.enabled ?? s.triageLabel.enabled,
+          reviewEnabled: biz.review.enabled ?? s.review.enabled,
+          ciDoctorEnabled: biz.ciDoctor.enabled ?? s.ciDoctor.enabled,
+          staleLifecycleEnabled: biz.stale.enabled ?? s.stale.enabled,
+          assistedFixEnabled: Boolean(flags.assistedFixAutoClaim),
           sourceAttributionEnabled: biz.issue.autoResponder.sourceAttribution ?? s.autoResponder.sourceAttribution,
           sandboxVerifyEnabled: s.autoResponder.sandboxVerify,
         }

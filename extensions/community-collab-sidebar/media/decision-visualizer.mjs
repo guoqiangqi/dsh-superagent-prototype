@@ -63,11 +63,32 @@ function pickDefaultSwimlaneCard(cards) {
     ?? [...cards].reverse().find(c => c.status === 'done')
     ?? cards[0]
 }
+function isMutedCapabilityCard(card) {
+  return card?.executionState === 'short_circuited'
+    || card?.executionState === 'not_run'
+    || card?.executionState === 'disabled'
+}
+function formatCardExecutionStatus(card) {
+  if (card?.executionState === 'short_circuited') return '未执行 / 已被前置拦截短路'
+  if (card?.executionState === 'disabled') return '未执行（能力已关闭）'
+  if (card?.executionState === 'not_run') return '未执行'
+  return statusLabels[card?.status] ?? card?.status ?? '未知'
+}
+function renderCapabilityToggleTag(card) {
+  if (typeof card?.enabled !== 'boolean') return ''
+  return card.enabled
+    ? '<span class="tag cap-toggle cap-enabled" data-capability-toggle="enabled">已开启</span>'
+    : '<span class="tag cap-toggle cap-disabled" data-capability-toggle="disabled">已关闭</span>'
+}
 export function renderSwimlanesHtml(swimlanes = [], selectedCardId) {
   const safeLanes = Array.isArray(swimlanes) ? swimlanes : []
   const cards = safeLanes.flatMap(l => Array.isArray(l?.cards) ? l.cards : [])
   const selected = cards.find(c => c.id === selectedCardId) ?? pickDefaultSwimlaneCard(cards)
-  return `<div class="decision-lanes">${safeLanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${(lane.cards ?? []).map(card => `<button type="button" class="decision-node ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"><span class="tag">${esc(levelLabels[card.level] ?? card.level ?? '策略')}</span><strong>${esc(card.title)}</strong>${Array.isArray(card.maintainerLabels) && card.maintainerLabels.length ? `<span class="decision-maintainer-labels">${card.maintainerLabels.map(lbl => `<span class="tag decision" data-maintainer-label>${esc(lbl)}</span>`).join('')}</span>` : ''}<span class="decision-node-summary" title="${esc(readableSummary(card.summary))}">${esc(readableSummary(card.summary).slice(0, 100))}</span><span class="decision-status ${esc(card.status)}">● ${esc(statusLabels[card.status] ?? card.status ?? '未知')}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3>${selected.slotDisplayName ? `<p>标准槽位：<code>${esc(selected.slotId ?? '')}</code>（${esc(selected.slotDisplayName)}）</p>` : ''}${Array.isArray(selected.maintainerLabels) && selected.maintainerLabels.length ? `<p>维护者动作：${selected.maintainerLabels.map(lbl => `<span class="tag decision">${esc(lbl)}</span>`).join(' ')}</p>` : ''}<p>${esc(readableSummary(selected.summary))}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(readableTime(selected.updatedAt))}</p>${(selected.evidence ?? []).map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
+  return `<div class="decision-lanes">${safeLanes.map((lane, i) => `<section class="decision-lane"><header><span class="lane-number">${String(i + 1).padStart(2, '0')}</span><strong>${esc(lane.title)}</strong><small>${esc(lane.subtitle)}</small></header><div class="lane-cards">${(lane.cards ?? []).map(card => {
+    const muted = isMutedCapabilityCard(card)
+    const statusCls = muted ? 'muted' : (card.status || 'unknown')
+    return `<button type="button" class="decision-node ${muted ? 'is-muted' : ''} ${card.id === selected?.id ? 'selected' : ''}" data-decision-card="${esc(card.id)}"${card.executionState ? ` data-execution-state="${esc(card.executionState)}"` : ''}><span class="decision-node-badges"><span class="tag">${esc(levelLabels[card.level] ?? card.level ?? '策略')}</span>${renderCapabilityToggleTag(card)}</span><strong>${esc(card.title)}</strong>${Array.isArray(card.maintainerLabels) && card.maintainerLabels.length ? `<span class="decision-maintainer-labels">${card.maintainerLabels.map(lbl => `<span class="tag decision" data-maintainer-label>${esc(lbl)}</span>`).join('')}</span>` : ''}<span class="decision-node-summary" title="${esc(readableSummary(card.summary))}">${esc(readableSummary(card.summary).slice(0, 100))}</span><span class="decision-status ${esc(statusCls)}">● ${esc(formatCardExecutionStatus(card))}</span><small>${esc(card.authority)}${card.egressMode ? ` · ${esc(card.egressMode)}` : ''}</small></button>`
+  }).join('')}</div></section>`).join('')}</div>${selected ? `<section class="decision-inspection"><h3>只读检查 · ${esc(selected.title)}</h3>${selected.slotDisplayName ? `<p>标准槽位：<code>${esc(selected.slotId ?? '')}</code>（${esc(selected.slotDisplayName)}）</p>` : ''}${typeof selected.enabled === 'boolean' || selected.executionState ? `<p>开关状态：${selected.enabled === false ? '已关闭' : selected.enabled === true ? '已开启' : '—'} · 执行状态：${esc(formatCardExecutionStatus(selected))}</p>` : ''}${Array.isArray(selected.maintainerLabels) && selected.maintainerLabels.length ? `<p>维护者动作：${selected.maintainerLabels.map(lbl => `<span class="tag decision">${esc(lbl)}</span>`).join(' ')}</p>` : ''}<p>${esc(readableSummary(selected.summary))}</p><p>门禁模式：${esc(selected.egressMode ?? '—')} · 更新时间：${esc(readableTime(selected.updatedAt))}</p>${(selected.evidence ?? []).map(e => `<details><summary>${esc(e.label)}</summary><p>${esc(e.evidence)}</p></details>`).join('')}</section>` : ''}`
 }
 const breakdownAxes = candidate => ['moduleFit', 'loadHeadroom', 'roleFit', 'dutyBalance'].map((key, i) => ({ key, label: ['模块匹配', '负荷余量', '角色匹配', '职责均衡'][i], score: candidate?.scoreBreakdown?.[key] ?? null, isNa: candidate?.scoreBreakdown?.[key] == null, evidence: candidate?.rationale ?? '暂无推荐依据' }))
 const workloadLabels = { openIssuesAssigned: '在途 Issue', openPrsReviewing: '待审 PR', openPrsEngaged: '参与 PR', activeWipWeighted: '在途加权', maxActiveWip: '负荷上限', recent2dHandled: '近 2 日处理', recent7dHandled: '近 7 日处理', recent30dHandled: '近 30 日处理', medianResponseHours: '响应中位数（小时）', availability: '可用性', loadPressureRatio: '负荷压力' }

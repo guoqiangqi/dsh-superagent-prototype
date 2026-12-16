@@ -691,3 +691,61 @@ test('every registered Issue/PR default plugin card follows its resolved canonic
   }
   for (const plugin of ['auto-responder', 'dsh-sandbox-fixer', 'gate-rules-db', 'p8-sha-acceptance', 'delivery-closure']) assert.ok(checked.has(plugin))
 })
+
+test('short-circuited and policy-disabled capabilities render as muted placeholders with toggle and execution states', () => {
+  const openIssue: IndexedCommunityItem = { ...item, kind: 'issue', number: 41, state: 'open', stage: 'I1', title: 'Rate-limited issue' }
+  const blockedTrace: TargetDecisionTrace = {
+    ...emptyTrace,
+    pipelineEvents: {
+      truncated: false,
+      events: [{ id: 45, plugin: 'intake-guard', outcome: 'rate_limited', blocked: true, savedWork: true, detail: '提交频率超出限额', createdAt: '2026-12-16T10:49:09Z' }],
+    },
+  }
+  const view = buildFullItemDecisionView(
+    openIssue,
+    'oss-compass-cann-demo/ops-nn',
+    blockedTrace,
+    { cannTrustAdvisory: { pluginId: 'dsh-community-contributor-trust-gate', pluginVersion: '0.2.1', authority: 'Hypothesis', egressMode: 'shadow', verdict: 'admit', queuePriority: 'normal', compileGateRecommendation: 'standard_queue', contributorArchetype: 'cold_start_newcomer', coldStartProtected: true, triggeredSignals: [] } },
+    undefined,
+    'gitcode',
+    {
+      'intake-guard': true,
+      'intake-dedup': true,
+      'issue-check': true,
+      'dsh-contributor-trust-gate': true,
+      'issue-verify': false,
+      'auto-responder': true,
+      'issue-triage-label': true,
+      'dsh-maintainer-triage': true,
+      'assisted-fix': false,
+      'stale-lifecycle': false,
+    },
+  )
+  const lane0 = view.swimlanes[0]!.cards
+  assert.deepEqual(lane0.map(c => c.title), ['准入风控检查', '同根查重与归并', 'Issue 规范检查', '贡献者可信画像'])
+  assert.equal(lane0[0]!.enabled, true)
+  assert.equal(lane0[0]!.executionState, 'executed')
+  assert.equal(lane0[0]!.status, 'blocked')
+
+  assert.equal(lane0[1]!.enabled, true)
+  assert.equal(lane0[1]!.executionState, 'short_circuited')
+  assert.equal(lane0[1]!.status, 'skipped')
+  assert.match(lane0[1]!.summary, /准入风控检查.*前置拦截短路/)
+
+  assert.equal(lane0[2]!.enabled, true)
+  assert.equal(lane0[2]!.executionState, 'short_circuited')
+  assert.equal(lane0[2]!.status, 'skipped')
+
+  assert.equal(lane0[3]!.enabled, true)
+  assert.equal(lane0[3]!.executionState, 'executed')
+  assert.equal(lane0[3]!.status, 'done')
+
+  const verifyCard = view.swimlanes[1]!.cards.find(c => c.title === '有效性核验')!
+  assert.equal(verifyCard.enabled, false)
+  assert.equal(verifyCard.executionState, 'disabled')
+  assert.equal(verifyCard.status, 'skipped')
+
+  const assistedFixCard = view.swimlanes[3]!.cards.find(c => c.title === '辅助修复')!
+  assert.equal(assistedFixCard.enabled, false)
+  assert.equal(assistedFixCard.executionState, 'disabled')
+})
