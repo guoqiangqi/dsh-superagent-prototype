@@ -2600,12 +2600,19 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (receipts.length > 500) receipts.length = 500
     },
     listAuditReceipts: () => {
-      const persisted = options.policyEngine.listAuditReceipts?.(200, options.getRepository().trim() || undefined) ?? []
+      const isGovernanceReceipt = (r: unknown): r is OutboundGovernanceReceipt => {
+        if (!r || typeof r !== 'object') return false
+        const rec = r as Partial<OutboundGovernanceReceipt> & { readonly kind?: unknown; readonly actionKind?: unknown }
+        if (typeof rec.kind === 'string') return false
+        return typeof rec.receiptId === 'string' && (typeof rec.action === 'string' || typeof rec.actionKind === 'string')
+      }
+      const persisted = (options.policyEngine.listAuditReceipts?.(200, options.getRepository().trim() || undefined) ?? [])
+        .filter(isGovernanceReceipt)
       const seen = new Set(persisted.map(r => r.receiptId))
       const indexed = listIndexedItemsSync()
-      return [...persisted, ...receipts.filter(r => !seen.has(r.receiptId))].map(receipt => {
+      return [...persisted, ...receipts.filter(r => isGovernanceReceipt(r) && !seen.has(r.receiptId))].map(receipt => {
         if (receipt.repository && receipt.repository !== options.getRepository()) return receipt
-        const ref = /^(PR|Issue)#(\d+)/i.exec(receipt.targetRef)
+        const ref = typeof receipt.targetRef === 'string' ? /^(PR|Issue)#(\d+)/i.exec(receipt.targetRef) : null
         const targetKind = receipt.targetKind ?? (ref ? ref[1]!.toLowerCase() === 'pr' ? 'pr' : 'issue' : undefined)
         const targetNumber = receipt.targetNumber ?? (ref ? Number(ref[2]) : undefined)
         const item = indexed.find(i => i.kind === targetKind && i.number === targetNumber)

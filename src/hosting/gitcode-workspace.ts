@@ -8,13 +8,46 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { DEFAULT_GITCODE_HOST, gitcodeApiBase, gitcodeHost } from './gitcode-api.ts'
+import {
+  DEFAULT_GITCODE_HOST,
+  gitcodeApiBase,
+  gitcodeHost,
+  sanitizeTwinOutboundMentions,
+  sanitizeTwinWritePayload,
+  type TwinOutboundMentionFilterOptions,
+} from './gitcode-api.ts'
 import { gitcodeGitEnv } from './gitcode-review.ts'
 
 const exec = promisify(execFile)
 
+export interface GitcodeWorkspaceTwinOptions {
+  readonly twinMode?: boolean
+  readonly trustedMirrorBots?: readonly string[]
+  readonly twinSafeMentionLogins?: readonly string[]
+}
+
+/** Formats the 0600 `gitcode-auth` file (lines 1–4 keep credential-helper compatibility; line 5 carries twin filter JSON). */
+export function serializeGitcodeAuthFile(input: {
+  readonly token: string
+  readonly login: string
+  readonly host: string
+  readonly apiBase: string
+  readonly twinMode?: boolean
+  readonly trustedMirrorBots?: readonly string[]
+  readonly twinSafeMentionLogins?: readonly string[]
+}): string {
+  const twinMeta = input.twinMode === true
+    ? JSON.stringify({
+        twinMode: true,
+        trustedMirrorBots: input.trustedMirrorBots ?? [],
+        twinSafeMentionLogins: input.twinSafeMentionLogins ?? [],
+      })
+    : ''
+  return `${input.token}\n${input.login}\n${input.host}\n${input.apiBase}\n${twinMeta ? `${twinMeta}\n` : ''}`
+}
+
 /** The saved GitCode source, when the repository, account and token are all set. */
-export function gitcodeAccount(config: Record<string, unknown> | undefined): { owner: string; repo: string; token: string; login: string; host: string; apiBase: string } | undefined {
+export function gitcodeAccount(config: Record<string, unknown> | undefined): ({ owner: string; repo: string; token: string; login: string; host: string; apiBase: string } & GitcodeWorkspaceTwinOptions) | undefined {
   const repository = typeof config?.repository === 'string' ? config.repository : ''
   const token = typeof config?.token === 'string' ? config.token : ''
   const login = typeof config?.login === 'string' ? config.login : ''
@@ -22,7 +55,24 @@ export function gitcodeAccount(config: Record<string, unknown> | undefined): { o
   const apiBase = gitcodeApiBase(host, typeof config?.apiBase === 'string' ? config.apiBase : undefined)
   const [owner, repo] = repository.split('/')
   if (!owner || !repo || !token || !login) return undefined
-  return { owner, repo, token, login, host, apiBase }
+  const twinMode = config?.twinMode === true
+  const trustedMirrorBots = Array.isArray(config?.trustedMirrorBots)
+    ? config.trustedMirrorBots.filter((x): x is string => typeof x === 'string')
+    : undefined
+  const twinSafeMentionLogins = Array.isArray(config?.twinSafeMentionLogins)
+    ? config.twinSafeMentionLogins.filter((x): x is string => typeof x === 'string')
+    : undefined
+  return {
+    owner,
+    repo,
+    token,
+    login,
+    host,
+    apiBase,
+    ...(twinMode ? { twinMode: true } : {}),
+    ...(trustedMirrorBots ? { trustedMirrorBots } : {}),
+    ...(twinSafeMentionLogins ? { twinSafeMentionLogins } : {}),
+  }
 }
 /** HTTPS remote with no token. Authentication is handled by the global worker git credential helper. */
 export function gitcodeRemote(owner: string, repo: string, host = DEFAULT_GITCODE_HOST): string {
@@ -66,25 +116,33 @@ printf 'username=%s\\npassword=%s\\n' "$login" "$token"
  * Clones the GitCode repository into `directory` and sets local commit identity.
  * Credentials stay in `stateDir/gitcode-auth` (read by the global `workerGitConfig` helper), never in local `.git/config`.
  */
-export async function prepareGitcodeCheckout(input: { directory: string; stateDir: string; owner: string; repo: string; token: string; login: string; host?: string; apiBase?: string; signal?: AbortSignal }): Promise<void> {
+export async function prepareGitcodeCheckout(input: { directory: string; stateDir: string; owner: string; repo: string; token: string; login: string; host?: string; apiBase?: string; signal?: AbortSignal } & GitcodeWorkspaceTwinOptions): Promise<void> {
   const { directory, stateDir, owner, repo, token, login, signal } = input
   const host = gitcodeHost(input.host)
   const apiBase = gitcodeApiBase(host, input.apiBase)
-  writeGitcodeAuth(stateDir, token, login, host, apiBase)
+  writeGitcodeAuth(stateDir, token, login, host, apiBase, input)
   await mkdir(dirname(directory), { recursive: true })
   await git(['clone', gitcodeRemote(owner, repo, host), directory], gitcodeGitEnv(token), signal)
   await configureCheckout(directory, stateDir, login, host, signal)
 }
 /** Rewrites the auth file after a token change without touching local `.git/config` credentials. */
-export async function refreshGitcodeCheckout(directory: string, stateDir: string, token: string, login: string, signal?: AbortSignal, host = DEFAULT_GITCODE_HOST, apiBase?: string): Promise<void> {
+export async function refreshGitcodeCheckout(directory: string, stateDir: string, token: string, login: string, signal?: AbortSignal, host = DEFAULT_GITCODE_HOST, apiBase?: string, twinOpts?: GitcodeWorkspaceTwinOptions): Promise<void> {
   const normalized = gitcodeHost(host)
-  writeGitcodeAuth(stateDir, token, login, normalized, gitcodeApiBase(normalized, apiBase))
+  writeGitcodeAuth(stateDir, token, login, normalized, gitcodeApiBase(normalized, apiBase), twinOpts)
   await configureCheckout(directory, stateDir, login, normalized, signal).catch(() => { /* The first prepare reports a missing checkout. */ })
 }
-function writeGitcodeAuth(stateDir: string, token: string, login: string, host: string, apiBase: string): void {
+function writeGitcodeAuth(stateDir: string, token: string, login: string, host: string, apiBase: string, twinOpts?: GitcodeWorkspaceTwinOptions): void {
   const file = gitcodeAuthFile(stateDir)
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, `${token}\n${login}\n${host}\n${apiBase}\n`, { mode: 0o600 })
+  writeFileSync(file, serializeGitcodeAuthFile({
+    token,
+    login,
+    host,
+    apiBase,
+    ...(twinOpts?.twinMode === true ? { twinMode: true } : {}),
+    ...(twinOpts?.trustedMirrorBots ? { trustedMirrorBots: twinOpts.trustedMirrorBots } : {}),
+    ...(twinOpts?.twinSafeMentionLogins ? { twinSafeMentionLogins: twinOpts.twinSafeMentionLogins } : {}),
+  }), { mode: 0o600 })
   chmodSync(file, 0o600)
 }
 async function configureCheckout(directory: string, stateDir: string, login: string, host: string, signal?: AbortSignal): Promise<void> {
@@ -106,15 +164,33 @@ export const GITCODE_COMMAND = `#!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
+const _sanitizeTwinMentions = ${sanitizeTwinOutboundMentions.toString()}
+const _sanitizeTwinPayload = ${sanitizeTwinWritePayload.toString()}
+
 const git = (args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
 const auth = () => {
   const file = process.env.DSH_SUPERAGENT_GITCODE_AUTH
   if (!file) throw new Error('DSH_SUPERAGENT_GITCODE_AUTH is not set')
-  const [token, login, host, apiBase] = readFileSync(file, 'utf8').split('\\n')
+  const [token, login, host, apiBase, twinJson] = readFileSync(file, 'utf8').split('\\n')
   if (!token) throw new Error('The GitCode auth file is empty')
   const resolvedHost = (host || 'gitcode.com').trim()
   const resolvedBase = (apiBase || (resolvedHost === 'gitcode.com' ? 'https://api.gitcode.com/api/v5' : \`https://api.\${resolvedHost}/api/v5\`)).replace(/\\/+$/, '')
-  return { token, login: login ?? '', host: resolvedHost, apiBase: resolvedBase }
+  let twinFilter
+  if (twinJson && twinJson.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(twinJson.trim())
+      if (parsed && parsed.twinMode === true) {
+        twinFilter = {
+          enabled: true,
+          twinMode: true,
+          agentLogin: login ?? '',
+          trustedMirrorBots: Array.isArray(parsed.trustedMirrorBots) ? parsed.trustedMirrorBots : [],
+          twinSafeMentionLogins: Array.isArray(parsed.twinSafeMentionLogins) ? parsed.twinSafeMentionLogins : [],
+        }
+      }
+    } catch { /* ignore malformed optional line 5 */ }
+  }
+  return { token, login: login ?? '', host: resolvedHost, apiBase: resolvedBase, twinFilter }
 }
 const remote = (host, explicitRepo) => {
   if (explicitRepo && explicitRepo.includes('/')) {
@@ -153,12 +229,16 @@ const parseArgs = (argv) => {
   }
   return { flags, fields, positional }
 }
-const request = async ({ token, apiBase }, owner, repo, method, path, body) => {
+const request = async ({ token, apiBase, twinFilter }, owner, repo, method, path, body) => {
   const suffix = path.replace(/^\\//, '')
   const url = \`\${apiBase}/repos/\${encodeURIComponent(owner)}/\${encodeURIComponent(repo)}\${suffix ? '/' + suffix : ''}\`
   const headers = { Authorization: \`Bearer \${token}\`, 'PRIVATE-TOKEN': token, Accept: 'application/json' }
   const init = { method, headers }
-  if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body) }
+  if (body !== undefined) {
+    const safeBody = method.toUpperCase() === 'GET' ? body : _sanitizeTwinPayload(suffix, body, twinFilter, _sanitizeTwinMentions)
+    headers['Content-Type'] = 'application/json'
+    init.body = JSON.stringify(safeBody)
+  }
   const response = await fetch(url, init)
   const text = await response.text()
   if (!response.ok) throw new Error(\`GitCode \${method} \${suffix} failed: \${response.status} \${text.slice(0, 300)}\`)

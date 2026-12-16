@@ -222,6 +222,17 @@ test('receipts resolve only known local targets, retain concrete steps, and upda
   assert.match(list[0]!.targetUrl!, /\/pull\/7$/)
   assert.equal(list[1]!.targetUrl, undefined); assert.equal(list[1]!.targetState, undefined)
   assert.equal(list[2]!.targetUrl, undefined)
+
+  // Shared `policy_audit_receipts` rows (`policy_retroactive_diff`, `DeliveryProfileFact`, etc.) lack `targetRef`/`action` and must not crash Maintainer inbox or notifications
+  f.receipts.push(
+    { receiptId: 'pathb:demo/ops-nn:snap_2', kind: 'policy_retroactive_diff', repoKey: demo.repository, retroactiveCount: 1 } as any,
+    { receiptId: 'delivery:1', repository: demo.repository, prNumber: 7 } as any,
+  )
+  assert.equal(f.host.listAuditReceipts().length, 3)
+  const inbox = await f.service.getMaintainerInbox('demo-pat-east_yang')
+  assert.equal(inbox.recentAuditReceipts.length, 3)
+  const notices = await f.service.getRoleNotifications('demo-pat-east_yang')
+  assert.ok(Array.isArray(notices.items))
 })
 test('notifications prioritize only urgent delivery, otherwise epoch ordering ignores severity and read state', () => {
   const inputs = [

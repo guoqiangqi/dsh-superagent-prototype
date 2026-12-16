@@ -108,5 +108,29 @@ export function clientOf(config: Record<string, unknown> | undefined): GitcodeCl
   const base = gitcodeApiBase(host, typeof config?.apiBase === 'string' ? config.apiBase : undefined)
   const [owner, repo] = repository.split('/')
   if (!owner || !repo || !token) return undefined
-  return new GitcodeClient({ owner, repo, token, ...(host ? { host } : {}), base })
+  const twinMode = config?.twinMode === true
+  const login = typeof config?.login === 'string' ? config.login : undefined
+  const trustedMirrorBots = Array.isArray(config?.trustedMirrorBots)
+    ? config.trustedMirrorBots.filter((x): x is string => typeof x === 'string')
+    : undefined
+  const safeMentionLogins = Array.isArray(config?.twinSafeMentionLogins)
+    ? config.twinSafeMentionLogins.filter((x): x is string => typeof x === 'string')
+    : undefined
+  return new GitcodeClient({
+    owner,
+    repo,
+    token,
+    ...(host ? { host } : {}),
+    base,
+    ...(twinMode
+      ? {
+          twinMentionFilter: {
+            enabled: true,
+            ...(login ? { agentLogin: login } : {}),
+            ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
+            ...(safeMentionLogins?.length ? { safeMentionLogins } : {}),
+          },
+        }
+      : {}),
+  })
 }

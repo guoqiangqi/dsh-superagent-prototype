@@ -111,11 +111,11 @@ function projectedDraft(entry: DraftHeldEntry): DraftHeldEntry {
 const inFlightDraftActions = new Map<string, { operator: string; startedAt: string }>()
 
 export class GatewayDomainError extends Error {
-  readonly statusCode: 400 | 403 | 404 | 409
+  readonly statusCode: 400 | 403 | 404 | 409 | 415
   readonly code: string
   readonly details?: Record<string, unknown>
 
-  constructor(statusCode: 400 | 403 | 404 | 409, code: string, message: string, details?: Record<string, unknown>) {
+  constructor(statusCode: 400 | 403 | 404 | 409 | 415, code: string, message: string, details?: Record<string, unknown>) {
     super(message)
     this.name = 'GatewayDomainError'
     this.statusCode = statusCode
@@ -1533,7 +1533,8 @@ export class CommunityMcpGatewayService {
     }
     const activeTakeovers = [...activeTakeoversMap.values()]
 
-    const matchesVisibleCandidateReceipt = (targetRef: string): boolean => {
+    const matchesVisibleCandidateReceipt = (targetRef: string | undefined): boolean => {
+      if (typeof targetRef !== 'string') return false
       const trimmed = targetRef.trim()
       if (visibleTicketIds.has(trimmed) || visibleCardIds.has(trimmed)) return true
       const parenId = /\(([^)]+)\)\s*$/.exec(trimmed)?.[1]?.trim()
@@ -2139,7 +2140,7 @@ export class CommunityMcpGatewayService {
       const targetReceipts = auditSource
         .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
         .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-      const latestReviewReceipt = targetReceipts.find(r => r.action.startsWith('review_decision:'))
+      const latestReviewReceipt = targetReceipts.find(r => typeof r.action === 'string' && r.action.startsWith('review_decision:'))
       const hasActiveConfirmBlockReceipt = Boolean(
         latestReviewReceipt
         && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
@@ -2764,9 +2765,9 @@ export class CommunityMcpGatewayService {
         if (action === 'resume_takeover') return '解除人工接管并恢复推进'
         return '治理操作'
       }
-      const cleanUserFacingNote = (note: string): string =>
+      const cleanUserFacingNote = (note: string | undefined): string =>
         redactDiagnosticText(
-          note
+          (note ?? '')
             .replace(/已通过\s*PolicyEngineBridge\s*执行\s*[a-z_]+\s*草稿\s*\([^)]+\)\s*(?:并同步至\s*SA\s*策略状态库)?/gi, '已完成审批并同步至远端平台')
             .replace(/\s*\(draft_ev_[^)]+\)/gi, '')
             .replace(/\s*\(CARD-[^)]+\)/gi, '')
@@ -2775,6 +2776,7 @@ export class CommunityMcpGatewayService {
         )
 
       for (const rcpt of ctx.recentAuditReceipts.slice(0, 10)) {
+        if (typeof rcpt.targetRef !== 'string' || typeof rcpt.action !== 'string') continue
         const parsedTarget = /^(PR|Issue)#(\d+)/i.exec(rcpt.targetRef)
         const targetKind: 'issue' | 'pr' | 'repo' = parsedTarget
           ? (parsedTarget[1]!.toLowerCase() === 'pr' ? 'pr' : 'issue')
@@ -2861,7 +2863,9 @@ export class CommunityMcpGatewayService {
     const idx = queue.findIndex(entry => draftActionId(entry) === params.actionId)
     const resolution = this.host.getDraftResolution?.(params.actionId)
     const receipt = this.host.listAuditReceipts().find(r => r.actionId === params.actionId && (!r.repository || r.repository === this.host.repository))
-    const parsed = receipt ? parseCommunityTargetRef(receipt.targetRef.replace(/\s*\([^)]+\)$/, '')) : undefined
+    const parsed = receipt && typeof receipt.targetRef === 'string'
+      ? parseCommunityTargetRef(receipt.targetRef.replace(/\s*\([^)]+\)$/, ''))
+      : undefined
     const resolvedTarget = resolution?.targetNumber ?? parsed?.number
     if (idx < 0) {
       if (resolution || receipt) {

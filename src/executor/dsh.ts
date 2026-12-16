@@ -522,7 +522,7 @@ export class DshExecutor implements Executor {
     const launchSettings = this.host.store.settings()
     if (source?.source === 'gitcode' || (source?.source !== 'github' && launchSettings.executor.defaultForge === 'gitcode')) {
       const target = gitcodeAccount(launchSettings.sources.gitcode?.config)
-      if (target) await refreshGitcodeCheckout(workspace, this.host.machine.stateDir, target.token, target.login, this.host.lifetime, target.host, target.apiBase)
+      if (target) await refreshGitcodeCheckout(workspace, this.host.machine.stateDir, target.token, target.login, this.host.lifetime, target.host, target.apiBase, target)
     }
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')

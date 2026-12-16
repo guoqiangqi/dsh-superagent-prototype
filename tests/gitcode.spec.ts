@@ -1,7 +1,11 @@
 /** GitCode stays on its own API and its own issue numbers, and a mention does not call the GitHub CLI. */
-import { execFileSync } from 'node:child_process'
-import { spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,7 +21,7 @@ import type { Commands } from '../src/infra/commands.ts'
 import { agentVariables, verifyDirectory, verifyEnvironment, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
 import { GitcodeClient } from '../src/hosting/gitcode-api.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
-import { commentId, GitcodeForge, gitcodeState } from '../src/hosting/gitcode-forge.ts'
+import { commentId, GitcodeForge, gitcodeState, sanitizeTwinOutboundMentions } from '../src/hosting/gitcode-forge.ts'
 import { diffPosition, gitcodeGitEnv, publishGitcodeReview } from '../src/hosting/gitcode-review.ts'
 import { GITCODE_COMMAND, gitcodeGitConfig, gitcodeRemote, refreshGitcodeCheckout } from '../src/hosting/gitcode-workspace.ts'
 import { claimGitcodePull, followsAnotherPull, gitcodePullEndNotices, linkGitcodePull, ticketForBranch } from '../src/plugins/gitcode-watch/gitcode-pr.ts'
@@ -27,7 +31,7 @@ import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, type Settings } from '../src/policy.ts'
 import { gitcodeKind, pollRound, type GitcodeConfig } from '../src/plugins/gitcode-watch/gitcode.ts'
-import { sendGitcode } from '../src/plugins/gitcode-watch/gitcode-channel.ts'
+import { clientOf, sendGitcode } from '../src/plugins/gitcode-watch/gitcode-channel.ts'
 import { gitcodeThreadContext, readGitcode } from '../src/plugins/gitcode-watch/gitcode-read.ts'
 import { gitcodeCommentTrigger, gitcodeIssueTrigger, gitcodePullTrigger, gitcodeThreadKey, unwrapTwinProvenance } from '../src/plugins/gitcode-watch/gitcode-trigger.ts'
 import type { SourceContext } from '../src/sources/host.ts'
@@ -761,6 +765,232 @@ it('accepts GitCode usernames with underscores in schema and HTML5 field pattern
     if (!col || !('pattern' in col) || !col.pattern) continue
     const colRegex = new RegExp(`^(?:${col.pattern})$`, 'v')
     expect(colRegex.test('lsbtest_0001')).toBe(true)
+  }
+})
+
+it('enforces explicit twinMode CommonMark write-layer @mention sanitization across comments, inline reviews & PR updates while keeping physical assignees untampered', async () => {
+  const suggestionFence = [
+    '推荐主审 @east_yang 与陪审 @real_expert 检视，抄送白名单 @eyehwan，联系 dev@cann.io。',
+    '多反引号测试：``keep `@inner` and @inside_code`` 但转义串外 @outside_expert。',
+    '链接保护：[@east_yang](https://gitcode.com/east_yang) 与 https://gitcode.com/@url_user/repo',
+    '```suggestion',
+    '/**',
+    ' * @brief Guard bf16 tail elements',
+    ' * @param x Tensor buffer pointer',
+    ' */',
+    '```',
+  ].join('\n')
+
+  // 1. Production mode AND `trustedMirrorBots` without explicit `twinMode: true`: 100% no-op (`P1-9`)
+  expect(sanitizeTwinOutboundMentions(suggestionFence, { enabled: false })).toBe(suggestionFence)
+
+  const calls: Array<{ method: string; path: string; body: string }> = []
+  const fakeFetch = (async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname
+    calls.push({ method: init?.method ?? 'GET', path, body: String(init?.body ?? '') })
+    if ((init?.method ?? 'GET') === 'GET' && path.endsWith('/pulls/12/files')) {
+      return json([{ filename: 'ops/foreach_add.cc', patch: '@@ -1,3 +1,3 @@\n int a = 1;\n-int b = 2;\n+int b = 3;\n' }])
+    }
+    return json({ id: 77 })
+  }) as typeof globalThis.fetch
+
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = fakeFetch
+  try {
+    // `trustedMirrorBots` alone MUST NOT activate mention escaping when `twinMode` is omitted/false
+    const nonTwinClient = clientOf({
+      repository: 'cann/ops-nn',
+      token: 'secret',
+      login: 'sa-bot',
+      trustedMirrorBots: ['mirror-helper-bot'],
+    })!
+    await new GitcodeForge(nonTwinClient, 'sa-bot').comment(12, '正式仓通知 @east_yang', true)
+    const prodCall = calls.find(c => c.method === 'POST' && c.path.endsWith('/pulls/12/comments'))
+    expect(JSON.parse(prodCall?.body ?? '{}').body).toBe('正式仓通知 @east_yang')
+    calls.length = 0
+
+    // 2. Explicit `twinMode: true`: CommonMark state machine protects multi-line ```suggestion Doxygen `@brief/@param`,
+    //    multi-backtick inline spans, URLs, emails, and `contents/` file writes, while sanitizing all outbound text writes (`P0-4a`, `P0-4b`)
+    const twinClient = clientOf({
+      repository: 'cann-demo/ops-nn-stage-b',
+      token: 'secret',
+      login: 'sa-bot',
+      twinMode: true,
+      trustedMirrorBots: ['twin-sync-bot'],
+      twinSafeMentionLogins: ['eyehwan'],
+    })!
+    const twinForge = new GitcodeForge(twinClient, 'sa-bot')
+
+    await twinForge.comment(12, suggestionFence, true)
+    const commentBody = String(JSON.parse(calls.find(c => c.path.endsWith('/pulls/12/comments'))?.body ?? '{}').body)
+    expect(commentBody).toContain('`@east_yang`')
+    expect(commentBody).toContain('`@real_expert`')
+    expect(commentBody).toContain('`@outside_expert`')
+    expect(commentBody).toContain('抄送白名单 @eyehwan')
+    expect(commentBody).toContain('dev@cann.io')
+    expect(commentBody).toContain('``keep `@inner` and @inside_code``')
+    expect(commentBody).toContain('[`@east_yang`](https://gitcode.com/east_yang)')
+    expect(commentBody).toContain('https://gitcode.com/@url_user/repo')
+    expect(commentBody).toContain('```suggestion\n/**\n * @brief Guard bf16 tail elements\n * @param x Tensor buffer pointer\n */\n```')
+
+    // 3. `publishGitcodeReview` summary + line-level comment AND `PATCH pulls/12` body are sanitized via `GitcodeClient` choke point (`P0-4b`)
+    calls.length = 0
+    await publishGitcodeReview(
+      twinClient,
+      12,
+      '评审汇总抄送 @east_yang 与白名单 @eyehwan',
+      [{
+        path: 'ops/foreach_add.cc',
+        line: 3,
+        side: 'RIGHT',
+        body: '建议 @real_expert 核对：\n```suggestion\n// @param buf aligned pointer\nint b = 4;\n```',
+      }],
+      [{ filename: 'ops/foreach_add.cc', status: 'modified', patch: '@@ -1,3 +1,3 @@\n int a = 1;\n-int b = 2;\n+int b = 3;\n' }],
+    )
+    const reviewPosts = calls.filter(c => c.method === 'POST' && c.path.endsWith('/pulls/12/comments')).map(c => JSON.parse(c.body))
+    expect(reviewPosts).toHaveLength(2)
+    expect(reviewPosts[0].body).toContain('`@east_yang`')
+    expect(reviewPosts[0].body).toContain('@eyehwan')
+    expect(reviewPosts[1].body).toContain('`@real_expert`')
+    expect(reviewPosts[1].body).toContain('```suggestion\n// @param buf aligned pointer\nint b = 4;\n```')
+
+    await twinClient.json('PATCH', 'pulls/12', { body: '关联说明 cc @east_yang' })
+    const prPatch = JSON.parse(calls.find(c => c.method === 'PATCH' && c.path.endsWith('/pulls/12'))?.body ?? '{}')
+    expect(prPatch.body).toBe('关联说明 cc `@east_yang`')
+
+    // `contents/` file API payload MUST NEVER be mutated
+    await twinClient.json('PUT', 'contents/README.md', { content: 'author @east_yang', message: 'docs: credit @east_yang' })
+    const contentPut = JSON.parse(calls.find(c => c.method === 'PUT' && c.path.endsWith('/contents/README.md'))?.body ?? '{}')
+    expect(contentPut.content).toBe('author @east_yang')
+
+    // 4. `addAssignee` MUST NOT tamper with or substitute physical assignees (`P0-3`)
+    await twinForge.addAssignee(12, 'east_yang', true)
+    const assignCall = calls.find(c => c.method === 'POST' && c.path.endsWith('/pulls/12/assignees'))
+    expect(JSON.parse(assignCall?.body ?? '{}').assignees).toBe('east_yang')
+
+    // 5. `sendGitcode` form channel applies the same explicit `twinMode: true` filter
+    calls.length = 0
+    await sendGitcode(
+      {
+        config: {
+          repository: 'cann-demo/ops-nn-stage-b',
+          token: 'secret',
+          login: 'sa-bot',
+          twinMode: true,
+          trustedMirrorBots: ['twin-sync-bot'],
+          twinSafeMentionLogins: ['eyehwan'],
+        },
+      },
+      {
+        id: 'msg-twin-safe',
+        kind: 'reply',
+        text: 'This is by an automated agent, not a human.\n\n路由给 @east_yang（演示白名单 @eyehwan）',
+        channel: { source: 'gitcode', thread: 'gitcode:12', address: { number: '12' } },
+      },
+    )
+    const channelCall = calls.find(c => c.method === 'POST' && c.path.endsWith('/issues/12/comments'))
+    const channelBody = new URLSearchParams(channelCall?.body ?? '').get('body') ?? ''
+    expect(channelBody).toContain('`@east_yang`')
+    expect(channelBody).toContain('@eyehwan')
+  } finally {
+    globalThis.fetch = prevFetch
+  }
+})
+
+it('sanitizes Worker gitcode CLI outbound writes (pr create, pr edit, api POST) and block-first CommonMark edge cases (B1, B4, B5)', async () => {
+  // 1. Block-first CommonMark edge cases (`P-01..P-10` from Round-2 red-team probe)
+  const opts = { enabled: true, agentLogin: 'sa-bot', twinSafeMentionLogins: ['eyehwan'] }
+  // P-01: unclosed backtick MUST NOT swallow mentions across blank-line paragraph boundaries
+  expect(sanitizeTwinOutboundMentions('see `x\n\n@alice please fix\n\nand `y', opts)).toBe('see `x\n\n`@alice` please fix\n\nand `y')
+  // P-02: unclosed `<!--` MUST NOT disable sanitization
+  expect(sanitizeTwinOutboundMentions('ping <!-- @alice', opts)).toBe('ping <!-- `@alice`')
+  // P-03: backslash-escaped `\@alice` renders to `@alice` in HTML text nodes -> MUST be sanitized
+  expect(sanitizeTwinOutboundMentions('cc \\@alice and \\@eyehwan', opts)).toBe('cc `@alice` and \\@eyehwan')
+  // P-04 & P-06: blockquote fence & 4-space indented code block after blank line stay intact, while lazy paragraph indent is sanitized
+  expect(sanitizeTwinOutboundMentions('> ```cpp\n> /// @param x\n> ```\n', opts)).toBe('> ```cpp\n> /// @param x\n> ```\n')
+  expect(sanitizeTwinOutboundMentions('text\n\n    @Override\n    void f();\n', opts)).toBe('text\n\n    @Override\n    void f();\n')
+  expect(sanitizeTwinOutboundMentions('text\n    @alice', opts)).toBe('text\n    `@alice`')
+  // P-08: `@alice` immediately after closing inline code span inserts separating space instead of merging double backticks
+  expect(sanitizeTwinOutboundMentions('`code`@alice', opts)).toBe('`code` `@alice`')
+  // P-10: HTML attribute stays valid while HTML element inner text mention is sanitized
+  expect(sanitizeTwinOutboundMentions('<a title="@alice">@bob</a>', opts)).toBe('<a title="@alice">`@bob`</a>')
+
+  // 2. Real subprocess execution of bundled Worker `gitcode` CLI (`B1` + `B4`)
+  const dir = mkdtempSync(join(tmpdir(), 'gitcode-worker-b1-'))
+  const workRepo = join(dir, 'repo')
+  const received: Array<{ method: string; url: string; payload: Record<string, unknown> }> = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      received.push({
+        method: req.method ?? 'GET',
+        url: req.url ?? '',
+        payload: raw ? (JSON.parse(raw) as Record<string, unknown>) : {},
+      })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ number: 55, html_url: 'https://gitcode.com/cann-demo/ops-nn/pull/55' }))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    execFileSync('git', ['init', workRepo], { stdio: 'ignore' })
+    execFileSync('git', ['-C', workRepo, 'remote', 'add', 'origin', 'https://gitcode.com/cann-demo/ops-nn.git'], { stdio: 'ignore' })
+
+    const deployment = testDeployment({
+      stateDir: dir,
+      github: undefined,
+      feishu: undefined,
+      repository: 'cann-demo/ops-nn',
+      gitcode: {
+        repository: 'cann-demo/ops-nn',
+        login: 'sa-bot',
+        token: 'worker-tok',
+        noreply: '42+sa-bot@users.noreply.gitcode.com',
+        host: 'gitcode.com',
+        apiBase: `http://127.0.0.1:${port}/api/v5`,
+        twinMode: true,
+        trustedMirrorBots: ['twin-sync-bot'],
+        twinSafeMentionLogins: ['eyehwan'],
+      },
+    })
+    await writeEnvironment(deployment, [])
+    const cliBin = join(workerBin(dir), 'gitcode')
+
+    await execFileAsync(
+      cliBin,
+      [
+        'pr',
+        'create',
+        '--head',
+        'fix/tail',
+        '--base',
+        'master',
+        '--title',
+        'fix: notify @east_yang and @eyehwan',
+        '--body',
+        'see `x\n\n@real_expert please review\n\nand `y',
+      ],
+      { cwd: workRepo, encoding: 'utf8' },
+    )
+
+    await execFileAsync(
+      cliBin,
+      ['api', '-X', 'POST', 'issues/9/comments', '-f', 'body=ping <!-- @real_expert and @eyehwan'],
+      { cwd: workRepo, encoding: 'utf8' },
+    )
+
+    expect(received).toHaveLength(2)
+    expect(received[0]?.payload.title).toBe('fix: notify `@east_yang` and @eyehwan')
+    expect(received[0]?.payload.body).toBe('see `x\n\n`@real_expert` please review\n\nand `y')
+    expect(received[1]?.payload.body).toBe('ping <!-- `@real_expert` and @eyehwan')
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

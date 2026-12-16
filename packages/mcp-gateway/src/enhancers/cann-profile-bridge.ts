@@ -524,10 +524,13 @@ interface TriageWorkItemInput {
   readonly labels?: readonly string[]
 }
 
-function projectTriageWorkItem(workItem: TriageWorkItemInput): Record<string, unknown> {
+function projectTriageWorkItem(
+  workItem: TriageWorkItemInput,
+  repoAliases?: Readonly<Record<string, string>>,
+): Record<string, unknown> {
   return {
     platform: (workItem.platform ?? 'atomgit').trim().toLowerCase(),
-    repository: normalizeRepoSlug(workItem.repository),
+    repository: normalizeRepoSlug(workItem.repository, repoAliases),
     kind: workItem.kind,
     number: workItem.number,
     author: typeof workItem.author === 'string' ? workItem.author.trim() : workItem.author,
@@ -614,8 +617,46 @@ const PINNED_OPS_NN_18305_PROFILES_SIG = canonicalizeValue([
   },
 ])
 
-function normalizeRepoSlug(repo: string): string {
-  return (repo.includes(':') ? repo.split(':').slice(1).join(':') : repo).trim().toLowerCase()
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+
+function parseProfileRepoAliases(
+  raw?: string | Readonly<Record<string, string>>,
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>()
+  if (!raw) return map
+  let obj: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return map
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      return map
+    }
+  }
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v !== 'string') continue
+      const key = k.trim().toLowerCase()
+      const val = v.trim().toLowerCase()
+      if (REPO_SLUG_RE.test(key) && REPO_SLUG_RE.test(val)) {
+        map.set(key, val)
+      }
+    }
+  }
+  return map
+}
+
+function normalizeRepoSlug(
+  repo: string,
+  explicitAliases?: Readonly<Record<string, string>>,
+): string {
+  const clean = (repo.includes(':') ? repo.split(':').slice(1).join(':') : repo).trim().toLowerCase()
+  if (!clean) return clean
+  const aliases = explicitAliases !== undefined
+    ? parseProfileRepoAliases(explicitAliases)
+    : parseProfileRepoAliases(process.env.CANN_PROFILE_REPO_ALIASES_JSON)
+  return aliases.get(clean) ?? clean
 }
 
 // The input includes the platform, content, changed files, workload, roster and policy
@@ -725,6 +766,8 @@ export interface CannProfileEnhancerOptions {
   readonly allowPortableSnapshots?: boolean
   /** Subprocess wall-clock timeout in ms (default: 3000 in liveMode, 15000 otherwise). */
   readonly timeoutMs?: number
+  /** Explicit opt-in `twinStageRepo -> upstreamCanonicalRepo` map for read-only Twin Studio profile lookups (`P1-8`). */
+  readonly repoAliases?: Readonly<Record<string, string>>
   /** In-memory LRU/TTL cache duration in ms (default: 300_000 in liveMode, 0 otherwise). */
   readonly cacheTtlMs?: number
 }
@@ -746,6 +789,7 @@ export class CannProfileEnhancer {
   private readonly liveMode: boolean
   private readonly timeoutMs: number
   private readonly cacheTtlMs: number
+  private readonly repoAliases?: Readonly<Record<string, string>>
   private readonly cache = new Map<string, { readonly expiresAt: number; readonly value: unknown }>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
 
@@ -772,6 +816,7 @@ export class CannProfileEnhancer {
     this.allowPortableSnapshots = !liveMode && (options.allowPortableSnapshots ?? true)
     this.timeoutMs = Math.max(500, Math.round(options.timeoutMs ?? (liveMode ? 3_000 : 15_000)))
     this.cacheTtlMs = Math.max(0, Math.round(options.cacheTtlMs ?? (liveMode ? 300_000 : 0)))
+    this.repoAliases = options.repoAliases
   }
 
   private currentEvaluatedAt(): string {
@@ -872,7 +917,7 @@ export class CannProfileEnhancer {
         raw = await fn({
           work_item: {
             platform,
-            repository: normalizeRepoSlug(workItem.repository),
+            repository: normalizeRepoSlug(workItem.repository, this.repoAliases),
             kind: workItem.kind,
             number: workItem.number,
             author: workItem.author,
@@ -1019,7 +1064,7 @@ export class CannProfileEnhancer {
       }
 
       const input: Record<string, unknown> = {
-        work_item: projectTriageWorkItem({ ...params.workItem, platform }),
+        work_item: projectTriageWorkItem({ ...params.workItem, platform }, this.repoAliases),
         evaluated_at: evaluatedAt,
         llm_mode: 'deterministic',
       }

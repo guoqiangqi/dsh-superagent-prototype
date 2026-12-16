@@ -5,7 +5,8 @@ import { earlierReviews, type ReviewPost } from '../plugins/review/format.ts'
 import { reviewWorktree } from '../plugins/review/claude.ts'
 import type { ReviewFile } from '../plugins/review/registry.ts'
 import { unwrapTwinProvenance } from '../plugins/gitcode-watch/gitcode-trigger.ts'
-import { GitcodeClient, GitcodeError } from './gitcode-api.ts'
+import { GitcodeClient, GitcodeError, sanitizeTwinOutboundMentions } from './gitcode-api.ts'
+export { sanitizeTwinOutboundMentions }
 import { gitcodeFile, gitcodeFiles, gitcodeGitEnv, gitcodeMirror, gitcodeNotes, locateGitcodeNotes, loadGitcodePull, publishGitcodeReview } from './gitcode-review.ts'
 import { confirmsRepositoryWrite, parseForgeCommit } from './forge.ts'
 import type { Forge, ForgeCheckStatus, ForgeComment, ForgeEntry, ForgeItem, ForgeListPage, ForgeListPageOptions, ForgeMerge, ForgePullDetail, ForgeReviewHistory } from './forge.ts'
@@ -140,7 +141,11 @@ export class GitcodeForge implements Forge {
   constructor(
     private readonly client: GitcodeClient,
     readonly login: string,
-    target?: { repository?: string; token?: string; trustedMirrorBots?: readonly string[] },
+    target?: {
+      repository?: string
+      token?: string
+      trustedMirrorBots?: readonly string[]
+    },
     externalCache?: ExternalFileCache,
   ) {
     this.repository = target?.repository ?? ''

@@ -1,5 +1,12 @@
 /** GitCode HTTP API at `api/v5`. The token is sent as a header and is never put on the URL or in an error. */
+import {
+  sanitizeTwinOutboundMentions,
+  sanitizeTwinWritePayload,
+  type TwinOutboundMentionFilterOptions,
+} from '@community-workflows/policy-engine'
 import { ForgeError, type ForgeCode } from './forge.ts'
+
+export { sanitizeTwinOutboundMentions, sanitizeTwinWritePayload, type TwinOutboundMentionFilterOptions }
 
 export const DEFAULT_GITCODE_HOST = 'gitcode.com'
 export const DEFAULT_GITCODE_API_BASE = 'https://api.gitcode.com/api/v5'
@@ -49,6 +56,7 @@ export interface GitcodeTarget {
   fetch?: typeof fetch
   timeoutMs?: number
   maxBytes?: number
+  twinMentionFilter?: TwinOutboundMentionFilterOptions
 }
 
 /**
@@ -93,7 +101,8 @@ export class GitcodeClient {
   }
   /** POST, PUT, or PATCH JSON. */
   async json<T>(method: 'POST' | 'PUT' | 'PATCH', path: string, body: unknown, signal?: AbortSignal): Promise<T> {
-    return this.send<T>(method, this.repoUrl(path), { json: body }, signal)
+    const safeBody = sanitizeTwinWritePayload(path, body, this.target.twinMentionFilter)
+    return this.send<T>(method, this.repoUrl(path), { json: safeBody }, signal)
   }
   /** DELETE. A missing label is the caller's problem. */
   async remove(path: string, signal?: AbortSignal): Promise<void> {
@@ -101,7 +110,8 @@ export class GitcodeClient {
   }
   /** POST or PATCH a form body, which is how GitCode updates an issue and posts an issue comment. */
   async form<T>(method: 'POST' | 'PATCH', path: string, fields: Record<string, string>, signal?: AbortSignal): Promise<T> {
-    return this.send<T>(method, this.repoUrl(path), { form: fields }, signal)
+    const safeFields = sanitizeTwinWritePayload(path, fields, this.target.twinMentionFilter) as Record<string, string>
+    return this.send<T>(method, this.repoUrl(path), { form: safeFields }, signal)
   }
   private repoUrl(path: string): string {
     const { owner, repo } = this.target

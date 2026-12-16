@@ -8,7 +8,7 @@ import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
-import { GITCODE_COMMAND, gitcodeAuthFile, gitcodeCredentialHelperScript } from '../hosting/gitcode-workspace.ts'
+import { GITCODE_COMMAND, gitcodeAuthFile, gitcodeCredentialHelperScript, serializeGitcodeAuthFile } from '../hosting/gitcode-workspace.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
@@ -107,7 +107,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   if (gitcode) {
     const authFile = gitcodeAuthFile(stateDir)
     const authTemp = `${authFile}.${process.pid}.tmp`
-    await writeFile(authTemp, `${gitcode.token}\n${gitcode.login}\n${gitcode.host}\n${gitcode.apiBase}\n`, { mode: 0o600 })
+    await writeFile(authTemp, serializeGitcodeAuthFile(gitcode), { mode: 0o600 })
     await rename(authTemp, authFile)
     const helper = gitcodeCredentialHelper(stateDir)
     const helperTemp = `${helper}.${process.pid}.tmp`

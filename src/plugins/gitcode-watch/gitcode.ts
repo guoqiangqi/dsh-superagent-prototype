@@ -23,7 +23,13 @@ const GitcodeConfigBaseSchema = GitcodeAccountsSchema.extend({
   observePulls: z.boolean().default(false),
   observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false),
+  twinMode: z.boolean().optional(),
   trustedMirrorBots: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)).optional(),
+  twinSafeMentionLogins: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)).optional(),
+  profileRepoAliases: z.record(
+    z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+    z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+  ).optional(),
   webhookSecret: z.string().max(256).optional(),
 }).strict()
 

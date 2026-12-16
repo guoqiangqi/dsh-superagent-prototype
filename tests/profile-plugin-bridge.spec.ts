@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ExternalProfilePluginBridge } from '../src/app/profile-plugin-bridge.ts'
+import { ExternalProfilePluginBridge, resolveUpstreamProfileRepoAlias } from '../src/app/profile-plugin-bridge.ts'
 
 const repository = 'fixtures/widgets'
 const work = { platform: 'gitcode', repository, itemType: 'pr' as const, number: 71, authorLogin: 'writer',
@@ -86,5 +86,94 @@ describe('SuperAgent → deterministic Python profile workers (no injected execu
     expect(await new ExternalProfilePluginBridge({ timeoutMs: 1 }).evaluateContributorTrust(work)).toBeUndefined()
     writeFileSync(process.env.CANN_CONTRIBUTOR_STORE_PATH!, 'invalid')
     expect(await bridge.evaluateContributorTrust(work)).toBeUndefined()
+  })
+
+  it('maps twin demo/stage repositories ONLY via explicit dictionary aliases and leaves production -demo/-gray/-stage repos untouched', async () => {
+    // Unlisted repos (including production `-demo`, `-gray`, `-stage-*` or unlisted `cann-demo/*`) MUST NOT be rewritten (`P1-8`)
+    expect(resolveUpstreamProfileRepoAlias('ascend-demo/mindspeed')).toBe('ascend-demo/mindspeed')
+    expect(resolveUpstreamProfileRepoAlias('openeuler-gray/kernel')).toBe('openeuler-gray/kernel')
+    expect(resolveUpstreamProfileRepoAlias('cann/runtime-stage-2')).toBe('cann/runtime-stage-2')
+    expect(resolveUpstreamProfileRepoAlias('cann-demo/community')).toBe('cann-demo/community')
+    expect(resolveUpstreamProfileRepoAlias('cann-demo/ops-nn')).toBe('cann-demo/ops-nn')
+
+    const explicitAliases = {
+      'cann-demo/ops-nn': 'cann/ops-nn',
+      'cann-demo/ops-nn-stage-b': 'cann/ops-nn',
+      'oss-compass-cann-demo/ops-transformer-stage-c': 'cann/ops-transformer',
+    }
+    expect(resolveUpstreamProfileRepoAlias('cann-demo/ops-nn-stage-b', explicitAliases)).toBe('cann/ops-nn')
+    expect(resolveUpstreamProfileRepoAlias('oss-compass-cann-demo/ops-transformer-stage-c', explicitAliases)).toBe('cann/ops-transformer')
+    expect(resolveUpstreamProfileRepoAlias('ascend-demo/mindspeed', explicitAliases)).toBe('ascend-demo/mindspeed')
+
+    const contribPath = join(dir, 'cann-contrib.json')
+    writeFileSync(contribPath, JSON.stringify({
+      synced_at: new Date().toISOString(),
+      coverage: { repository: 'cann/ops-nn', lookback_days: 30, truncated: false, endpoint_errors: 0 },
+      repositories: {
+        'cann/ops-nn': {
+          profiles: [{ handle: 'wangpengbo26', total_prs_submitted: 18, closed_prs_total: 18, merged_prs_count: 18, first_pass_ci_rate: 1 }],
+        },
+      },
+    }))
+    const maintPath = join(dir, 'cann-maint.json')
+    writeFileSync(maintPath, JSON.stringify({
+      synced_at: new Date().toISOString(),
+      coverage: { repository: 'cann/ops-nn', lookback_days: 30, truncated: false, endpoint_errors: 0 },
+      repositories: {
+        'cann/ops-nn': {
+          scope: { maintainers: ['east_yang'], committers: ['busy_committer'] },
+          candidate_committers: [],
+          profiles: [
+            { handle: 'east_yang', role: 'maintainer', owned_paths: ['ops/**'], modules: ['ops'], open_issues_assigned: 0, open_prs_reviewing: 1, recent_2d_handled: 0, recent_7d_handled: 2, recent_30d_handled: 5 },
+            { handle: 'busy_committer', role: 'committer', owned_paths: ['ops/**'], modules: ['ops'], open_issues_assigned: 10, open_prs_reviewing: 25, recent_2d_handled: 48, recent_7d_handled: 92, recent_30d_handled: 180 },
+          ],
+        },
+      },
+    }))
+    vi.stubEnv('CANN_CONTRIBUTOR_STORE_PATH', contribPath)
+    vi.stubEnv('CANN_MAINTAINER_STORE_PATH', maintPath)
+
+    // Without explicit aliases, `cann-demo/ops-nn-stage-b` is NOT implicitly mapped
+    const unaliasedBridge = new ExternalProfilePluginBridge()
+    expect(await unaliasedBridge.evaluateContributorTrust({
+      platform: 'gitcode',
+      repository: 'cann-demo/ops-nn-stage-b',
+      itemType: 'pr',
+      number: 12,
+      authorLogin: 'wangpengbo26',
+      title: 'Fix ForeachAdd bf16',
+      body: 'Fixes #5',
+      changedPaths: ['ops/foreach_add.cc'],
+    })).toBeUndefined()
+
+    // With explicit `repoAliases` (or `CANN_PROFILE_REPO_ALIASES_JSON`), it queries `cann/ops-nn` read-only
+    const bridge = new ExternalProfilePluginBridge({ repoAliases: explicitAliases })
+    const trust = await bridge.evaluateContributorTrust({
+      platform: 'gitcode',
+      repository: 'cann-demo/ops-nn-stage-b',
+      itemType: 'pr',
+      number: 12,
+      authorLogin: 'wangpengbo26',
+      title: 'Fix ForeachAdd bf16',
+      body: 'Fixes #5',
+      changedPaths: ['ops/foreach_add.cc'],
+    })
+    expect(trust).toMatchObject({ decision: 'admit', trustScore: 100, redlineTriggered: false })
+
+    const triageRes = await bridge.evaluateMaintainerTriage({
+      platform: 'gitcode',
+      repository: 'cann-demo/ops-nn-stage-b',
+      itemType: 'pr',
+      number: 12,
+      authorLogin: 'wangpengbo26',
+      title: 'Fix ForeachAdd bf16',
+      changedPaths: ['ops/foreach_add.cc'],
+      labels: ['sig/ops-nn'],
+      candidateOwners: ['east_yang', 'busy_committer'],
+    })
+    expect(triageRes).toMatchObject({
+      recommendedAssignees: ['east_yang'],
+      avoidedOverloaded: ['busy_committer'],
+    })
   })
 })

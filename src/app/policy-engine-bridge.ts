@@ -439,7 +439,15 @@ export class PolicyEngineBridge {
       ...(persistedFlags ?? {}),
       ...(options.featureFlags ?? {}),
     })
-    this.profilePlugins = new ExternalProfilePluginBridge({ executors: options.profilePluginExecutors })
+    this.profilePlugins = new ExternalProfilePluginBridge({
+      executors: options.profilePluginExecutors,
+      getRepoAliases: () => {
+        const raw = options.store.settings().sources.gitcode?.config?.profileRepoAliases
+        return raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? (raw as Readonly<Record<string, string>>)
+          : undefined
+      },
+    })
     const lane3Cap = options.publicEvalMaxQueueSize
       ?? (Number(process.env.COMMUNITY_INGRESS_LANE3_CAPACITY) > 0 ? Number(process.env.COMMUNITY_INGRESS_LANE3_CAPACITY) : 512)
     this.ingressDispatcher = new PriorityIngressDispatcher({

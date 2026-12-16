@@ -54,6 +54,9 @@ export const GitcodeAccountsSchema = z.object({
   token: z.string().default(''),
   host: z.string().trim().default(''),
   apiBase: z.string().trim().default(''),
+  twinMode: z.boolean().optional(),
+  trustedMirrorBots: z.array(z.string()).default([]),
+  twinSafeMentionLogins: z.array(z.string()).default([]),
 })
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
@@ -70,6 +73,9 @@ export interface GitcodeAccount {
   host: string
   apiBase: string
   token: string
+  twinMode?: boolean
+  trustedMirrorBots?: readonly string[]
+  twinSafeMentionLogins?: readonly string[]
 }
 export interface Deployment extends Machine {
   repository: string
@@ -169,7 +175,17 @@ export async function resolveGitcodeAccount(
     throw new SetupError('gitcodeRepositoryReadOnly', { account: login, repository, host })
   }
   const noreply = user.data.email || `${login}@users.${host}`
-  return { repository, login, noreply, host, apiBase, token: accounts.token }
+  return {
+    repository,
+    login,
+    noreply,
+    host,
+    apiBase,
+    token: accounts.token,
+    ...(accounts.twinMode === true ? { twinMode: true } : {}),
+    ...(accounts.trustedMirrorBots.length > 0 ? { trustedMirrorBots: accounts.trustedMirrorBots } : {}),
+    ...(accounts.twinSafeMentionLogins.length > 0 ? { twinSafeMentionLogins: accounts.twinSafeMentionLogins } : {}),
+  }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

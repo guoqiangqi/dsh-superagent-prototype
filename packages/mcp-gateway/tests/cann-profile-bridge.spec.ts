@@ -45,3 +45,110 @@ test('inline roster changes invalidate cached workload and file scope for the sa
   assert.equal(loaded?.rosterCommitSha, 'a'.repeat(40))
   assert.equal(loaded?.recommendedPrimary[0]?.workloadSnapshot?.openPrsReviewing, 18)
 })
+
+test('twin demo stage repo slugs map read-only ONLY via explicit repoAliases or CANN_PROFILE_REPO_ALIASES_JSON', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-twin-alias-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'cann-profiles.json')
+  writeFileSync(path, JSON.stringify({
+    synced_at: new Date().toISOString(),
+    repositories: {
+      'cann/ops-nn': {
+        profiles: [{ handle: 'wangpengbo26', total_prs_submitted: 15, closed_prs_total: 15, merged_prs_count: 15, first_pass_ci_rate: 1 }],
+      },
+      'ascend-demo/mindspeed': {
+        profiles: [{ handle: 'prod_demo_org_user', personal_banned: true }],
+      },
+    },
+  }))
+
+  // 1. Without explicit aliases, `oss-compass-cann-demo/ops-nn-stage-b` is NOT rewritten, while `ascend-demo/mindspeed` matches its own entry (`P1-8`)
+  const defaultEnhancer = new CannProfileEnhancer({ liveMode: true, contributorStorePath: path, githubContributorStorePath: '' })
+  const unmapped = await defaultEnhancer.evaluateContributor({
+    platform: 'gitcode',
+    repository: 'oss-compass-cann-demo/ops-nn-stage-b',
+    kind: 'pr',
+    number: 9,
+    author: 'wangpengbo26',
+    title: 'Fix ForeachAdd tail block',
+    body: '',
+    changedFiles: ['ops/foreach_add.cc'],
+  })
+  assert.equal(unmapped, undefined)
+
+  const prodDemoOrg = await defaultEnhancer.evaluateContributor({
+    platform: 'gitcode',
+    repository: 'ascend-demo/mindspeed',
+    kind: 'pr',
+    number: 3,
+    author: 'prod_demo_org_user',
+    title: 'Test',
+    body: '',
+    changedFiles: ['mindspeed/core.py'],
+  })
+  assert.equal(prodDemoOrg?.redlineTriggered, true)
+
+  // 2. Explicit `repoAliases` maps ONLY the configured twin stage repository
+  const aliasedEnhancer = new CannProfileEnhancer({
+    liveMode: true,
+    contributorStorePath: path,
+    githubContributorStorePath: '',
+    repoAliases: { 'oss-compass-cann-demo/ops-nn-stage-b': 'cann/ops-nn' },
+  })
+  const res = await aliasedEnhancer.evaluateContributor({
+    platform: 'gitcode',
+    repository: 'oss-compass-cann-demo/ops-nn-stage-b',
+    kind: 'pr',
+    number: 9,
+    author: 'wangpengbo26',
+    title: 'Fix ForeachAdd tail block',
+    body: '',
+    changedFiles: ['ops/foreach_add.cc'],
+  })
+  assert.equal(res?.redlineTriggered, false)
+  assert.equal(res?.trustScore, 100)
+})
+
+test('3088 gateway HTTP handler rejects text/plain and form-urlencoded simple-CORS POST requests with 415 (B3)', async t => {
+  const { createGatewayHttpServer } = await import('../src/http/gateway-http.ts')
+  const { createThursdayDemoHost } = await import('../src/bridges/demo-scenario-host.ts')
+  const { CommunityMcpGatewayService } = await import('../src/gateway/core-service.ts')
+  const { GitcodeIdentityResolver } = await import('../src/auth/gitcode-identity.ts')
+
+  const host = await createThursdayDemoHost()
+  const auth = new GitcodeIdentityResolver({ repository: 'cann/ops-nn', allowDemoPersonas: true })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  const srv = createGatewayHttpServer({ service, bindHost: '127.0.0.1' })
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
+  t.after(async () => {
+    srv.closeAllConnections?.()
+    await new Promise<void>(resolve => srv.close(() => resolve()))
+  })
+  const port = (srv.address() as { port: number }).port
+
+  const textPlainReset = await fetch(`http://127.0.0.1:${port}/gateway/api/demo/reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: '{}',
+  })
+  assert.equal(textPlainReset.status, 415)
+
+  const formRpc = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'jsonrpc=2.0',
+  })
+  assert.equal(formRpc.status, 415)
+
+  const emptyBeaconReset = await fetch(`http://127.0.0.1:${port}/gateway/api/demo/reset`, {
+    method: 'POST',
+  })
+  assert.equal(emptyBeaconReset.status, 415)
+
+  const crossSiteFetch = await fetch(`http://127.0.0.1:${port}/gateway/api/demo/reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+    body: '{}',
+  })
+  assert.equal(crossSiteFetch.status, 403)
+})

@@ -5169,7 +5169,13 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
 
   async function uxHttp(service: CommunityMcpGatewayService, path: string, token: string, body?: unknown) {
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage
-    req.url = path; req.method = body === undefined ? 'GET' : 'POST'; req.headers = { host: 'localhost', authorization: `Bearer ${token}` }
+    req.url = path
+    req.method = body === undefined ? 'GET' : 'POST'
+    req.headers = {
+      host: 'localhost',
+      authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    }
     let status = 200; let text = ''
     const res = { setHeader() {}, writeHead(code: number) { status = code }, end(chunk?: unknown) { text += chunk ?? '' } } as unknown as ServerResponse
     await createGatewayRequestHandler({ service })(req, res)

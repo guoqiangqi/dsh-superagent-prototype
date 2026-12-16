@@ -152,6 +152,17 @@ function applyCorsHeaders(
   hostOptions: { readonly bindHost?: string; readonly allowedHosts?: readonly string[] },
 ): boolean {
   const origin = req.headers.origin
+  const method = (req.method ?? 'GET').toUpperCase()
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
+  if (
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    method !== 'OPTIONS' &&
+    secFetchSite === 'cross-site' &&
+    !(origin && origin.startsWith('vscode-webview://'))
+  ) {
+    return false
+  }
   if (origin) {
     let allowed = origin.startsWith('vscode-webview://')
     if (!allowed) {
@@ -183,6 +194,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 async function readJsonValue(req: IncomingMessage, maxBytes = 256 * 1024): Promise<unknown> {
+  const rawCt = String(req.headers['content-type'] ?? '').trim().toLowerCase()
+  if (rawCt && !rawCt.startsWith('application/json')) {
+    throw new GatewayDomainError(415, 'UNSUPPORTED_MEDIA_TYPE', '写接口仅接受 Content-Type: application/json')
+  }
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
@@ -194,6 +209,9 @@ async function readJsonValue(req: IncomingMessage, maxBytes = 256 * 1024): Promi
     chunks.push(buf)
   }
   if (total === 0) return {}
+  if (!rawCt) {
+    throw new GatewayDomainError(415, 'UNSUPPORTED_MEDIA_TYPE', '非空请求体必须声明 Content-Type: application/json')
+  }
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   } catch {
@@ -1314,6 +1332,11 @@ export function createGatewayRequestHandler(
         }
 
         if (pathname === '/gateway/api/demo/reset' && method === 'POST') {
+          const resetCt = String(req.headers['content-type'] ?? '').trim().toLowerCase()
+          if (!token && !resetCt.startsWith('application/json')) {
+            throw new GatewayDomainError(415, 'UNSUPPORTED_MEDIA_TYPE', '写接口仅接受 Content-Type: application/json')
+          }
+          await readJsonValue(req)
           invalidateWorkspaceSummaryCache()
           sendJson(res, 200, await activeSvc.resetDemo(token))
           return
