@@ -24,8 +24,11 @@ flowchart LR
     D_I -->|"高置信 duplicate / consolidate"| STOP_D["标 duplicate / 归并摘要至主单<br/>自动关闭并短路"]
     D_I -->|"accept / related"| CHK["③ Issue 规范检查 (issue-check)"]
     CHK -->|"未通过: 打 issue-check-failed"| IN_I
-    CHK -->|"通过: 切 issue-check-passed"| RESP["④ 验证与分析 / 首响与打标 / 分诊分流<br/>issue-verify (有效性验证 · 只读源码归因 · 可选沙箱复现)<br/>→ auto-responder (结合验证与知识库合并输出统一首响)<br/>→ issue-triage-label (结构化打标) + triageIssue (MAINTAINERS 分诊)"]
-    RESP --> MNT["⑤ @superagent 交互协作<br/>先过 guardComment (防注入/隔离拦截/频控)<br/>再按角色权限矩阵校验"]
+    CHK -->|"通过: 切 issue-check-passed"| VER["④ 有效性验证与首响 (issue-verify / auto-responder)<br/>先完成有效性核验（只读源码归因 · 可选沙箱复现）<br/>核验未通过/待补证则停留在贡献者侧，不提前分诊、不打扰维护者"]
+    VER -->|"needs_more_info / invalid"| IN_I
+    VER -->|"valid（自动清理旧裁决标签）"| RESP["⑤ 打标与分诊分流 (issue-triage-label + triageIssue)<br/>MAINTAINERS 路由指派（指派失败自动推送维护者/Committer 待决改派）<br/>文档类 Issue 推送「文档类自动修复 · 启动审批」，非文档类说明暂不自动启动"]
+    RESP -->|"文档类审批通过 (startAssistedFix)"| T_CODE
+    RESP --> MNT["⑥ @superagent 交互协作<br/>先过 guardComment (防注入/隔离拦截/频控)<br/>再按角色权限矩阵校验"]
     MNT -->|"创建者/负责人: 解释"| T_EXP["只读 explain 工单"]
     MNT -->|"负责人/管理员: 方案"| T_DES["只读 design 工单"]
     MNT -->|"负责人/管理员: 转派 @xxx"| RESP
@@ -164,8 +167,8 @@ flowchart TD
 | **准入安全** | `intake-guard` | 安全阻断 | 开发者信用画像动态频控 + 反垃圾 + Prompt Injection 隔离（`needs-human-review`）+ 隔离区非维护者 `@` 静默拦截 |
 | **语义查重** | `intake-dedup` | 去重收敛 | SQLite FTS5 本地语料检索 + LLM 判重；重复单自动打标关闭指向旧主单（防互关链），关联单输出上下文提示 |
 | **规范门禁** | `issue-check` | 质量把关 | 解析 `.github/ISSUE_TEMPLATE` 表单，分段核对必填项与陈述矛盾，未通过时借 `blockAccept` 阻断无效派单 |
-| **核验首响** | `issue-verify` & `auto-responder` | AI Hypothesis | 只读源码定位 + 脱敏隔离沙箱复现（剥离环境变量与凭据，原始输出不外发）+ 知识库首响，按 `verdict` 定制下一步建议 |
-| **打标分诊** | `issue-triage-label` & `workflow-triage` | 自动路由 | 自动打 `kind/*`、`priority/*`、`area/*`、`good-first-issue`，按 `MAINTAINERS` 路径/标签/语义路由指派并校验平台指派结果 |
+| **核验首响** | `issue-verify` & `auto-responder` | 先验证后分诊 | 只读源码定位 + 脱敏隔离沙箱复现（剥离环境变量与凭据，原始输出不外发）+ 知识库首响；**开启验证时必须 `verdict === 'valid'` 才进入打标与分诊**（复验通过自动清理旧裁决标签，核验未通过停留在贡献者侧补证，不向维护者发非决策知会） |
+| **打标分诊** | `issue-triage-label` & `workflow-triage` | 自动路由与审批闭环 | 自动打 `kind/*`、`priority/*`、`area/*`、`good-first-issue`，按 `MAINTAINERS` 路由指派；**指派失败自动向维护者/Committer「待决审批」推送改派卡**；分诊完成后对**文档类 Issue**自动推送「文档类自动修复 · 启动审批」卡片（批准后直接拉起 `code-<N>` 修复 Worker），非文档类明确提示暂不自动修复 |
 | **协同执行** | `WorkflowDispatch` & `DshExecutor` | 自主研发 | 8 类 `@` 意图识别鉴权 + 隔离 `git worktree` 编码/跑单测/提 PR + `engine.steer` 多轮追问 + `stopTicket` 实时中止 |
 | **PR 门禁** | `pr-check` | 前置拦损 | 检查描述长度、Issue 关联、敏感文件、**代码 diff 新增行（`+`）硬编码密钥扫描（零明文回显）**与并发开放 PR 冲突预警，失败即阻断评审 |
 | **多专家评审** | `ReviewDispatch`（3-Agent） | 深度审查 | 只读 `review-worktree` 并行运行 `Correctness` / `Security` / `Maintainability` 三视角评审，自动触发跨 `pr_bound`/`head_advanced` 同提交去重 |

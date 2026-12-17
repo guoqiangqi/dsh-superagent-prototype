@@ -1,10 +1,18 @@
 # Community Collab Sidebar Extension (`oss-compass.community-collab-sidebar`)
 
-面向开源社区贡献者与维护者的 IDE 原位协同侧边栏扩展（兼容 VS Code / Cursor / Antigravity / OpenCode），通过后端 `@community-workflows/mcp-gateway`（默认支持公网 HTTPS 或本机回环地址）提供提交前预检、透明进度、CI 诊断、Draft 审发、Decision 拍板与人类接管能力。
+面向开源社区贡献者与维护者的 IDE 原位协同侧边栏扩展（兼容 VS Code / Cursor / Antigravity / OpenCode），通过后端 `@community-workflows/mcp-gateway`（支持公网 HTTPS、本机回环及局域网 `http://<IP>:PORT` 访问）提供透明待办追踪、动态知会、CI 诊断、Draft 审发、Decision 拍板与人工接管能力。
+
+## 视图与交互说明
+- **贡献者视图**：聚焦 **「待办追踪」** 与 **「动态知会」** 两个标签页（提交前预检与仓规校验由 IDE / Agent 通过 MCP 工具按需调用）；针对规范整改与有效性验证待补证（`needs_info` / `invalid`）分别给出精准状态说明，支持一键 **「确定 / 交给 Agent 处理」**（在 Twin Studio 模式下直连左侧 DeepSeek CLI）与 **「查看原帖」** 直跳仓库原始 Issue / PR 页面。
+- **维护者 / Committer 视图**：
+  - 分诊分流完成前仅推送需维护者决策的审批卡，不对普通前置变动发送多余知会；
+  - 支持同根重复处置、**分诊指派失败改派负责人**、**文档类自动修复 · 启动审批**、PR 代码评审及 CI 诊断等 4 段结构化决策卡；
+  - 严格按目录范围鉴权：路径受限 Committer 可审批授权子目录内的 PR 草稿及已路由给本人的 Issue 治理草稿，跨目录 PR 自动只读隔离。
 
 ## 安全说明
 - 个人 GitCode / GitHub PAT 仅保存在宿主 IDE 的 `SecretStorage` 中，**绝不写入仓库文件或插件配置**。
 - 严禁通过该侧边栏访问运维台 `/orchestrator/*`（服务端与 Nginx 双重物理隔离 `403`）。
+- 兼容非 HTTPS 局域网地址：内部请求 ID 与剪贴板复制均内置安全降级，不依赖浏览器安全上下文专属 API。
 
 ## 打包为 `.vsix` 安装包
 ```bash
