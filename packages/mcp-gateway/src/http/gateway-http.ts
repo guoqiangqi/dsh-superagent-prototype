@@ -5,8 +5,7 @@ import { compareNotifications } from '../gateway/workflow-presentation.ts'
  * Exposes:
  * 1. `POST /mcp` — Standard Streamable HTTP MCP JSON-RPC 2.0 endpoint (consumed by Coding Agents & Webview MCP inspector);
  * 2. `/gateway/api/*` — Role-authenticated REST endpoints for the VS Code / Antigravity / OpenCode Sidebar Webview;
- * 3. `/` — Standalone & embeddable Sidebar Webview UI static assets;
- * 4. Hard physical isolation guard: explicitly blocks any `/orchestrator/*` Admin Panel path (`403 ADMIN_PANEL_PHYSICALLY_ISOLATED`).
+ * 3. `/` — Standalone & embeddable Sidebar Webview UI static assets.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync, type Stats } from 'node:fs'
@@ -1043,16 +1042,6 @@ export function createGatewayRequestHandler(
     const pathname = url.pathname
     const method = req.method ?? 'GET'
     const token = extractBearerToken(req, url)
-
-    // Physical isolation invariant (`architecture.md` §1.2 & §3.1 L2):
-    // User MCP Gateway NEVER serves or proxies Admin Panel `/orchestrator/*` routes.
-    if (pathname.startsWith('/orchestrator')) {
-      sendJson(res, 403, {
-        error: '管理员治理与归因控制台（Admin Panel）与用户原位协同 MCP 网关物理权限隔离，请从运维专用管理面访问。',
-        code: 'ADMIN_PANEL_PHYSICALLY_ISOLATED',
-      })
-      return
-    }
 
     const allPeers = listPeerRepos()
     const rawScope = req.headers['x-community-repo-scope']

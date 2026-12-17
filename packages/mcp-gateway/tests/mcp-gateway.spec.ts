@@ -232,13 +232,11 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(caseData.viewer.role, 'contributor')
     assert.equal(caseData.viewer.capabilities.canApproveDraftAndDecision, false)
 
-    // Physical isolation of Admin Panel `/orchestrator/*`
+    // The user gateway has no Admin Panel routes at all.
     const adminProbe = await httpCall(`/orchestrator/api/state`, {
       headers: { authorization: 'Bearer real-pat-east_yang' },
     })
-    assert.equal(adminProbe.status, 403)
-    const adminJson = await adminProbe.json() as any
-    assert.equal(adminJson.code, 'ADMIN_PANEL_PHYSICALLY_ISOLATED')
+    assert.equal(adminProbe.status, 404)
   })
 
   it('2. adapts visible MCP tools by role over Streamable HTTP (/mcp) and serves Webview static UI', async () => {

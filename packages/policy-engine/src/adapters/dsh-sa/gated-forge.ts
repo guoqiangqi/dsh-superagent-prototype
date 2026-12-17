@@ -249,6 +249,7 @@ export const EXPLICIT_COMMAND_MARKERS: readonly string[] = [
   '<!-- dsh-superagent-merge:',
   '<!-- dsh-superagent-accept:',
   '<!-- dsh-superagent-confirm:',
+  '<!-- dsh-superagent-assisted-fix -->',
 ]
 
 export function inferScenarioFromText(body: string): { scenarioId?: ScenarioId; pluginId?: string } {

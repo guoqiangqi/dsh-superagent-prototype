@@ -3924,8 +3924,7 @@ export class CommunityMcpGatewayService {
       .filter(m => Boolean(m)
         && !card.pairedCoReviewers.some(login => matchesLogin(login, m, strictCase))
         && !admission.candidateCommitters.some(c => matchesLogin(c.gitcodeId, m, strictCase)))
-    const routedAssignee = eligiblePrimaryReviewers.find(m => matchesLogin(m, viewer.login, strictCase))
-      ?? eligiblePrimaryReviewers[0]
+    const routedAssignee = eligiblePrimaryReviewers.length === 1 ? eligiblePrimaryReviewers[0] : undefined
     const confirmingReviewer = params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer'
     if (confirmingReviewer && !routedAssignee) {
       throw new GatewayDomainError(409, 'PRIMARY_REVIEWER_REQUIRED', '请先明确一名正式主审人，再确认选稿或陪审结对。当前未执行指派。')
