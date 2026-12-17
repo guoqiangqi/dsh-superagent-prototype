@@ -102,7 +102,14 @@ export class Setup {
     let gitcodeAccount: Deployment['gitcode']
     let gitcodeError: SetupError | undefined
     if (gitcodeEnabled && (gitcodeHasConfig || !githubEnabled)) {
-      try { gitcodeAccount = await resolveGitcodeAccount(gitcodeEntry?.config, { required: !githubEnabled, signal: lifetime }) }
+      try {
+        gitcodeAccount = await resolveGitcodeAccount(gitcodeEntry?.config, {
+          required: !githubEnabled,
+          signal: lifetime,
+          allowRateLimitedFallback: true,
+          onRateLimited: detail => context.logger.warn('dsh-superagent: %s', detail),
+        })
+      }
       catch (error) {
         if (!(error instanceof SetupError)) throw error
         gitcodeError = error
@@ -110,7 +117,10 @@ export class Setup {
     }
 
     if (!githubResult && !gitcodeAccount) {
-      throw githubError ?? gitcodeError ?? new SetupError('noHostingSource')
+      const primaryError = (gitcodeHasConfig && gitcodeError && githubError?.code === 'repositoryUnset')
+        ? gitcodeError
+        : (githubError ?? gitcodeError)
+      throw primaryError ?? new SetupError('noHostingSource')
     }
     if (gitcodeError) {
       this.gitcodeProblem = gitcodeError.problem

@@ -348,6 +348,72 @@ it('resolves GitCode account permissions, detects login mismatch and read-only r
   } finally { globalThis.fetch = previous }
 })
 
+it('classifies GitCode HTTP 429 as gitcodeRateLimited and allows startup fallback when configured', async () => {
+  const rateLimitBody = JSON.stringify({
+    error_code: 429,
+    error_code_name: 'UN_KNOW',
+    error_message: '429 The number of times the user invokes this API is too large. Threshold: 4K times per user per hour.',
+  })
+  const repoRateLimitedFetch = (async (url: string) => {
+    const parsed = new URL(url)
+    if (parsed.pathname.endsWith('/user')) return json({ login: 'gc-bot', id: 42, email: 'gc-bot@example.com' })
+    return new Response(rateLimitBody, { status: 429 })
+  }) as typeof globalThis.fetch
+
+  await expect(resolveGitcodeAccount(
+    { repository: 'acme/demo', token: 'tok', login: 'gc-bot' },
+    { fetch: repoRateLimitedFetch },
+  )).rejects.toMatchObject({ code: 'gitcodeRateLimited' })
+
+  const warnings: string[] = []
+  const fallback = await resolveGitcodeAccount(
+    { repository: 'acme/demo', token: 'tok', login: 'gc-bot' },
+    { fetch: repoRateLimitedFetch, allowRateLimitedFallback: true, onRateLimited: msg => warnings.push(msg) },
+  )
+  expect(fallback).toMatchObject({ repository: 'acme/demo', login: 'gc-bot', noreply: 'gc-bot@example.com' })
+  expect(warnings).toHaveLength(1)
+
+  const allRateLimitedFetch = (async () => new Response(rateLimitBody, { status: 429 })) as typeof globalThis.fetch
+  const userFallback = await resolveGitcodeAccount(
+    { repository: 'acme/demo', token: 'tok', login: 'gc-bot' },
+    { fetch: allRateLimitedFetch, allowRateLimitedFallback: true },
+  )
+  expect(userFallback).toMatchObject({ repository: 'acme/demo', login: 'gc-bot' })
+  await expect(resolveGitcodeAccount(
+    { repository: 'acme/demo', token: 'tok' },
+    { fetch: allRateLimitedFetch, allowRateLimitedFallback: true },
+  )).rejects.toMatchObject({ code: 'gitcodeRateLimited' })
+})
+
+it('short-circuits pollRound immediately on GitCode 429 without advancing cursor or calling remaining endpoints', async () => {
+  const config: GitcodeConfig = {
+    repository: 'acme/demo', token: 'secret', login: 'bot', host: 'gitcode.com', apiBase: '', pollSeconds: 60, failuresBeforeError: 3,
+    maintainersFile: '', ownersFile: '', observeIssues: true, observePulls: true, observeComments: true, observeCi: false,
+  }
+  const rows = new Map<string, unknown>([
+    [KV.gitcode.since, '2026-09-09T00:00:00.000Z'],
+    [KV.gitcode.stream('issues'), { since: '2026-09-09T00:00:00.000Z', started: { issues: '2026-09-09T00:00:00.000Z' } }],
+    [KV.gitcode.stream('pulls'), { since: '2026-09-09T00:00:00.000Z', started: { pulls: '2026-09-09T00:00:00.000Z' } }],
+  ])
+  const ctx = {
+    atomic: (run: () => void) => run(),
+    state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
+    report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
+  } as unknown as SourceContext
+  const calledPaths: string[] = []
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (url: string) => {
+    calledPaths.push(new URL(url).pathname)
+    return new Response(JSON.stringify({ error_code: 429, error_message: '429 rate limit' }), { status: 429 })
+  }) as typeof globalThis.fetch
+  try {
+    await expect(pollRound(ctx, config, new AbortController().signal)).rejects.toMatchObject({ code: 'rate-limited', status: 429 })
+  } finally { globalThis.fetch = previous }
+  expect(calledPaths).toHaveLength(1)
+  expect(calledPaths[0]).toMatch(/\/issues$/)
+  expect(rows.get(KV.gitcode.since)).toBe('2026-09-09T00:00:00.000Z')
+})
+
 it('writes GitCode worker environment without polluting local .git/config and passes verifyDirectory', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gitcode-env-'))
   const remote = join(dir, 'remote.git')

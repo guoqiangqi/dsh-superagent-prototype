@@ -1315,6 +1315,13 @@ export class Runtime extends Service implements SourceHost {
     if (this.mountHttp) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
+      if (this.setup.problem?.code === 'gitcodeRateLimited' && !this.closing()) {
+        const retryTimer = setTimeout(() => {
+          if (!this.closing()) this.setup.restart()
+        }, 60_000)
+        retryTimer.unref?.()
+        this.disposers.push(() => clearTimeout(retryTimer))
+      }
       return
     }
     this.sessions.install()

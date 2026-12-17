@@ -21,6 +21,7 @@ export const SETUP_PROBLEMS = {
   gitcodeAccountMismatch: ['gitcode', 'The GitCode token belongs to @{actual}, not @{expected}.'],
   gitcodeRepositoryUnreadable: ['gitcode', '@{account} cannot read {repository} on {host}.'],
   gitcodeRepositoryReadOnly: ['gitcode', '@{account} cannot push to {repository} on {host}.'],
+  gitcodeRateLimited: ['gitcode', 'GitCode API rate limit (429) reached for @{account} on {host} while checking {repository}.'],
   feishuCliFailed: ['feishu', 'The bot lark-cli does not work.'],
   feishuNoApp: ['feishu', 'auth status of the bot lark-cli did not report the app.'],
   feishuBotNotReady: ['feishu', 'The bot identity of app {app} is {status}; configure the app secret with lark-cli.'],

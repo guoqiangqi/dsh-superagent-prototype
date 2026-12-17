@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { GitcodeAccountsSchema } from '../../deployment.ts'
+import { ForgeError } from '../../hosting/forge.ts'
 import { GitcodeError, gitcodeHost } from '../../hosting/gitcode-api.ts'
 import { sameName } from '../../infra/text.ts'
 import { KV } from '../../kv.ts'
@@ -224,9 +225,15 @@ export function apply(ctx: Context): void {
   })
 }
 
+function isRateLimitedError(error: unknown): boolean {
+  if (error instanceof ForgeError && error.code === 'rate-limited') return true
+  return /\b429\b|rate.?limit|too large/i.test(String(error))
+}
+
 /** Polls until aborted. Supports Single-Flight `onPoke` immediate wakeups without leaking dangling sleep timers. */
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let failures = 0
+  let rateLimitStreak = 0
   await ctx.ready
   if (!ctx.configured()) { ctx.report('gitcode', health('paused', 'setupPending')); return }
   if (ctx.problem) { ctx.report('gitcode', { state: 'error', detail: ctx.problem.detail }); return }
@@ -246,9 +253,18 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
         else if (!ready(config)) ctx.report('gitcode', { state: 'paused', detail: '填写 GitCode 仓库、账号和令牌后开始轮询。' })
         else interval = await pollRound(ctx, config, signal)
         failures = 0
+        rateLimitStreak = 0
       } catch (error) {
         failures += 1
-        if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 3)) {
+        if (!signal.aborted && isRateLimitedError(error)) {
+          rateLimitStreak += 1
+          interval = Math.min(300, Math.max(interval, 60) * Math.min(4, rateLimitStreak))
+          ctx.report('gitcode', {
+            state: 'error',
+            detail: `GitCode API 限流（429），已退避 ${interval}s 后自动重试：${String(error).slice(0, 180)}`,
+            at: new Date().toISOString(),
+          })
+        } else if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 3)) {
           ctx.report('gitcode', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
         }
       }
@@ -303,9 +319,18 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
     return config.pollSeconds
   }
   const seen = new Set<string>()
+  let rateLimitedError: unknown
   const runStep = async (label: string, fn: () => Promise<void>) => {
+    if (rateLimitedError) return
     try { await fn() }
-    catch (error) { if (!signal.aborted) round.failures.push(`${label}: ${String(error)}`) }
+    catch (error) {
+      if (signal.aborted) return
+      if (isRateLimitedError(error)) {
+        rateLimitedError = error
+        return
+      }
+      round.failures.push(`${label}: ${String(error)}`)
+    }
   }
   if (config.observeIssues) await runStep('issues', () => readIssues(ctx, config, round))
 
@@ -321,7 +346,9 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
 
   await runStep('comments', () => readComments(ctx, config, since, round, seen))
 
-  await pollThreads(ctx, SOURCE, () => signal.aborted || !ctx.config(SOURCE), async thread => {
+  if (rateLimitedError) throw rateLimitedError
+
+  await pollThreads(ctx, SOURCE, () => signal.aborted || !ctx.config(SOURCE) || Boolean(rateLimitedError), async thread => {
     const parsed = parseGitcodeThread(thread.key)
     if (!parsed) return
     const pr = parsed.pr ?? thread.meta.isPr === true
@@ -333,6 +360,10 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
       ctx.threads.patch(thread.key, { pollError: undefined })
     } catch (error) {
       if (signal.aborted) throw error
+      if (isRateLimitedError(error)) {
+        rateLimitedError = error
+        return
+      }
       if (deleted(error)) round.dropped.push(thread.key)
       else round.failures.push(`${thread.key}: ${String(error)}`)
       ctx.threads.patch(thread.key, { pollError: String(error) })
@@ -340,6 +371,7 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
   })
 
   if (signal.aborted) return config.pollSeconds
+  if (rateLimitedError) throw rateLimitedError
   ctx.state.set(KV.gitcode.since, cursorAt(started))
   if (round.failures.length) throw new Error(`${round.failures.length} GitCode reads failed: ${round.failures.slice(0, 3).join('; ')}`)
   const dropped = round.dropped.length ? `; deleted on GitCode: ${round.dropped.join(', ')}` : ''

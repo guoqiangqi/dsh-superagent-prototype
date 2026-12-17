@@ -6,12 +6,16 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { ForgeError } from './hosting/forge.ts'
 import { GitcodeClient, gitcodeApiBase, gitcodeHost } from './hosting/gitcode-api.ts'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
 import { sameName } from './infra/text.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+const isGitcodeRateLimited = (error: unknown): boolean =>
+  (error instanceof ForgeError && error.code === 'rate-limited')
+  || /\b429\b|rate.?limit|too large/i.test(reason(error))
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
@@ -145,7 +149,13 @@ const GitcodeRepo = z.looseObject({ full_name: z.string().optional(), path_with_
  */
 export async function resolveGitcodeAccount(
   gitcode: unknown,
-  options: { required?: boolean; signal?: AbortSignal; fetch?: typeof fetch } = {},
+  options: {
+    required?: boolean
+    signal?: AbortSignal
+    fetch?: typeof fetch
+    allowRateLimitedFallback?: boolean
+    onRateLimited?: (detail: string) => void
+  } = {},
 ): Promise<GitcodeAccount | undefined> {
   const accounts = GitcodeAccountsSchema.parse(gitcode ?? {})
   if (!accounts.repository && !accounts.token && !options.required) return undefined
@@ -155,9 +165,29 @@ export async function resolveGitcodeAccount(
   const host = gitcodeHost(accounts.host)
   const apiBase = gitcodeApiBase(accounts.host, accounts.apiBase)
   const client = new GitcodeClient({ owner, repo, token: accounts.token, host, base: apiBase, ...(options.fetch ? { fetch: options.fetch } : {}) })
+  const buildAccount = (repository: string, login: string, email?: string | null): GitcodeAccount => ({
+    repository,
+    login,
+    noreply: email || `${login}@users.${host}`,
+    host,
+    apiBase,
+    token: accounts.token,
+    ...(accounts.twinMode === true ? { twinMode: true } : {}),
+    ...(accounts.trustedMirrorBots.length > 0 ? { trustedMirrorBots: accounts.trustedMirrorBots } : {}),
+    ...(accounts.twinSafeMentionLogins.length > 0 ? { twinSafeMentionLogins: accounts.twinSafeMentionLogins } : {}),
+  })
   let rawUser: unknown
   try { rawUser = await client.root<unknown>('user', options.signal) }
-  catch (error) { throw new SetupError('gitcodeTokenInvalid', { host, output: reason(error) }) }
+  catch (error) {
+    if (isGitcodeRateLimited(error)) {
+      if (options.allowRateLimitedFallback && accounts.login) {
+        options.onRateLimited?.(`GitCode 429 while verifying @${accounts.login} on ${host}; starting with configured ${accounts.repository} and letting polling recover automatically.`)
+        return buildAccount(accounts.repository, accounts.login)
+      }
+      throw new SetupError('gitcodeRateLimited', { account: accounts.login || 'token', repository: accounts.repository, host, output: reason(error) })
+    }
+    throw new SetupError('gitcodeTokenInvalid', { host, output: reason(error) })
+  }
   const user = GitcodeUser.safeParse(rawUser)
   if (!user.success) throw new SetupError('gitcodeTokenInvalid', { host })
   const login = user.data.login
@@ -166,7 +196,16 @@ export async function resolveGitcodeAccount(
   }
   let rawRepo: unknown
   try { rawRepo = await client.get<unknown>('', options.signal) }
-  catch (error) { throw new SetupError('gitcodeRepositoryUnreadable', { account: login, repository: accounts.repository, host, output: reason(error) }) }
+  catch (error) {
+    if (isGitcodeRateLimited(error)) {
+      if (options.allowRateLimitedFallback) {
+        options.onRateLimited?.(`GitCode 429 while verifying ${accounts.repository} as @${login} on ${host}; starting with configured repository and letting polling recover automatically.`)
+        return buildAccount(accounts.repository, login, user.data.email)
+      }
+      throw new SetupError('gitcodeRateLimited', { account: login, repository: accounts.repository, host, output: reason(error) })
+    }
+    throw new SetupError('gitcodeRepositoryUnreadable', { account: login, repository: accounts.repository, host, output: reason(error) })
+  }
   const repoInfo = GitcodeRepo.safeParse(rawRepo)
   if (!repoInfo.success) throw new SetupError('gitcodeRepositoryUnreadable', { account: login, repository: accounts.repository, host })
   const repository = repoInfo.data.full_name || repoInfo.data.path_with_namespace || accounts.repository
@@ -174,18 +213,7 @@ export async function resolveGitcodeAccount(
   if (perms && perms.push === false && perms.admin !== true && perms.maintain !== true) {
     throw new SetupError('gitcodeRepositoryReadOnly', { account: login, repository, host })
   }
-  const noreply = user.data.email || `${login}@users.${host}`
-  return {
-    repository,
-    login,
-    noreply,
-    host,
-    apiBase,
-    token: accounts.token,
-    ...(accounts.twinMode === true ? { twinMode: true } : {}),
-    ...(accounts.trustedMirrorBots.length > 0 ? { trustedMirrorBots: accounts.trustedMirrorBots } : {}),
-    ...(accounts.twinSafeMentionLogins.length > 0 ? { twinSafeMentionLogins: accounts.twinSafeMentionLogins } : {}),
-  }
+  return buildAccount(repository, login, user.data.email)
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

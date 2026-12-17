@@ -1113,6 +1113,7 @@ const TEXT = {
   'setup.gitcodeAccountMismatch': ['GitCode 令牌属于 @{actual}，与设置的智能体账号 @{expected} 不一致。', SETUP_PROBLEMS.gitcodeAccountMismatch[1]],
   'setup.gitcodeRepositoryUnreadable': ['GitCode 账号 @{account} 读不到 {host} 上的 {repository}。', SETUP_PROBLEMS.gitcodeRepositoryUnreadable[1]],
   'setup.gitcodeRepositoryReadOnly': ['GitCode 账号 @{account} 没有 {host} 上 {repository} 的推送权限。', SETUP_PROBLEMS.gitcodeRepositoryReadOnly[1]],
+  'setup.gitcodeRateLimited': ['GitCode 账号 @{account} 在 {host} 上检查 {repository} 时触发限流（HTTP 429）。', SETUP_PROBLEMS.gitcodeRateLimited[1]],
   'healthCode.setupPending': ['等待部署检查', HEALTH_TEXT.setupPending],
   'healthCode.sourceOff': ['已关闭', HEALTH_TEXT.sourceOff],
   'healthCode.feishuCliUnset': ['来源已打开，还没有设置机器人的 lark-cli', HEALTH_TEXT.feishuCliUnset],
