@@ -258,12 +258,15 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
         failures += 1
         if (!signal.aborted && isRateLimitedError(error)) {
           rateLimitStreak += 1
-          interval = Math.min(300, Math.max(interval, 60) * Math.min(4, rateLimitStreak))
-          ctx.report('gitcode', {
-            state: 'error',
-            detail: `GitCode API 限流（429），已退避 ${interval}s 后自动重试：${String(error).slice(0, 180)}`,
-            at: new Date().toISOString(),
-          })
+          const backoffSteps = [15, 30, 60, 120, 180]
+          interval = backoffSteps[Math.min(rateLimitStreak - 1, backoffSteps.length - 1)] ?? 60
+          if (failures >= (config?.failuresBeforeError ?? 3)) {
+            ctx.report('gitcode', {
+              state: 'error',
+              detail: `GitCode API 限流（429），已退避 ${interval}s 后自动重试：${String(error).slice(0, 180)}`,
+              at: new Date().toISOString(),
+            })
+          }
         } else if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 3)) {
           ctx.report('gitcode', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
         }
