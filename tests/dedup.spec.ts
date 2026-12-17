@@ -612,4 +612,119 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('auto-executes high-confidence duplicate in draft mode but does NOT bypass draft mode for high-confidence related', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-dedup-mandate-'))
+    try {
+      const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+      corpus.upsert('gitcode', 'demo/ops-nn', [
+        {
+          number: 168, pull: false, state: 'closed', author: 'u1', labels: [],
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'In norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686, static bool setEpsTiling uses OP_CHECK_NULL_WITH_CONTEXT and return ge::GRAPH_FAILED.',
+        },
+      ])
+      const liveItems = new Map<number, ForgeItem>([
+        [168, {
+          number: 168, state: 'closed',
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'In norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686, static bool setEpsTiling uses OP_CHECK_NULL_WITH_CONTEXT and return ge::GRAPH_FAILED.',
+          user: { login: 'u1' }, labels: [], assignees: [],
+        }],
+        [173, {
+          number: 173, state: 'open',
+          title: 'fix(rms_norm_v2): return false instead of ge::GRAPH_FAILED in bool CheckTilingShape',
+          body: 'In norm/rms_norm_v2/op_host/rms_norm_v2_tiling.cpp, bool CheckTilingShape uses OP_CHECK_NULL_WITH_CONTEXT.',
+          user: { login: 'u2' }, labels: [], assignees: [],
+        }],
+        [174, {
+          number: 174, state: 'open',
+          title: '[Bug-Report]: fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'In norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686, static bool setEpsTiling uses OP_CHECK_NULL_WITH_CONTEXT and return ge::GRAPH_FAILED.',
+          user: { login: 'u2' }, labels: [], assignees: [],
+        }],
+      ])
+      const mandateCalls: Array<{ targetNumber?: number; forceScenarioAuto?: boolean }> = []
+      const closedIssues: number[] = []
+      const labeledIssues: Array<{ number: number; add: string }> = []
+      const pendingDrafts: Array<{ repoKey: string; scenarioId: string; payload: { targetNumber: number; isPull: boolean } }> = []
+      let inMandate = false
+      const fakePolicyEngine = {
+        getCompiled: () => ({
+          service: { rbac: { admins: ['eyehwan'], maintainers: ['eyehwan'] } },
+          egress: { scenarios: { issue_root_cause_dedup: 'draft' } },
+        }),
+        listDrafts: () => pendingDrafts,
+        withExplicitMandate: async <T>(_actor: string, scope: { targetNumber?: number; forceScenarioAuto?: boolean }, fn: () => Promise<T>): Promise<T> => {
+          mandateCalls.push({ targetNumber: scope.targetNumber, forceScenarioAuto: scope.forceScenarioAuto })
+          inMandate = true
+          try { return await fn() } finally { inMandate = false }
+        },
+      }
+      const forge: Forge = {
+        source: 'gitcode', hostLabel: 'GitCode', repository: 'demo/ops-nn', login: 'bot',
+        load: async (num) => {
+          const item = liveItems.get(num)
+          if (!item) throw new Error('404 Not Found')
+          return item
+        },
+        listRecent: async () => [],
+        comments: async () => [],
+        changedPaths: async () => [],
+        hasRepositoryWrite: async () => true,
+        maintainers: async () => '',
+        readFile: async () => undefined,
+        listDirectory: async () => [],
+        comment: async (num) => {
+          if (!inMandate) {
+            pendingDrafts.push({ repoKey: 'demo/ops-nn', scenarioId: 'issue_root_cause_dedup', payload: { targetNumber: num, isPull: false } })
+          }
+        },
+        updateComment: async () => {},
+        addAssignee: async () => {},
+        setLabels: async (num, add) => { labeledIssues.push({ number: num, add }) },
+        closeIssue: async (num) => { closedIssues.push(num) },
+        closePull: async () => {},
+        merge: async () => ({ merged: true }),
+        loadOpenPull: async () => undefined,
+        pullFiles: async () => [],
+        reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+        publishReview: async () => 0,
+        prepareReviewWorktree: async () => '/tmp',
+      }
+      const forges = new ForgeRegistry({ gitcode: () => forge })
+      const kv = new Map<string, unknown>()
+      const store = { get: (k: string) => kv.get(k), set: (k: string, v: unknown) => { kv.set(k, v) }, delete: (k: string) => { kv.delete(k) } } as any
+      const ctx = new Context()
+      ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+      ctx.reflect.provide('superagentDedup', {
+        analyze: async (_model: unknown, prompt: string) => {
+          const parsed = JSON.parse(prompt) as { current: { number: number } }
+          if (parsed.current.number === 173) {
+            return JSON.stringify({ verdict: 'related', confidence: 'high', target: null, related: [168], reason: '独立新算子但同类根因' })
+          }
+          return JSON.stringify({ verdict: 'duplicate', confidence: 'high', target: 168, related: [], reason: '与 #168 完全相同文件与函数缺陷' })
+        },
+      })
+      const settings = SettingsSchema.parse({ dedup: { enabled: true, autoCloseDuplicateIssue: true } })
+      const dispatch = new DedupDispatch(
+        ctx, () => ({} as Commands), store, () => settings, new AbortController().signal, () => {},
+        undefined, forges, corpus, undefined, undefined, undefined, undefined, fakePolicyEngine as any,
+      )
+
+      const relatedOutcome = await dispatch.run(173, false, 'gitcode', liveItems.get(173))
+      expect(relatedOutcome).toMatchObject({ verdict: 'related', blocked: true })
+      expect(mandateCalls).toEqual([])
+      expect(pendingDrafts.some(d => d.payload.targetNumber === 173)).toBe(true)
+
+      const dupOutcome = await dispatch.run(174, false, 'gitcode', liveItems.get(174))
+      expect(dupOutcome).toMatchObject({ verdict: 'duplicate', blocked: true, target: 168 })
+      expect(mandateCalls).toEqual([{ targetNumber: 174, forceScenarioAuto: true }])
+      expect(closedIssues).toEqual([174])
+      expect(labeledIssues).toEqual([{ number: 174, add: 'duplicate' }])
+      corpus.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

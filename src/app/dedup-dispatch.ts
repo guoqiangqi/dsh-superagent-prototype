@@ -278,8 +278,10 @@ export class DedupDispatch {
 
     const compiledPolicy = this.policyEngine?.getCompiled(forge.repository)
     const dedupEgressMode = compiledPolicy?.egress?.scenarios?.issue_root_cause_dedup
+    // Only high-confidence `duplicate` / `consolidate` auto-executes through Gate ③;
+    // `related` always respects the configured `issue_root_cause_dedup` egress mode (e.g. `draft` review).
     const autoExecuteHighConfidence = Boolean(
-      decision.verdict !== 'accept'
+      (decision.verdict === 'duplicate' || decision.verdict === 'consolidate')
       && decision.confidence === 'high'
       && this.policyEngine
       && (dedupEgressMode === 'auto' || dedupEgressMode === 'draft'),
