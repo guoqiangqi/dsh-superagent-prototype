@@ -469,6 +469,54 @@ test('H2 real DOM: immediately view opens ancestor details before scrolling to r
   } finally { h.dom.window.close() }
 })
 
+test('H2 real DOM: immediately view navigates to all-todos/all-notices rows and falls back to my-work for deduplicated contributor notices', () => {
+  const h = domHarness()
+  try {
+    // 1. All-repos (__all__) mode: repo-prefixed targetId from buildWorkspaceAlertSnapshot jumps to exact row
+    h.app.state.multiRepo = true
+    h.app.state.repo = '__all__'
+    h.app.state.activeTab = 'all-notices'
+    h.app.state.workspaceSummary = {
+      viewerLogin: 'alice',
+      viewerDisplayName: 'Alice',
+      totals: { repositoriesCount: 1, pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 1, urgentNotifications: 1 },
+      repositories: [{ repository: 'org/repo-a', platform: 'gitcode', role: 'maintainer', pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 1, urgentNotifications: 1 }],
+      pendingItems: [{ repository: 'org/repo-a', platform: 'gitcode', kind: 'decision_card', id: 'c7', priority: 'P0', title: 'A仓PR7待审', targetKind: 'pr', targetNumbers: [7], scopeAccess: 'authorized' }],
+      notifications: [{ repository: 'org/repo-a', platform: 'gitcode', notificationId: 'n9', deliveryLevel: 'urgent_popup', targetKind: 'issue', targetNumber: 9, title: 'A仓紧急知会', summary: '需要立即处理', timestamp: '2026-12-17T10:00:00Z' }],
+      acknowledgedByRepo: {},
+    }
+    h.app.navigateToAlert({ targetTab: 'all-todos', targetId: 'org/repo-a:c7', targetKind: 'pr', targetNumber: 7, targetRepository: 'org/repo-a' })
+    assert.equal(h.app.state.activeTab, 'all-todos')
+    assert.equal(h.document.querySelector('[data-alert-id="org/repo-a:c7"]')?.classList.contains('alert-highlight'), true)
+
+    h.app.navigateToAlert({ targetTab: 'all-notices', targetId: 'org/repo-a:n9', targetKind: 'issue', targetNumber: 9, targetRepository: 'org/repo-a' })
+    assert.equal(h.app.state.activeTab, 'all-notices')
+    assert.equal(h.document.querySelector('[data-alert-id="n9"]')?.classList.contains('alert-highlight'), true)
+
+    // 2. Single-repo contributor mode: urgent notice deduplicated by active Todo falls back from notices -> my-work
+    h.app.state.repo = 'org/repo-a'
+    h.app.state.viewer = { login: 'contrib', displayName: 'Contrib', role: 'contributor', capabilities: { canViewMaintainerInbox: false } }
+    h.app.state.contributorOverview = {
+      repository: 'org/repo-a',
+      viewer: { login: 'contrib', displayName: 'Contrib' },
+      items: [{
+        kind: 'issue', number: 42, title: '文档待整改', state: 'open', stage: 'I1', needsContributorAction: true,
+        statusSummary: '规范检查未通过', waitingReason: '缺少文档链接', nextContributorAction: '补齐后更新',
+        pendingApproverRoles: [], missingVerificationReceipts: [],
+        remediationAction: { action: 'fix_issue_template', platform: 'gitcode', repository: 'org/repo-a', kind: 'issue', number: 42 },
+      }],
+    }
+    h.app.state.notificationsFeed = {
+      repository: 'org/repo-a',
+      items: [{ notificationId: 'n-dedup-42', deliveryLevel: 'urgent_popup', category: 'check_remediation_required', targetKind: 'issue', targetNumber: 42, title: 'Issue #42 待整改', summary: '缺少文档链接', timestamp: '2026-12-17T10:01:00Z' }],
+      acknowledgedIds: [],
+    }
+    h.app.navigateToAlert({ targetTab: 'notices', targetId: 'n-dedup-42', targetKind: 'issue', targetNumber: 42, targetRepository: 'org/repo-a' })
+    assert.equal(h.app.state.activeTab, 'my-work')
+    assert.equal(h.document.querySelector('[data-alert-target="issue:42"]')?.classList.contains('alert-highlight'), true)
+  } finally { h.dom.window.close() }
+})
+
 test('all-repos (__all__) alerts exclude silent notices, scope dedup per repo, and poll workspace/summary when collapsed', async () => {
   const summary1 = {
     viewerLogin: 'alice',

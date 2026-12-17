@@ -137,7 +137,16 @@ export class CommunitySidebarProvider {
       await vscode.commands.executeCommand('communityCollab.sidebarView.focus')
       this.view.show?.(true)
       this.syncToWebview()
-      this.view.webview.postMessage({ type: 'navigateToAlert', scopeKey, targetTab: alert.targetTab, targetId: alert.targetId })
+      this.view.webview.postMessage({
+        type: 'navigateToAlert',
+        scopeKey,
+        targetTab: alert.targetTab,
+        targetId: alert.targetId,
+        targetKind: alert.targetKind ?? null,
+        targetNumber: alert.targetNumber ?? null,
+        targetRepository: alert.targetRepository ?? '',
+        targetPlatform: alert.targetPlatform ?? '',
+      })
     }
   }
   async receiveAlertState(msg) {

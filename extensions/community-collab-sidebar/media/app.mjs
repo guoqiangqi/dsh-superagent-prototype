@@ -380,18 +380,80 @@ function showUrgentAlert(alert) {
   box.hidden = false
   document.getElementById('urgentAlertSummary').textContent = alert.summary
 }
+function findAlertTarget(alert) {
+  if (!alert) return null
+  const allEls = [...document.querySelectorAll('[data-alert-id], [data-alert-ids], [data-alert-target], [data-alert-targets]')]
+  if (alert.targetId) {
+    const exact = allEls.find(el =>
+      el.dataset.alertId === alert.targetId
+      || (el.dataset.alertIds ? el.dataset.alertIds.split('||').includes(alert.targetId) : false),
+    )
+    if (exact) return exact
+  }
+  if (alert.targetKind && alert.targetNumber != null) {
+    const key = `${String(alert.targetKind).toLowerCase()}:${alert.targetNumber}`
+    const scopedRepo = String(alert.targetRepository || '').trim().toLowerCase()
+    if (scopedRepo && scopedRepo !== ALL_REPOS_VALUE) {
+      const scopedKey = `${scopedRepo}:${key}`
+      const scopedMatch = allEls.find(el =>
+        el.dataset.alertRepoTarget === scopedKey
+        || (el.dataset.alertRepoTargets ? el.dataset.alertRepoTargets.split('||').includes(scopedKey) : false),
+      )
+      if (scopedMatch) return scopedMatch
+    }
+    const byTarget = allEls.find(el =>
+      el.dataset.alertTarget === key
+      || (el.dataset.alertTargets ? el.dataset.alertTargets.split('||').includes(key) : false),
+    )
+    if (byTarget) return byTarget
+  }
+  return null
+}
 function navigateToAlert(alert) {
-  state.activeTab = alert.targetTab
+  if (!alert) return
+  clearDecisionView()
+  state.threadModal = null
+  state.targetItemFilter = ''
   state.noticeFilter = 'all'
   state.allReposNoticeIntentFilter = 'all'
-  state.threadModal = null
-  renderTabs()
-  renderGate.request(false)
-  const target = [...document.querySelectorAll('[data-alert-id]')].find(el => el.dataset.alertId === alert.targetId)
+  state.allReposRepoFilter = ''
+  state.allReposFilter = 'all'
+  editingAction = null
+  clearTimeout(transientClickGuardTimer)
+
+  const fallbackTabs = (() => {
+    if (state.repo === ALL_REPOS_VALUE) {
+      return alert.targetTab === 'all-notices' ? ['all-todos'] : ['all-notices']
+    }
+    const isMaintainer = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
+    if (alert.targetTab === 'notices') return isMaintainer ? ['inbox', 'my-work'] : ['my-work']
+    if (alert.targetTab === 'inbox') return ['my-work', 'notices']
+    if (alert.targetTab === 'my-work') return ['notices']
+    return []
+  })()
+
+  const renderTabSync = (tab) => {
+    state.activeTab = tab
+    renderTabs()
+    renderGate.reset()
+    renderActiveTab()
+  }
+
+  renderTabSync(alert.targetTab)
+  let target = findAlertTarget(alert)
+  if (!target) {
+    for (const fallbackTab of fallbackTabs) {
+      renderTabSync(fallbackTab)
+      target = findAlertTarget(alert)
+      if (target) break
+    }
+    if (!target) renderTabSync(alert.targetTab)
+  }
+
   for (let ancestor = target?.parentElement; ancestor; ancestor = ancestor.parentElement) {
     if (ancestor.tagName === 'DETAILS') ancestor.open = true
   }
-  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
   target?.classList.add('alert-highlight')
   setTimeout(() => target?.classList.remove('alert-highlight'), 2500)
 }
@@ -1582,9 +1644,12 @@ function noticeTone(n, isRead) {
 }
 
 /** Single flat list row shared by all inbox-like views. `meta` entries are pre-escaped HTML. */
-function renderInboxRow({ singleTarget, alertId, tone, title, subtitle = '', time, meta = [], summary, detailHtml = '', actions = '' }) {
+function renderInboxRow({ singleTarget, alertId, alertIds, alertTarget, alertRepoTarget, tone, title, subtitle = '', time, meta = [], summary, detailHtml = '', actions = '' }) {
+  const alertIdsAttr = Array.isArray(alertIds) && alertIds.length > 0 ? ` data-alert-ids="${esc(alertIds.join('||'))}"` : ''
+  const alertTargetAttr = alertTarget ? ` data-alert-target="${esc(alertTarget)}"` : ''
+  const alertRepoTargetAttr = alertRepoTarget ? ` data-alert-repo-target="${esc(alertRepoTarget)}"` : ''
   return `
-    <article${singleTarget ? ' data-decision-row="single"' : ''} class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}>
+    <article${singleTarget ? ' data-decision-row="single"' : ''} class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}${alertIdsAttr}${alertTargetAttr}${alertRepoTargetAttr}>
       <span class="inbox-dot" aria-hidden="true"></span>
       <div class="inbox-main">
         <div class="inbox-line1">
@@ -1694,8 +1759,19 @@ function renderAllReposWorkspaceTab(container) {
       const displayTitle = it.kind === 'decision_card' && it.targetTitle && !String(it.title || '').includes(it.targetTitle)
         ? `${it.title} · ${it.targetTitle}`
         : it.title
+      const itemTargetKey = it.targetKind && firstTargetNum ? `${String(it.targetKind).toLowerCase()}:${firstTargetNum}` : ''
+      const itemRepoTargetKey = itemTargetKey && it.repository ? `${String(it.repository).toLowerCase()}:${itemTargetKey}` : ''
+      const itemAlertIds = [...new Set([
+        it.id,
+        it.repository && it.id ? `${it.repository}:${it.id}` : '',
+        it.platform && it.repository && it.id ? `${it.platform}:${it.repository}:${it.id}` : '',
+      ].filter(Boolean))]
       return renderInboxRow({
         singleTarget: !isContributorOnlyViewer() && it.targetNumbers?.length === 1 && validDecisionTarget(it.targetKind, firstTargetNum),
+        alertId: it.repository && it.id ? `${it.repository}:${it.id}` : it.id,
+        alertIds: itemAlertIds,
+        alertTarget: itemTargetKey,
+        alertRepoTarget: itemRepoTargetKey,
         tone: isUrgent ? 'urgent' : 'unread',
         title: displayTitle,
         meta: [
@@ -1773,9 +1849,19 @@ function renderAllReposNotificationsTab(container) {
     const tone = noticeTone(n, readFlag)
     const intent = resolveNoticeIntent(n)
     const primaryLabel = intent === 'decision' ? '去决策' : intent === 'modify' ? '去修改' : '打开'
+    const noticeTargetKey = n.targetKind && n.targetKind !== 'repo' && n.targetNumber ? `${String(n.targetKind).toLowerCase()}:${n.targetNumber}` : ''
+    const noticeRepoTargetKey = noticeTargetKey && n.repository ? `${String(n.repository).toLowerCase()}:${noticeTargetKey}` : ''
+    const noticeAlertIds = [...new Set([
+      n.notificationId,
+      n.repository && n.notificationId ? `${n.repository}:${n.notificationId}` : '',
+      n.platform && n.repository && n.notificationId ? `${n.platform}:${n.repository}:${n.notificationId}` : '',
+    ].filter(Boolean))]
     return renderInboxRow({
       singleTarget: !isContributorOnlyViewer() && validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
+      alertIds: noticeAlertIds,
+      alertTarget: noticeTargetKey,
+      alertRepoTarget: noticeRepoTargetKey,
       tone,
       title: n.title,
       time: formatShortTime(n.timestamp),
@@ -2005,7 +2091,13 @@ function renderMaintainerInbox(container) {
     const targets = new Set(card.targetNumbers ?? [])
     if (card.heldDraft?.targetNumber) targets.add(card.heldDraft.targetNumber)
     const singleTarget = targets.size === 1 && validDecisionTarget(decisionKind, [...targets][0])
-    cardHtml += `<article${singleTarget ? ' data-decision-row="single"' : ''} data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
+    const targetList = [...targets].map(num => `${decisionKind}:${num}`)
+    const cardTargetAttr = targetList.length === 1
+      ? ` data-alert-target="${esc(targetList[0])}"`
+      : targetList.length > 1
+        ? ` data-alert-targets="${esc(targetList.join('||'))}"`
+        : ''
+    cardHtml += `<article${singleTarget ? ' data-decision-row="single"' : ''} data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}"${cardTargetAttr} class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
     const cardRepo = inbox.repository || state.repo
     const cardPlatform = resolveRepoPlatform(cardRepo, inbox.platform || state.viewer?.platform)
     const cardFocus = card.heldDraft?.structuredReview?.analysis
@@ -2905,9 +2997,12 @@ function renderNotificationsTab(container) {
         : targetRef ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(bundledIds.join('||'))}">${ICONS.check}已知晓</button>` : ''}
     `
+    const singleNoticeTargetKey = n.targetKind && n.targetKind !== 'repo' && n.targetNumber ? `${String(n.targetKind).toLowerCase()}:${n.targetNumber}` : ''
     return renderInboxRow({
       singleTarget: !isContributorOnlyViewer() && validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
+      alertIds: bundledIds,
+      alertTarget: singleNoticeTargetKey,
       tone,
       title: n.title,
       subtitle,
@@ -3268,8 +3363,9 @@ function renderContributorWorkTab(container) {
     const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
     const showDedicatedActionBox = !hasPrReview && needsAction && Boolean(actionDesc)
+    const workTargetKey = item.kind && item.number ? `${String(item.kind).toLowerCase()}:${item.number}` : ''
     let cardHtml = `
-      <article class="collab-card"${!isContributorOnlyViewer() && validDecisionTarget(item.kind, item.number) ? ' data-decision-row="single"' : ''} ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
+      <article class="collab-card"${workTargetKey ? ` data-alert-target="${esc(workTargetKey)}"` : ''}${!isContributorOnlyViewer() && validDecisionTarget(item.kind, item.number) ? ' data-decision-row="single"' : ''} ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
         <div class="card-meta-row">
           <div class="badge-group">
             ${twinPlugin ? '' : renderRepoWithPlatformHtml(state.repo || state.viewer?.repository, item.platform || state.viewer?.platform, { short: true })}
@@ -4300,8 +4396,10 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.viewer) vscodeApi.postMessage({ type: 'requestAlertState', scopeKey: buildAlertScopeKey(alertContext()) })
 })
 document.getElementById('urgentAlertView')?.addEventListener('click', () => {
-  if (currentAlert) navigateToAlert(currentAlert)
-  document.getElementById('urgentAlert').hidden = true
+  const alert = currentAlert
+  const popup = document.getElementById('urgentAlert')
+  if (popup) popup.hidden = true
+  if (alert) navigateToAlert(alert)
 })
 document.getElementById('urgentAlertDismiss')?.addEventListener('click', () => { document.getElementById('urgentAlert').hidden = true })
 // Only a structured target crosses the frame boundary. The server revalidates all writes.
@@ -4346,7 +4444,7 @@ async function handleTwinMessage(event) {
     clearTimeout(pending.timer)
     awaitingReceipts.delete(msg.requestId)
     pending.button.disabled = false
-    showToast(msg.accepted ? '左侧 Agent CLI 已接单同步' : '左侧会话忙，请先核对当前操作。', !msg.accepted)
+    showToast(msg.accepted ? '左侧 Agent CLI 已接单，指令已填入输入框，请回车发送' : '左侧会话忙，请先核对当前操作。', !msg.accepted)
     if (msg.accepted && typeof pending.onAccepted === 'function') {
       pending.onAccepted()
     }
@@ -4358,7 +4456,7 @@ async function handleTwinMessage(event) {
   if (!result.committed) return
   if (msg.status === 'passed') {
     const toast = document.getElementById('toastBar')
-    if (toast?.textContent?.startsWith('左侧 Agent CLI 已接单')) toast.className = 'toast-bar'
+    if (toast?.textContent?.startsWith('左侧 Agent CLI 已接单') || toast?.textContent?.startsWith('已填入左侧 Agent CLI')) toast.className = 'toast-bar'
   }
   if (selectedDecision?.key === 'issue:' + msg.number && selectedDecision.repository === msg.repository) {
     await openDecisionView('issue', msg.number, undefined, msg.repository, 'gitcode', selectedDecision.focus)
