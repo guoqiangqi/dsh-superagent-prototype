@@ -49,8 +49,10 @@ function matchesTwinFunnel(raw: unknown, repo: string, login: string, number: nu
   if (!raw || typeof raw !== 'object') return false
   const row = raw as Record<string, unknown>
   const nums = row.backgroundNumbers
+  const boundNums = Array.isArray(row.boundNumbers) ? row.boundNumbers : []
+  const numberMatches = row.number === number || boundNums.includes(number)
   const age = typeof row.createdAt === 'string' ? Date.now() - Date.parse(row.createdAt) : NaN
-  return row.repo === repo && row.login === login && row.number === number
+  return row.repo === repo && row.login === login && numberMatches
     && typeof row.runId === 'string' && /^golden-funnel-stage-[a-z0-9-]+-[a-f0-9-]{36}$/.test(row.runId)
     && age >= 0 && age < 600_000 && Array.isArray(nums) && nums.length === 4 && new Set(nums).size === 4
     && nums.every(n => Number.isSafeInteger(n) && n > 0 && n < number)

@@ -2395,8 +2395,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || isGuardRateLimited
         )
         const guardHoldSuffix = guardDraft ? '（待维护者复核）' : ''
-        const scenarioDisplayName = (scenarioId?: string): string => {
-          switch (scenarioId) {
+        const draftDisplayName = (draft?: { readonly draftId?: string; readonly kind?: string; readonly scenarioId?: string }): string => {
+          if (draft?.draftId?.startsWith('draft_assisted_fix_') || draft?.kind === 'push_branch') {
+            return '文档类自动修复启动审批'
+          }
+          switch (draft?.scenarioId) {
             case 'intake_coarse_screening': return '入口安全风控与预检'
             case 'issue_root_cause_dedup': return '同根查重研判（判断是否合并）'
             case 'issue_missing_info': return '规范性检查整改提示'
@@ -2410,7 +2413,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
         }
         const pendingDraftWaitingReason = (() => {
           if (pendingTargetDrafts.length === 0) return undefined
-          const labels = [...new Set(pendingTargetDrafts.map(d => scenarioDisplayName(d.scenarioId)))]
+          const hasOnlyAssistedFix = pendingTargetDrafts.every(d => d.draftId.startsWith('draft_assisted_fix_') || d.kind === 'push_branch')
+          if (hasOnlyAssistedFix) {
+            return '有效性验证已通过并完成分诊，文档类自动修复启动审批正等待维护者确认。'
+          }
+          const labels = [...new Set(pendingTargetDrafts.map(d => draftDisplayName(d)))]
           return `已完成「${labels.join(' / ')}」，处理意见已暂存，正等待维护者确认执行。`
         })()
         results.push({
@@ -2442,7 +2449,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
                             ? 'PR 代码评审已通过（知会）'
                             : prReviewFeedback ? '收到 PR 评审意见（已评论·知会）'
                               : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突`
-                                : pendingTargetDrafts.length > 0 ? `等待维护者确认（${scenarioDisplayName(pendingTargetDrafts[0]?.scenarioId)}）`
+                                : pendingTargetDrafts.length > 0 ? `等待维护者确认（${draftDisplayName(pendingTargetDrafts[0])}）`
                                   : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
           waitingReason: isQuarantined
             ? (remediationSummary

@@ -211,6 +211,30 @@ export function gitcodePullTrigger(pull: GitcodeOpened, agent: string): Trigger 
   }
 }
 
+const TWIN_CI_RECEIPT_REGEX = /<!--\s*twin-ci-receipt:v1\s+(\{[\s\S]*?\})\s*-->/
+
+function detectCiBotCommentFailure(pr: boolean, effectiveLogin: string, body: string): { ci: true; jobName?: string } | undefined {
+  if (!pr || effectiveLogin.trim().toLowerCase() !== 'cann-robot') return undefined
+  const receiptMatch = TWIN_CI_RECEIPT_REGEX.exec(body)
+  if (receiptMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(receiptMatch[1]) as { conclusion?: string; checkName?: string }
+      const conclusion = String(parsed.conclusion ?? '').toLowerCase()
+      if (conclusion === 'failure' || conclusion === 'error' || conclusion === 'timed_out') {
+        const jobName = typeof parsed.checkName === 'string' && parsed.checkName.trim() ? parsed.checkName.trim() : undefined
+        return { ci: true, ...(jobName ? { jobName } : {}) }
+      }
+      return undefined
+    } catch { /* fall through to text heuristic */ }
+  }
+  if (/(?:FAILURE|FAILED|compile_failed|pipeline.*fail|编译失败|门禁失败|GATE-[A-Z]+-\d+)/i.test(body)) {
+    const jobMatch = /(?:check|job|任务|检查项)[:：\s`|]+([A-Za-z0-9_./() -]{2,80})/i.exec(body)
+    const jobName = jobMatch?.[1]?.trim() || undefined
+    return { ci: true, ...(jobName ? { jobName } : {}) }
+  }
+  return undefined
+}
+
 /** One comment or inline review note that may mention the agent. `pr` selects pull-request thread & rules. */
 export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boolean, agent: string, author?: string, kind: 'conversation' | 'inline' = 'conversation'): Trigger {
   const place = kind === 'inline' ? inlineHeader(note) : ''
@@ -219,6 +243,7 @@ export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boo
   const effectiveUserType = note.provenance?.unwrapped ? note.provenance.effectiveUserType : note.userType
   // TWIN-SEC-02: Mirrored comments from `twin-sync-bot` never trigger `@mention` explicit write delegation.
   const addressed = !note.provenance?.unwrapped && mentions(note.body, agent) ? { addressed: 'mention' as const } : {}
+  const ciBotFailure = detectCiBotCommentFailure(pr, effectiveLogin, note.body)
   return {
     id: key('gitcode-comment', pr ? 'pull' : 'issue', String(number), String(note.id), note.at),
     source: SOURCE,
@@ -235,6 +260,7 @@ export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boo
       isPr: pr,
       commentId: note.id,
       kind,
+      ...(ciBotFailure ?? {}),
       ...(author ? { prAuthor: author } : {}),
       ...(note.path ? { path: note.path, line: note.line ?? null } : {}),
       ...(note.inReplyTo !== undefined ? { inReplyTo: note.inReplyTo } : {}),

@@ -283,15 +283,17 @@ export class DedupDispatch {
     await this.sync.ensureFresh(forge, config.lookbackLimit, this.signal)
 
     const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
-    // Never treat a closed flood/rate-limited rejection or an already-closed duplicate child as a canonical target for later evaluations.
+    // Never treat a closed flood/rate-limited rejection, an already-closed duplicate child,
+    // or an abandoned unmerged closed PR (`state === 'closed'`, not `'merged'`) as a canonical target.
     const dupLabelLower = config.duplicateLabel.toLowerCase()
-    const candidates = rawCandidates.filter(c => !(
-      c.item.state !== 'open'
-      && c.item.labels.some(l => {
+    const candidates = rawCandidates.filter(c => {
+      if (c.item.pull && c.item.state === 'closed') return false
+      if (c.item.state !== 'open' && c.item.labels.some(l => {
         const low = l.toLowerCase()
         return low === 'rate-limited' || low === dupLabelLower
-      })
-    ))
+      })) return false
+      return true
+    })
     if (!candidates.length) {
       this.corpus.recordMetric(forge.source, forge.repository, { evaluated: 1 })
       this.store.set(key, { fingerprint, verdict: 'accept', blocked: false })

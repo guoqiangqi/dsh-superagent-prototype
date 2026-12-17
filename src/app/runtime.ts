@@ -251,7 +251,8 @@ export class Runtime extends Service implements SourceHost {
                 }
                 const admitted = await runGate(number, source, pull, item, async () => {
                   if (policyEngine.isTicketOrTargetTakenOver(undefined, number, pull, plan.repoKey, source)) return false
-                  if ((await community.guardItem(number, pull, source, item)).blocked) return false
+                  const guardRes = await community.guardItem(number, pull, source, item)
+                  if (guardRes.blocked || guardRes.reason === 'twin-mirror-seed') return false
                   if ((await dedup.run(number, pull, source, item)).blocked) return false
                   if (pull) await community.checkPull(number, source, item, true)
                   else await checks.run(number, false, source, true)
@@ -1075,7 +1076,8 @@ export class Runtime extends Service implements SourceHost {
       const runItemGate = (
         number: number, host: 'github' | 'gitcode', pull: boolean, item: ForgeItem | undefined, next: () => Promise<void>,
       ) => runGate(number, host, pull, item, async () => {
-        if ((await community.guardItem(number, pull, host, item)).blocked) return false
+        const guardRes = await community.guardItem(number, pull, host, item)
+        if (guardRes.blocked || guardRes.reason === 'twin-mirror-seed') return false
         if ((await dedup.run(number, pull, host, item)).blocked) return false
         if (pull && (await community.checkPull(number, host, item)).blocked) return false
         if (this.lifetime.aborted || this.paused()) return false
