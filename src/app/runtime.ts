@@ -193,9 +193,17 @@ export class Runtime extends Service implements SourceHost {
               removeLabels: ev.removeLabels,
             })
           } else if (ev.op === 'closeIssue' || ev.op === 'closePull') {
-            corpus.patchItemMeta(ev.source, ev.repo, ev.isPull, ev.targetNumber, { state: 'closed' })
+            corpus.patchItemMeta(ev.source, ev.repo, ev.isPull, ev.targetNumber, {
+              state: 'closed',
+              ...(ev.addLabels?.length ? { addLabels: ev.addLabels } : {}),
+              ...(ev.removeLabels?.length ? { removeLabels: ev.removeLabels } : {}),
+            })
           } else if (ev.op === 'merge') {
-            corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, { state: 'merged' })
+            corpus.patchItemMeta(ev.source, ev.repo, true, ev.targetNumber, {
+              state: 'merged',
+              ...(ev.addLabels?.length ? { addLabels: ev.addLabels } : {}),
+              ...(ev.removeLabels?.length ? { removeLabels: ev.removeLabels } : {}),
+            })
           }
         },
         listOpenTargets: (repoKey) => {

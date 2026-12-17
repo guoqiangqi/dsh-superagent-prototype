@@ -2056,10 +2056,14 @@ function renderMaintainerInbox(container) {
       }
       if (card.availableActions.includes('confirm_dedup_decision')) {
         const confirmLabel = card.targetNumbers.length > 1
-          ? `确认归并 ${card.targetNumbers.length} 单`
+          ? `全部保留·关联跟进 (${card.targetNumbers.length} 单)`
           : '确认主单继续跟踪'
         cardHtml += `<button class="btn primary" type="button" data-card-id="${esc(card.cardId)}" data-card-action="confirm_dedup_decision">${esc(confirmLabel)}</button>`
-        cardHtml += `<button class="btn" type="button" data-card-id="${esc(card.cardId)}" data-card-action="keep_independent_decision">标记独立单 (dedup-override)</button>`
+        if (card.availableActions.includes('close_current_duplicate_decision')) {
+          const curNum = card.targetNumbers[0] ? ` #${card.targetNumbers[0]}` : ''
+          cardHtml += `<button class="btn warn" type="button" data-card-id="${esc(card.cardId)}" data-card-action="close_current_duplicate_decision">关闭当前重复单${esc(curNum)}</button>`
+        }
+        cardHtml += `<button class="btn" type="button" data-card-id="${esc(card.cardId)}" data-card-action="keep_independent_decision">全部保留·判为独立单</button>`
       }
       if (card.availableActions.includes('confirm_pr_selection')) {
         const primaryPr = card.targetNumbers[0] ? `#${card.targetNumbers[0]}` : '主稿'
@@ -2217,13 +2221,31 @@ function bindMaintainerEvents(container) {
           reason: '经维护者人工核验，已添加 `guard-override` 标签解除准入提交频控/安全风控暂缓，本单恢复进入后续自动化处理队列。',
           nextStep: '系统将自动续跑后续同根查重与规范性检查，请留意原帖与动态知会进展。',
         })
+      } else if (outcome === 'keep_all_linked') {
+        if (addInput) addInput.value = ''
+        if (rmInput) rmInput.value = 'duplicate'
+        const baseReason = (reasonInput?.dataset.defaultValue ?? '').trim()
+        syncStructuredPreview({
+          verdict: '全部保留·关联跟进',
+          reason: baseReason || '经维护者人工核对，本单与历史单存在同根关联但均具独立跟踪价值，已确认全部保留开启并关联跟进。',
+          nextStep: '全部单保持开启并继续推进后续流程，处理时可参考关联历史单上下文。',
+        })
+      } else if (outcome === 'close_current') {
+        if (addInput) addInput.value = 'duplicate'
+        if (rmInput) rmInput.value = 'dedup-override'
+        const baseReason = (reasonInput?.dataset.defaultValue ?? '').trim()
+        syncStructuredPreview({
+          verdict: '重复单·已关闭当前单',
+          reason: baseReason || `经维护者人工核对，本${isPull ? ' PR' : ' Issue'} 与已有历史单属于同一问题，确认标记 duplicate 并关闭当前单。`,
+          nextStep: '已标记 duplicate 并关闭当前单，后续讨论与修复请在关联历史单中继续跟进。',
+        })
       } else if (outcome === 'keep_independent') {
         if (addInput) addInput.value = 'dedup-override'
         if (rmInput) rmInput.value = 'duplicate'
         syncStructuredPreview({
           verdict: '独立事项（dedup-override）',
           reason: '经维护者人工核对，本单与历史单存在独立根因或差异，已添加 `dedup-override` 标签按独立事项放行。',
-          nextStep: '系统将按独立事项继续后续检查与分诊流程。',
+          nextStep: '全部单保持开启，系统将按独立事项继续后续检查与分诊流程。',
         })
       } else if (outcome === 'keep_open') {
         if (addInput) addInput.value = ''

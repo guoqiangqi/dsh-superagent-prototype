@@ -76,6 +76,7 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
 
 export const ALLOWED_CARD_DECISION_ACTIONS = [
   'confirm_dedup_decision',
+  'close_current_duplicate_decision',
   'keep_independent_decision',
   'confirm_pr_selection',
   'assign_with_co_reviewer',
@@ -1151,13 +1152,35 @@ export class CommunityMcpGatewayService {
     } else if (scenario === 'issue_root_cause_dedup') {
       stepId = 'intake-dedup'
       stepLabel = '同根查重与归并'
-      programVerdictLabel = parsedComment?.verdict || (closeEntry ? '重复单·建议归并关闭' : '存在关联历史单')
-      defaultOutcome = 'confirm_duplicate'
-      options = [
-        { value: 'confirm_duplicate', label: '认可查重并执行', shortLabel: '认可查重', description: '按当前查重结论回写平台', recommendedByAi: true },
-        { value: 'keep_independent', label: '判为独立单·放行', shortLabel: '独立单·放行', description: '打 dedup-override 并续跑后续流程', unblocksFlow: true },
-      ]
-      pushStructuredCommentFields(closeEntry ? '重复单' : '关联单')
+      const recommendsClose = Boolean(closeEntry) || /重复单|重复问题|建议归并关闭|高置信度重复/.test(bodyText)
+      programVerdictLabel = parsedComment?.verdict || (recommendsClose ? '重复单·建议关闭当前单' : '存在同根关联历史单')
+      defaultOutcome = recommendsClose ? 'close_current' : 'keep_all_linked'
+      const optCloseCurrent: StructuredDraftReview['decisionForm']['options'][number] = {
+        value: 'close_current',
+        label: `关闭当前重复${isPull ? 'PR' : '单'}`,
+        shortLabel: '关闭当前单',
+        description: `贴 duplicate 标签、发布同根重复说明并关闭当前 ${isPull ? 'PR' : 'Issue'}`,
+        ...(recommendsClose ? { recommendedByAi: true } : {}),
+      }
+      const optKeepAllLinked: StructuredDraftReview['decisionForm']['options'][number] = {
+        value: 'keep_all_linked',
+        label: '全部保留·关联跟进',
+        shortLabel: '全部保留(关联)',
+        description: '发布同根关联说明，全部单保持开启并继续推进后续流程',
+        ...(!recommendsClose ? { recommendedByAi: true } : {}),
+        unblocksFlow: true,
+      }
+      const optKeepIndependent: StructuredDraftReview['decisionForm']['options'][number] = {
+        value: 'keep_independent',
+        label: '全部保留·判为独立单',
+        shortLabel: '独立单·放行',
+        description: '认定非同根，打 dedup-override 豁免标签并保留全部单独立推进',
+        unblocksFlow: true,
+      }
+      options = recommendsClose
+        ? [optCloseCurrent, optKeepAllLinked, optKeepIndependent]
+        : [optKeepAllLinked, optCloseCurrent, optKeepIndependent]
+      pushStructuredCommentFields(recommendsClose ? '重复单·建议关闭当前单' : '存在同根关联历史单')
       editableFields.push(
         { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, placeholder: 'duplicate / dedup-override', group: 'primary' },
         { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, placeholder: '需移除的标签', group: 'primary' },
@@ -2084,7 +2107,9 @@ export class CommunityMcpGatewayService {
       const hasActiveConfirmBlockReceipt = Boolean(
         latestReviewReceipt
         && !isGuardConfirmBlockReceipt
-        && (latestReviewReceipt.action === 'review_decision:confirm_block' || latestReviewReceipt.action === 'review_decision:confirm_duplicate')
+        && (latestReviewReceipt.action === 'review_decision:confirm_block'
+          || latestReviewReceipt.action === 'review_decision:confirm_duplicate'
+          || latestReviewReceipt.action === 'review_decision:close_current')
         && (!Number.isFinite(Date.parse(ts)) || Date.parse(ts) <= Date.parse(latestReviewReceipt.timestamp) + 5_000),
       )
       const isGuardRateLimited = !lowerLabels.includes('guard-override') && (
@@ -2869,11 +2894,14 @@ export class CommunityMcpGatewayService {
         if (action === 'discard_draft') return '否决待审草稿'
         if (action === 'review_decision:pass_and_continue') return '改判通过并放行'
         if (action === 'review_decision:allow_bypass') return '误判豁免放行'
-        if (action === 'review_decision:keep_independent') return '判为独立单并放行'
+        if (action === 'review_decision:close_current') return '确认重复并关闭当前单'
+        if (action === 'review_decision:keep_all_linked') return '确认全部保留并关联跟进'
+        if (action === 'review_decision:keep_independent') return '全部保留·判为独立单并放行'
         if (action === 'review_decision:skip_publish') return '记录评审结论（跳过外发）'
         if (action.startsWith('review_decision:')) return '提交步骤评审结论'
-        if (action === 'confirm_dedup_decision') return '确认查重归并'
-        if (action === 'keep_independent_decision') return '标记独立单（dedup-override）'
+        if (action === 'confirm_dedup_decision') return '确认全部保留并关联跟进'
+        if (action === 'close_current_duplicate_decision') return '确认重复并关闭当前单'
+        if (action === 'keep_independent_decision') return '全部保留·判为独立单（dedup-override）'
         if (action === 'confirm_pr_selection') return '确认 PR 选稿与主审'
         if (action === 'assign_with_co_reviewer') return '确认主审与陪审结对'
         if (action === 'batch_quarantine_confirm') return '确认维持风控隔离'
@@ -2917,6 +2945,7 @@ export class CommunityMcpGatewayService {
           || rcpt.action.startsWith('review_decision:')
           || rcpt.action === 'discard_draft'
           || rcpt.action === 'confirm_dedup_decision'
+          || rcpt.action === 'close_current_duplicate_decision'
           || rcpt.action === 'confirm_pr_selection'
           || rcpt.action === 'assign_with_co_reviewer'
           || rcpt.action === 'batch_quarantine_confirm'
@@ -3118,7 +3147,7 @@ export class CommunityMcpGatewayService {
             ...(params.skipPublicWrite !== undefined ? { skipPublicWrite: params.skipPublicWrite } : {}),
           }
         : undefined
-      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
+      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_all_linked', 'keep_open'])
       const isFlipUnblock = Boolean(override?.finalOutcome && UNBLOCK_OUTCOMES.has(override.finalOutcome))
       const rawDraftBody = typeof entry.payload.body === 'string' ? entry.payload.body : undefined
       const parsedOriginalDraft = rawDraftBody ? this.parseStructuredGovernanceComment(rawDraftBody) : undefined
@@ -3137,13 +3166,25 @@ export class CommunityMcpGatewayService {
             nextStep: '系统将自动续跑后续同根查重与规范性检查，请留意原帖与动态知会进展。',
           }
         }
+        if (outcome === 'keep_all_linked') {
+          const baseReason = parsedOriginalDraft?.reason?.trim()
+          return {
+            heading: '同根查重与归并：维护者确认全部保留并关联跟进',
+            checkName: '同根查重（intake-dedup）',
+            verdict: '全部保留·关联跟进',
+            reason: baseReason
+              ? `${baseReason}（经维护者核对，确认保留当前单与历史关联单全部开启并关联跟进）`
+              : '经维护者人工核对，本单与历史单存在同根关联但均具独立跟踪价值，已确认全部保留开启并关联跟进。',
+            nextStep: '当前单与历史关联单全部保持开启，系统将继续推进后续检查与分诊流程。',
+          }
+        }
         if (outcome === 'keep_independent') {
           return {
             heading: '同根查重与归并：维护者判为独立单放行',
             checkName: '同根查重（intake-dedup）',
             verdict: '独立事项（dedup-override）',
             reason: '经维护者人工核对，本单与历史单存在独立根因或差异，已添加 `dedup-override` 标签按独立事项放行。',
-            nextStep: '系统将按独立事项继续后续检查与分诊流程。',
+            nextStep: '全部单保持开启，系统将按独立事项继续后续检查与分诊流程。',
           }
         }
         if (outcome === 'keep_open') {
@@ -3184,32 +3225,62 @@ export class CommunityMcpGatewayService {
         || (params.conclusionReason !== undefined && params.conclusionReason.trim())
         || (params.nextStep !== undefined && params.nextStep.trim()),
       )
+      const isDedupClosingDraft = Boolean(rawDraftBody && /重复单|重复问题|已自动关闭|建议关闭|归并关闭/.test(rawDraftBody))
+      const preserveOriginalRelatedDraft = Boolean(
+        override?.finalOutcome === 'keep_all_linked'
+        && rawDraftBody
+        && !isDedupClosingDraft
+        && !hasStructuredConclusionEdits,
+      )
+      const shouldRewriteAsCloseCurrent = Boolean(
+        override?.finalOutcome === 'close_current'
+        && entry.scenarioId === 'issue_root_cause_dedup'
+        && !isDedupClosingDraft
+        && !hasStructuredConclusionEdits,
+      )
       // If maintainer edited structured conclusion fields without manually overriding raw Markdown, rebuild clean standardized Markdown!
       // When flipping a blocked draft to an unblock outcome without editing the old blocked text, auto-generate the release conclusion so we never post stale "blocked" text on a released item.
       const effectiveEditedBody = (params.editedBody !== undefined && params.editedBody.trim())
         ? params.editedBody
-        : (isFlipUnblock && (submittedMatchesOriginalBlockedDraft || !hasStructuredConclusionEdits)
+        : (shouldRewriteAsCloseCurrent
             ? (() => {
-                const u = buildUnblockConclusion(override!.finalOutcome!, entry.scenarioId, isPull)
+                const baseReason = parsedOriginalDraft?.reason?.trim()
                 return [
-                  `### ${u.heading}`,
+                  '### 同根查重与归并：维护者确认重复并关闭当前单',
                   '',
                   '| 检查项 | 结论 |',
                   '| --- | --- |',
-                  `| **${u.checkName}** | **${u.verdict}** |`,
+                  '| **同根查重（intake-dedup）** | **重复单·已关闭当前单** |',
                   '',
-                  `- **结论说明**：${u.reason}`,
+                  `- **结论说明**：${baseReason ? `${baseReason}（经维护者核对确认为重复单，已关闭当前${isPull ? ' PR' : ' Issue'}）` : `经维护者人工核对，本${isPull ? ' PR' : ' Issue'} 与已有历史单属于同一问题，已标记 duplicate 并关闭当前单。`}`,
                   '',
-                  `**下一步建议**：${u.nextStep}`,
+                  '**下一步建议**：已标记 `duplicate` 并关闭当前单，后续讨论与修复请在关联历史单中继续跟进。',
                 ].join('\n')
               })()
-            : (hasStructuredConclusionEdits
-                ? this.rebuildGovernanceCommentFromFields(rawDraftBody, {
-                    verdictResult: params.verdictResult,
-                    conclusionReason: params.conclusionReason,
-                    nextStep: params.nextStep,
-                  })
-                : undefined))
+            : (preserveOriginalRelatedDraft
+                ? rawDraftBody
+                : (isFlipUnblock && (submittedMatchesOriginalBlockedDraft || !hasStructuredConclusionEdits)
+                    ? (() => {
+                        const u = buildUnblockConclusion(override!.finalOutcome!, entry.scenarioId, isPull)
+                        return [
+                          `### ${u.heading}`,
+                          '',
+                          '| 检查项 | 结论 |',
+                          '| --- | --- |',
+                          `| **${u.checkName}** | **${u.verdict}** |`,
+                          '',
+                          `- **结论说明**：${u.reason}`,
+                          '',
+                          `**下一步建议**：${u.nextStep}`,
+                        ].join('\n')
+                      })()
+                    : (hasStructuredConclusionEdits
+                        ? this.rebuildGovernanceCommentFromFields(rawDraftBody, {
+                            verdictResult: params.verdictResult,
+                            conclusionReason: params.conclusionReason,
+                            nextStep: params.nextStep,
+                          })
+                        : undefined))))
       const noteSuffix = params.note?.trim() ? `（维护者备注：${params.note.trim()}）` : ''
       const isSkipPublic = Boolean(override?.skipPublicWrite || override?.finalOutcome === 'skip_publish')
 
@@ -3665,6 +3736,30 @@ export class CommunityMcpGatewayService {
           platformNote = relatedNums.length > 0
             ? `已在主单 Issue #${primaryNum} 确认归并 ${relatedNums.map(n => `#${n}`).join('、')}。`
             : `已在 Issue #${primaryNum} 确认作为独立主跟踪单继续推进。`
+        } else if (params.action === 'close_current_duplicate_decision') {
+          const relatedNums = card.targetNumbers.slice(1)
+          const rawCloseBody = [
+            '### 同根重复确认并关闭当前单',
+            `- **确认人**：@${viewer.login}`,
+            `- **当前关闭单**：${isPull ? 'PR' : 'Issue'} #${primaryNum}`,
+            ...(relatedNums.length > 0 ? [`- **关联保留单**：${relatedNums.map(n => `#${n}`).join('、')}`] : []),
+            '- **执行动作**：已添加 `duplicate` 标签并关闭当前单，请在关联单中继续跟进。',
+            ...(params.note?.trim() ? [`- **说明**：${params.note.trim()}`] : []),
+          ].join('\n')
+          const rendered = renderConfirmedPublicComment({
+            markerId: card.cardId,
+            rawBody: rawCloseBody,
+          })
+          if (!rendered.ok) {
+            throw new GatewayDomainError(400, rendered.errorCode, rendered.message)
+          }
+          await postOrUpdateConfirmComment(primaryNum, rendered.renderedBody, isPull)
+          await gatedForge.setLabels(primaryNum, 'duplicate', 'dedup-override', undefined, isPull)
+          if (isPull) await gatedForge.closePull(primaryNum)
+          else await gatedForge.closeIssue(primaryNum, 'not_planned')
+          platformNote = relatedNums.length > 0
+            ? `已确认 ${isPull ? 'PR' : 'Issue'} #${primaryNum} 为重复单（关联 ${relatedNums.map(n => `#${n}`).join('、')}），已打标 duplicate 并关闭当前单。`
+            : `已确认 ${isPull ? 'PR' : 'Issue'} #${primaryNum} 为重复单，已打标 duplicate 并关闭当前单。`
         } else if (params.action === 'keep_independent_decision') {
           await gatedForge.setLabels(primaryNum, 'dedup-override', '', undefined, false)
           platformNote = `已为 Issue #${primaryNum} 添加 dedup-override 豁免标签并保持各单独立跟踪。`
@@ -3771,7 +3866,7 @@ export class CommunityMcpGatewayService {
         ? ['reviewer_recommendation']
         : (params.action === 'grant_guard_override' || params.action === 'batch_quarantine_confirm')
           ? ['intake_coarse_screening']
-          : (params.action === 'keep_independent_decision' || params.action === 'confirm_dedup_decision')
+          : (params.action === 'keep_independent_decision' || params.action === 'confirm_dedup_decision' || params.action === 'close_current_duplicate_decision')
             ? ['issue_root_cause_dedup']
             : []
     if (scenariosToClose.length > 0) {

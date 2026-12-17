@@ -1112,7 +1112,7 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
             ? []
             : isPull
               ? ['confirm_pr_selection', 'preempt_takeover']
-              : ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+              : ['confirm_dedup_decision', 'close_current_duplicate_decision', 'keep_independent_decision', 'preempt_takeover'],
         }
       })
     },

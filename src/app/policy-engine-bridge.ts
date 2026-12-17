@@ -2805,7 +2805,7 @@ export class PolicyEngineBridge {
         : (typeof rawTarget === 'string' && /^\d+$/.test(rawTarget.trim()) ? Number(rawTarget.trim()) : undefined)
       const isPull = Boolean(existing.payload.isPull ?? existing.payload.pull)
       const outcome = input.override?.outcome?.trim() || undefined
-      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_open'])
+      const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_all_linked', 'keep_open'])
       const isFlipUnblock = Boolean(outcome && UNBLOCK_OUTCOMES.has(outcome))
       const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish')
       const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
@@ -2831,10 +2831,11 @@ export class PolicyEngineBridge {
       const willCascade = input.decision === 'rejected' || isFlipUnblock || skipPublicWrite || input.override !== undefined
       const siblings = input.cascadeSiblings === false ? [] : findSiblingPending()
       const isComment = op === 'comment' || op === 'updateComment' || (!op && existing.kind === 'post_comment')
+      const isDedupCloseOutcome = outcome === 'confirm_duplicate' || outcome === 'close_current'
       const companionActions = input.decision === 'approved' && isComment && !isFlipUnblock && !skipPublicWrite
         && !input.override?.addLabels?.trim() && !input.override?.removeLabels?.trim()
         ? siblings.filter(sib => sib.payload.op === 'setLabels' || (!sib.payload.op && sib.kind === 'set_labels')
-          || (outcome === 'confirm_duplicate' && (sib.payload.op === 'closeIssue' || sib.payload.op === 'closePull')))
+          || (isDedupCloseOutcome && (sib.payload.op === 'closeIssue' || sib.payload.op === 'closePull')))
         : []
       const cascadingDrafts = willCascade ? siblings : companionActions
       // Claim executed companions as well as status-only cascades before any await.
@@ -2887,13 +2888,16 @@ export class PolicyEngineBridge {
           repo: forge.repository,
           ...(targetNumber !== undefined ? { targetNumber } : {}),
           isPull,
-          op: deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp,
+          op: (deliveredOp === 'closeIssue' || deliveredOp === 'closePull' || deliveredOp === 'merge')
+            ? deliveredOp
+            : (deliveredAddLabels || deliveredRemoveLabels ? 'setLabels' : deliveredOp),
           ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
           ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
         })
         const interrupted = () => deliveredAddLabels || deliveredRemoveLabels
           ? { ...frozen, error: `平台标签已更新。${frozen.error}`, details: { delivered: delivery() } }
           : frozen
+        let closedByCompanion = false
         const applyApprovedLabels = async (): Promise<boolean> => {
           if (targetNumber === undefined) return false
           const rawOverrideAdd = input.override?.addLabels?.trim() ?? ''
@@ -2908,7 +2912,7 @@ export class PolicyEngineBridge {
             || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
               && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'guard-override')
               && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'needs-human-review'))
-            || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
+            || (isDedupCloseOutcome && existing.scenarioId === 'issue_root_cause_dedup'
               && splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'dedup-override')
               && !splitLabels(rawOverrideAdd).some(l => l.toLowerCase() === 'duplicate'))
           )
@@ -2934,16 +2938,20 @@ export class PolicyEngineBridge {
                 deliveredRemoveLabels = splitLabels(remove)
                 appliedCompanionLabel = true
               }
-            } else if (sibOp === 'closeIssue' && outcome === 'confirm_duplicate') {
+            } else if (sibOp === 'closeIssue' && isDedupCloseOutcome) {
               const reason = sib.payload.reason === 'completed' || sib.payload.reason === 'not_planned' ? sib.payload.reason : undefined
               if (isFrozen()) return true
               await forge.closeIssue(targetNumber, reason)
-            } else if (sibOp === 'closePull' && outcome === 'confirm_duplicate') {
+              deliveredOp = 'closeIssue'
+              closedByCompanion = true
+            } else if (sibOp === 'closePull' && isDedupCloseOutcome) {
               if (isFrozen()) return true
               await forge.closePull(targetNumber)
+              deliveredOp = 'closePull'
+              closedByCompanion = true
             }
           }
-          if (contradictsBlockingOutcome && !appliedCompanionLabel) {
+          if (!appliedCompanionLabel && (contradictsBlockingOutcome || (outcome === 'close_current' && existing.scenarioId === 'issue_root_cause_dedup'))) {
             const fallbackAdd = existing.scenarioId === 'issue_missing_info'
               ? 'issue-check-failed'
               : existing.scenarioId === 'intake_coarse_screening'
@@ -2959,6 +2967,21 @@ export class PolicyEngineBridge {
             deliveredAddLabels = splitLabels(fallbackAdd)
             deliveredRemoveLabels = splitLabels(fallbackRemove)
           }
+          return false
+        }
+        const closeCurrentIfRequested = async (): Promise<boolean> => {
+          if (existing.scenarioId !== 'issue_root_cause_dedup' || outcome !== 'close_current' || targetNumber === undefined || closedByCompanion) {
+            return false
+          }
+          if (isFrozen()) return true
+          if (isPull) {
+            await forge.closePull(targetNumber)
+            deliveredOp = 'closePull'
+          } else {
+            await forge.closeIssue(targetNumber, 'not_planned')
+            deliveredOp = 'closeIssue'
+          }
+          closedByCompanion = true
           return false
         }
         let deliveryComplete = false
@@ -2980,6 +3003,8 @@ export class PolicyEngineBridge {
               } else if (existing.scenarioId === 'issue_root_cause_dedup' && outcome === 'keep_independent') {
                 flipAdd = 'dedup-override'
                 flipRemove = 'duplicate'
+              } else if (existing.scenarioId === 'issue_root_cause_dedup' && outcome === 'keep_all_linked') {
+                flipRemove = 'duplicate'
               } else if (existing.scenarioId === 'stale_lifecycle' && outcome === 'keep_open') {
                 flipRemove = 'stale'
               }
@@ -2992,13 +3017,17 @@ export class PolicyEngineBridge {
               deliveredRemoveLabels = splitLabels(flipRemove)
             }
             // Decide which comment can be edited before the final synchronous authorization check.
-            if (typeof input.editedBody === 'string' && input.editedBody.trim()) {
+            const flipCommentBody = (typeof input.editedBody === 'string' && input.editedBody.trim())
+              ? input.editedBody.trim()
+              : (outcome === 'keep_all_linked' && typeof existing.payload.body === 'string' && existing.payload.body.trim()
+                  ? existing.payload.body.trim()
+                  : '')
+            if (flipCommentBody) {
               if (isFrozen()) return interrupted()
-              const body = input.editedBody.trim()
-              const commentId = await this.findSupersededCommentId(forge, targetNumber, isPull, body, existing.payload.commentId)
+              const commentId = await this.findSupersededCommentId(forge, targetNumber, isPull, flipCommentBody, existing.payload.commentId)
               if (isFrozen()) return interrupted()
-              if (commentId !== undefined) await forge.updateComment(commentId, body, isPull)
-              else await forge.comment(targetNumber, body, isPull)
+              if (commentId !== undefined) await forge.updateComment(commentId, flipCommentBody, isPull)
+              else await forge.comment(targetNumber, flipCommentBody, isPull)
             }
           } else if (op === 'updateComment') {
             const commentId = existing.payload.commentId
@@ -3007,6 +3036,7 @@ export class PolicyEngineBridge {
             }
             await forge.updateComment(commentId, effectiveBody, isPull)
             if (await applyApprovedLabels()) return interrupted()
+            if (await closeCurrentIfRequested()) return interrupted()
           } else if (op === 'publishReview') {
             const headSha = existing.payload.headSha
             const rawPost = existing.payload.post as Record<string, unknown> | undefined
@@ -3038,6 +3068,7 @@ export class PolicyEngineBridge {
             }
             await forge.comment(targetNumber!, effectiveBody, isPull)
             if (await applyApprovedLabels()) return interrupted()
+            if (await closeCurrentIfRequested()) return interrupted()
           } else if (op === 'setLabels' || (!op && existing.kind === 'set_labels')) {
             const rawAdd = input.override?.addLabels !== undefined
               ? input.override.addLabels
@@ -3055,7 +3086,7 @@ export class PolicyEngineBridge {
               || (outcome === 'confirm_block' && existing.scenarioId === 'intake_coarse_screening' && !isPull
                 && splitLabels(rawAdd).some(l => l.toLowerCase() === 'guard-override')
                 && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'needs-human-review'))
-              || (outcome === 'confirm_duplicate' && existing.scenarioId === 'issue_root_cause_dedup'
+              || (isDedupCloseOutcome && existing.scenarioId === 'issue_root_cause_dedup'
                 && splitLabels(rawAdd).some(l => l.toLowerCase() === 'dedup-override')
                 && !splitLabels(rawAdd).some(l => l.toLowerCase() === 'duplicate'))
             )
@@ -3072,6 +3103,7 @@ export class PolicyEngineBridge {
               if (isFrozen()) return interrupted()
               await forge.comment(targetNumber!, input.editedBody.trim(), isPull)
             }
+            if (await closeCurrentIfRequested()) return interrupted()
           } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
             const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim()
             if (!targetLogin) {
@@ -3201,7 +3233,18 @@ export class PolicyEngineBridge {
             deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '',
             deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : '',
           ].filter(Boolean).join(' ')
+          if (outcome === 'keep_all_linked') {
+            return `已确认全部保留并关联跟进 ${targetLabel}${lblDesc ? `（标签 ${lblDesc}）` : ''}（已发布同根关联说明，继续推进后续流程）`
+          }
           return `已改判放行 ${targetLabel}${lblDesc ? `（标签 ${lblDesc}）` : ''}${input.editedBody?.trim() ? '并发布说明评论' : ''}`
+        }
+        if (deliveredOp === 'closeIssue' || deliveredOp === 'closePull') {
+          const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
+            ? `、同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
+            : ''
+          return outcome === 'close_current'
+            ? `已确认重复并关闭当前 ${targetLabel}（已发布说明评论${lblSuffix}）`
+            : `已关闭 ${targetLabel}${lblSuffix}`
         }
         if (deliveredOp === 'publishReview') return `已向 ${targetLabel} 发布代码评审意见`
         if (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') {
@@ -3215,7 +3258,6 @@ export class PolicyEngineBridge {
           ].filter(Boolean).join(' ')
           return `已更新 ${targetLabel} 标签${lblDesc ? ` (${lblDesc})` : ''}`
         }
-        if (deliveredOp === 'closeIssue' || deliveredOp === 'closePull') return `已关闭 ${targetLabel}`
         if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
         const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
           ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`

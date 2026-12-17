@@ -2494,7 +2494,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             ? []
             : isPull
               ? ['confirm_pr_selection', 'preempt_takeover']
-              : ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+              : ['confirm_dedup_decision', 'close_current_duplicate_decision', 'keep_independent_decision', 'preempt_takeover'],
         })
       }
 
@@ -2560,7 +2560,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           authorityStatus: frozen
             ? 'Taken_Over_By_Human'
             : (resolveCardState(cardId) ?? 'Hypothesis_Pending_Human_Decision'),
-          availableActions: frozen ? [] : ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+          availableActions: frozen ? [] : ['confirm_dedup_decision', 'close_current_duplicate_decision', 'keep_independent_decision', 'preempt_takeover'],
         })
       }
 
@@ -2642,7 +2642,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
             ? []
             : isGuard
               ? ['grant_guard_override', 'batch_quarantine_confirm', 'preempt_takeover']
-              : ['keep_independent_decision', 'confirm_dedup_decision', 'preempt_takeover'],
+              : ['keep_independent_decision', 'confirm_dedup_decision', 'close_current_duplicate_decision', 'preempt_takeover'],
         })
       }
 

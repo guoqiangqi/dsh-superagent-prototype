@@ -5197,3 +5197,97 @@ it('CommunityManager forwards child project relays into primary default runtime 
     rmSync(rootDir, { recursive: true, force: true })
   }
 })
+
+it('issue_root_cause_dedup resolveDraft supports explicit close_current and keep_all_linked next-step actions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-dedup-actions-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const events: Array<{ op: string; args: unknown[] }> = []
+  const deliveredEvents: Array<{ op: string; addLabels?: readonly string[]; removeLabels?: readonly string[] }> = []
+  const resolvedEvents: Array<{ outcome?: string; unblocksGate: boolean; op: string }> = []
+  const forge = makeFakeForge({
+    source: 'gitcode',
+    repository: 'cann/ops-nn',
+    async comment(n, body) { events.push({ op: 'comment', args: [n, body] }) },
+    async setLabels(n, add, remove) { events.push({ op: 'setLabels', args: [n, add, remove] }) },
+    async closeIssue(n, reason) { events.push({ op: 'closeIssue', args: [n, reason] }) },
+    async closePull(n) { events.push({ op: 'closePull', args: [n] }) },
+  })
+  let bridgeRef: PolicyEngineBridge | undefined
+  const forges = new ForgeRegistry({ gitcode: () => bridgeRef ? bridgeRef.wrapForge(forge) : forge })
+  store.saveSettings(SettingsSchema.parse({ policy: { sources: { gitcode: { allowed: [{ id: 'maint-alice' }], admission: {} } }, workflow: { roster: 'maintainers', requireCiForMerge: true } } }))
+  const bridge = bridgeRef = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+    initialGate3Enforced: true,
+    onDraftDelivered: (ev) => { deliveredEvents.push({ op: ev.op, addLabels: ev.addLabels, removeLabels: ev.removeLabels }) },
+    onDraftResolved: (ev) => { resolvedEvents.push({ outcome: ev.outcome, unblocksGate: ev.unblocksGate, op: ev.op }) },
+  })
+  try {
+    bridge.applyPatchAndSyncSettings({
+      service: { rbac: { admins: ['maint-alice'], maintainers: ['maint-alice'] }, egress: { scenarios: { issue_root_cause_dedup: 'draft' } } },
+    }, 'maint-alice')
+    bridge.stateStore.enqueueDraft({
+      draftId: 'draft_dedup_close_1',
+      actionId: 'act_dedup_close_1',
+      routedMaintainers: ['maint-alice'],
+      repoKey: 'cann/ops-nn',
+      scenarioId: 'issue_root_cause_dedup',
+      kind: 'post_comment',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      payload: { op: 'comment', number: 201, isPull: false, source: 'gitcode', body: '同根重复说明 #122' },
+    })
+    const resClose = await bridge.resolveDraft({
+      draftId: 'draft_dedup_close_1',
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+      override: { outcome: 'close_current' },
+    })
+    expect(resClose.ok).toBe(true)
+    expect(events.map(e => e.op)).toEqual(['comment', 'setLabels', 'closeIssue'])
+    expect(events[1]!.args).toEqual([201, 'duplicate', 'dedup-override'])
+    expect(events[2]!.args).toEqual([201, 'not_planned'])
+    expect(deliveredEvents[0]).toEqual({ op: 'closeIssue', addLabels: ['duplicate'], removeLabels: ['dedup-override'] })
+    expect(resolvedEvents[0]).toEqual({ outcome: 'close_current', unblocksGate: false, op: 'closeIssue' })
+
+    events.length = 0
+    bridge.stateStore.enqueueDraft({
+      draftId: 'draft_dedup_keep_1',
+      actionId: 'act_dedup_keep_1',
+      routedMaintainers: ['maint-alice'],
+      repoKey: 'cann/ops-nn',
+      scenarioId: 'issue_root_cause_dedup',
+      kind: 'post_comment',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      payload: { op: 'comment', number: 202, isPull: false, source: 'gitcode', body: '全部保留关联说明 #122' },
+    })
+    bridge.stateStore.enqueueDraft({
+      draftId: 'draft_dedup_keep_close_sib',
+      actionId: 'act_dedup_keep_close_sib',
+      routedMaintainers: ['maint-alice'],
+      repoKey: 'cann/ops-nn',
+      scenarioId: 'issue_root_cause_dedup',
+      kind: 'close_or_merge',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      payload: { op: 'closeIssue', number: 202, isPull: false, source: 'gitcode', reason: 'not_planned' },
+    })
+    const resKeep = await bridge.resolveDraft({
+      draftId: 'draft_dedup_keep_1',
+      decision: 'approved',
+      operatorLogin: 'maint-alice',
+      override: { outcome: 'keep_all_linked' },
+    })
+    expect(resKeep.ok).toBe(true)
+    expect(resKeep.unblockedGate).toBe(true)
+    expect(resKeep.cascadedDraftIds).toContain('draft_dedup_keep_close_sib')
+    expect(events.some(e => e.op === 'closeIssue')).toBe(false)
+    expect(events.some(e => e.op === 'comment')).toBe(true)
+    expect(events.find(e => e.op === 'setLabels')?.args).toEqual([202, '', 'duplicate'])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

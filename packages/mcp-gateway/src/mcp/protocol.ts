@@ -224,7 +224,7 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
       properties: {
         actionId: { type: 'string', description: '待审草稿的 actionId（如 egress-1）' },
         decision: { type: 'string', enum: ['approve', 'discard'], description: '提交最终评审结论 (approve) 或否决跳过 (discard)' },
-        finalOutcome: { type: 'string', description: '可选最终结论代码（如 confirm_block / pass_and_continue / allow_bypass / keep_independent / keep_open / publish / skip_publish）' },
+        finalOutcome: { type: 'string', description: '可选最终结论代码（如 confirm_block / pass_and_continue / allow_bypass / keep_all_linked / close_current / keep_independent / confirm_duplicate / keep_open / publish）' },
         editedBody: { type: 'string', description: '可选微调后的回复正文（严禁包含内部信用分）' },
         addLabels: { type: 'string', description: '可选修改后的待添加标签（逗号分隔）' },
         removeLabels: { type: 'string', description: '可选修改后的待移除标签（逗号分隔）' },
@@ -252,6 +252,7 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
           type: 'string',
           enum: [
             'confirm_dedup_decision',
+            'close_current_duplicate_decision',
             'keep_independent_decision',
             'confirm_pr_selection',
             'assign_with_co_reviewer',
@@ -764,6 +765,7 @@ export class McpProtocolDispatcher {
           cardId: z.string().min(1),
           action: z.enum([
             'confirm_dedup_decision',
+            'close_current_duplicate_decision',
             'keep_independent_decision',
             'confirm_pr_selection',
             'assign_with_co_reviewer',

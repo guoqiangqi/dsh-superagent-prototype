@@ -6142,4 +6142,75 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.ok(parsed.items.some(i => i.targetNumber === 701))
   })
 
+  it('T52: issue_root_cause_dedup offers explicit next-step actions (keep_all_linked, close_current, keep_independent) and executes card close_current_duplicate_decision', async () => {
+    const f = await uxFixture()
+    f.items.push({
+      number: 511, kind: 'issue', state: 'open', title: 'fix(rms_norm): duplicate check',
+      author: 'zhangyujia77', labels: [], assignees: [], updatedAt: new Date().toISOString(),
+    })
+    f.seed('draft_ev_dedup_related', 511)
+    const relatedDraft = f.host.gatedForge.draftQueue[0]!
+    Object.assign(relatedDraft, {
+      scenarioId: 'issue_root_cause_dedup',
+      payload: {
+        op: 'comment', number: 511, isPull: false, source: 'gitcode',
+        body: '### 同根查重与归并\n\n| 检查项 | 检查结果 |\n| --- | --- |\n| **同根查重（intake-dedup）** | **存在关联历史单** |\n\n- **结论说明**：与 #122、#123 同根相关。\n\n**下一步建议**：请维护者判断是否需要归并。',
+      },
+    })
+    const inbox1 = await f.service.getMaintainerInbox('demo-pat-east_yang')
+    const rev1 = inbox1.cards.find(c => c.heldDraft?.actionId === relatedDraft.actionId)!.heldDraft!.structuredReview!
+    assert.equal(rev1.decisionForm.defaultOutcome, 'keep_all_linked')
+    assert.deepEqual(rev1.decisionForm.options.map(o => o.value), ['keep_all_linked', 'close_current', 'keep_independent'])
+
+    f.host.gatedForge.draftQueue.push({
+      ...relatedDraft,
+      actionId: 'draft_ev_dedup_close',
+      kind: 'close_or_merge',
+      payload: { op: 'closeIssue', number: 511, isPull: false, source: 'gitcode', reason: 'not_planned' },
+    })
+    const inbox2 = await f.service.getMaintainerInbox('demo-pat-east_yang')
+    const rev2 = inbox2.cards.find(c => c.heldDraft?.actionId === relatedDraft.actionId)!.heldDraft!.structuredReview!
+    assert.equal(rev2.decisionForm.defaultOutcome, 'close_current')
+    assert.deepEqual(rev2.decisionForm.options.map(o => o.value), ['close_current', 'keep_all_linked', 'keep_independent'])
+
+    let capturedExec: any
+    f.host.executeHeldDraftAction = async (req: any) => {
+      capturedExec = req
+      return { ok: true, note: '已确认重复并关闭当前 Issue #511' }
+    }
+    const execClose = await f.service.reviewHeldDraft('demo-pat-east_yang', {
+      actionId: relatedDraft.actionId,
+      decision: 'approve',
+      finalOutcome: 'close_current',
+    })
+    assert.equal(execClose.ok, true)
+    assert.equal(capturedExec?.override?.finalOutcome, 'close_current')
+    assert.match(String(capturedExec?.editedBody ?? ''), /重复单·已关闭当前单/)
+    assert.match(String(capturedExec?.editedBody ?? ''), /#122/)
+
+    const demoHost = await createThursdayDemoHost()
+    let closedNum = 0
+    const rawForge = demoHost.gatedForge as any
+    const origClose = rawForge.closeIssue?.bind(rawForge)
+    rawForge.closeIssue = async (num: number, reason?: string) => {
+      closedNum = num
+      if (origClose) return origClose(num, reason)
+    }
+    const dedupSvc = new CommunityMcpGatewayService({
+      host: demoHost,
+      auth: new GitcodeIdentityResolver({ repository: demoHost.repository, allowDemoPersonas: true }),
+    })
+    const dedupInbox = await dedupSvc.getMaintainerInbox('demo-pat-east_yang')
+    const dedupCard = dedupInbox.cards.find(c => c.category === 'root_cause_dedup')
+    assert.ok(dedupCard)
+    const closeCardRes = await dedupSvc.confirmCardDecision('demo-pat-east_yang', {
+      cardId: dedupCard!.cardId,
+      action: 'close_current_duplicate_decision',
+      note: '确认与主单重复，关闭当前单',
+    })
+    assert.equal(closeCardRes.ok, true)
+    assert.equal(closedNum, dedupCard!.targetNumbers[0])
+    assert.match(closeCardRes.receipt.platformNote, /关闭当前单/)
+  })
+
 })

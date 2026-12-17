@@ -897,7 +897,7 @@ export async function createThursdayDemoHost(options?: {
           routedMaintainers: ['east_yang'],
           pairedCoReviewers: ['TaoAnqi'],
           authorityStatus: statusOf('CARD-DEDUP-10811'),
-          availableActions: ['confirm_dedup_decision', 'keep_independent_decision', 'preempt_takeover'],
+          availableActions: ['confirm_dedup_decision', 'close_current_duplicate_decision', 'keep_independent_decision', 'preempt_takeover'],
         },
         {
           cardId: 'CARD-COMPETE-10213',

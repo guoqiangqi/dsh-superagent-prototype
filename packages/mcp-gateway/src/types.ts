@@ -410,7 +410,7 @@ export interface MaintainerInboxCard {
   readonly authorProfile?: AuthorProfileSummary
   readonly cannTrustAdvisory?: CannTrustAdvisorySummary
   readonly cannTriageAdvisory?: CannTriageAdvisorySummary
-  readonly availableActions: readonly ('approve_draft' | 'discard_draft' | 'confirm_dedup_decision' | 'keep_independent_decision' | 'confirm_pr_selection' | 'assign_with_co_reviewer' | 'batch_quarantine_confirm' | 'grant_guard_override' | 'preempt_takeover')[]
+  readonly availableActions: readonly ('approve_draft' | 'discard_draft' | 'confirm_dedup_decision' | 'close_current_duplicate_decision' | 'keep_independent_decision' | 'confirm_pr_selection' | 'assign_with_co_reviewer' | 'batch_quarantine_confirm' | 'grant_guard_override' | 'preempt_takeover')[]
 }
 
 export type RoleNotificationCategory =
