@@ -341,6 +341,7 @@ export interface DraftResolutionEvent {
   readonly deliveryNote?: string
   readonly addLabels?: readonly string[]
   readonly removeLabels?: readonly string[]
+  readonly assignedLogin?: string
   readonly operatorLogin: string
 }
 
@@ -2655,6 +2656,111 @@ export class PolicyEngineBridge {
   }
 
   /**
+   * Enqueues a maintainer-facing `assign_reviewer` pending draft when automated triage fails
+   * (e.g. candidate lacks repository collaborator permission, author self-assign rejected, or no owner matched),
+   * so maintainers receive a notification and can designate another assignee directly in the approval inbox.
+   */
+  enqueueTriageReassignmentDraft(input: {
+    readonly repoKey: string
+    readonly source: ForgeSource
+    readonly number: number
+    readonly pull: boolean
+    readonly failedCandidates: readonly string[]
+    readonly failureReason?: string
+    readonly summary: string
+    readonly authorLogin?: string
+  }): { readonly draftId: string; readonly created: boolean; readonly suggestedAssignee: string } {
+    const repoKey = input.repoKey?.trim() || this.currentRepoKey()
+    const pending = this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 200 })
+    const existing = pending.find(d =>
+      d.scenarioId === 'reviewer_recommendation'
+      && (d.kind === 'assign_reviewer' || d.payload?.op === 'addAssignee')
+      && Number(d.payload?.targetNumber ?? d.payload?.number) === input.number
+      && Boolean(d.payload?.isPull ?? d.payload?.pull) === input.pull
+      && (!d.payload?.source || d.payload.source === input.source),
+    )
+    if (existing) {
+      return {
+        draftId: existing.draftId,
+        created: false,
+        suggestedAssignee: typeof existing.payload?.login === 'string' ? existing.payload.login : '',
+      }
+    }
+
+    const compiled = this.getCompiled(repoKey)
+    const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
+    const rbacAdmins = compiled.service?.rbac?.admins ?? []
+    const attentionFallbacks = compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []
+    const admissionFallbacks = compiled.service?.ingress?.sourceAdmission?.fallbackReviewers ?? []
+    const routedMaintainers = [...new Set([
+      ...rbacMaintainers,
+      ...rbacAdmins,
+      ...attentionFallbacks,
+      ...admissionFallbacks,
+    ].map(x => x.trim()).filter(Boolean))]
+
+    const failedLower = new Set(input.failedCandidates.map(c => c.trim().toLowerCase()).filter(Boolean))
+    const authorLower = (input.authorLogin ?? '').trim().toLowerCase()
+    const suggestedAssignee = routedMaintainers.find(candidate => {
+      const lower = candidate.toLowerCase()
+      if (failedLower.has(lower)) return false
+      if (input.pull && authorLower && lower === authorLower) return false
+      return true
+    }) ?? ''
+
+    const nowIso = new Date().toISOString()
+    const draftId = `draft_triage_fail_${input.source}_${input.pull ? 'pr' : 'issue'}_${input.number}_${Date.now().toString(36)}`
+    const place = input.pull ? 'pull' : 'issue'
+    this.stateStore.enqueueDraft({
+      draftId,
+      repoKey,
+      actionId: draftId,
+      kind: 'assign_reviewer',
+      scenarioId: 'reviewer_recommendation',
+      routedMaintainers,
+      coReviewers: [],
+      payload: {
+        op: 'addAssignee',
+        source: input.source,
+        number: input.number,
+        targetNumber: input.number,
+        pull: input.pull,
+        isPull: input.pull,
+        login: suggestedAssignee,
+        failedCandidates: [...input.failedCandidates],
+        ...(input.failureReason ? { failureReason: input.failureReason } : {}),
+        reason: input.summary,
+        plugin: 'workflow-triage',
+        actionKind: 'assign_reviewer',
+      },
+      status: 'pending',
+      createdAt: nowIso,
+    })
+
+    const nowMs = Date.now()
+    const egressKey = `${input.source}:${place}:${input.number}:reviewer_recommendation`
+    this.recentEgress.set(egressKey, {
+      deliveryState: 'pending_review_draft',
+      draftId,
+      scenarioId: 'reviewer_recommendation',
+      actionKind: 'assign_reviewer',
+      routedMaintainers,
+      reason: input.summary,
+      at: nowMs,
+    })
+    this.recentEgress.set(`${input.source}:${place}:${input.number}`, {
+      deliveryState: 'pending_review_draft',
+      draftId,
+      scenarioId: 'reviewer_recommendation',
+      actionKind: 'assign_reviewer',
+      routedMaintainers,
+      reason: input.summary,
+      at: nowMs,
+    })
+    return { draftId, created: true, suggestedAssignee }
+  }
+
+  /**
    * Returns the real Gate ③ delivery/review state for a governance relay when Gate ③ enforcement
    * (or an active circuit/takeover) is active, so main-session summaries truthfully report
    * `pending_review_draft` / `shadow_only` / `intercepted` vs `executed`.
@@ -3305,6 +3411,9 @@ export class PolicyEngineBridge {
           this.recentEgress.delete(`${resolvedSource}:${place}:${targetNumber}`)
         }
         try {
+          const assignedLogin = (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') && input.decision === 'approved' && !skipPublicWrite
+            ? (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim() || undefined
+            : undefined
           this.onDraftResolved({
             draftId: existing.draftId,
             source: resolvedSource,
@@ -3322,6 +3431,7 @@ export class PolicyEngineBridge {
             ...(deliveryNote ? { deliveryNote } : {}),
             ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
             ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
+            ...(assignedLogin ? { assignedLogin } : {}),
             operatorLogin: input.operatorLogin,
           })
         } catch { /* never fail draft resolution due to post-resolution hook */ }

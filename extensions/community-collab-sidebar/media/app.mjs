@@ -242,6 +242,81 @@ let currentAlert = null
 function getReadNoticeStorageKey() {
   return `communityCollabReadNotices:${buildAlertScopeKey(alertContext())}`
 }
+function getConfirmedTodoStorageKey() {
+  return `communityCollabConfirmedTodos:${buildAlertScopeKey(alertContext())}`
+}
+function contributorTodoAckKey(item) {
+  const repo = state.repo || state.viewer?.repository || ''
+  const fp = [
+    item.stage || '',
+    item.statusSummary || '',
+    item.waitingReason || '',
+    item.updatedAt || '',
+    item.prReviewFeedback?.verdict || '',
+    item.ciDiagnosis?.gateRuleId || '',
+    item.mergeConflict ? 'conflict' : '',
+    item.remediationAction?.action || '',
+  ].join('|')
+  return `${repo}::${item.kind}:${item.number}::${fp}`
+}
+function getConfirmedTodoKeys() {
+  const out = new Set()
+  const key = getConfirmedTodoStorageKey()
+  const mem = state.confirmedTodosByScope?.[key]
+  if (Array.isArray(mem)) {
+    for (const id of mem) if (id) out.add(id)
+  }
+  try {
+    const raw = localStorage.getItem(key)
+    const parsed = raw ? JSON.parse(raw) : []
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) if (id) out.add(id)
+    }
+  } catch {
+    /* ignore storage restriction */
+  }
+  return out
+}
+function saveConfirmedTodoKeys(nextSet) {
+  const key = getConfirmedTodoStorageKey()
+  const capped = [...nextSet].slice(-200)
+  if (!state.confirmedTodosByScope) state.confirmedTodosByScope = {}
+  state.confirmedTodosByScope[key] = capped
+  try {
+    localStorage.setItem(key, JSON.stringify(capped))
+  } catch {
+    /* ignore storage restriction in sandboxed webviews */
+  }
+}
+function isContributorTodoConfirmed(item) {
+  return getConfirmedTodoKeys().has(contributorTodoAckKey(item))
+}
+function confirmContributorTodoItem(item) {
+  if (!item) return
+  const next = getConfirmedTodoKeys()
+  next.add(contributorTodoAckKey(item))
+  saveConfirmedTodoKeys(next)
+  const relatedNoticeIds = (state.notificationsFeed?.items ?? [])
+    .filter(n => n.targetKind === item.kind && Number(n.targetNumber) === Number(item.number))
+    .map(n => n.notificationId)
+    .filter(Boolean)
+  if (relatedNoticeIds.length > 0) {
+    markNoticeIdsRead(relatedNoticeIds)
+  } else {
+    updateAlertState()
+  }
+  renderTabs()
+  renderActiveTab()
+}
+function unconfirmContributorTodoItem(item) {
+  if (!item) return
+  const next = getConfirmedTodoKeys()
+  next.delete(contributorTodoAckKey(item))
+  saveConfirmedTodoKeys(next)
+  updateAlertState()
+  renderTabs()
+  renderActiveTab()
+}
 function persistAlerts(key, value) {
   alertScopes[key] = value
   if (vscodeApi) vscodeApi.setState({ alertScopes })
@@ -1142,7 +1217,7 @@ function renderTabs() {
         {
           id: 'my-work',
           label: '待办追踪',
-          count: (state.contributorOverview?.items ?? []).filter(contributorNeedsAction).length,
+          count: (state.contributorOverview?.items ?? []).filter(item => contributorNeedsAction(item) && !isContributorTodoConfirmed(item)).length,
         },
         {
           id: 'notices',
@@ -2932,8 +3007,10 @@ function renderContributorWorkTab(container) {
   const closedItems = ov.items.filter(item => isTerminalItem(item) && matchesTargetFilter(item.kind, item.number))
 
   const actionOpenItems = openItems.filter(contributorNeedsAction)
+  const unconfirmedActionItems = actionOpenItems.filter(item => !isContributorTodoConfirmed(item))
+  const confirmedActionItems = actionOpenItems.filter(isContributorTodoConfirmed)
   const fyiOpenItems = openItems.filter(item => !contributorNeedsAction(item))
-  const actionItemsCount = actionOpenItems.length
+  const actionItemsCount = unconfirmedActionItems.length
 
   let html = `
     <div class="quota-banner">
@@ -2965,7 +3042,7 @@ function renderContributorWorkTab(container) {
   }
 
   if (actionItemsCount > 0 && !twinPlugin) {
-    const actionDescs = actionOpenItems.map(describeContributorActionItem)
+    const actionDescs = unconfirmedActionItems.map(describeContributorActionItem)
     const uniqueLabels = [...new Set(actionDescs.map(d => d.kindLabel))]
     const hasPrHint = actionDescs.some(d => d.hintType === 'pr')
     const hasIssueHint = actionDescs.some(d => d.hintType === 'issue')
@@ -2982,12 +3059,14 @@ function renderContributorWorkTab(container) {
     `
   }
 
-  if (actionOpenItems.length === 0) {
-    html += fyiOpenItems.length > 0
-      ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与等待维护者处理的事项已归入「动态知会」）。</div>'
-      : (closedItems.length === 0
-          ? '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
-          : '<div class="notice-box">当前暂无需要你处理的待办事项。</div>')
+  if (unconfirmedActionItems.length === 0) {
+    html += confirmedActionItems.length > 0
+      ? `<div class="notice-box">当前暂无未确认待办（${esc(confirmedActionItems.length)} 项已确认的本地/IDE 跟进事项收纳在下方折叠区）。</div>`
+      : fyiOpenItems.length > 0
+        ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与等待维护者处理的事项已归入「动态知会」）。</div>'
+        : (closedItems.length === 0
+            ? '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
+            : '<div class="notice-box">当前暂无需要你处理的待办事项。</div>')
   }
 
   const repairLabel = twinPlugin && state.repo === bootstrap.primaryRepo ? '交给 Agent 查看' : vscodeApi ? '交给 Agent 修复' : '复制修复指令'
@@ -3042,7 +3121,9 @@ function renderContributorWorkTab(container) {
       || (!isClosed && item.mergeConflict && item.mergeConflictAction)
       || (!isClosed && item.ciDiagnosis),
     )
-    const showConfirmIdeButton = !isClosed && needsAction && !hasExplicitActionButton
+    const isConfirmedTodo = !isClosed && needsAction && isContributorTodoConfirmed(item)
+    const showConfirmIdeButton = !isClosed && needsAction && !hasExplicitActionButton && !isConfirmedTodo
+    const showAckOnlyButton = !isClosed && needsAction && hasExplicitActionButton && !isConfirmedTodo
     const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
     const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
@@ -3113,8 +3194,18 @@ function renderContributorWorkTab(container) {
 
         <div class="btn-row">
           ${showConfirmIdeButton ? `
-            <button class="btn primary" type="button" data-contrib-confirm-ide="${esc(item.kind)}:${esc(item.number)}" data-contrib-confirm-prompt="${esc(buildContributorIdeFollowupPrompt(item))}" title="确认并交由 IDE / 本地 Agent 执行下一步动作">
+            <button class="btn primary" type="button" data-contrib-confirm-ide="${esc(item.kind)}:${esc(item.number)}" data-contrib-confirm-prompt="${esc(buildContributorIdeFollowupPrompt(item))}" title="确认并交由 IDE / 本地 Agent 执行下一步动作，同时清除未读状态">
               确定
+            </button>
+          ` : ''}
+          ${showAckOnlyButton ? `
+            <button class="btn" type="button" data-contrib-ack-todo="${esc(item.kind)}:${esc(item.number)}" title="确认已知晓并清除待办未读状态（远端有新反馈时将自动重新提醒）">
+              确认
+            </button>
+          ` : ''}
+          ${isConfirmedTodo ? `
+            <button class="btn ghost compact" type="button" data-contrib-unack-todo="${esc(item.kind)}:${esc(item.number)}" title="恢复到未确认待办列表">
+              恢复未读
             </button>
           ` : ''}
           <button class="btn" type="button" data-thread-id="${esc(`${item.kind}:${item.number}`)}" data-contrib-view-thread="${esc(item.kind)}:${esc(item.number)}">
@@ -3188,8 +3279,21 @@ function renderContributorWorkTab(container) {
     return cardHtml
   }
 
-  for (const item of actionOpenItems) {
+  for (const item of unconfirmedActionItems) {
     html += renderWorkCard(item)
+  }
+
+  if (confirmedActionItems.length > 0) {
+    const keepConfirmedOpen = container.querySelector('[data-confirmed-todo-items]')?.open
+      || confirmedActionItems.some(item => state.threadModal?.anchorKey === threadAnchorKey(`${item.kind}:${item.number}`, item.kind, item.number))
+    html += `
+      <details data-confirmed-todo-items class="compact-details" style="margin-top:8px;" ${keepConfirmedOpen ? 'open' : ''}>
+        <summary>已确认·待本地 / IDE 跟进（${esc(confirmedActionItems.length)}）</summary>
+        <div style="margin-top:6px;">
+          ${confirmedActionItems.map(item => renderWorkCard(item)).join('')}
+        </div>
+      </details>
+    `
   }
 
   if (closedItems.length > 0) {
@@ -3262,13 +3366,37 @@ function renderContributorWorkTab(container) {
     })
   })
 
+  const findContributorItem = (kind, num) =>
+    (state.contributorOverview?.items ?? []).find(i => i.kind === kind && Number(i.number) === Number(num))
+
+  container.querySelectorAll('[data-contrib-ack-todo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const [kind, numStr] = (btn.dataset.contribAckTodo || '').split(':')
+      const item = findContributorItem(kind, Number(numStr))
+      if (!item) return
+      confirmContributorTodoItem(item)
+      showToast(`已确认 ${kind === 'pr' ? 'PR' : 'Issue'} #${numStr}，未读提醒已清除。`)
+    })
+  })
+
+  container.querySelectorAll('[data-contrib-unack-todo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const [kind, numStr] = (btn.dataset.contribUnackTodo || '').split(':')
+      const item = findContributorItem(kind, Number(numStr))
+      if (!item) return
+      unconfirmContributorTodoItem(item)
+    })
+  })
+
   container.querySelectorAll('[data-contrib-confirm-ide]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const [kind, numStr] = (btn.dataset.contribConfirmIde || '').split(':')
       const num = Number(numStr)
       const label = kind === 'pr' ? `PR #${num}` : `Issue #${num}`
+      const item = findContributorItem(kind, num)
       if (twinPlugin && state.repo === bootstrap.primaryRepo && Number.isSafeInteger(num) && num > 0) {
         sendTwinAction(btn, 'prepare_ide_followup', kind, num)
+        if (item) confirmContributorTodoItem(item)
         return
       }
       const prompt = btn.dataset.contribConfirmPrompt
@@ -3278,13 +3406,13 @@ function renderContributorWorkTab(container) {
       }
       if (vscodeApi) {
         vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
-        showToast(`已确认，已交由 IDE 处理 ${label}。`)
-        flashCopyButton(btn, '已交由 IDE')
+        if (item) confirmContributorTodoItem(item)
+        showToast(`已确认并清除未读，已交由 IDE 处理 ${label}。`)
         return
       }
       const copied = await copyTextToClipboard(prompt)
-      if (copied) flashCopyButton(btn, '已复制 IDE 指令')
-      showToast(copied ? `已确认，${label} 的 IDE 处理指令已复制，请在本地 IDE / Agent 中执行。` : '复制失败，请允许访问剪贴板后重试。', !copied)
+      if (item) confirmContributorTodoItem(item)
+      showToast(copied ? `已确认并清除未读，${label} 的 IDE 处理指令已复制，请在本地 IDE / Agent 中执行。` : '已确认，但剪贴板复制失败，请允许访问剪贴板后重试。', !copied)
     })
   })
 

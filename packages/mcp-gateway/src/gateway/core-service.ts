@@ -880,7 +880,8 @@ export class CommunityMcpGatewayService {
       return `[标签变更 set_labels] ${[add, remove].filter(Boolean).join(' ') || '(无变更)'}`
     }
     if (op === 'addAssignee' || entry.kind === 'assign_reviewer') {
-      return `[指派责任人 assign_reviewer] @${String(p.login ?? '')}`
+      const login = String(p.login ?? '').trim()
+      return login ? `[指派责任人 assign_reviewer] @${login}` : '[指派责任人 assign_reviewer] 待手动指定负责人'
     }
     if (op === 'publishReview') {
       return `[发布代码评审 publishReview] headSha=${String(p.headSha ?? '')}`
@@ -1210,16 +1211,60 @@ export class CommunityMcpGatewayService {
       )
     } else if (scenario === 'reviewer_recommendation') {
       stepId = 'workflow-triage'
-      stepLabel = '分诊与指派'
-      programVerdictLabel = assigneeLogin ? `建议指派 @${assigneeLogin}` : (parsedComment?.verdict || '发布分诊通知')
+      const rawFailed = assigneeEntry?.payload.failedCandidates
+      const failedCandidates = Array.isArray(rawFailed)
+        ? rawFailed.map(v => String(v ?? '').trim()).filter(Boolean)
+        : []
+      const failureReason = typeof assigneeEntry?.payload.failureReason === 'string'
+        ? assigneeEntry.payload.failureReason.trim()
+        : ''
+      const draftReason = typeof assigneeEntry?.payload.reason === 'string'
+        ? assigneeEntry.payload.reason.trim()
+        : ''
+      const isTriageFailure = Boolean(failureReason || failedCandidates.length > 0 || /没有接受这次指派|不能分配|暂无法自指派|指派未生效/.test(draftReason))
+      stepLabel = isTriageFailure ? '分诊指派失败 · 指定负责人' : '分诊与指派'
+      programVerdictLabel = isTriageFailure
+        ? (failedCandidates.length > 0
+          ? `自动指派 ${failedCandidates.map(c => `@${c}`).join('、')} 失败，请指定其他负责人`
+          : '未匹配到模块负责人，请手动指定负责人')
+        : (assigneeLogin ? `建议指派 @${assigneeLogin}` : (parsedComment?.verdict || '发布分诊通知'))
       defaultOutcome = 'publish'
       options = [
-        { value: 'publish', label: '确认指派', shortLabel: '确认指派', description: '按当前指派对象执行', recommendedByAi: true },
+        {
+          value: 'publish',
+          label: isTriageFailure ? '确认并指派负责人' : '确认指派',
+          shortLabel: isTriageFailure ? '指派负责人' : '确认指派',
+          description: isTriageFailure
+            ? '将当前事项指派给下方指定的有效仓库负责人'
+            : '按当前指派对象执行',
+          recommendedByAi: true,
+        },
       ]
       if (assigneeEntry) {
-        editableFields.push({ key: 'assigneeLogin', label: '指派责任人', type: 'text', value: assigneeLogin, placeholder: '输入账号（不含 @）', group: 'primary' })
+        editableFields.push({
+          key: 'assigneeLogin',
+          label: isTriageFailure ? '指定其他负责人' : '指派责任人',
+          type: 'text',
+          value: assigneeLogin,
+          placeholder: '输入具备仓库权限的账号（不含 @）',
+          group: 'primary',
+        })
       }
-      pushStructuredCommentFields(assigneeLogin ? `已指派 @${assigneeLogin}` : '分诊确认')
+      if (isTriageFailure) {
+        const reasonLine = [
+          draftReason || (failedCandidates.length > 0 ? `自动指派 ${failedCandidates.map(c => `@${c}`).join('、')} 未生效。` : '当前未匹配到可自动指派的负责人。'),
+          failureReason ? `平台返回：${failureReason}` : '',
+        ].filter(Boolean).join(' ')
+        editableFields.push({
+          key: 'note',
+          label: '分诊失败说明 / 改派备注',
+          type: 'textarea',
+          value: reasonLine,
+          placeholder: '可选：补充改派原因',
+          group: 'advanced',
+        })
+      }
+      pushStructuredCommentFields(isTriageFailure ? programVerdictLabel : (assigneeLogin ? `已指派 @${assigneeLogin}` : '分诊确认'))
     } else if (scenario === 'pr_incremental_review') {
       stepId = 'review'
       stepLabel = 'PR 代码评审'

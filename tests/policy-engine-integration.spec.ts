@@ -5390,3 +5390,91 @@ it('issue_root_cause_dedup resolveDraft supports explicit close_current and keep
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('enqueues maintainer reassignment draft when triage fails, deduplicates, and passes assignedLogin on approval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-triage-reassign-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const assignedLogins: string[] = []
+  const resolvedEvents: Array<{ assignedLogin?: string; decision: string }> = []
+  const fakeForge = {
+    source: 'gitcode' as const,
+    hostLabel: 'GitCode',
+    repository: 'oss-compass-cann-demo/ops-nn',
+    login: 'cann-bot',
+    addAssignee: async (_num: number, login: string) => { assignedLogins.push(login) },
+    setLabels: async () => {},
+    comment: async () => {},
+    updateComment: async () => {},
+    closeIssue: async () => {},
+    closePull: async () => {},
+    merge: async () => ({ merged: true }),
+    load: async () => ({ number: 199, state: 'open', title: 't', body: '', user: { login: 'u1' }, labels: [], assignees: [] }),
+    comments: async () => [],
+    changedPaths: async () => [],
+    hasRepositoryWrite: async () => true,
+    maintainers: async () => '',
+    readFile: async () => undefined,
+    listDirectory: async () => [],
+    loadOpenPull: async () => undefined,
+    pullFiles: async () => [],
+    reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+    publishReview: async () => 0,
+    prepareReviewWorktree: async () => '/tmp',
+  }
+  const forges = new ForgeRegistry({ gitcode: () => fakeForge as never })
+  store.set(KV.policyEngine.panelOverlayYaml, [
+    'version: 2',
+    'service:',
+    '  rbac:',
+    '    admins:',
+    '      - eyehwan',
+    '    maintainers:',
+    '      - failed-user',
+    '      - eyehwan',
+    '      - compass-committer-test',
+  ].join('\n'))
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'oss-compass-cann-demo/ops-nn',
+    getForges: () => forges,
+    onDraftResolved: ev => { resolvedEvents.push({ assignedLogin: ev.assignedLogin, decision: ev.decision }) },
+  })
+  try {
+    const first = bridge.enqueueTriageReassignmentDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 199,
+      pull: false,
+      failedCandidates: ['failed-user'],
+      failureReason: 'GitCode 403: not a collaborator',
+      summary: '找到 @failed-user，但 GitCode 没有接受这次指派。',
+      authorLogin: 'compass-contributor-test',
+    })
+    expect(first.created).toBe(true)
+    expect(first.suggestedAssignee).toBe('eyehwan')
+
+    // Deduplicates repeated poll retries for the same target
+    const dup = bridge.enqueueTriageReassignmentDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 199,
+      pull: false,
+      failedCandidates: ['failed-user'],
+      summary: 'duplicate attempt',
+    })
+    expect(dup.created).toBe(false)
+    expect(dup.draftId).toBe(first.draftId)
+
+    const res = await bridge.resolveDraft({
+      draftId: first.draftId,
+      decision: 'approved',
+      operatorLogin: 'eyehwan',
+      override: { assigneeLogin: 'compass-committer-test' },
+    })
+    expect(res.ok).toBe(true)
+    expect(assignedLogins).toEqual(['compass-committer-test'])
+    expect(resolvedEvents).toEqual([{ assignedLogin: 'compass-committer-test', decision: 'approved' }])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

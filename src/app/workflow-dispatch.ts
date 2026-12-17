@@ -338,11 +338,18 @@ export class WorkflowDispatch {
         })
       }
     }
+    const hasPendingReassignDraft = Boolean(this.policyEngine?.listDrafts('pending', 200).some(d =>
+      d.repoKey === forge.repository
+      && d.scenarioId === 'reviewer_recommendation'
+      && (d.kind === 'assign_reviewer' || d.payload?.op === 'addAssignee')
+      && Number(d.payload?.targetNumber ?? d.payload?.number) === number
+      && Boolean(d.payload?.isPull ?? d.payload?.pull) === pull,
+    ))
     const assigned: string[] = []
-    let assignmentDeferred = false
+    let assignmentDeferred = hasPendingReassignDraft
     let placedOnPlatform = false
     let lastAssignError = ''
-    if (!saved?.login && chosen.length) {
+    if (!saved?.login && !hasPendingReassignDraft && chosen.length) {
       for (const candidate of chosen) {
         if (assignees.some(person => sameName(person.login, candidate))) { assigned.push(candidate); continue }
         try {
@@ -373,6 +380,20 @@ export class WorkflowDispatch {
             ? `唯一候选维护者 ${chosen.map(person => `@${person}`).join(' ')} 为当前 PR 作者，${forge.hostLabel} 禁止 PR 作者自指派为评审负责人。`
             : `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。`)
           : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条 ${placeLabel} 还不能分配。`
+      let reassignDraftQueued = false
+      if (!assigned.length && this.policyEngine) {
+        const queued = this.policyEngine.enqueueTriageReassignmentDraft({
+          repoKey: forge.repository,
+          source: forge.source,
+          number,
+          pull,
+          failedCandidates: chosen,
+          ...(lastAssignError ? { failureReason: lastAssignError.slice(0, 300) } : {}),
+          summary,
+          authorLogin: item.user.login,
+        })
+        reassignDraftQueued = Boolean(queued.draftId)
+      }
       const result = assigned.length
         ? `已指派负责人（${mentions}）`
         : chosen.length
@@ -382,11 +403,13 @@ export class WorkflowDispatch {
           : '未匹配到模块或兜底负责人'
       const nextStep = assigned.length
         ? `如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。`
-        : chosen.length
-          ? (selfAssignRejected
-            ? '请由其他维护者在评论区介入评审，或使用 `@智能体 转派给 @其他维护者` 指定评审负责人。'
-            : '如需继续，请检查仓库协作者权限，或由仓库维护者/管理员账号 @ 智能体介入。')
-          : '建议在仓库 `MAINTAINERS` 中补充对应模块负责人，或在管理面板配置兜底负责人。'
+        : reassignDraftQueued
+          ? '已通知维护者在协同面板「待决审批」中指定其他具备仓库权限的负责人，或由维护者在评论区使用 `@智能体 转派给 @其他维护者`。'
+          : chosen.length
+            ? (selfAssignRejected
+              ? '请由其他维护者在评论区介入评审，或使用 `@智能体 转派给 @其他维护者` 指定评审负责人。'
+              : '如需继续，请检查仓库协作者权限，或由仓库维护者/管理员账号 @ 智能体介入。')
+            : '建议在仓库 `MAINTAINERS` 中补充对应模块负责人，或在管理面板配置兜底负责人。'
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',
         checkName: '分诊与负责人指派（workflow-triage）',
@@ -400,6 +423,20 @@ export class WorkflowDispatch {
         ...(assigned.length || chosen.length ? { login: (assigned.length ? assigned : chosen).join(',') } : {}),
         ...(!assigned.length && lastAssignError ? { reason: lastAssignError.slice(0, 200) } : {}),
       }, source)
+    } else if (!noticeAlreadyDone && saved && !saved.login && !assigned.length && !assignmentDeferred && this.policyEngine) {
+      const summary = chosen.length
+        ? `找到 ${chosen.map(person => `@${person}`).join(' ')}，但 ${forge.hostLabel} 没有接受这次指派（该账号可能缺少对应仓库权限）。`
+        : `没有匹配的模块维护人，看板里也没有兜底负责人，所以这条 ${placeLabel} 还不能分配。`
+      this.policyEngine.enqueueTriageReassignmentDraft({
+        repoKey: forge.repository,
+        source: forge.source,
+        number,
+        pull,
+        failedCandidates: chosen,
+        ...(lastAssignError ? { failureReason: lastAssignError.slice(0, 300) } : {}),
+        summary,
+        authorLogin: item.user.login,
+      })
     } else if (!noticeAlreadyDone && saved && assigned.length && !saved.login) {
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',

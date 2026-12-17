@@ -286,6 +286,16 @@ export class Runtime extends Service implements SourceHost {
             cascadedCount: ev.cascadedCount,
           })
           this.sessions?.relay(reviewRelay.id, reviewRelay.text)
+          if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
+            && (ev.op === 'addAssignee' || ev.scenarioId === 'reviewer_recommendation') && ev.assignedLogin) {
+            const ownerKind = ev.isPull ? 'pull' : 'issue'
+            const ownerKey = ev.source === 'gitcode'
+              ? KV.gitcode.owner(`${ownerKind}:${ev.targetNumber}`)
+              : KV.workflow.owner(`${ownerKind}:${ev.targetNumber}`)
+            const priorOwner = store.get(ownerKey)
+            store.set(ownerKey, { ...(priorOwner ?? {}), login: ev.assignedLogin })
+            this.itemCache.delete(`${ev.source}:${ownerKind}:${ev.targetNumber}`)
+          }
           if (!ev.targetNumber || !ev.unblocksGate) return
           const kind = ev.isPull ? 'pull' : 'issue'
           this.itemCache.delete(`${ev.source}:${kind}:${ev.targetNumber}`)

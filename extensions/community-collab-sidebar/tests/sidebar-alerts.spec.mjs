@@ -2301,16 +2301,39 @@ test('contributor todo items without an explicit action button provide a 确定 
     const btn88 = document.querySelector('[data-contrib-confirm-ide="issue:88"]')
     const btn89 = document.querySelector('[data-contrib-confirm-ide="pr:89"]')
     const btn90 = document.querySelector('[data-contrib-confirm-ide="pr:90"]')
+    const ackBtn90 = document.querySelector('[data-contrib-ack-todo="pr:90"]')
     assert.ok(btn88, 'Issue todo without explicit action must show 确定 button')
     assert.equal(btn88.textContent.trim(), '确定')
     assert.ok(btn89, 'PR todo without explicit action must show 确定 button')
     assert.equal(btn90, null, 'PR todo that already has a CI fix action button should not duplicate 确定')
+    assert.ok(ackBtn90, 'PR todo with CI fix action must also offer a 确认 button to clear unread state')
+
+    // Seed an unread notification for issue #88 and confirm that clicking 确定 clears both todo unread badge and notice unread state
+    app.state.notificationsFeed = {
+      items: [{ ...notice('remediate:issue:88:init'), targetKind: 'issue', targetNumber: 88 }],
+      acknowledgedIds: [],
+    }
+    app.renderTabs()
+    assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '3')
 
     btn88.click()
     const sent = posted.find(m => m.type === 'sendToCodingAgent')
     assert.ok(sent, 'clicking 确定 in VS Code mode should send prompt to IDE Coding Agent')
     assert.match(sent.prompt, /Issue #88/)
     assert.match(sent.prompt, /预检通过后更新/)
+    assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '2', 'confirming issue #88 must decrement unread todo badge')
+    assert.ok(app.state.notificationsFeed.acknowledgedIds.includes('remediate:issue:88:init'), 'confirming todo must mark linked notice as read')
+    assert.ok(document.querySelector('[data-confirmed-todo-items]'), 'confirmed todo moves into collapsible confirmed section')
+
+    // Confirm PR #90 via its 确认 button -> unread badge decrements to 1
+    document.querySelector('[data-contrib-ack-todo="pr:90"]').click()
+    assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '1')
+
+    // If issue #88 receives a new remote update (fingerprint changes), it automatically resurfaces as unread todo
+    app.state.contributorOverview.items[0].updatedAt = '2026-12-18T00:00:00Z'
+    app.renderTabs()
+    app.renderActiveTab()
+    assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '2')
   } finally { hIde.window.close() }
 
   // 2) Twin Studio embedded mode: PR todo without explicit action dispatches structured prepare_ide_followup to CLI
