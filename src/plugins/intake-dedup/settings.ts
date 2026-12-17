@@ -15,7 +15,7 @@ export const DedupSettingsSchema = z.object({
   /** Automatically close high-confidence duplicate Issues (and block subsequent issue-check/triage). */
   autoCloseDuplicateIssue: z.boolean().default(true),
   /** Automatically consolidate high-confidence incremental Issues into the canonical Issue and close the secondary one. */
-  autoConsolidateIssue: z.boolean().default(false),
+  autoConsolidateIssue: z.boolean().default(true),
   /** Automatically close high-confidence duplicate PRs; when false, marks duplicate and skips auto-review without closing. */
   autoCloseDuplicatePull: z.boolean().default(false),
   /** Maximum historical repository Issues/PRs indexed in the local corpus for hybrid retrieval. */

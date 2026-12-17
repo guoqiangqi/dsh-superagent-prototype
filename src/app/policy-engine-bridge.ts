@@ -3,6 +3,7 @@
  * into `dsh-superagent` as Cordis service `ctx.policyEngine`, backed by `SqlitePolicyStateStore` and `HealthBoard`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { duplicateTargetNoticeComment } from '../plugins/intake-dedup/comment.ts'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
@@ -2982,6 +2983,22 @@ export class PolicyEngineBridge {
             deliveredOp = 'closeIssue'
           }
           closedByCompanion = true
+          const refSource = `${typeof existing.payload.body === 'string' ? existing.payload.body : ''}\n${typeof input.editedBody === 'string' ? input.editedBody : ''}`
+          const refNums = [...refSource.matchAll(/#([1-9]\d*)/g)]
+            .map(m => Number(m[1]))
+            .filter(n => Number.isSafeInteger(n) && n > 0 && n !== targetNumber)
+          const canonicalTargetNum = refNums[0]
+          if (canonicalTargetNum !== undefined && !isFrozen()) {
+            const targetNotice = duplicateTargetNoticeComment({
+              sourceNumber: targetNumber,
+              author: input.operatorLogin,
+              reason: `经维护者 @${input.operatorLogin} 审核确认与本单同根重复并已关闭。`,
+              closed: true,
+              pull: isPull,
+            })
+            await forge.comment(canonicalTargetNum, targetNotice, isPull).catch(err =>
+              this.log(`dedup close_current target notice #${canonicalTargetNum} failed: ${err instanceof Error ? err.message : String(err)}`))
+          }
           return false
         }
         let deliveryComplete = false

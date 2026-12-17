@@ -5246,9 +5246,11 @@ it('issue_root_cause_dedup resolveDraft supports explicit close_current and keep
       override: { outcome: 'close_current' },
     })
     expect(resClose.ok).toBe(true)
-    expect(events.map(e => e.op)).toEqual(['comment', 'setLabels', 'closeIssue'])
+    expect(events.map(e => e.op)).toEqual(['comment', 'setLabels', 'closeIssue', 'comment'])
     expect(events[1]!.args).toEqual([201, 'duplicate', 'dedup-override'])
     expect(events[2]!.args).toEqual([201, 'not_planned'])
+    expect(events[3]!.args[0]).toBe(122)
+    expect(String(events[3]!.args[1])).toContain('关联重复 Issue #201 通知')
     expect(deliveredEvents[0]).toEqual({ op: 'closeIssue', addLabels: ['duplicate'], removeLabels: ['dedup-override'] })
     expect(resolvedEvents[0]).toEqual({ outcome: 'close_current', unblocksGate: false, op: 'closeIssue' })
 

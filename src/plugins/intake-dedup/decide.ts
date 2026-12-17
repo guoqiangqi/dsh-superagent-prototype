@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { parseJsonObject } from '../../analysis/judge.ts'
 import { cleanSummary } from '../../analysis/normalize.ts'
 import type { CorpusItem, ScoredCandidate } from '../../analysis/retrieve.ts'
-import { consolidatedSourceComment, consolidatedTargetComment, duplicateComment, relatedComment } from './comment.ts'
+import { consolidatedSourceComment, consolidatedTargetComment, duplicateComment, duplicateTargetNoticeComment, relatedComment } from './comment.ts'
 import type { DedupSettings } from './settings.ts'
 
 export type DedupVerdict = 'accept' | 'related' | 'consolidate' | 'duplicate'
@@ -25,6 +25,8 @@ export interface DedupDecision {
   blocked: boolean
   /** True when the current Issue or PR should be closed. */
   closeCurrent: boolean
+  /** True when confidence is below `high` and a maintainer review should decide keep/close/independent. */
+  requiresReview?: boolean
   /** True when `duplicateLabel` should be applied to the current item. */
   addDuplicateLabel: boolean
   /** Canonical target item when `duplicate` or `consolidate`. */
@@ -121,12 +123,15 @@ export function decideDedup(input: {
     ...judgment.relatedNumbers.map(n => byNumber.get(n)).filter((item): item is CorpusItem => Boolean(item)),
   ].filter((item, idx, arr) => arr.findIndex(x => x.number === item.number && x.pull === item.pull) === idx)
 
-  // Safety downgrade: non-high confidence or missing target cannot close/consolidate.
+  // Safety downgrade: non-high confidence or missing target cannot auto-close/consolidate; route to maintainer review.
   if ((judgment.verdict === 'duplicate' || judgment.verdict === 'consolidate') && (judgment.confidence !== 'high' || !target)) {
     if (!related.length) return accept(judgment.reason)
-    const reason = judgment.reason || '检测到可能相关的历史条目，供参考。'
+    const reason = judgment.reason || '检测到可能相关的历史条目，供维护者审核确认去留。'
     return {
-      verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
+      verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false,
+      requiresReview: true,
+      ...(target ? { target } : {}),
+      related,
       comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
       reason,
     }
@@ -159,6 +164,16 @@ export function decideDedup(input: {
     return {
       verdict: 'duplicate', confidence: 'high', blocked, closeCurrent, addDuplicateLabel: true, target, related,
       comment: duplicateComment({ pull: current.pull, target, reason, closed: closeCurrent }),
+      ...(closeCurrent && target.state === 'open' ? {
+        targetComment: duplicateTargetNoticeComment({
+          sourceNumber: current.number,
+          sourceTitle: current.title,
+          author: current.author || 'contributor',
+          reason,
+          closed: closeCurrent,
+          pull: current.pull,
+        }),
+      } : {}),
       reason,
     }
   }
@@ -186,7 +201,9 @@ export function decideDedup(input: {
   if (!related.length) return accept(judgment.reason)
   const reason = judgment.reason || '检测到可能相关的历史 Issue/PR，供上下文参考。'
   return {
-    verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false, related,
+    verdict: 'related', confidence: judgment.confidence, blocked: false, closeCurrent: false, addDuplicateLabel: false,
+    ...(judgment.confidence !== 'high' ? { requiresReview: true } : {}),
+    related,
     comment: relatedComment({ pull: current.pull, items: related.map(item => ({ item })), reason, confidence: judgment.confidence }),
     reason,
   }

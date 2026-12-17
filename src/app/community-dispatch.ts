@@ -432,16 +432,16 @@ export class CommunityDispatch {
    * 2. Knowledge-base & resolved-history automatic first response.
    * Runs ONLY after `issue-check` passes (when enabled) so non-compliant issues must be revised before entering community response.
    */
-  async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
+  async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<{ readonly skipTriage: boolean }> {
     const s = this.settings()
-    if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return
+    if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return { skipTriage: false }
     const forge = this.forges.get(source)
-    if (!forge) return
+    if (!forge) return { skipTriage: false }
     try {
       const item = preloaded ?? await forge.load(number, false, this.signal)
-      if (item.state !== 'open') return
+      if (item.state !== 'open') return { skipTriage: false }
       const labels = (item.labels ?? []).map(l => l.name)
-      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return
+      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return { skipTriage: false }
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
@@ -451,8 +451,15 @@ export class CommunityDispatch {
       if (s.autoResponder.enabled) {
         await this.runAutoResponder(forge, corpusItem, verification)
       }
+      const skipTriage = Boolean(
+        verification
+        && verification.confidence === 'high'
+        && (verification.verdict === 'already_fixed' || verification.verdict === 'out_of_scope'),
+      )
+      return { skipTriage }
     } catch (error) {
       this.log(`autoRespondIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return { skipTriage: false }
     }
   }
 

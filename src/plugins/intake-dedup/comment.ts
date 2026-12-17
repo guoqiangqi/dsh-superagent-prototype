@@ -58,6 +58,31 @@ export function consolidatedSourceComment(input: {
   })
 }
 
+/** Notice posted on the canonical target Issue/PR when a duplicate Issue/PR is closed or linked to it. */
+export function duplicateTargetNoticeComment(input: {
+  sourceNumber: number
+  sourceTitle?: string
+  author: string
+  reason: string
+  closed: boolean
+  pull?: boolean
+}): string {
+  const kind = input.pull ? 'PR' : 'Issue'
+  const titlePart = input.sourceTitle ? `（${input.sourceTitle}）` : ''
+  return formatGovernanceReport({
+    heading: `关联重复 ${kind} #${input.sourceNumber} 通知`,
+    checkName: '查重与归并检测（intake-dedup）',
+    result: input.closed ? `已关联并关闭重复 ${kind} #${input.sourceNumber}` : `已关联同根 ${kind} #${input.sourceNumber}`,
+    summary: `来自 @${input.author} 提交的 ${kind} #${input.sourceNumber}${titlePart} 判定与本单同根重复：${input.reason}`,
+    details: [
+      `- **来源单**：${kind} #${input.sourceNumber}`,
+      `- **处置状态**：${input.closed ? '已标记 duplicate 并关闭，后续讨论统一收拢至本主单' : '已标记关联，保持跟踪'}`,
+    ],
+    nextStep: '维护者与相关贡献者可直接在本主单统一跟进，无需在多单重复沟通。',
+    marker: DEDUP_MARKER,
+  })
+}
+
 /** Incremental context summary appended onto the canonical target Issue during consolidation. */
 export function consolidatedTargetComment(input: {
   sourceNumber: number

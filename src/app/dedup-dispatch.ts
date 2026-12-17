@@ -12,6 +12,7 @@ import { KV } from '../kv.ts'
 import { allowedSender, type Settings } from '../policy.ts'
 import { recordDeveloperSignal } from '../plugins/intake-guard/profile.ts'
 import { DEDUP_MARKER, duplicateComment, relatedComment } from '../plugins/intake-dedup/comment.ts'
+import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import { decideDedup, dedupPrompt, parseDedupJudgment, type DedupDecision, type DedupVerdict } from '../plugins/intake-dedup/decide.ts'
 import type { IntakeDedup } from '../plugins/intake-dedup/plugin.ts'
 import type { DedupSettings } from '../plugins/intake-dedup/settings.ts'
@@ -55,6 +56,7 @@ export class DedupDispatch {
     private readonly isRosterMaintainer?: (forge: Forge, login: string) => Promise<boolean>,
     private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
     onClosedItem?: (forge: Forge, item: CorpusItem) => void,
+    private readonly policyEngine?: PolicyEngineBridge,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
@@ -260,14 +262,28 @@ export class DedupDispatch {
       decision = await this.verifyLiveTarget(forge, current, decision, effectiveConfig)
     }
 
-    if (decision.addDuplicateLabel) {
-      await forge.setLabels(number, config.duplicateLabel, '', this.signal, pull).catch(err =>
-        this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+    const compiledPolicy = this.policyEngine?.getCompiled(forge.repository)
+    const dedupEgressMode = compiledPolicy?.egress?.scenarios?.issue_root_cause_dedup
+    const autoExecuteHighConfidence = Boolean(
+      decision.verdict !== 'accept'
+      && decision.confidence === 'high'
+      && this.policyEngine
+      && (dedupEgressMode === 'auto' || dedupEgressMode === 'draft'),
+    )
+    const policyActor = compiledPolicy?.service.rbac.admins[0] ?? compiledPolicy?.service.rbac.maintainers[0] ?? 'system-policy'
+    const runWithHighConfidenceMandate = async <T>(
+      targetNum: number,
+      targetPull: boolean,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      if (!autoExecuteHighConfidence || !this.policyEngine) return fn()
+      return this.policyEngine.withExplicitMandate(
+        policyActor,
+        { targetNumber: targetNum, isPull: targetPull, scenarioId: 'issue_root_cause_dedup' },
+        fn,
+      )
     }
-    if (decision.targetComment && decision.target) {
-      await forge.comment(decision.target.number, decision.targetComment, decision.target.pull, this.signal).catch(err =>
-        this.log(`dedup target comment #${decision.target!.number} failed: ${err instanceof Error ? err.message : String(err)}`))
-    }
+
     const relatedTargets = [...new Set(decision.related.map(r => r.number))].sort((a, b) => a - b)
     const priorRelated = [...new Set(prior?.relatedTargets ?? [])].sort((a, b) => a - b)
     const sameRelatedHint = (
@@ -282,19 +298,41 @@ export class DedupDispatch {
       && Boolean(decision.target?.number)
       && prior?.target === decision.target?.number
     )
-    if (decision.comment && !sameRelatedHint) {
-      const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
-      await this.publishComment(forge, number, pull, comments, decision.comment)
+    await runWithHighConfidenceMandate(number, pull, async () => {
+      if (decision.addDuplicateLabel) {
+        await forge.setLabels(number, config.duplicateLabel, '', this.signal, pull).catch(err =>
+          this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+      }
+      if (decision.comment && !sameRelatedHint) {
+        const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+        await this.publishComment(forge, number, pull, comments, decision.comment)
+      }
+      if (decision.closeCurrent) {
+        if (pull) await forge.closePull(number, this.signal)
+        else await forge.closeIssue(number, 'not_planned', this.signal)
+        // Update local corpus state & duplicate label immediately so subsequent items see this one is already closed as duplicate.
+        const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
+          ? [...current.labels, config.duplicateLabel]
+          : current.labels
+        this.sync.upsertItem(forge, { ...current, state: 'closed', labels: nextLabels })
+      }
+    })
+    if (decision.targetComment && decision.target) {
+      await runWithHighConfidenceMandate(decision.target.number, decision.target.pull, async () => {
+        await forge.comment(decision.target!.number, decision.targetComment!, decision.target!.pull, this.signal).catch(err =>
+          this.log(`dedup target comment #${decision.target!.number} failed: ${err instanceof Error ? err.message : String(err)}`))
+      })
     }
-    if (decision.closeCurrent) {
-      if (pull) await forge.closePull(number, this.signal)
-      else await forge.closeIssue(number, 'not_planned', this.signal)
-      // Update local corpus state & duplicate label immediately so subsequent items see this one is already closed as duplicate.
-      const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
-        ? [...current.labels, config.duplicateLabel]
-        : current.labels
-      this.sync.upsertItem(forge, { ...current, state: 'closed', labels: nextLabels })
-    }
+
+    // Low/medium-confidence dedup awaiting Maintainer review in `draft` mode blocks downstream
+    // `issue-check` & `triageIssue` until the Maintainer decides whether to close or keep the item.
+    const pendingHumanReviewBlock = Boolean(
+      decision.requiresReview
+      && decision.verdict !== 'accept'
+      && !decision.closeCurrent
+      && dedupEgressMode === 'draft',
+    )
+    const effectiveBlocked = decision.blocked || pendingHumanReviewBlock
 
     this.corpus.recordMetric(forge.source, forge.repository, {
       evaluated: 1,
@@ -310,7 +348,7 @@ export class DedupDispatch {
       kind: pull ? 'pull' : 'issue',
       number,
       outcome: decision.verdict,
-      blocked: decision.blocked,
+      blocked: effectiveBlocked,
       savedWork: decision.blocked,
       detail: decision.reason,
     })
@@ -328,7 +366,7 @@ export class DedupDispatch {
 
     const targetNumber = decision.target?.number
     this.store.set(key, {
-      fingerprint, verdict: decision.verdict, blocked: decision.blocked,
+      fingerprint, verdict: decision.verdict, blocked: effectiveBlocked,
       ...(headSha ? { headSha } : {}),
       ...(relatedTargets.length ? { relatedTargets } : {}),
       ...(decision.closeCurrent ? { closed: true } : prior?.closed ? { closed: true } : {}),
@@ -336,14 +374,14 @@ export class DedupDispatch {
     })
     if (decision.verdict !== 'accept') {
       const relay = dedupRelay({
-        source: forge.source, number, pull, verdict: decision.verdict, blocked: decision.blocked, closed: decision.closeCurrent,
+        source: forge.source, number, pull, verdict: decision.verdict, blocked: effectiveBlocked, closed: decision.closeCurrent,
         ...(targetNumber ? { target: targetNumber } : {}),
         related: decision.related.map(r => r.number),
         reason: decision.reason,
       })
       this.tell?.(relay.id, relay.text)
     }
-    return { verdict: decision.verdict, blocked: decision.blocked, ...(targetNumber ? { target: targetNumber } : {}) }
+    return { verdict: decision.verdict, blocked: effectiveBlocked, ...(targetNumber ? { target: targetNumber } : {}) }
   }
 
   /**

@@ -917,7 +917,8 @@ export class Runtime extends Service implements SourceHost {
         (forge, item) => {
           const closedState = item.state === 'merged' ? 'merged' : 'closed'
           reconcileTargetClosed(forge.source, forge.repository, item.number, Boolean(item.pull), closedState)
-        })
+        },
+        policyEngine)
       const wakeWorker = (source: 'github' | 'gitcode', number: number, headSha: string, payload: Record<string, unknown>): boolean => {
         const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, true), `gitcode:${number}`] : [`github:${number}`]
         const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
@@ -1066,12 +1067,21 @@ export class Runtime extends Service implements SourceHost {
             const checkKey = host === 'gitcode' ? KV.gitcode.check(String(number)) : KV.issueCheck.result(String(number))
             if (!store.get(checkKey)?.passed) return
           }
+          const activeRepo = forges.get(host)?.repository?.toLowerCase()
+          const hasPendingDedupDraft = policyEngine.listDrafts('pending').some(d =>
+            (!activeRepo || d.repoKey.toLowerCase() === activeRepo)
+            && d.scenarioId === 'issue_root_cause_dedup'
+            && !Boolean(d.payload.isPull ?? d.payload.pull)
+            && Number(d.payload.targetNumber ?? d.payload.number) === number,
+          )
+          if (hasPendingDedupDraft) return
           const item = await loadCachedItem(number, false, host)
           await runItemGate(number, host, false, item, async () => {
-            await community.autoRespondIssue(number, host, item)
+            const autoResp = await community.autoRespondIssue(number, host, item)
             this.itemCache.delete(`${host}:issue:${number}`)
             await community.labelIssue(number, host)
             this.itemCache.delete(`${host}:issue:${number}`)
+            if (autoResp?.skipTriage) return
             await workflow.triageIssue(number, host)
           })
         },

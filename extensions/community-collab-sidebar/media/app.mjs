@@ -665,9 +665,14 @@ async function apiFetch(path, options = {}) {
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    const err = new Error(data.error || `HTTP ${res.status}`)
-    err.code = data.code
+    const code = data.code || (typeof data.error === 'string' && /^[A-Z0-9_]+$/.test(data.error) ? data.error : undefined)
+    const msg = data.message || (code === 'STALE_STAGE' ? '舞台已复位或服务已刷新，正在自动重载面板…' : data.error) || `HTTP ${res.status}`
+    const err = new Error(msg)
+    err.code = code
     err.status = res.status
+    if (code === 'STALE_STAGE' && twinProxy && typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+      setTimeout(() => { try { window.location.reload() } catch {} }, 900)
+    }
     throw err
   }
   return data
