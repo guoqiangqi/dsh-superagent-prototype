@@ -727,4 +727,116 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('retries transient empty/error model analysis and HTTP 429 writes before failing open, and records error events on exhaustion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dedup-retry-'))
+    try {
+      const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+      corpus.upsert('gitcode', 'demo/ops-nn', [{
+        number: 236, pull: false, state: 'closed', author: 'alice', labels: [],
+        title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+        body: 'In norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686 setEpsTiling uses OP_CHECK_NULL_WITH_CONTEXT.',
+      }])
+      const liveItems = new Map<number, ForgeItem>([
+        [236, {
+          number: 236, state: 'closed',
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'In norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686 setEpsTiling uses OP_CHECK_NULL_WITH_CONTEXT.',
+          user: { login: 'alice' }, labels: [], assignees: [],
+        }],
+        [241, {
+          number: 241, state: 'open',
+          title: '[Bug-Report|缺陷反馈]: fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: '在 norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686 中 static bool setEpsTiling 误用 OP_CHECK_NULL_WITH_CONTEXT 返回 ge::GRAPH_FAILED。',
+          user: { login: 'contrib' }, labels: [], assignees: [],
+        }],
+        [242, {
+          number: 242, state: 'open',
+          title: '[Bug-Report|缺陷反馈]: fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling #2',
+          body: '在 norm/rms_norm/op_host/rms_norm_tiling.cpp:677-686 中 static bool setEpsTiling 误用 OP_CHECK_NULL_WITH_CONTEXT 返回 ge::GRAPH_FAILED。',
+          user: { login: 'contrib' }, labels: [], assignees: [],
+        }],
+      ])
+      let commentAttempts = 0
+      let closeAttempts = 0
+      const closedIssues: number[] = []
+      const forge: Forge = {
+        source: 'gitcode', hostLabel: 'GitCode', repository: 'demo/ops-nn', login: 'bot',
+        load: async (num) => {
+          const item = liveItems.get(num)
+          if (!item) throw new Error('404 Not Found')
+          return item
+        },
+        listRecent: async () => [],
+        comments: async () => [],
+        changedPaths: async () => [],
+        hasRepositoryWrite: async () => true,
+        maintainers: async () => '',
+        readFile: async () => undefined,
+        listDirectory: async () => [],
+        comment: async () => {
+          commentAttempts += 1
+          if (commentAttempts === 1) throw new Error('GitCode 429: Threshold: 250 times per user per minute')
+        },
+        updateComment: async () => {},
+        addAssignee: async () => {},
+        setLabels: async () => {},
+        closeIssue: async (num) => {
+          closeAttempts += 1
+          if (closeAttempts === 1) throw new Error('GitCode 429: Threshold: 250 times per user per minute')
+          closedIssues.push(num)
+        },
+        closePull: async () => {},
+        merge: async () => ({ merged: true }),
+        loadOpenPull: async () => undefined,
+        pullFiles: async () => [],
+        reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+        publishReview: async () => 0,
+        prepareReviewWorktree: async () => '/tmp',
+      }
+      const forges = new ForgeRegistry({ gitcode: () => forge })
+      const kv = new Map<string, unknown>()
+      const store = { get: (k: string) => kv.get(k), set: (k: string, v: unknown) => { kv.set(k, v) }, delete: (k: string) => { kv.delete(k) } } as any
+      const ctx = new Context()
+      ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+      let analyzeCalls241 = 0
+      let analyzeCalls242 = 0
+      ctx.reflect.provide('superagentDedup', {
+        analyze: async (_model: unknown, prompt: string) => {
+          const parsed = JSON.parse(prompt) as { current: { number: number } }
+          if (parsed.current.number === 241) {
+            analyzeCalls241 += 1
+            if (analyzeCalls241 === 1) return ''
+            if (analyzeCalls241 === 2) throw new Error('transient network timeout')
+            return JSON.stringify({ verdict: 'duplicate', confidence: 'high', target: 236, related: [], reason: '与 #236 同为 rms_norm setEpsTiling 缺陷' })
+          }
+          analyzeCalls242 += 1
+          return 'not-json'
+        },
+      })
+      const settings = SettingsSchema.parse({ dedup: { enabled: true, autoCloseDuplicateIssue: true } })
+      const dispatch = new DedupDispatch(
+        ctx, () => ({} as Commands), store, () => settings, new AbortController().signal, () => {},
+        undefined, forges, corpus, undefined, undefined, undefined, undefined, undefined, [1, 1],
+      )
+
+      const outcome241 = await dispatch.run(241, false, 'gitcode', liveItems.get(241))
+      expect(analyzeCalls241).toBe(3)
+      expect(commentAttempts).toBe(2)
+      expect(closeAttempts).toBe(2)
+      expect(outcome241).toMatchObject({ verdict: 'duplicate', blocked: true, target: 236 })
+      expect(closedIssues).toEqual([241])
+
+      const outcome242 = await dispatch.run(242, false, 'gitcode', liveItems.get(242))
+      expect(analyzeCalls242).toBe(3)
+      expect(outcome242).toMatchObject({ verdict: 'accept', blocked: false })
+      expect(kv.has('gitcode-dedup:issue:242')).toBe(false)
+      const events242 = corpus.listPipelineEventsForTarget('gitcode', 'demo/ops-nn', 'issue', 242).events
+        .filter(e => e.plugin === 'intake-dedup')
+      expect(events242.some(e => e.outcome === 'error' && e.detail.includes('3 attempt(s)'))).toBe(true)
+      corpus.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

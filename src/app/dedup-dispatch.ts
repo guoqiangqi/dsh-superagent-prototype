@@ -20,6 +20,27 @@ import { dedupRelay } from './notices.ts'
 import type { Store } from './store.ts'
 
 const OVERRIDE_LABEL = 'dedup-override'
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_500]
+
+function isTransientDedupError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '')
+  return /\b(?:429|500|502|503|504)\b|rate.?limit|too large|timeout|timed out|ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg)
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export interface DedupRunOutcome {
   verdict: DedupVerdict
@@ -57,6 +78,7 @@ export class DedupDispatch {
     private readonly policyDecide?: (req: { trigger: 'issue.opened' | 'pr.opened'; actorLogin: string; scenarioId: 'issue_root_cause_dedup' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
     onClosedItem?: (forge: Forge, item: CorpusItem) => void,
     private readonly policyEngine?: PolicyEngineBridge,
+    private readonly retryDelaysMs: readonly number[] = DEFAULT_RETRY_DELAYS_MS,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.ownsCorpus = !corpus
@@ -80,7 +102,21 @@ export class DedupDispatch {
     const next = prev.catch(() => undefined).then(async () => {
       try { return await this.once(forge, number, pull, config, preloaded) }
       catch (error) {
-        this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+        const errMsg = error instanceof Error ? error.message : String(error)
+        this.log(`intake-dedup ${source} ${pull ? 'PR' : 'issue'} #${number} failed: ${errMsg}`)
+        try {
+          this.corpus.recordEvent({
+            source: forge.source,
+            repo: forge.repository,
+            plugin: 'intake-dedup',
+            kind: pull ? 'pull' : 'issue',
+            number,
+            outcome: 'error',
+            blocked: false,
+            savedWork: false,
+            detail: errMsg.slice(0, 300),
+          })
+        } catch { /* ignore audit write failure */ }
         return { verdict: 'accept' as const, blocked: false }
       } finally {
         this.running.delete(lockKey)
@@ -262,10 +298,43 @@ export class DedupDispatch {
       return { verdict: 'accept', blocked: false }
     }
 
-    const raw = await dedupPlugin.analyze(model, dedupPrompt(current, candidates), this.signal)
-    const judgment = parseDedupJudgment(raw, number, candidates)
+    const prompt = dedupPrompt(current, candidates)
+    let judgment: ReturnType<typeof parseDedupJudgment> = null
+    let lastAnalyzeFailure = ''
+    const totalAttempts = 1 + this.retryDelaysMs.length
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
+      if (this.signal.aborted) break
+      try {
+        const raw = await dedupPlugin.analyze(model, prompt, this.signal)
+        judgment = parseDedupJudgment(raw, number, candidates)
+        if (judgment) break
+        lastAnalyzeFailure = `empty or unparseable model output (${raw.length} chars)`
+      } catch (err) {
+        if (this.signal.aborted) throw err
+        lastAnalyzeFailure = err instanceof Error ? err.message : String(err)
+      }
+      if (attempt < this.retryDelaysMs.length) {
+        const waitMs = this.retryDelaysMs[attempt] ?? 1_500
+        this.log(`intake-dedup ${forge.source} ${pull ? 'PR' : 'issue'} #${number} attempt ${attempt + 1}/${totalAttempts} failed (${lastAnalyzeFailure}); retrying in ${waitMs}ms`)
+        await sleepWithAbort(waitMs, this.signal)
+      }
+    }
     if (!judgment) {
-      // Unparseable/empty model output: fail open without permanently caching `accept` so a retry can re-evaluate.
+      // Unparseable/empty model output or transient model failure after retries:
+      // record observable error event and fail open without permanently caching `accept`.
+      const detail = `analyze failed after ${totalAttempts} attempt(s): ${lastAnalyzeFailure || 'unparseable output'}`.slice(0, 300)
+      this.log(`intake-dedup ${forge.source} ${pull ? 'PR' : 'issue'} #${number} ${detail}`)
+      this.corpus.recordEvent({
+        source: forge.source,
+        repo: forge.repository,
+        plugin: 'intake-dedup',
+        kind: pull ? 'pull' : 'issue',
+        number,
+        outcome: 'error',
+        blocked: false,
+        savedWork: false,
+        detail,
+      })
       return { verdict: 'accept', blocked: false }
     }
     const effectiveConfig: DedupSettings = reopenedAfterClose
@@ -318,18 +387,32 @@ export class DedupDispatch {
       && Boolean(decision.target?.number)
       && prior?.target === decision.target?.number
     )
+    const withTransientRetry = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+      let lastErr: unknown
+      for (let attempt = 0; attempt <= this.retryDelaysMs.length; attempt++) {
+        try { return await fn() }
+        catch (err) {
+          lastErr = err
+          if (this.signal.aborted || !isTransientDedupError(err) || attempt >= this.retryDelaysMs.length) throw err
+          const waitMs = this.retryDelaysMs[attempt] ?? 1_500
+          this.log(`dedup ${label} ${forge.source} #${number} hit transient error; retrying in ${waitMs}ms`)
+          await sleepWithAbort(waitMs, this.signal)
+        }
+      }
+      throw lastErr
+    }
     await runWithHighConfidenceMandate(number, pull, async () => {
       if (decision.addDuplicateLabel) {
-        await forge.setLabels(number, config.duplicateLabel, '', this.signal, pull).catch(err =>
+        await withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)).catch(err =>
           this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
       }
       if (decision.comment && !sameRelatedHint) {
         const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
-        await this.publishComment(forge, number, pull, comments, decision.comment)
+        await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
       }
       if (decision.closeCurrent) {
-        if (pull) await forge.closePull(number, this.signal)
-        else await forge.closeIssue(number, 'not_planned', this.signal)
+        if (pull) await withTransientRetry('closePull', () => forge.closePull(number, this.signal))
+        else await withTransientRetry('closeIssue', () => forge.closeIssue(number, 'not_planned', this.signal))
         // Update local corpus state & duplicate label immediately so subsequent items see this one is already closed as duplicate.
         const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
           ? [...current.labels, config.duplicateLabel]
