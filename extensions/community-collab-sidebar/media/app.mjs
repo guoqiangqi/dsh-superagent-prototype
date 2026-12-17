@@ -3014,6 +3014,19 @@ function renderContributorWorkTab(container) {
     if (/查重|同根|重复/.test(`${item.statusSummary || ''} ${item.waitingReason || ''}`)) return { stepId: 'intake-dedup', stepLabel: '同根查重与归并' }
     return null
   }
+  const buildContributorIdeFollowupPrompt = (item) => {
+    const label = item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`
+    const titlePart = item.title ? `（${item.title}）` : ''
+    if (item.kind === 'issue' && (item.remediationAction?.action === 'fix_issue_template' || /规范|缺项|模板|待补充|待整改/.test(item.statusSummary || ''))) {
+      return `请参考检查结果补齐 ${label}${titlePart} 的缺失内容并本地预检通过后更新。`
+    }
+    if (item.kind === 'pr') {
+      const detail = item.nextContributorAction || item.waitingReason || item.statusSummary || '按规范检查意见补齐描述与关联信息'
+      return `请在 IDE 中处理 ${label}${titlePart}：${detail}。完成后更新提交。`
+    }
+    const detail = item.nextContributorAction || item.waitingReason || item.statusSummary || '按检查意见补充并更新原帖'
+    return `请在 IDE 中处理 ${label}${titlePart}：${detail}。`
+  }
   const renderWorkCard = (item) => {
     const isClosed = isTerminalItem(item)
     const isMerged = item.state === 'merged' || /已合入/.test(item.statusSummary || '')
@@ -3023,6 +3036,13 @@ function renderContributorWorkTab(container) {
     const actionDesc = needsAction ? describeContributorActionItem(item) : null
     const embeddedIssue = twinPlugin && item.kind === 'issue' && !isClosed
     const fixButton = isClosed ? '' : twinActionButton(item.kind, item.number, state.repo, item.remediationAction)
+    const hasExplicitActionButton = Boolean(
+      fixButton
+      || hasPrReviewAction
+      || (!isClosed && item.mergeConflict && item.mergeConflictAction)
+      || (!isClosed && item.ciDiagnosis),
+    )
+    const showConfirmIdeButton = !isClosed && needsAction && !hasExplicitActionButton
     const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
     const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
@@ -3092,6 +3112,11 @@ function renderContributorWorkTab(container) {
         `}
 
         <div class="btn-row">
+          ${showConfirmIdeButton ? `
+            <button class="btn primary" type="button" data-contrib-confirm-ide="${esc(item.kind)}:${esc(item.number)}" data-contrib-confirm-prompt="${esc(buildContributorIdeFollowupPrompt(item))}" title="确认并交由 IDE / 本地 Agent 执行下一步动作">
+              确定
+            </button>
+          ` : ''}
           <button class="btn" type="button" data-thread-id="${esc(`${item.kind}:${item.number}`)}" data-contrib-view-thread="${esc(item.kind)}:${esc(item.number)}">
             查看原帖评论与详情 (#${esc(item.number)})
           </button>
@@ -3234,6 +3259,32 @@ function renderContributorWorkTab(container) {
         btn.disabled = false
         renderGate.flush(isEditing(document.activeElement))
       }
+    })
+  })
+
+  container.querySelectorAll('[data-contrib-confirm-ide]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const [kind, numStr] = (btn.dataset.contribConfirmIde || '').split(':')
+      const num = Number(numStr)
+      const label = kind === 'pr' ? `PR #${num}` : `Issue #${num}`
+      if (twinPlugin && state.repo === bootstrap.primaryRepo && Number.isSafeInteger(num) && num > 0) {
+        sendTwinAction(btn, 'prepare_ide_followup', kind, num)
+        return
+      }
+      const prompt = btn.dataset.contribConfirmPrompt
+      if (!prompt?.trim()) {
+        showToast('未生成 IDE 下一步指令，请刷新待办后重试。', true)
+        return
+      }
+      if (vscodeApi) {
+        vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
+        showToast(`已确认，已交由 IDE 处理 ${label}。`)
+        flashCopyButton(btn, '已交由 IDE')
+        return
+      }
+      const copied = await copyTextToClipboard(prompt)
+      if (copied) flashCopyButton(btn, '已复制 IDE 指令')
+      showToast(copied ? `已确认，${label} 的 IDE 处理指令已复制，请在本地 IDE / Agent 中执行。` : '复制失败，请允许访问剪贴板后重试。', !copied)
     })
   })
 

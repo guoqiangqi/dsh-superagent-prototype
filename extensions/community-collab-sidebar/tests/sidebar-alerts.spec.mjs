@@ -2231,3 +2231,130 @@ test('decision view links tightly with active list: switches on click, auto-clos
     assert.ok(!document.querySelector('#decisionStage.decision-open'), 'evidence card must auto-close on non-item tabs')
   } finally { window.close() }
 })
+
+test('contributor todo items without an explicit action button provide a 确定 button for IDE follow-up', async () => {
+  // 1) VS Code IDE mode: Issue/PR pending contributor IDE action renders 确定 and sends prompt to Coding Agent
+  const hIde = domHarness({ hostState: {} })
+  try {
+    const { document, app, posted } = hIde
+    const viewer = { login: 'alice', platform: 'gitcode', role: 'contributor', capabilities: {} }
+    Object.assign(app.state, {
+      viewer,
+      activeTab: 'my-work',
+      notificationsFeed: { items: [], acknowledgedIds: [] },
+      contributorOverview: {
+        viewer,
+        repository: context.repository,
+        items: [
+          {
+            kind: 'issue',
+            number: 88,
+            state: 'open',
+            stage: 'I0',
+            title: '缺少重现步骤与日志',
+            statusSummary: '规范检查未通过，待补充必填项',
+            waitingReason: '缺少环境信息与重现步骤',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: '请补齐必填项后更新原帖',
+            appealEntry: { available: false, instruction: '' },
+          },
+          {
+            kind: 'pr',
+            number: 89,
+            state: 'open',
+            stage: 'P1',
+            title: 'fix: missing linked issue',
+            statusSummary: 'PR 规范检查未通过，待整改',
+            waitingReason: '缺少关联 Issue 说明',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: '请补充 Fixes #N 关联单号',
+            appealEntry: { available: false, instruction: '' },
+          },
+          {
+            kind: 'pr',
+            number: 90,
+            state: 'open',
+            stage: 'P3',
+            title: 'has ci diagnosis already',
+            statusSummary: 'CI 失败待修复',
+            waitingReason: 'GATE-CXX-109 失败',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: '修复对齐问题',
+            appealEntry: { available: false, instruction: '' },
+            ciDiagnosis: {
+              category: 'code_failure',
+              gateRuleId: 'GATE-CXX-109',
+              jobName: 'ut',
+              summary: 'alignment fail',
+              affectedFiles: ['a.cpp'],
+              suggestedFix: 'align 32B',
+              localCodingAgentCommand: 'fix a.cpp',
+            },
+          },
+        ],
+      },
+    })
+    app.renderActiveTab()
+    const btn88 = document.querySelector('[data-contrib-confirm-ide="issue:88"]')
+    const btn89 = document.querySelector('[data-contrib-confirm-ide="pr:89"]')
+    const btn90 = document.querySelector('[data-contrib-confirm-ide="pr:90"]')
+    assert.ok(btn88, 'Issue todo without explicit action must show 确定 button')
+    assert.equal(btn88.textContent.trim(), '确定')
+    assert.ok(btn89, 'PR todo without explicit action must show 确定 button')
+    assert.equal(btn90, null, 'PR todo that already has a CI fix action button should not duplicate 确定')
+
+    btn88.click()
+    const sent = posted.find(m => m.type === 'sendToCodingAgent')
+    assert.ok(sent, 'clicking 确定 in VS Code mode should send prompt to IDE Coding Agent')
+    assert.match(sent.prompt, /Issue #88/)
+    assert.match(sent.prompt, /预检通过后更新/)
+  } finally { hIde.window.close() }
+
+  // 2) Twin Studio embedded mode: PR todo without explicit action dispatches structured prepare_ide_followup to CLI
+  const twin = { stageGeneration: 1, role: 'contributor', stageId: 'stage-a', primaryRepo: context.repository }
+  const hTwin = domHarness({ twin })
+  try {
+    const { document, app, posted } = hTwin
+    const viewer = { login: 'alice', platform: 'gitcode', role: 'contributor', capabilities: {} }
+    Object.assign(app.state, {
+      viewer,
+      activeTab: 'my-work',
+      notificationsFeed: { items: [], acknowledgedIds: [] },
+      contributorOverview: {
+        viewer,
+        repository: context.repository,
+        items: [
+          {
+            kind: 'pr',
+            number: 91,
+            state: 'open',
+            stage: 'P1',
+            title: 'unprechecked PR',
+            statusSummary: 'PR 规范检查未通过，待整改',
+            waitingReason: '缺少关联 Issue',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: '请补齐 PR 描述并关联 Issue',
+            appealEntry: { available: false, instruction: '' },
+          },
+        ],
+      },
+    })
+    app.renderActiveTab()
+    const btn91 = document.querySelector('[data-contrib-confirm-ide="pr:91"]')
+    assert.ok(btn91, 'Twin Studio PR todo without explicit action must show 确定 button')
+    btn91.click()
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].msg.type, 'twin:dispatch')
+    assert.deepEqual(JSON.parse(JSON.stringify(posted[0].msg.target)), {
+      action: 'prepare_ide_followup',
+      kind: 'pr',
+      number: 91,
+      platform: 'gitcode',
+      repository: context.repository,
+    })
+  } finally { hTwin.window.close() }
+})
