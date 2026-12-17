@@ -284,10 +284,10 @@ export class DedupDispatch {
 
     const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
     // Never treat a closed flood/rate-limited rejection, an already-closed duplicate child,
-    // or an abandoned unmerged closed PR (`state === 'closed'`, not `'merged'`) as a canonical target.
+    // or a non-open PR (`closed` or already `merged`) as a canonical PR dedup target.
     const dupLabelLower = config.duplicateLabel.toLowerCase()
     const candidates = rawCandidates.filter(c => {
-      if (c.item.pull && c.item.state === 'closed') return false
+      if (c.item.pull && c.item.state !== 'open') return false
       if (c.item.state !== 'open' && c.item.labels.some(l => {
         const low = l.toLowerCase()
         return low === 'rate-limited' || low === dupLabelLower
@@ -573,7 +573,7 @@ export class DedupDispatch {
       }
       return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
     }
-    const liveState = live.state === 'open' ? 'open' : 'closed'
+    const liveState = live.state === 'open' ? 'open' : (target.pull && live.merged ? 'merged' : 'closed')
     const refreshedTarget: CorpusItem = {
       ...target,
       title: live.title || target.title,
@@ -582,6 +582,11 @@ export class DedupDispatch {
       labels: (live.labels ?? []).map(l => l.name),
     }
     this.sync.upsertItem(forge, refreshedTarget)
+
+    // Never block a new PR as a duplicate of an already-closed or already-merged PR.
+    if (current.pull && refreshedTarget.pull && liveState !== 'open') {
+      return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
+    }
 
     // Never close/mark current as duplicate of an item that is itself already labeled duplicate (live race guard).
     const dupLabel = settings.duplicateLabel.toLowerCase()
@@ -654,10 +659,11 @@ export class DedupDispatch {
           ...cand,
           title: loaded.title || cand.title,
           body: loaded.body ?? cand.body,
-          state: loaded.state === 'open' ? 'open' : 'closed',
+          state: loaded.state === 'open' ? 'open' : (cand.pull && loaded.merged ? 'merged' : 'closed'),
           labels: (loaded.labels ?? []).map(l => l.name),
         }
         this.sync.upsertItem(forge, refreshed)
+        if (current.pull && refreshed.pull && refreshed.state !== 'open') continue
         verified.push(refreshed)
         if (verified.length >= Math.max(1, Math.min(decision.related.length, 3))) break
       } catch (err) {
