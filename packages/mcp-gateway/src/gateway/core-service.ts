@@ -879,6 +879,10 @@ export class CommunityMcpGatewayService {
       const remove = typeof p.remove === 'string' && p.remove ? `-${p.remove}` : ''
       return `[标签变更 set_labels] ${[add, remove].filter(Boolean).join(' ') || '(无变更)'}`
     }
+    if (op === 'startAssistedFix') {
+      const files = Array.isArray(p.suspectFiles) ? p.suspectFiles.map(String).filter(Boolean) : []
+      return `[文档类自动修复启动审批] ${files.length ? `目标文档：${files.join(', ')}` : '审批通过后启动文档自动修复并提交 PR'}`
+    }
     if (op === 'addAssignee' || entry.kind === 'assign_reviewer') {
       const login = String(p.login ?? '').trim()
       return login ? `[指派责任人 assign_reviewer] @${login}` : '[指派责任人 assign_reviewer] 待手动指定负责人'
@@ -1209,6 +1213,40 @@ export class CommunityMcpGatewayService {
         { key: 'addLabels', label: '添加标签', type: 'text', value: addLabels, placeholder: 'duplicate / dedup-override', group: 'primary' },
         { key: 'removeLabels', label: '移除标签', type: 'text', value: removeLabels, placeholder: '需移除的标签', group: 'primary' },
       )
+    } else if (entry.payload.op === 'startAssistedFix') {
+      stepId = 'assisted-fix'
+      stepLabel = '文档类自动修复 · 启动审批'
+      const files = Array.isArray(entry.payload.suspectFiles)
+        ? entry.payload.suspectFiles.map(v => String(v ?? '').trim()).filter(Boolean)
+        : []
+      const defaultInstruction = typeof entry.payload.instruction === 'string' ? entry.payload.instruction.trim() : ''
+      programVerdictLabel = files.length > 0
+        ? `文档类 Issue 核验有效（涉及 ${files.slice(0, 2).join('、')}），建议启动自动修复`
+        : '文档类 Issue 有效性验证通过，建议启动自动修复'
+      defaultOutcome = 'start_assisted_fix'
+      options = [
+        {
+          value: 'start_assisted_fix',
+          label: '审批通过·启动自动修复',
+          shortLabel: '启动自动修复',
+          description: '确认启动文档类自动修复任务，修复后自动提交 PR 供维护者评审',
+          recommendedByAi: true,
+        },
+        {
+          value: 'decline_assisted_fix',
+          label: '暂不启动·人工跟进',
+          shortLabel: '暂不启动',
+          description: '关闭本次自动修复提议，由负责人人工处理',
+        },
+      ]
+      editableFields.push({
+        key: 'note',
+        label: '自动修复指引与目标文档范围',
+        type: 'textarea',
+        value: defaultInstruction,
+        placeholder: '可补充修复要求或限定需要修改的文档路径',
+        group: 'primary',
+      })
     } else if (scenario === 'reviewer_recommendation') {
       stepId = 'workflow-triage'
       const rawFailed = assigneeEntry?.payload.failedCandidates
@@ -1466,9 +1504,11 @@ export class CommunityMcpGatewayService {
     const groupedDrafts = new Map<string, DraftHeldEntry[]>()
     for (const raw of this.host.gatedForge.draftQueue) {
       const d = projectedDraft(raw)
-      const groupKey = (d.targetNumber !== undefined && d.scenarioId)
-        ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
-        : `single:${d.actionId}`
+      const groupKey = d.payload?.op === 'startAssistedFix' && d.targetNumber !== undefined
+        ? `issue:${d.targetNumber}:assisted_fix`
+        : (d.targetNumber !== undefined && d.scenarioId)
+          ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
+          : `single:${d.actionId}`
       const bucket = groupedDrafts.get(groupKey)
       if (bucket) bucket.push(d)
       else groupedDrafts.set(groupKey, [d])
@@ -1544,8 +1584,14 @@ export class CommunityMcpGatewayService {
       const ownedDirs = this.collectCommitterOwnedDirs(viewer.login, compiled)
       for (const card of combined) {
         const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
+        const isRoutedIssueTriageOrFix = !isPull
+          && card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
+          && (
+            (card.heldDraft?.scenarioId === 'reviewer_recommendation' && card.heldDraft?.kind === 'assign_reviewer')
+            || card.heldDraft?.structuredReview?.analysis?.stepId === 'assisted-fix'
+          )
         const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
-        const inOwnedScope = ownedDirs.length > 0
+        const inOwnedScope = isRoutedIssueTriageOrFix || (ownedDirs.length > 0
           && targetCtx.changedPaths.length > 0
           && targetCtx.changedPaths.every(filePath => {
             const nearest = resolveOwnersForFile(filePath, compiled.admission.ownersMap)
@@ -1554,7 +1600,7 @@ export class CommunityMcpGatewayService {
               && nearest.matchedDir !== ''
               && nearest.owners.some(o => matchesLogin(o, viewer.login, strictCase)),
             )
-          })
+          }))
         if (inOwnedScope) {
           scopedCards.push({
             ...card,
@@ -2623,11 +2669,32 @@ export class CommunityMcpGatewayService {
         matchesLogin(m.mentionedLogin, viewer.login, strictCase) && !matchesLogin(m.actor, viewer.login, strictCase))
       const mentionedComments = new Set(viewerMentions.map(activityCommentKey))
 
+      // Pre-triage events (before triage/assignment completes) should NOT notify maintainers unless
+      // they require an explicit maintainer decision (handled via pending cards/appeals/mentions).
+      const hasMaintainerDecisionCardForTarget = ctx.visibleCards.some(c =>
+        c.authorityStatus === 'Hypothesis_Pending_Human_Decision'
+        && c.targetNumbers.includes(sig.number)
+        && ((c.heldDraft ? Boolean(c.heldDraft.isPull) : c.category === 'competing_pr_selection' || String(c.stage).startsWith('P')) === (sig.kind === 'pr')),
+      )
+      const isPreTriageForMaintainer = (() => {
+        if (!targetItem) return true
+        if (targetItem.assignees.length > 0) return false
+        const stg = effectiveItemStage(targetItem)
+        if (sig.kind === 'issue') {
+          if (stg === 'I0') return true
+          const low = targetItem.labels.map(l => l.toLowerCase())
+          if (low.includes('rate-limited') || low.includes('duplicate') || low.includes('issue-check-failed') || low.includes('needs-human-review')) return true
+          return false
+        }
+        return stg === 'P0'
+      })()
+
       // (d) Aggregated per-item activity digest (`item_activity_digest`): comments + label edits + status transitions
       if (sig.activityDigest) {
         const digest = sig.activityDigest
         const isMaintViewer = viewer.capabilities.canViewMaintainerInbox
-        const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || isMaintViewer
+        const maintainerAllowedForPreTriage = !isPreTriageForMaintainer || hasMaintainerDecisionCardForTarget
+        const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || (isMaintViewer && maintainerAllowedForPreTriage)
         if (eligibleViewer) {
           const nonSelfComments = digest.recentComments.filter(c =>
             !matchesLogin(c.actor, viewer.login, strictCase) && !mentionedComments.has(activityCommentKey(c)))
@@ -2752,7 +2819,11 @@ export class CommunityMcpGatewayService {
       if (
         authorRespondedAfterReview
         && !isTargetAuthor
-        && (isAssignedToViewer || isPriorReviewer || (viewer.role === 'maintainer' && !targetItem?.assignees.length && (!sig.reviewers || sig.reviewers.length === 0)))
+        && (
+          isAssignedToViewer
+          || isPriorReviewer
+          || (viewer.role === 'maintainer' && !isPreTriageForMaintainer && !targetItem?.assignees.length && (!sig.reviewers || sig.reviewers.length === 0))
+        )
       ) {
         const updateKind = sig.authorPushedNewCommit ? '已推送新提交' : '已回应并更新内容'
         const activityTs = sig.latestAuthorActivityAt ?? targetItem?.updatedAt ?? nowIso
@@ -3058,18 +3129,28 @@ export class CommunityMcpGatewayService {
         const targetNumber = parsedTarget ? Number(parsedTarget[2]) : undefined
         const cleanTargetRef = parsedTarget ? `${parsedTarget[1]} #${parsedTarget[2]}` : rcpt.targetRef.replace(/\s*\([^)]+\)\s*$/, '')
         if (rcpt.action === 'target_state_reconcile') {
-          pushNotice({
-            notificationId: `reconcile:${rcpt.receiptId}`,
-            category: 'lifecycle_terminal',
-            severity: 'info',
-            audienceReason: '状态自动同步',
-            targetKind,
-            ...(targetNumber ? { targetNumber } : {}),
-            title: `工单终态自动同步：${cleanTargetRef}`,
-            summary: cleanUserFacingNote(rcpt.platformNote),
-            timestamp: rcpt.timestamp,
-            repository: repo,
-          })
+          const targetItemForReconcile = targetNumber && targetKind !== 'repo'
+            ? indexedMap.get(`${targetKind}:${targetNumber}`)
+            : undefined
+          const suppressPreTriageReconcile = viewer.capabilities.canViewMaintainerInbox
+            && targetItemForReconcile
+            && !matchesLogin(targetItemForReconcile.author, viewer.login, strictCase)
+            && targetItemForReconcile.assignees.length === 0
+            && (effectiveItemStage(targetItemForReconcile) === 'I0' || effectiveItemStage(targetItemForReconcile) === 'P0')
+          if (!suppressPreTriageReconcile) {
+            pushNotice({
+              notificationId: `reconcile:${rcpt.receiptId}`,
+              category: 'lifecycle_terminal',
+              severity: 'info',
+              audienceReason: '状态自动同步',
+              targetKind,
+              ...(targetNumber ? { targetNumber } : {}),
+              title: `工单终态自动同步：${cleanTargetRef}`,
+              summary: cleanUserFacingNote(rcpt.platformNote),
+              timestamp: rcpt.timestamp,
+              repository: repo,
+            })
+          }
         } else if (
           rcpt.action.startsWith('approve_draft')
           || rcpt.action.startsWith('review_decision:')
@@ -3228,11 +3309,22 @@ export class CommunityMcpGatewayService {
       ? await this.resolveTargetContext([targetNum], isPull)
       : { changedPaths: [] as readonly string[] }
 
-    this.assertAuthorizedForTargetScope(
-      viewer,
-      targetCtx.changedPaths,
-      `审发 ${isPull ? 'PR' : 'Issue'} #${targetNum} 待审草稿`,
-    )
+    const compiledPolicyForDraft = this.host.hub.currentPolicy()
+    const strictCaseForDraft = compiledPolicyForDraft.admission.sigRoster?.strictCaseGitcodeId ?? true
+    const isRoutedCommitterIssueDraft = !isPull
+      && viewer.role === 'committer'
+      && entry.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCaseForDraft))
+      && (
+        (entry.scenarioId === 'reviewer_recommendation' && (entry.kind === 'assign_reviewer' || entry.payload?.op === 'addAssignee'))
+        || entry.payload?.op === 'startAssistedFix'
+      )
+    if (!isRoutedCommitterIssueDraft) {
+      this.assertAuthorizedForTargetScope(
+        viewer,
+        targetCtx.changedPaths,
+        `审发 ${isPull ? 'PR' : 'Issue'} #${targetNum} 待审草稿`,
+      )
+    }
     const mandate = targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
       ? this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`, targetCtx.changedPaths)
       : preAuthMandate
@@ -3798,16 +3890,18 @@ export class CommunityMcpGatewayService {
 
     // Only an existing, unambiguous route can be confirmed. Shadow rankings contain
     // fallback-only (including overloaded) candidates and never authorize a write.
-    const routedAssignee = card.routedMaintainers.length === 1 ? card.routedMaintainers[0]?.trim() : undefined
+    const { admission } = this.host.hub.currentPolicy()
+    const strictCase = admission.sigRoster?.strictCaseGitcodeId ?? true
+    const eligiblePrimaryReviewers = card.routedMaintainers
+      .map(m => m.trim())
+      .filter(m => Boolean(m)
+        && !card.pairedCoReviewers.some(login => matchesLogin(login, m, strictCase))
+        && !admission.candidateCommitters.some(c => matchesLogin(c.gitcodeId, m, strictCase)))
+    const routedAssignee = eligiblePrimaryReviewers.find(m => matchesLogin(m, viewer.login, strictCase))
+      ?? eligiblePrimaryReviewers[0]
     const confirmingReviewer = params.action === 'confirm_pr_selection' || params.action === 'assign_with_co_reviewer'
-    if (confirmingReviewer) {
-      const { admission } = this.host.hub.currentPolicy()
-      const strictCase = admission.sigRoster?.strictCaseGitcodeId ?? true
-      if (!routedAssignee
-        || card.pairedCoReviewers.some(login => matchesLogin(login, routedAssignee, strictCase))
-        || admission.candidateCommitters.some(c => matchesLogin(c.gitcodeId, routedAssignee, strictCase))) {
-        throw new GatewayDomainError(409, 'PRIMARY_REVIEWER_REQUIRED', '请先明确一名正式主审人，再确认选稿或陪审结对。当前未执行指派。')
-      }
+    if (confirmingReviewer && !routedAssignee) {
+      throw new GatewayDomainError(409, 'PRIMARY_REVIEWER_REQUIRED', '请先明确一名正式主审人，再确认选稿或陪审结对。当前未执行指派。')
     }
 
     const postOrUpdateConfirmComment = async (targetNum: number, renderedBody: string, isPullTarget: boolean): Promise<void> => {

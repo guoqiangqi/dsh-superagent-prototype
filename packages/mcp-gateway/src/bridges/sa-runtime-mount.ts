@@ -683,14 +683,21 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ? (rec.user as { login: string }).login
       : opts?.authorLogin
 
-    let remediationSummary: string | undefined
-    let publicCheck: 'failed' | 'passed' | undefined
     const checkLabels = issueCheckLabels(kind === 'issue' ? options.getPrecheckRules?.() : undefined)
     const headChanged = Boolean(liveHeadSha && hit?.headSha && liveHeadSha !== hit.headSha)
+    const preservePriorIssueComments = Boolean(
+      kind === 'issue'
+      && !isTerminalState(liveState)
+      && hit?.commentsLoaded
+      && !opts?.includeComments,
+    )
+    let remediationSummary: string | undefined = preservePriorIssueComments ? hit?.remediationSummary : undefined
+    let publicCheck: 'failed' | 'passed' | undefined = preservePriorIssueComments ? hit?.publicCheck : undefined
     let prReviewFeedback = isTerminalState(liveState) ? undefined : hit?.platformReviewFeedback
-    // A metadata-only refresh cannot renew an Issue report without reading the published comment.
-    let commentsLoaded = kind === 'pr' && !headChanged && Boolean(hit?.commentsLoaded)
-    let issueVerification: ContributorWorkItemStatus['issueVerification']
+    // Preserve already-loaded comment metadata on metadata-only refreshes so transient or non-comment polls
+    // never erase verified `issueVerification` / `publicCheck` / `remediationSummary` for 15 seconds.
+    let commentsLoaded = !isTerminalState(liveState) && !headChanged && Boolean(hit?.commentsLoaded)
+    let issueVerification: ContributorWorkItemStatus['issueVerification'] = preservePriorIssueComments ? hit?.issueVerification : undefined
     let latestAuthorActivityAt: string | undefined = hit?.latestAuthorActivityAt
     let latestReviewOrRemediationAt: string | undefined = hit?.latestReviewOrRemediationAt
     let authorPushedNewCommit = headChanged || hit?.authorPushedNewCommit
@@ -707,41 +714,45 @@ export function createSaPolicyEngineBridgeGatewayHost(
         || lowerLabels.includes('needs-human-review')
         || lowerLabels.includes('duplicate')
       const loadedComments = await forge.comments(number, kind === 'pr').catch(() => undefined)
-      const comments = loadedComments ?? []
-      commentsLoaded = loadedComments !== undefined
-      if (kind === 'issue' && loadedComments) {
-        issueVerification = publishedIssueVerification(loadedComments, forge.login, forge.source)
-        if (forge.source === 'gitcode' && forge.repository.toLowerCase() === options.getRepository().toLowerCase()
-          && loaded.user?.login && loaded.user.login.toLowerCase() !== forge.login.toLowerCase() && liveLabels && liveState === 'open') {
-          publicCheck = publishedIssueCheck(loadedComments, forge.login)
+      if (loadedComments === undefined) {
+        commentsLoaded = false
+        if (kind === 'pr' && hit?.platformReviewFeedback) prReviewFeedback = hit.platformReviewFeedback
+      } else {
+        const comments = loadedComments
+        commentsLoaded = true
+        if (kind === 'issue') {
+          issueVerification = publishedIssueVerification(loadedComments, forge.login, forge.source)
+          if (forge.source === 'gitcode' && forge.repository.toLowerCase() === options.getRepository().toLowerCase()
+            && loaded.user?.login && loaded.user.login.toLowerCase() !== forge.login.toLowerCase() && liveLabels && liveState === 'open') {
+            publicCheck = publishedIssueCheck(loadedComments, forge.login)
+          }
         }
-      }
-      const author = liveAuthor ?? ''
-      if (needsRemediation) {
-        if (kind === 'issue' && lowerLabels.includes(checkLabels.failed)) {
-          // Legacy reports can supply explanatory text. Only a verified result authorizes a repair.
-          const report = latestIssueReport(comments, forge.login)
-          if (report && publicCheck !== 'passed') remediationSummary = extractGovernanceRemediationSummary([report], author, lowerLabels)
-        } else {
-          remediationSummary = extractGovernanceRemediationSummary(comments, author, lowerLabels)
+        const author = liveAuthor ?? ''
+        if (needsRemediation) {
+          if (kind === 'issue' && lowerLabels.includes(checkLabels.failed)) {
+            // Legacy reports can supply explanatory text. Only a verified result authorizes a repair.
+            const report = latestIssueReport(comments, forge.login)
+            if (report && publicCheck !== 'passed') remediationSummary = extractGovernanceRemediationSummary([report], author, lowerLabels)
+          } else {
+            remediationSummary = extractGovernanceRemediationSummary(comments, author, lowerLabels)
+          }
         }
+        const reviewJudgments = kind === 'pr' ? await reviewJudgmentsFor(comments, author, forge.login) : new Map<string, ReviewCommentJudgment>()
+        if (kind === 'pr') {
+          prReviewFeedback = extractPublishedPrReviewFeedback(number, comments, author, forge.login, liveHeadSha, reviewJudgments)
+        }
+        const collab = extractCollaborationCommentSignals(comments, author, liveHeadSha, forge.login, reviewJudgments)
+        latestAuthorActivityAt = collab.latestAuthorActivityAt
+        latestReviewOrRemediationAt = collab.latestReviewOrRemediationAt
+        // Legacy comments have no commit_id. After observing a push, do not recycle an
+        // unchanged approval (or an older pipeline event) during the wait for fresh feedback.
+        const unchangedReview = !prReviewFeedback || prReviewFeedback.revisionFingerprint === hit?.platformReviewFeedback?.revisionFingerprint
+        authorPushedNewCommit = collab.authorPushedNewCommit || Boolean(authorPushedNewCommit && unchangedReview)
+        reviewers = collab.reviewers
+        directMentions = collab.directMentions
+        latestCommentAtByActor = collab.latestCommentAtByActor
+        recentComments = collab.recentComments
       }
-      const reviewJudgments = kind === 'pr' ? await reviewJudgmentsFor(comments, author, forge.login) : new Map<string, ReviewCommentJudgment>()
-      if (kind === 'pr') {
-        prReviewFeedback = extractPublishedPrReviewFeedback(number, comments, author, forge.login, liveHeadSha, reviewJudgments)
-      }
-      const collab = extractCollaborationCommentSignals(comments, author, liveHeadSha, forge.login, reviewJudgments)
-      latestAuthorActivityAt = collab.latestAuthorActivityAt
-      latestReviewOrRemediationAt = collab.latestReviewOrRemediationAt
-      // Legacy comments have no commit_id. After observing a push, do not recycle an
-      // unchanged approval (or an older pipeline event) during the wait for fresh feedback.
-      const unchangedReview = !prReviewFeedback || prReviewFeedback.revisionFingerprint === hit?.platformReviewFeedback?.revisionFingerprint
-      authorPushedNewCommit = collab.authorPushedNewCommit || Boolean(authorPushedNewCommit && unchangedReview)
-      if (!loadedComments && hit?.platformReviewFeedback) prReviewFeedback = hit.platformReviewFeedback
-      reviewers = collab.reviewers
-      directMentions = collab.directMentions
-      latestCommentAtByActor = collab.latestCommentAtByActor
-      recentComments = collab.recentComments
     }
 
     if (opts?.refreshId) {
@@ -1542,7 +1553,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const now = Date.now()
     if (!cachedRecentItems || cachedRecentItems.expiresAt <= now) {
       const revision = refreshRevision
-      const rawList = await listRecentFn(40).catch(() => [])
+      const rawList = await listRecentFn(40).catch(() => undefined)
+      if (!rawList) {
+        // Never overwrite cache with an empty list on transient API failure/rate-limit; keep prior snapshot.
+        return mergeCorpusAndRecentItems(explicit, cachedRecentItems?.items)
+      }
       if (revision !== refreshRevision) return mergeCorpusAndRecentItems(options.listCorpusItems?.(), cachedRecentItems?.items)
       const normalized = rawList.flatMap((raw): RecentItem[] => {
         const item = coerceForgeCorpusItem(raw)
@@ -2818,7 +2833,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const targetNumber = receipt.targetNumber ?? (ref ? Number(ref[2]) : undefined)
         const item = indexed.find(i => i.kind === targetKind && i.number === targetNumber)
         const repository = receipt.repository ?? options.getRepository()
-        return { ...receipt, repository, platform: receipt.platform ?? platform, ...(targetKind && targetNumber ? { targetKind, targetNumber } : {}), ...(item ? { targetState: item.state, targetUrl: `https://${receipt.platform ?? platform}.com/${repository}/${item.kind === 'pr' ? 'pull' : 'issues'}/${item.number}` } : {}) }
+        const effectivePlatform = receipt.platform ?? platform
+        const targetHost = effectivePlatform === 'github' ? 'https://github.com' : 'https://gitcode.com'
+        const targetSeg = item?.kind === 'pr' ? (effectivePlatform === 'github' ? 'pull' : 'pulls') : 'issues'
+        return { ...receipt, repository, platform: effectivePlatform, ...(targetKind && targetNumber ? { targetKind, targetNumber } : {}), ...(item ? { targetState: item.state, targetUrl: `${targetHost}/${repository}/${targetSeg}/${item.number}` } : {}) }
       })
     },
     saveAppeal(appeal: ContributorAppealRecord) {

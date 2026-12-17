@@ -3,6 +3,7 @@
  * into `dsh-superagent` as Cordis service `ctx.policyEngine`, backed by `SqlitePolicyStateStore` and `HealthBoard`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { formatGovernanceReport } from '../analysis/report.ts'
 import { duplicateTargetNoticeComment } from '../plugins/intake-dedup/comment.ts'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -342,6 +343,7 @@ export interface DraftResolutionEvent {
   readonly addLabels?: readonly string[]
   readonly removeLabels?: readonly string[]
   readonly assignedLogin?: string
+  readonly instruction?: string
   readonly operatorLogin: string
 }
 
@@ -2690,11 +2692,13 @@ export class PolicyEngineBridge {
     const compiled = this.getCompiled(repoKey)
     const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
     const rbacAdmins = compiled.service?.rbac?.admins ?? []
+    const sigCommitters = compiled.admission?.sigRoster?.committers ?? []
     const attentionFallbacks = compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []
     const admissionFallbacks = compiled.service?.ingress?.sourceAdmission?.fallbackReviewers ?? []
     const routedMaintainers = [...new Set([
       ...rbacMaintainers,
       ...rbacAdmins,
+      ...sigCommitters,
       ...attentionFallbacks,
       ...admissionFallbacks,
     ].map(x => x.trim()).filter(Boolean))]
@@ -2758,6 +2762,81 @@ export class PolicyEngineBridge {
       at: nowMs,
     })
     return { draftId, created: true, suggestedAssignee }
+  }
+
+  /**
+   * Enqueues a maintainer-facing pending approval draft proposing to start automated documentation fix
+   * after an issue passes validity verification and is assigned to a maintainer.
+   */
+  enqueueAssistedFixProposalDraft(input: {
+    readonly repoKey: string
+    readonly source: ForgeSource
+    readonly number: number
+    readonly assignees: readonly string[]
+    readonly suspectFiles?: readonly string[]
+    readonly verificationSummary?: string
+    readonly title?: string
+  }): { readonly draftId: string; readonly created: boolean } {
+    const repoKey = input.repoKey?.trim() || this.currentRepoKey()
+    const pending = this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 200 })
+    const existing = pending.find(d =>
+      d.payload?.op === 'startAssistedFix'
+      && Number(d.payload?.targetNumber ?? d.payload?.number) === input.number
+      && !Boolean(d.payload?.isPull ?? d.payload?.pull)
+      && (!d.payload?.source || d.payload.source === input.source),
+    )
+    if (existing) {
+      return { draftId: existing.draftId, created: false }
+    }
+
+    const compiled = this.getCompiled(repoKey)
+    const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
+    const rbacAdmins = compiled.service?.rbac?.admins ?? []
+    const sigCommitters = compiled.admission?.sigRoster?.committers ?? []
+    const routedMaintainers = [...new Set([
+      ...input.assignees,
+      ...rbacMaintainers,
+      ...rbacAdmins,
+      ...sigCommitters,
+    ].map(x => x.trim()).filter(Boolean))]
+
+    const files = (input.suspectFiles ?? []).filter(Boolean)
+    const defaultInstruction = [
+      `请针对文档类 Issue #${input.number}${input.title ? `（${input.title}）` : ''} 执行自动文档修复并提交关联 PR。`,
+      files.length ? `优先核对并更新文档路径：${files.join(', ')}。` : '',
+      input.verificationSummary ? `核验依据：${input.verificationSummary}` : '',
+    ].filter(Boolean).join(' ')
+    const summary = `本 Issue 属于文档类问题且有效性验证通过，已分配负责人${input.assignees.length ? ` ${input.assignees.map(a => `@${a}`).join(' ')}` : ''}，请审批是否启动自动修复（当前仅文档类 Issue 支持自动修复）。`
+    const nowIso = new Date().toISOString()
+    const draftId = `draft_assisted_fix_${input.source}_issue_${input.number}_${Date.now().toString(36)}`
+    this.stateStore.enqueueDraft({
+      draftId,
+      repoKey,
+      actionId: draftId,
+      kind: 'push_branch',
+      scenarioId: 'issue_auto_response',
+      routedMaintainers,
+      coReviewers: [],
+      payload: {
+        op: 'startAssistedFix',
+        source: input.source,
+        number: input.number,
+        targetNumber: input.number,
+        pull: false,
+        isPull: false,
+        isDocumentation: true,
+        assignees: [...input.assignees],
+        suspectFiles: files,
+        ...(input.verificationSummary ? { verificationSummary: input.verificationSummary } : {}),
+        instruction: defaultInstruction,
+        reason: summary,
+        plugin: 'assisted-fix',
+        actionKind: 'start_assisted_fix',
+      },
+      status: 'pending',
+      createdAt: nowIso,
+    })
+    return { draftId, created: true }
   }
 
   /**
@@ -2897,7 +2976,24 @@ export class PolicyEngineBridge {
       action: 'governance.draft_approve',
     }, { repoKey: existing.repoKey })
     if (!auth.allowed) {
-      return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
+      const existingIsPull = Boolean(existing.payload?.isPull ?? existing.payload?.pull)
+      const isIssueReassignDraft = !existingIsPull
+        && existing.scenarioId === 'reviewer_recommendation'
+        && (existing.kind === 'assign_reviewer' || existing.payload?.op === 'addAssignee')
+      const isDocAssistedFixDraft = !existingIsPull && existing.payload?.op === 'startAssistedFix'
+      const operatorLower = input.operatorLogin.trim().toLowerCase()
+      const routedToOperator = existing.routedMaintainers.some(m => m.trim().toLowerCase() === operatorLower)
+      const compiledForAuth = this.getCompiled(existing.repoKey)
+      const isKnownCommitter = Boolean(
+        compiledForAuth.admission?.sigRoster?.committers?.some(c => c.trim().toLowerCase() === operatorLower)
+        || this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey).isCommitter
+        || this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey).isMaintainer
+        || (compiledForAuth.egress?.attention?.moduleFallbacks?.['*'] ?? []).some(m => m.trim().toLowerCase() === operatorLower),
+      )
+      const allowRoutedIssueApproval = (isIssueReassignDraft || isDocAssistedFixDraft) && routedToOperator && isKnownCommitter
+      if (!allowRoutedIssueApproval) {
+        return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
+      }
     }
     const lockKey = `${existing.repoKey}:${existing.payload.source ?? ''}:${existing.draftId}`
     const handled = (operator: string | undefined, at: string | undefined, decision: string) => ({
@@ -3274,6 +3370,21 @@ export class PolicyEngineBridge {
             await forge.closeIssue(targetNumber!, reason)
           } else if (op === 'closePull') {
             await forge.closePull(targetNumber!)
+          } else if (op === 'startAssistedFix') {
+            if (outcome !== 'decline_assisted_fix') {
+              const noteText = (input.override?.note ?? input.editedBody ?? '').trim()
+              const confirmComment = formatGovernanceReport({
+                heading: '文档类自动修复已启动',
+                checkName: '文档自动修复审批（assisted-fix）',
+                result: `维护者 @${input.operatorLogin} 已审批启动自动修复`,
+                summary: noteText
+                  ? `维护者已批准启动文档类 Issue #${targetNumber} 自动修复。修复指引：${noteText}`
+                  : `维护者 @${input.operatorLogin} 已批准启动文档类 Issue #${targetNumber} 自动修复，系统正在检出分支修复文档并将在完成后提交关联 PR。`,
+                nextStep: '自动修复完成后将提交关联 PR 并回帖同步，请留意后续 PR 评审通知。',
+                marker: '<!-- dsh-superagent-assisted-fix -->',
+              })
+              await forge.comment(targetNumber!, confirmComment, false)
+            }
           } else if (op === 'merge') {
             const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
             const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha, false, undefined, isFrozen)
@@ -3395,6 +3506,11 @@ export class PolicyEngineBridge {
           ].filter(Boolean).join(' ')
           return `已更新 ${targetLabel} 标签${lblDesc ? ` (${lblDesc})` : ''}`
         }
+        if (deliveredOp === 'startAssistedFix') {
+          return outcome === 'decline_assisted_fix'
+            ? `已确认暂不启动 ${targetLabel} 自动修复（转人工跟进）`
+            : `已审批并启动 ${targetLabel} 文档类自动修复任务`
+        }
         if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
         const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
           ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
@@ -3414,6 +3530,9 @@ export class PolicyEngineBridge {
           const assignedLogin = (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') && input.decision === 'approved' && !skipPublicWrite
             ? (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim() || undefined
             : undefined
+          const instruction = deliveredOp === 'startAssistedFix' && input.decision === 'approved' && !skipPublicWrite && outcome !== 'decline_assisted_fix'
+            ? (input.override?.note?.trim() || input.editedBody?.trim() || (typeof existing.payload.instruction === 'string' ? existing.payload.instruction : '')).trim() || undefined
+            : undefined
           this.onDraftResolved({
             draftId: existing.draftId,
             source: resolvedSource,
@@ -3432,6 +3551,7 @@ export class PolicyEngineBridge {
             ...(deliveredAddLabels ? { addLabels: deliveredAddLabels } : {}),
             ...(deliveredRemoveLabels ? { removeLabels: deliveredRemoveLabels } : {}),
             ...(assignedLogin ? { assignedLogin } : {}),
+            ...(instruction ? { instruction } : {}),
             operatorLogin: input.operatorLogin,
           })
         } catch { /* never fail draft resolution due to post-resolution hook */ }

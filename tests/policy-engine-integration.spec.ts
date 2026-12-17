@@ -5474,6 +5474,32 @@ it('enqueues maintainer reassignment draft when triage fails, deduplicates, and 
     expect(res.ok).toBe(true)
     expect(assignedLogins).toEqual(['compass-committer-test'])
     expect(resolvedEvents).toEqual([{ assignedLogin: 'compass-committer-test', decision: 'approved' }])
+
+    // Enqueue doc assisted-fix proposal draft and approve -> emits op='startAssistedFix' with instruction
+    const fixDraft = bridge.enqueueAssistedFixProposalDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 220,
+      assignees: ['eyehwan'],
+      suspectFiles: ['foreach/foreach_add_scalar/README.md'],
+      verificationSummary: 'README 缺少 DOUBLE/INT64 标量类型说明',
+      title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README',
+    })
+    expect(fixDraft.created).toBe(true)
+    const fixDup = bridge.enqueueAssistedFixProposalDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 220,
+      assignees: ['eyehwan'],
+    })
+    expect(fixDup.created).toBe(false)
+    const fixRes = await bridge.resolveDraft({
+      draftId: fixDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'eyehwan',
+      override: { outcome: 'start_assisted_fix', note: '按 CheckDtypeValid 补齐 DOUBLE 与 INT64 说明' },
+    })
+    expect(fixRes.ok).toBe(true)
   } finally {
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }

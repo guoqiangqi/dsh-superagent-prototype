@@ -175,6 +175,7 @@ export class Runtime extends Service implements SourceHost {
       let forgesRef: ForgeRegistry | undefined
       let recheckTail = Promise.resolve()
       let resumeAfterDraftUnblock: ((ev: DraftResolutionEvent) => void) | undefined
+      let workflowRef: WorkflowDispatch | undefined
       const policyEngine = this.policyEngine = new PolicyEngineBridge({
         ctx,
         store,
@@ -295,6 +296,16 @@ export class Runtime extends Service implements SourceHost {
             const priorOwner = store.get(ownerKey)
             store.set(ownerKey, { ...(priorOwner ?? {}), login: ev.assignedLogin })
             this.itemCache.delete(`${ev.source}:${ownerKind}:${ev.targetNumber}`)
+          }
+          if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
+            && ev.op === 'startAssistedFix' && ev.outcome !== 'decline_assisted_fix') {
+            this.itemCache.delete(`${ev.source}:issue:${ev.targetNumber}`)
+            void workflowRef?.startApprovedAssistedFix({
+              source: ev.source,
+              number: ev.targetNumber,
+              operatorLogin: ev.operatorLogin,
+              ...(ev.instruction ? { instruction: ev.instruction } : {}),
+            }).catch(err => log(`approved assisted-fix #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
           }
           if (!ev.targetNumber || !ev.unblocksGate) return
           const kind = ev.isPull ? 'pull' : 'issue'
@@ -1083,7 +1094,10 @@ export class Runtime extends Service implements SourceHost {
         }, (source, repo, number, pull, state, actor) => {
           reconcileTargetClosed(source, repo, number, pull, state, actor)
         })
-      community.onClaimWindowElapsed = (number, source) => workflow.triageIssue(number, source)
+      workflowRef = workflow
+      community.onClaimWindowElapsed = async (number, source) => {
+        await this.sourceDeps.triageIssue?.(number, source)
+      }
       void checks.refresh().then(() => checks.pending(), error => log(`issue check refresh failed: ${error instanceof Error ? error.message : String(error)}`))
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -1138,10 +1152,14 @@ export class Runtime extends Service implements SourceHost {
           await runItemGate(number, host, false, item, async () => {
             const autoResp = await community.autoRespondIssue(number, host, item)
             this.itemCache.delete(`${host}:issue:${number}`)
+            if (autoResp?.skipTriage) return
             await community.labelIssue(number, host)
             this.itemCache.delete(`${host}:issue:${number}`)
-            if (autoResp?.skipTriage) return
-            await workflow.triageIssue(number, host)
+            await workflow.triageIssue(number, host, {
+              verifiedValid: autoResp?.verifiedValid,
+              ...(autoResp?.suspectFiles ? { suspectFiles: autoResp.suspectFiles } : {}),
+              ...(autoResp?.verificationSummary ? { verificationSummary: autoResp.verificationSummary } : {}),
+            })
           })
         },
         triagePull: async (number, source) => {

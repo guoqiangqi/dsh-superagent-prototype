@@ -219,7 +219,7 @@ test('receipts resolve only known local targets, retain concrete steps, and upda
   const list = f.host.listAuditReceipts()
   assert.equal(list[0]!.stepLabel, 'PR 代码评审'); assert.equal(list[0]!.targetKind, 'pr'); assert.equal(list[0]!.targetNumber, 7)
   assert.equal(list[0]!.targetState, 'merged'); assert.equal(list[0]!.repository, demo.repository)
-  assert.match(list[0]!.targetUrl!, /\/pull\/7$/)
+  assert.match(list[0]!.targetUrl!, /\/pulls?\/7$/)
   assert.equal(list[1]!.targetUrl, undefined); assert.equal(list[1]!.targetState, undefined)
   assert.equal(list[2]!.targetUrl, undefined)
 

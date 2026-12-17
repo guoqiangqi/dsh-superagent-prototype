@@ -551,10 +551,7 @@ test('item_activity_digest explains rate-limited closure reason for maintainer a
 
   const maintFeed = await service.getRoleNotifications('pat-maint')
   const digest = maintFeed.items.find(n => n.category === 'item_activity_digest')
-  assert.ok(digest, 'maintainer should receive an activity digest for rate-limited closure')
-  assert.doesNotMatch(digest.title, /Documentation issue/, 'digest title should stay concise without repeating full issue title')
-  assert.match(digest.summary, /原因：触发准入提交频控红线/)
-  assert.match(digest.summary, /\+rate-limited/)
+  assert.equal(digest, undefined, 'pre-triage rate-limited auto-closure must not notify maintainer without a decision card')
 
   const authorFeed = await service.getRoleNotifications('pat-author')
   const terminal = authorFeed.items.find(n => n.category === 'lifecycle_terminal')

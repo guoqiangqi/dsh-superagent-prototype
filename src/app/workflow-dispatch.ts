@@ -1,6 +1,7 @@
 /** Assigns module owners and turns one @mention into one ticket, a close, a merge, or a refusal across GitHub and GitCode. */
 import { proposeAssistedFix } from './assisted-fix.ts'
 import { formatGovernanceReport } from '../analysis/report.ts'
+import { isDocumentationIssue } from '../plugins/auto-responder/verify.ts'
 import type { Engine, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
@@ -50,14 +51,58 @@ export class WorkflowDispatch {
     })
   }
   /** Assigns an issue once it has passed, or at once when the content check is off. A failed check assigns nobody. */
-  async triageIssue(number: number, source = 'github'): Promise<void> {
-    await this.assignIssue(number, source)
+  async triageIssue(
+    number: number,
+    source = 'github',
+    verificationCtx?: { readonly verifiedValid?: boolean; readonly suspectFiles?: readonly string[]; readonly verificationSummary?: string },
+  ): Promise<void> {
+    await this.assignIssue(number, source, verificationCtx)
   }
-  private async assignIssue(number: number, source = 'github'): Promise<string[]> {
+  private async assignIssue(
+    number: number,
+    source = 'github',
+    verificationCtx?: { readonly verifiedValid?: boolean; readonly suspectFiles?: readonly string[]; readonly verificationSummary?: string },
+  ): Promise<string[]> {
     const { issueCheck } = this.settings()
     const result = this.store.get(this.checkKey(number, source))
     if (issueCheck.enabled && !result?.passed) return []
-    return this.assign(number, false, source)
+    return this.assign(number, false, source, false, verificationCtx)
+  }
+  /** Starts an approved documentation automated-fix worker task using the maintainer's explicit approval mandate. */
+  async startApprovedAssistedFix(params: {
+    readonly source: string
+    readonly number: number
+    readonly operatorLogin: string
+    readonly instruction?: string
+  }): Promise<void> {
+    const src = params.source === 'gitcode' ? 'gitcode' : 'github'
+    const forge = this.forges.get(src)
+    if (!forge) return
+    const item = await forge.load(params.number, false)
+    if (item.state !== 'open') return
+    const text = params.instruction?.trim()
+      || `经维护者 @${params.operatorLogin} 审批，请为文档类 Issue #${params.number}（${item.title}）执行代码仓文档自动修复并提交关联 PR。`
+    const threadId = src === 'gitcode' ? gitcodeThreadKey(params.number, false) : `github:${params.number}`
+    const trigger: Trigger = {
+      id: `assisted-fix:${src}:${params.number}:${Date.now()}`,
+      source: src,
+      threads: [{ source: src, id: threadId }],
+      actor: { source: src, id: params.operatorLogin },
+      human: true,
+      addressed: 'mention',
+      text: `@${this.account(forge)} 代码开发：${text}`,
+      at: new Date().toISOString(),
+      meta: { number: params.number, isPr: false, approvedAssistedFix: true },
+    }
+    if (this.policyEngine) {
+      await this.policyEngine.withExplicitMandate(
+        params.operatorLogin,
+        { targetNumber: params.number, isPull: false },
+        () => this.delegate(forge, trigger, 'code', item),
+      )
+    } else {
+      await this.delegate(forge, trigger, 'code', item)
+    }
   }
   /** Assigns a pull request from its changed paths or labels, then reviews a new head. */
   async triagePull(number: number, source = 'github'): Promise<void> {
@@ -271,7 +316,13 @@ export class WorkflowDispatch {
     if (action === 'stop') { await runScoped(() => this.stopTickets(forge, number, pull, said, actor, trigger.id)); return }
     await runScoped(() => this.delegate(forge, trigger, action, item))
   }
-  private async assign(number: number, pull: boolean, source = 'github', skipIfPrCheckFailed = false): Promise<string[]> {
+  private async assign(
+    number: number,
+    pull: boolean,
+    source = 'github',
+    skipIfPrCheckFailed = false,
+    verificationCtx?: { readonly verifiedValid?: boolean; readonly suspectFiles?: readonly string[]; readonly verificationSummary?: string },
+  ): Promise<string[]> {
     const key = this.ownerKey(number, pull, source)
     const saved = this.store.get(key)
     const forge = this.forges.require(source)
@@ -401,8 +452,28 @@ export class WorkflowDispatch {
             ? `暂无法自指派（作者即唯一候选维护者：${chosen.map(person => `@${person}`).join(' ')}）`
             : `指派未生效（候选：${chosen.map(person => `@${person}`).join(' ')}）`)
           : '未匹配到模块或兜底负责人'
+      let assistedFixProposed = false
+      const isDocIssue = !pull && isDocumentationIssue({ title: item.title, body: item.body ?? '', labels })
+      if (!pull && assigned.length > 0 && isDocIssue && this.policyEngine) {
+        const queuedFix = this.policyEngine.enqueueAssistedFixProposalDraft({
+          repoKey: forge.repository,
+          source: forge.source,
+          number,
+          assignees: assigned,
+          ...(verificationCtx?.suspectFiles ? { suspectFiles: verificationCtx.suspectFiles } : {}),
+          ...(verificationCtx?.verificationSummary ? { verificationSummary: verificationCtx.verificationSummary } : {}),
+          title: item.title,
+        })
+        assistedFixProposed = Boolean(queuedFix.draftId)
+      }
       const nextStep = assigned.length
-        ? `如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。`
+        ? (!pull
+          ? (isDocIssue
+            ? (assistedFixProposed
+              ? '自动修复说明：本 Issue 属于文档类问题且有效性验证通过，已向维护者提交自动修复启动审批（当前仅文档类 Issue 支持自动修复）；维护者在「待决审批」确认后将自动启动文档修复并提交 PR。'
+              : '自动修复说明：本 Issue 属于文档类问题，支持启动自动修复；负责人或维护者可在评论区 `@ 智能体 代码开发` 启动自动文档修复。')
+            : '自动修复说明：当前仅文档类 Issue 支持自动启动修复，本单为非文档类问题暂不自动启动修复；如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 `@ 智能体` 说明诉求。')
+          : `如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。`)
         : reassignDraftQueued
           ? '已通知维护者在协同面板「待决审批」中指定其他具备仓库权限的负责人，或由维护者在评论区使用 `@智能体 转派给 @其他维护者`。'
           : chosen.length
@@ -438,12 +509,30 @@ export class WorkflowDispatch {
         authorLogin: item.user.login,
       })
     } else if (!noticeAlreadyDone && saved && assigned.length && !saved.login) {
+      const isDocIssue = !pull && isDocumentationIssue({ title: item.title, body: item.body ?? '', labels })
+      let assistedFixProposed = false
+      if (!pull && isDocIssue && this.policyEngine) {
+        const queuedFix = this.policyEngine.enqueueAssistedFixProposalDraft({
+          repoKey: forge.repository,
+          source: forge.source,
+          number,
+          assignees: assigned,
+          ...(verificationCtx?.suspectFiles ? { suspectFiles: verificationCtx.suspectFiles } : {}),
+          ...(verificationCtx?.verificationSummary ? { verificationSummary: verificationCtx.verificationSummary } : {}),
+          title: item.title,
+        })
+        assistedFixProposed = Boolean(queuedFix.draftId)
+      }
       await this.publishTriage(forge, number, pull, formatGovernanceReport({
         heading: '维护者分诊与指派',
         checkName: '分诊与负责人指派（workflow-triage）',
         result: `已指派负责人（${mentions}）`,
         summary: `已指定 ${mentions} 负责这条 ${placeLabel}。`,
-        nextStep: '如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。',
+        nextStep: !pull
+          ? (isDocIssue && assistedFixProposed
+            ? '自动修复说明：本 Issue 属于文档类问题且有效性验证通过，已向维护者提交自动修复启动审批（当前仅文档类 Issue 支持自动修复），确认后将自动启动修复并提交 PR。'
+            : '自动修复说明：当前仅文档类 Issue 支持自动启动修复，本单暂不自动启动修复；如需协助可由负责人或维护者在评论区 `@ 智能体` 说明诉求。')
+          : '如需进一步委托分析、设计或开发，可由负责人或维护者在评论区 @ 智能体说明诉求。',
         marker: MARKER,
       }))
       this.progress(number, 'assigned', { login: assigned.join(','), place: pull ? 'pull' : 'issue' }, source)

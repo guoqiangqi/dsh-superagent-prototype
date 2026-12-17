@@ -634,22 +634,12 @@ test('P2-5 real DOM: all three thread entry points anchor inline, toggle and mov
         h.app.state.notificationsFeed = { items: ['a', 'b'].map(id => ({ ...notice(id, 'unread_dot'), severity: 'info', category: 'pr_review_feedback', timestamp: '2026-12-10T10:00:00Z' })) }
       }
       h.app.renderActiveTab()
-      const selector = view === 'work' ? '[data-contrib-view-thread]' : view === 'notice' ? '[data-notice-view-thread]' : '[data-view-thread]'
-      const buttons = () => h.document.querySelectorAll(selector)
-      assert.equal(buttons().length, 2, view)
-      buttons()[0].click(); await tick()
-      let panel = h.document.querySelector('.thread-panel')
-      assert.ok(panel, view)
-      const firstAnchor = panel.dataset.threadAnchor
-      assert.match(panel.textContent, /评论内容/)
-      if (view === 'notice') assert.equal(panel.previousElementSibling.contains(buttons()[0]), true)
-      else assert.equal(buttons()[0].closest('article').contains(panel), true)
-      buttons()[1].click(); await tick()
-      panel = h.document.querySelector('.thread-panel')
-      assert.notEqual(panel.dataset.threadAnchor, firstAnchor)
-      assert.equal(h.document.querySelectorAll('.thread-panel').length, 1)
-      buttons()[1].click(); await tick()
-      assert.equal(h.document.querySelector('.thread-panel'), null)
+      const selector = view === 'work' ? '[data-contrib-open-origin]' : view === 'notice' ? '[data-notice-open-origin]' : '[data-open-origin]'
+      const links = () => h.document.querySelectorAll(selector)
+      assert.equal(links().length, 2, view)
+      assert.equal(links()[0].textContent.trim(), '查看原帖', view)
+      assert.equal(links()[0].getAttribute('target'), '_blank', view)
+      assert.match(links()[0].getAttribute('href') || '', /^https:\/\/gitcode\.com\/.+\/(?:issues|pulls)\/\d+$/, view)
     }
   } finally { h.dom.window.close() }
 })
@@ -667,7 +657,11 @@ test('P2-5 real DOM: terminal details stay open across redraws and show closed/m
       assert.equal(details().open, true, 'manual expansion survives redraw')
       let complete
       h.window.fetch = () => new Promise(resolve => { complete = resolve })
-      h.document.querySelector('[data-contrib-view-thread="pr:7"]').click()
+      const originLink = h.document.querySelector('[data-contrib-open-origin="pr:7"]')
+      assert.ok(originLink, 'closed/merged card renders 查看原帖 direct link')
+      assert.equal(originLink.textContent.trim(), '查看原帖')
+      assert.match(originLink.getAttribute('href') || '', /\/pulls\/7$/)
+      void h.app.loadThreadModal('pr', 7, 'pr:7')
       assert.equal(details().open, true, 'loading keeps the terminal list open')
       // The active thread must also reopen its parent if it was collapsed during loading.
       details().open = false
@@ -1652,7 +1646,7 @@ test('PR2 A real DOM: single-repo and all-repo notices show facts without action
       }
       assert.match(body.textContent, /重要知会/)
       assert.ok(body.querySelector('[data-mark-notice-read], [data-cross-ack-id]'))
-      if (!allRepos) assert.ok(body.querySelector('[data-notice-view-thread]'))
+      if (!allRepos) assert.ok(body.querySelector('[data-notice-open-origin], [data-notice-view-thread]'))
     }
   } finally { h.dom.window.close() }
 })
@@ -1936,7 +1930,9 @@ test('a guard hold stays FYI while a structured fix remains actionable, and raw 
         labels: ['needs-human-review'], url: 'javascript:alert(1)' },
       comments: [{ id: 2, actor: 'bob', text: '<!--hidden-->' }],
     })
-    h.document.querySelector('[data-contrib-view-thread="issue:43"]').click()
+    const link43 = h.document.querySelector('[data-contrib-open-origin="issue:43"]')
+    assert.ok(link43 && link43.textContent.trim() === '查看原帖')
+    await h.app.loadThreadModal('issue', 43, 'issue:43')
     await tick()
     const panel = h.document.querySelector('.thread-panel')
     assert.match(panel.textContent, /原始问题/)
@@ -2329,11 +2325,21 @@ test('contributor todo items without an explicit action button provide a 确定 
     document.querySelector('[data-contrib-ack-todo="pr:90"]').click()
     assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '1')
 
-    // If issue #88 receives a new remote update (fingerprint changes), it automatically resurfaces as unread todo
-    app.state.contributorOverview.items[0].updatedAt = '2026-12-18T00:00:00Z'
+    // Contributor tabs exclude 提交预检 and 生效仓规
+    assert.equal(document.querySelector('[data-tab="precheck"]'), null, 'contributor board must hide 提交预检 tab')
+    assert.equal(document.querySelector('[data-tab="contract"]'), null, 'contributor board must hide 生效仓规 tab')
+
+    // If issue #88 receives a new remote verification status (fingerprint changes), it automatically resurfaces as unread todo
+    // and displays exact verification evidence copy instead of 规范修正
+    app.state.contributorOverview.items[0].issueVerification = { verdict: 'needs_info', summary: '缺少源码证据' }
+    app.state.contributorOverview.items[0].statusSummary = '有效性验证：待补充有效复现依据'
     app.renderTabs()
     app.renderActiveTab()
     assert.equal(document.querySelector('[data-tab="my-work"] .tab-count').textContent.trim(), '2')
+    const sidebarText = document.querySelector('#sidebarBody').textContent
+    assert.match(sidebarText, /待补充复现证据/)
+    assert.match(sidebarText, /有效性验证：待你补充有效复现依据/)
+    assert.doesNotMatch(sidebarText, /待你补充信息 \/ 修正原帖规范/)
   } finally { hIde.window.close() }
 
   // 2) Twin Studio embedded mode: PR todo without explicit action dispatches structured prepare_ide_followup to CLI

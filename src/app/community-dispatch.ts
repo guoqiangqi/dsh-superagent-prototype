@@ -497,16 +497,23 @@ export class CommunityDispatch {
    * 2. Knowledge-base & resolved-history automatic first response.
    * Runs ONLY after `issue-check` passes (when enabled) so non-compliant issues must be revised before entering community response.
    */
-  async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<{ readonly skipTriage: boolean }> {
+  async autoRespondIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<{
+    readonly skipTriage: boolean
+    readonly verifiedValid: boolean
+    readonly suspectFiles?: readonly string[]
+    readonly verificationSummary?: string
+  }> {
     const s = this.settings()
-    if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return { skipTriage: false }
+    if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return { skipTriage: false, verifiedValid: false }
     const forge = this.forges.get(source)
-    if (!forge) return { skipTriage: false }
+    if (!forge) return { skipTriage: false, verifiedValid: false }
     try {
       const item = preloaded ?? await forge.load(number, false, this.signal)
-      if (item.state !== 'open') return { skipTriage: false }
+      if (item.state !== 'open') return { skipTriage: false, verifiedValid: false }
       const labels = (item.labels ?? []).map(l => l.name)
-      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) return { skipTriage: false }
+      if (s.issueCheck.enabled && labels.some(l => l.toLowerCase() === s.issueCheck.failedLabel.toLowerCase())) {
+        return { skipTriage: true, verifiedValid: false }
+      }
       const corpusItem: CorpusItem = {
         number, pull: false, title: item.title, body: item.body ?? '', state: 'open', author: item.user.login, labels,
       }
@@ -516,15 +523,31 @@ export class CommunityDispatch {
       if (s.autoResponder.enabled) {
         await this.runAutoResponder(forge, corpusItem, verification)
       }
+      const hasPendingAutoRespDraft = Boolean(this.policyEngine?.listDrafts('pending', 200).some(d =>
+        d.repoKey === forge.repository
+        && d.scenarioId === 'issue_auto_response'
+        && d.payload?.op !== 'startAssistedFix'
+        && !Boolean(d.payload?.isPull ?? d.payload?.pull)
+        && Number(d.payload?.targetNumber ?? d.payload?.number) === number,
+      ))
+      const verifiedValid = Boolean(!s.autoResponder.verifyValidity || verification?.verdict === 'valid')
+      // Complete issue validity verification BEFORE entering triage/assignment:
+      // when `verifyValidity` is enabled, any non-`valid` verdict (e.g. needs_more_info / invalid /
+      // out_of_scope / already_fixed / expected_behavior), missing verdict, or held review draft blocks triage.
       const skipTriage = Boolean(
-        verification
-        && verification.confidence === 'high'
-        && (verification.verdict === 'already_fixed' || verification.verdict === 'out_of_scope'),
+        hasPendingAutoRespDraft
+        || (s.autoResponder.verifyValidity && verification?.verdict !== 'valid')
+        || labels.some(l => l.toLowerCase() === 'invalid'),
       )
-      return { skipTriage }
+      return {
+        skipTriage,
+        verifiedValid,
+        ...(verification?.suspectFiles?.length ? { suspectFiles: verification.suspectFiles } : {}),
+        ...(verification?.summary ? { verificationSummary: verification.summary } : {}),
+      }
     } catch (error) {
       this.log(`autoRespondIssue ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
-      return { skipTriage: false }
+      return { skipTriage: s.autoResponder.verifyValidity, verifiedValid: false }
     }
   }
 

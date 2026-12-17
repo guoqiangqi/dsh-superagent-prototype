@@ -679,7 +679,10 @@ export function createGatewayRequestHandler(
     try {
       const value = await task
       if (workspaceSummaryInFlight.get(cacheKey) !== task) return value
-      workspaceSummaryCache.set(cacheKey, { expiresAt: Date.now() + WORKSPACE_SUMMARY_CACHE_TTL_MS, value })
+      const hasRepoError = value.repositories.some(r => Boolean((r as { error?: string }).error))
+      if (!hasRepoError) {
+        workspaceSummaryCache.set(cacheKey, { expiresAt: Date.now() + WORKSPACE_SUMMARY_CACHE_TTL_MS, value })
+      }
       if (workspaceSummaryCache.size > 64) {
         const oldest = workspaceSummaryCache.keys().next().value
         if (oldest !== undefined) workspaceSummaryCache.delete(oldest)
