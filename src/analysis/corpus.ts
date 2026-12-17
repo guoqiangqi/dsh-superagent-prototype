@@ -793,9 +793,35 @@ export class CorpusStore {
   }
 
   /** Searches historical resolved (closed/merged) items for knowledge-base auto-response. */
+  /**
+   * Retrieves genuinely resolved historical items (prior resolved Issues or merged PRs) as references for
+   * `issue-verify` and `auto-responder`. Strictly excludes:
+   * - non-merged closed PRs (rejected/abandoned PRs are not fixes),
+   * - items closed due to duplicate/flood/invalid/stale/check-failed/quarantine (closed without fixing),
+   * - newer Issues (`number > target.number`) opened *after* the current Issue (e.g. a later duplicate child
+   *   like #244 must never be treated as a historical resolution or root-cause reference for #243).
+   */
   searchResolved(source: string, repo: string, target: CorpusItem, limit = 5): ScoredCandidate[] {
+    const NON_RESOLUTION_LABELS = new Set([
+      'duplicate',
+      'rate-limited',
+      'needs-human-review',
+      'invalid',
+      'wontfix',
+      'out-of-scope',
+      'stale',
+      'issue-check-failed',
+      'pr-check-failed',
+      'spam',
+    ])
     return this.searchHybrid(source, repo, target, { topK: Math.max(12, limit * 3), minScore: 0.14 })
-      .filter(c => c.item.state !== 'open')
+      .filter(c => {
+        if (c.item.state === 'open') return false
+        if (c.item.pull && c.item.state !== 'merged') return false
+        if (c.item.labels.some(l => NON_RESOLUTION_LABELS.has(l.trim().toLowerCase()))) return false
+        if (!c.item.pull && !target.pull && target.number > 0 && c.item.number > target.number) return false
+        return true
+      })
       .slice(0, limit)
   }
 

@@ -839,4 +839,34 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('searchResolved excludes closed duplicate/rate-limited/invalid/newer child issues and unmerged PRs while retaining genuine historical resolutions and merged PRs', () => {
+    const corpus = new CorpusStore(':memory:')
+    const sharedBody = 'foreach/foreach_add_scalar/README.md 中 aclnnForeachAddScalarV2 scalar 参数类型说明缺少 DOUBLE/INT64 支持'
+    corpus.upsert('gitcode', 'demo/ops-nn', [
+      { number: 120, pull: false, state: 'closed', author: 'alice', labels: ['documentation'], title: 'aclnnForeachAddScalarV2 README scalar 类型说明补充', body: sharedBody, updatedAt: '2026-12-01T00:00:00Z' },
+      { number: 243, pull: false, state: 'open', author: 'bob', labels: ['issue-check-passed'], title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README 中 scalar 参数类型说明缺少 DOUBLE/INT64 支持', body: sharedBody, updatedAt: '2026-12-17T16:04:00Z' },
+      { number: 244, pull: false, state: 'closed', author: 'bob', labels: ['duplicate'], title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README 中 scalar 参数类型说明缺少 DOUBLE/INT64 支持', body: sharedBody, updatedAt: '2026-12-17T16:04:26Z' },
+      { number: 245, pull: false, state: 'closed', author: 'bob', labels: [], title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README 中 scalar 参数类型说明缺少 DOUBLE/INT64 支持', body: sharedBody, updatedAt: '2026-12-17T16:05:00Z' },
+      { number: 200, pull: false, state: 'closed', author: 'bob', labels: ['rate-limited'], title: 'aclnnForeachAddScalarV2 README scalar 参数类型说明缺少 DOUBLE/INT64', body: sharedBody, updatedAt: '2026-12-15T00:00:00Z' },
+      { number: 201, pull: false, state: 'closed', author: 'bob', labels: ['invalid'], title: 'aclnnForeachAddScalarV2 README scalar 参数类型说明缺少 DOUBLE/INT64', body: sharedBody, updatedAt: '2026-12-15T01:00:00Z' },
+      { number: 250, pull: true, state: 'closed', author: 'carol', labels: [], title: 'docs: update aclnnForeachAddScalarV2 README scalar DOUBLE/INT64 (rejected)', body: sharedBody, updatedAt: '2026-12-17T16:06:00Z' },
+      { number: 251, pull: true, state: 'merged', author: 'carol', labels: [], title: 'docs: add DOUBLE/INT64 scalar type to aclnnForeachAddScalarV2 README', body: sharedBody, updatedAt: '2026-12-17T16:07:00Z' },
+    ])
+    const target: CorpusItem = {
+      number: 243, pull: false, state: 'open', author: 'bob', labels: ['issue-check-passed'],
+      title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README 中 scalar 参数类型说明缺少 DOUBLE/INT64 支持',
+      body: sharedBody,
+    }
+    const resolved = corpus.searchResolved('gitcode', 'demo/ops-nn', target, 10)
+    const nums = resolved.map(c => `${c.item.pull ? 'pr' : 'issue'}:${c.item.number}`)
+    expect(nums).toContain('issue:120')
+    expect(nums).toContain('pr:251')
+    expect(nums).not.toContain('issue:244')
+    expect(nums).not.toContain('issue:245')
+    expect(nums).not.toContain('issue:200')
+    expect(nums).not.toContain('issue:201')
+    expect(nums).not.toContain('pr:250')
+    corpus.close()
+  })
 })

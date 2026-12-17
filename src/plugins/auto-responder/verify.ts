@@ -98,7 +98,7 @@ export function issueVerificationPrompt(input: {
     '你是开源社区的资深维护者与缺陷分诊专家。请严格基于下面给出的 Issue 内容、仓库文档知识库、只读源码片段、近期已合入 PR 及可选沙箱复现结果，完成两件事：',
     '1. 判断该 Issue 的实质有效性（verdict）：',
     '   - "valid": 问题或需求成立，值得维护者继续跟进；',
-    '   - "already_fixed": 依据源码或近期已合入 PR，该问题大概率已在最新主干修复；',
+    '   - "already_fixed": 必须有已合入 PR 或仓内最新只读源码/文档片段直接证明该问题已在最新主干修复；绝不可仅凭已关闭/重复/未合入的同类 Issue 推定为 already_fixed；',
     '   - "expected_behavior": 依据源码逻辑或文档规范，属于预期行为或用户配置误用；',
     '   - "out_of_scope": 明显属于外部依赖、本地环境问题或其他仓库职责；',
     '   - "needs_more_info": 现有证据不足以判定有效性。',
