@@ -537,7 +537,7 @@ export class CommunityDispatch {
       const skipTriage = Boolean(
         hasPendingAutoRespDraft
         || (s.autoResponder.verifyValidity && verification?.verdict !== 'valid')
-        || labels.some(l => l.toLowerCase() === 'invalid'),
+        || (verification?.verdict !== 'valid' && labels.some(l => l.toLowerCase() === 'invalid')),
       )
       return {
         skipTriage,
@@ -692,7 +692,11 @@ export class CommunityDispatch {
 
     // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
     if (draft.confidence === 'high') {
-      await forge.setLabels(current.number, verdictLabel(draft.verdict), '', this.signal).catch(() => {})
+      const addLabel = verdictLabel(draft.verdict)
+      const staleVerdictLabels = ['verified', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
+        .filter(l => l.toLowerCase() !== addLabel.toLowerCase())
+        .join(',')
+      await forge.setLabels(current.number, addLabel, staleVerdictLabels, this.signal).catch(() => {})
     }
     if (publishStandalone) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])

@@ -118,6 +118,7 @@ export interface SaPolicyEngineBridgeLike {
       readonly skipPublicWrite?: boolean
     }
     readonly cascadeSiblings?: boolean
+    readonly changedPaths?: readonly string[]
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
   startTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
   resumeTakeover(ticketId: string, operatorLogin: string, reason?: string, repoKey?: string): TakeoverSessionRecord
@@ -375,6 +376,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
   const refreshing = new Map<number, symbol>()
   let cachedRecentItems: { readonly expiresAt: number; readonly items: readonly RecentItem[] } | undefined
   let cachedIssueTemplates: { readonly repoKey: string; readonly expiresAt: number; readonly items: readonly RepoIssueTemplateSummary[] } | undefined
+  const cachedPrChangedPaths = new Map<string, readonly string[]>()
   const reviewJudgmentCache = new Map<string, ReviewCommentJudgment>()
   const liveItemMetaCache = new Map<string, {
     readonly expiresAt: number
@@ -685,15 +687,16 @@ export function createSaPolicyEngineBridgeGatewayHost(
 
     const checkLabels = issueCheckLabels(kind === 'issue' ? options.getPrecheckRules?.() : undefined)
     const headChanged = Boolean(liveHeadSha && hit?.headSha && liveHeadSha !== hit.headSha)
-    const preservePriorIssueComments = Boolean(
-      kind === 'issue'
-      && !isTerminalState(liveState)
+    const preservePriorComments = Boolean(
+      !isTerminalState(liveState)
+      && !headChanged
       && hit?.commentsLoaded
       && !opts?.includeComments,
     )
-    let remediationSummary: string | undefined = preservePriorIssueComments ? hit?.remediationSummary : undefined
+    const preservePriorIssueComments = kind === 'issue' && preservePriorComments
+    let remediationSummary: string | undefined = preservePriorComments ? hit?.remediationSummary : undefined
     let publicCheck: 'failed' | 'passed' | undefined = preservePriorIssueComments ? hit?.publicCheck : undefined
-    let prReviewFeedback = isTerminalState(liveState) ? undefined : hit?.platformReviewFeedback
+    let prReviewFeedback = isTerminalState(liveState) ? undefined : (preservePriorComments ? (hit?.prReviewFeedback ?? hit?.platformReviewFeedback) : hit?.platformReviewFeedback)
     // Preserve already-loaded comment metadata on metadata-only refreshes so transient or non-comment polls
     // never erase verified `issueVerification` / `publicCheck` / `remediationSummary` for 15 seconds.
     let commentsLoaded = !isTerminalState(liveState) && !headChanged && Boolean(hit?.commentsLoaded)
@@ -1786,6 +1789,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       readonly headSha?: string
       readonly conflictEpoch?: string
       readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
+      readonly issueVerification?: ContributorWorkItemStatus['issueVerification']
       readonly latestAuthorActivityAt?: string
       readonly latestReviewOrRemediationAt?: string
       readonly authorPushedNewCommit?: boolean
@@ -1801,6 +1805,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     ...(entry.conflictEpoch ? { conflictEpoch: entry.conflictEpoch } : {}),
     ...(typeof entry.mergeable === 'boolean' ? { mergeable: entry.mergeable } : {}),
     ...(entry.prReviewFeedback ? { prReviewFeedback: entry.prReviewFeedback } : {}),
+    ...(entry.issueVerification ? { issueVerification: entry.issueVerification } : {}),
     ...(entry.latestAuthorActivityAt ? { latestAuthorActivityAt: entry.latestAuthorActivityAt } : {}),
     ...(entry.latestReviewOrRemediationAt ? { latestReviewOrRemediationAt: entry.latestReviewOrRemediationAt } : {}),
     ...(entry.authorPushedNewCommit ? { authorPushedNewCommit: entry.authorPushedNewCommit } : {}),
@@ -1915,8 +1920,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
         ? ['.github/ISSUE_TEMPLATE', '.gitcode/ISSUE_TEMPLATE']
         : ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE']
       const templates: RepoIssueTemplateSummary[] = []
+      let anyDirSucceeded = false
       for (const dir of dirs) {
-        const entries = await forge.listDirectory(dir).catch(() => [])
+        const entries = await forge.listDirectory(dir).catch(() => undefined)
+        if (entries === undefined) continue
+        anyDirSucceeded = true
         const candidateFiles = entries
           .filter(e => e.type === 'file' && /\.(?:ya?ml|md)$/i.test(e.name) && !/^config\.ya?ml$/i.test(e.name))
         // Limit concurrency, not the set of templates checked by the server.
@@ -1932,7 +1940,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
         if (templates.length > 0) break
       }
 
-      cachedIssueTemplates = { repoKey, expiresAt: now + 60_000, items: templates }
+      if (!anyDirSucceeded && cachedIssueTemplates && cachedIssueTemplates.repoKey === repoKey) {
+        return cachedIssueTemplates.items
+      }
+      if (anyDirSucceeded) {
+        cachedIssueTemplates = { repoKey, expiresAt: now + 60_000, items: templates }
+      }
       return templates
     },
     getDraftResolution(actionId) {
@@ -1965,6 +1978,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         readonly decision?: 'approve' | 'discard'
         readonly editedBody?: string
         readonly override?: DraftDecisionOverrideInput
+        readonly changedPaths?: readonly string[]
       }) {
         const pendingList = options.policyEngine.listDrafts('pending', 100).filter(d => matchesDraftScope(d.payload.source, d.repoKey))
         const pending = pendingList.find(d => d.draftId === params.actionId)
@@ -1993,6 +2007,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           decision: saDecision,
           operatorLogin: params.operatorLogin,
           ...(params.editedBody !== undefined ? { editedBody: params.editedBody } : {}),
+          ...(params.changedPaths?.length ? { changedPaths: params.changedPaths } : {}),
           ...(params.override ? {
             override: {
               ...(params.override.finalOutcome ? { outcome: params.override.finalOutcome } : {}),
@@ -2036,8 +2051,19 @@ export function createSaPolicyEngineBridgeGatewayHost(
         return found.changedPaths
       }
       if (!isPull) return []
+      const pathKey = `${(options.getRepository() || 'default/repo').toLowerCase()}:pr:${number}`
       const forge = options.getForge()
-      return forge ? forge.changedPaths(number).catch(() => []) : []
+      if (!forge) return cachedPrChangedPaths.get(pathKey) ?? []
+      const fetched = await forge.changedPaths(number).catch(() => undefined)
+      if (fetched === undefined) return cachedPrChangedPaths.get(pathKey) ?? []
+      if (fetched.length > 0) {
+        if (cachedPrChangedPaths.size > 300) {
+          const oldest = cachedPrChangedPaths.keys().next().value
+          if (oldest !== undefined) cachedPrChangedPaths.delete(oldest)
+        }
+        cachedPrChangedPaths.set(pathKey, fetched)
+      }
+      return fetched
     },
     async getIndexedItem(kind: 'issue' | 'pr', number: number): Promise<IndexedCommunityItem | undefined> {
       const fromOption = await options.getIndexedItem?.(kind, number)
@@ -2539,8 +2565,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const defaultMaintainers = firstNonEmpty(
         compiled.admission.ownersMap.get(''),
         compiled.admission.sigRoster?.maintainers,
+        compiled.egress?.attention?.moduleFallbacks?.['*'],
         compiled.service?.rbac?.maintainers,
         compiled.service?.rbac?.admins,
+        compiled.admission.sigRoster?.committers,
       )
       const corpusItems = await loadCorpusItemsAsync()
       const matchCandidates = (routed: readonly string[], paths: readonly string[]): string[] => {
@@ -2835,8 +2863,20 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const repository = receipt.repository ?? options.getRepository()
         const effectivePlatform = receipt.platform ?? platform
         const targetHost = effectivePlatform === 'github' ? 'https://github.com' : 'https://gitcode.com'
-        const targetSeg = item?.kind === 'pr' ? (effectivePlatform === 'github' ? 'pull' : 'pulls') : 'issues'
-        return { ...receipt, repository, platform: effectivePlatform, ...(targetKind && targetNumber ? { targetKind, targetNumber } : {}), ...(item ? { targetState: item.state, targetUrl: `${targetHost}/${repository}/${targetSeg}/${item.number}` } : {}) }
+        const resolvedKind = item?.kind ?? targetKind
+        const resolvedNumber = item?.number ?? targetNumber
+        const targetSeg = resolvedKind === 'pr' ? (effectivePlatform === 'github' ? 'pull' : 'pulls') : 'issues'
+        const targetUrl = repository && resolvedKind && resolvedNumber
+          ? `${targetHost}/${repository}/${targetSeg}/${resolvedNumber}`
+          : receipt.targetUrl
+        return {
+          ...receipt,
+          repository,
+          platform: effectivePlatform,
+          ...(targetKind && targetNumber ? { targetKind, targetNumber } : {}),
+          ...(item ? { targetState: item.state } : {}),
+          ...(targetUrl ? { targetUrl } : {}),
+        }
       })
     },
     saveAppeal(appeal: ContributorAppealRecord) {

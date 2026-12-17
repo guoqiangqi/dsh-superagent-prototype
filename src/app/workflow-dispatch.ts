@@ -15,7 +15,8 @@ import { ForgeRegistry, publishMarkedComment, type Forge, type ForgeItem } from 
 import { GithubForge } from '../hosting/github-forge.ts'
 import { resolveSourceRosterFiles, selectRosterPaths } from '../hosting/roster.ts'
 import { withQuotedRequest } from '../plugins/github-watch/github-channel.ts'
-import { gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
+import { githubChannel, githubPage } from '../plugins/github-watch/github-trigger.ts'
+import { gitcodeChannel, gitcodePage, gitcodeThreadId, gitcodeThreadKey } from '../plugins/gitcode-watch/gitcode-trigger.ts'
 import { isNonUrgentGoodFirstIssue, mergeWithGovernance, recordProfileShadow } from './governance-slot-adapters.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import type { Store } from './store.ts'
@@ -82,7 +83,13 @@ export class WorkflowDispatch {
     if (item.state !== 'open') return
     const text = params.instruction?.trim()
       || `经维护者 @${params.operatorLogin} 审批，请为文档类 Issue #${params.number}（${item.title}）执行代码仓文档自动修复并提交关联 PR。`
-    const threadId = src === 'gitcode' ? gitcodeThreadKey(params.number, false) : `github:${params.number}`
+    const threadId = src === 'gitcode' ? gitcodeThreadId(params.number, false) : String(params.number)
+    const itemUrl = src === 'gitcode'
+      ? gitcodePage(forge.repository, params.number, false)
+      : githubPage(forge.repository, params.number, false)
+    const channel = src === 'gitcode'
+      ? gitcodeChannel(params.number, itemUrl, undefined, false)
+      : githubChannel(params.number, itemUrl)
     const trigger: Trigger = {
       id: `assisted-fix:${src}:${params.number}:${Date.now()}`,
       source: src,
@@ -92,17 +99,41 @@ export class WorkflowDispatch {
       addressed: 'mention',
       text: `@${this.account(forge)} 代码开发：${text}`,
       at: new Date().toISOString(),
+      channel,
+      url: itemUrl,
       meta: { number: params.number, isPr: false, approvedAssistedFix: true },
     }
     if (this.policyEngine) {
       await this.policyEngine.withExplicitMandate(
         params.operatorLogin,
-        { targetNumber: params.number, isPull: false },
+        { repoKey: forge.repository, targetNumber: params.number, isPull: false },
         () => this.delegate(forge, trigger, 'code', item),
       )
     } else {
       await this.delegate(forge, trigger, 'code', item)
     }
+  }
+  /** After a manual/draft Issue assignee approval completes, propose doc assisted-fix if the Issue is a documentation Issue. */
+  async maybeProposeDocAssistedFix(params: {
+    readonly source: string
+    readonly number: number
+    readonly assignees: readonly string[]
+  }): Promise<void> {
+    if (!this.policyEngine) return
+    const src = params.source === 'gitcode' ? 'gitcode' : 'github'
+    const forge = this.forges.get(src)
+    if (!forge) return
+    const item = await forge.load(params.number, false).catch(() => undefined)
+    if (!item || item.state !== 'open') return
+    const labels = (item.labels ?? []).map(l => l.name)
+    if (!isDocumentationIssue({ title: item.title, body: item.body ?? '', labels })) return
+    this.policyEngine.enqueueAssistedFixProposalDraft({
+      repoKey: forge.repository,
+      source: forge.source,
+      number: params.number,
+      assignees: params.assignees,
+      title: item.title,
+    })
   }
   /** Assigns a pull request from its changed paths or labels, then reviews a new head. */
   async triagePull(number: number, source = 'github'): Promise<void> {

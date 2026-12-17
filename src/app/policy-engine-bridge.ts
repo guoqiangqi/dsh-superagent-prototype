@@ -2778,9 +2778,10 @@ export class PolicyEngineBridge {
     readonly title?: string
   }): { readonly draftId: string; readonly created: boolean } {
     const repoKey = input.repoKey?.trim() || this.currentRepoKey()
-    const pending = this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 200 })
-    const existing = pending.find(d =>
-      d.payload?.op === 'startAssistedFix'
+    const existingList = this.stateStore.listDrafts({ repoKey, limit: 200 })
+    const existing = existingList.find(d =>
+      (d.status === 'pending' || d.status === 'approved')
+      && d.payload?.op === 'startAssistedFix'
       && Number(d.payload?.targetNumber ?? d.payload?.number) === input.number
       && !Boolean(d.payload?.isPull ?? d.payload?.pull)
       && (!d.payload?.source || d.payload.source === input.source),
@@ -2790,11 +2791,17 @@ export class PolicyEngineBridge {
     }
 
     const compiled = this.getCompiled(repoKey)
+    const rootOwners = compiled.admission?.ownersMap?.get('') ?? []
+    const sigMaintainers = compiled.admission?.sigRoster?.maintainers ?? []
+    const sigCommitters = compiled.admission?.sigRoster?.committers ?? []
+    const fallbackMaintainers = compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []
     const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
     const rbacAdmins = compiled.service?.rbac?.admins ?? []
-    const sigCommitters = compiled.admission?.sigRoster?.committers ?? []
     const routedMaintainers = [...new Set([
       ...input.assignees,
+      ...rootOwners,
+      ...sigMaintainers,
+      ...fallbackMaintainers,
       ...rbacMaintainers,
       ...rbacAdmins,
       ...sigCommitters,
@@ -2965,32 +2972,51 @@ export class PolicyEngineBridge {
     readonly editedBody?: string
     readonly override?: DraftDecisionOverride
     readonly cascadeSiblings?: boolean
+    readonly changedPaths?: readonly string[]
   }): Promise<{ readonly ok: boolean; readonly draft?: DraftQueueRecord; readonly cascadedDraftIds?: readonly string[]; readonly unblockedGate?: boolean; readonly deliveryNote?: string; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }> {
     const repoKeys = this.activeRepoKeys()
     const allPending = this.stateStore.listDrafts({ repoKey: repoKeys, status: 'pending', limit: -1 })
     const existing = allPending.find(d => d.draftId === input.draftId)
       ?? this.stateStore.listDrafts({ repoKey: repoKeys, limit: -1 }).find(d => d.draftId === input.draftId)
     if (!existing) return { ok: false, error: 'Draft not found' }
-    const auth = this.authorizeAction({
+    const existingIsPull = Boolean(existing.payload?.isPull ?? existing.payload?.pull)
+    const existingRawTarget = existing.payload?.targetNumber ?? existing.payload?.number
+    const existingTargetNum = typeof existingRawTarget === 'number'
+      ? existingRawTarget
+      : (typeof existingRawTarget === 'string' && /^\d+$/.test(existingRawTarget.trim()) ? Number(existingRawTarget.trim()) : undefined)
+    const existingSource = existing.payload?.source === 'gitcode' || existing.payload?.source === 'github'
+      ? (existing.payload.source as ForgeSource)
+      : undefined
+    let auth = this.authorizeAction({
       actor: { login: input.operatorLogin, isHuman: true },
       action: 'governance.draft_approve',
+      ...(input.changedPaths?.length ? { changedPaths: input.changedPaths } : {}),
     }, { repoKey: existing.repoKey })
+    if (!auth.allowed && auth.reasonCode === 'COMMITTER_OUT_OF_PATH_SCOPE' && existingIsPull && existingTargetNum && !input.changedPaths?.length) {
+      const prForge = this.resolveDraftForge(existing.repoKey, existingSource)
+      const fetchedPaths = prForge ? await prForge.changedPaths(existingTargetNum).catch(() => [] as string[]) : []
+      if (fetchedPaths.length > 0) {
+        auth = this.authorizeAction({
+          actor: { login: input.operatorLogin, isHuman: true },
+          action: 'governance.draft_approve',
+          changedPaths: fetchedPaths,
+        }, { repoKey: existing.repoKey })
+      }
+    }
     if (!auth.allowed) {
-      const existingIsPull = Boolean(existing.payload?.isPull ?? existing.payload?.pull)
-      const isIssueReassignDraft = !existingIsPull
-        && existing.scenarioId === 'reviewer_recommendation'
-        && (existing.kind === 'assign_reviewer' || existing.payload?.op === 'addAssignee')
-      const isDocAssistedFixDraft = !existingIsPull && existing.payload?.op === 'startAssistedFix'
       const operatorLower = input.operatorLogin.trim().toLowerCase()
       const routedToOperator = existing.routedMaintainers.some(m => m.trim().toLowerCase() === operatorLower)
       const compiledForAuth = this.getCompiled(existing.repoKey)
+      const actorRoleForAuth = this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey)
       const isKnownCommitter = Boolean(
         compiledForAuth.admission?.sigRoster?.committers?.some(c => c.trim().toLowerCase() === operatorLower)
-        || this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey).isCommitter
-        || this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey).isMaintainer
+        || actorRoleForAuth.isCommitter
+        || actorRoleForAuth.isMaintainer
         || (compiledForAuth.egress?.attention?.moduleFallbacks?.['*'] ?? []).some(m => m.trim().toLowerCase() === operatorLower),
       )
-      const allowRoutedIssueApproval = (isIssueReassignDraft || isDocAssistedFixDraft) && routedToOperator && isKnownCommitter
+      // Issues have no `changedPaths`, so path-scoped Committers routed to an Issue governance draft
+      // (triage reassignment, doc assisted-fix, dedup, missing-info, auto-response, stale) must be allowed to resolve it.
+      const allowRoutedIssueApproval = !existingIsPull && routedToOperator && isKnownCommitter
       if (!allowRoutedIssueApproval) {
         return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
       }
@@ -3023,7 +3049,8 @@ export class PolicyEngineBridge {
       const outcome = input.override?.outcome?.trim() || undefined
       const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_all_linked', 'keep_open'])
       const isFlipUnblock = Boolean(outcome && UNBLOCK_OUTCOMES.has(outcome))
-      const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish')
+      const isDeclineAssistedFix = op === 'startAssistedFix' && outcome === 'decline_assisted_fix'
+      const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish' || isDeclineAssistedFix)
       const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
         ? raw.split(',').map(s => s.trim()).filter(Boolean)
         : []
@@ -3089,7 +3116,9 @@ export class PolicyEngineBridge {
       let deliveredAddLabels: readonly string[] | undefined
       let deliveredRemoveLabels: readonly string[] | undefined
       let deliveredOp = op ?? existing.kind
-      let deliveryNote: string | undefined
+      let deliveryNote: string | undefined = isDeclineAssistedFix
+        ? '已暂不启动文档自动修复，转交人工跟进。'
+        : undefined
 
       if (willPublish) {
         const effectiveBody = typeof input.editedBody === 'string' ? input.editedBody : existing.payload.body

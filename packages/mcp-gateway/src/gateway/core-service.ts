@@ -1374,7 +1374,9 @@ export class CommunityMcpGatewayService {
       }
     }
 
-    editableFields.push({ key: 'note', label: '维护者备注（选填，仅写入内部审计回执）', type: 'text', value: '', placeholder: '可选备注', group: 'advanced' })
+    if (!editableFields.some(f => f.key === 'note')) {
+      editableFields.push({ key: 'note', label: '维护者备注（选填，仅写入内部审计回执）', type: 'text', value: '', placeholder: '可选备注', group: 'advanced' })
+    }
 
     return {
       target: {
@@ -1585,11 +1587,8 @@ export class CommunityMcpGatewayService {
       for (const card of combined) {
         const isPull = card.category === 'competing_pr_selection' || Boolean(card.heldDraft?.isPull)
         const isRoutedIssueTriageOrFix = !isPull
+          && Boolean(card.heldDraft)
           && card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
-          && (
-            (card.heldDraft?.scenarioId === 'reviewer_recommendation' && card.heldDraft?.kind === 'assign_reviewer')
-            || card.heldDraft?.structuredReview?.analysis?.stepId === 'assisted-fix'
-          )
         const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
         const inOwnedScope = isRoutedIssueTriageOrFix || (ownedDirs.length > 0
           && targetCtx.changedPaths.length > 0
@@ -2680,10 +2679,22 @@ export class CommunityMcpGatewayService {
         if (!targetItem) return true
         if (targetItem.assignees.length > 0) return false
         const stg = effectiveItemStage(targetItem)
+        const low = targetItem.labels.map(l => l.toLowerCase())
+        const hasPreTriageLabel = low.includes('rate-limited')
+          || low.includes('duplicate')
+          || low.includes('issue-check-failed')
+          || low.includes('pr-check-failed')
+          || low.includes('needs-human-review')
+          || low.includes('needs-confirmation')
+          || low.includes('needs-more-info')
+          || low.includes('invalid')
+          || low.includes('already-fixed')
+          || low.includes('out-of-scope')
+          || low.includes('question')
+        if (hasPreTriageLabel) return true
         if (sig.kind === 'issue') {
           if (stg === 'I0') return true
-          const low = targetItem.labels.map(l => l.toLowerCase())
-          if (low.includes('rate-limited') || low.includes('duplicate') || low.includes('issue-check-failed') || low.includes('needs-human-review')) return true
+          if (sig.issueVerification && sig.issueVerification.verdict !== 'valid') return true
           return false
         }
         return stg === 'P0'
@@ -2693,7 +2704,7 @@ export class CommunityMcpGatewayService {
       if (sig.activityDigest) {
         const digest = sig.activityDigest
         const isMaintViewer = viewer.capabilities.canViewMaintainerInbox
-        const maintainerAllowedForPreTriage = !isPreTriageForMaintainer || hasMaintainerDecisionCardForTarget
+        const maintainerAllowedForPreTriage = !isPreTriageForMaintainer
         const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || (isMaintViewer && maintainerAllowedForPreTriage)
         if (eligibleViewer) {
           const nonSelfComments = digest.recentComments.filter(c =>
@@ -3132,11 +3143,20 @@ export class CommunityMcpGatewayService {
           const targetItemForReconcile = targetNumber && targetKind !== 'repo'
             ? indexedMap.get(`${targetKind}:${targetNumber}`)
             : undefined
+          const reconcileLowLabels = (targetItemForReconcile?.labels ?? []).map(l => l.toLowerCase())
+          const reconcilePreTriageBlocked = reconcileLowLabels.some(l =>
+            l === 'rate-limited' || l === 'duplicate' || l === 'issue-check-failed' || l === 'pr-check-failed'
+            || l === 'needs-human-review' || l === 'invalid' || l === 'needs-confirmation' || l === 'needs-more-info',
+          )
           const suppressPreTriageReconcile = viewer.capabilities.canViewMaintainerInbox
             && targetItemForReconcile
             && !matchesLogin(targetItemForReconcile.author, viewer.login, strictCase)
             && targetItemForReconcile.assignees.length === 0
-            && (effectiveItemStage(targetItemForReconcile) === 'I0' || effectiveItemStage(targetItemForReconcile) === 'P0')
+            && (
+              effectiveItemStage(targetItemForReconcile) === 'I0'
+              || effectiveItemStage(targetItemForReconcile) === 'P0'
+              || reconcilePreTriageBlocked
+            )
           if (!suppressPreTriageReconcile) {
             pushNotice({
               notificationId: `reconcile:${rcpt.receiptId}`,
@@ -3289,8 +3309,11 @@ export class CommunityMcpGatewayService {
       if (resolution || receipt) {
         // Recheck target authorization before disclosing who handled a removed card.
         if (resolvedTarget) {
-          const context = await this.resolveTargetContext([resolvedTarget], resolution?.isPull ?? parsed?.kind === 'pr')
-          this.assertAuthorizedForTargetScope(viewer, context.changedPaths, '查看待审事项处理状态')
+          const resolvedIsPull = resolution?.isPull ?? parsed?.kind === 'pr'
+          const context = await this.resolveTargetContext([resolvedTarget], resolvedIsPull)
+          if (resolvedIsPull || viewer.role !== 'committer') {
+            this.assertAuthorizedForTargetScope(viewer, context.changedPaths, '查看待审事项处理状态')
+          }
         } else if (viewer.role !== 'maintainer') {
           throw new GatewayDomainError(403, 'TARGET_SCOPE_REQUIRED', '无法确认该事项的授权范围。')
         }
@@ -3314,10 +3337,6 @@ export class CommunityMcpGatewayService {
     const isRoutedCommitterIssueDraft = !isPull
       && viewer.role === 'committer'
       && entry.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCaseForDraft))
-      && (
-        (entry.scenarioId === 'reviewer_recommendation' && (entry.kind === 'assign_reviewer' || entry.payload?.op === 'addAssignee'))
-        || entry.payload?.op === 'startAssistedFix'
-      )
     if (!isRoutedCommitterIssueDraft) {
       this.assertAuthorizedForTargetScope(
         viewer,
@@ -3325,7 +3344,7 @@ export class CommunityMcpGatewayService {
         `审发 ${isPull ? 'PR' : 'Issue'} #${targetNum} 待审草稿`,
       )
     }
-    const mandate = targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
+    const mandate = !isRoutedCommitterIssueDraft && targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
       ? this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`, targetCtx.changedPaths)
       : preAuthMandate
 
@@ -3504,7 +3523,11 @@ export class CommunityMcpGatewayService {
                           })
                         : undefined))))
       const noteSuffix = params.note?.trim() ? `（维护者备注：${params.note.trim()}）` : ''
-      const isSkipPublic = Boolean(override?.skipPublicWrite || override?.finalOutcome === 'skip_publish')
+      const isSkipPublic = Boolean(
+        override?.skipPublicWrite
+        || override?.finalOutcome === 'skip_publish'
+        || (entry.payload.op === 'startAssistedFix' && override?.finalOutcome === 'decline_assisted_fix'),
+      )
 
       if (params.decision === 'discard') {
         let discardNote = `维护者已否决并跳过该步骤草稿，平台保持零发帖${noteSuffix}。`
@@ -3515,6 +3538,7 @@ export class CommunityMcpGatewayService {
             operatorLogin: viewer.login,
             decision: 'discard',
             ...(override ? { override } : {}),
+            ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
           })
           if (!execRes.ok) throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '草稿处理失败', execRes.details)
           if (execRes.ok && execRes.note) discardNote = `${execRes.note}${noteSuffix}`
@@ -3552,6 +3576,7 @@ export class CommunityMcpGatewayService {
             operatorLogin: viewer.login,
             decision: 'approve',
             override: { ...override, skipPublicWrite: true },
+            ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
           })
           if (!execRes.ok) {
             throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '记录评审结论失败', execRes.details)
@@ -3613,6 +3638,7 @@ export class CommunityMcpGatewayService {
           decision: 'approve',
           ...(safeEditedBody !== undefined ? { editedBody: safeEditedBody } : {}),
           ...(override ? { override } : {}),
+          ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
         })
         if (!execRes.ok) {
           throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '草稿执行失败', execRes.details)
@@ -3679,6 +3705,7 @@ export class CommunityMcpGatewayService {
           decision: 'approve',
           editedBody: rendered.renderedBody,
           ...(override ? { override } : {}),
+          ...(targetCtx.changedPaths.length > 0 ? { changedPaths: targetCtx.changedPaths } : {}),
         })
         if (!execRes.ok) {
           throw new GatewayDomainError(409, execRes.code ?? 'DRAFT_ACTION_EXECUTION_FAILED', execRes.error ?? '评论草稿执行失败', execRes.details)

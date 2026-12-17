@@ -5500,6 +5500,182 @@ it('enqueues maintainer reassignment draft when triage fails, deduplicates, and 
       override: { outcome: 'start_assisted_fix', note: '按 CheckDtypeValid 补齐 DOUBLE 与 INT64 说明' },
     })
     expect(fixRes.ok).toBe(true)
+
+    // Already-approved doc assisted-fix draft is not re-enqueued on subsequent triage retries
+    const fixAfterApprove = bridge.enqueueAssistedFixProposalDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 220,
+      assignees: ['eyehwan'],
+    })
+    expect(fixAfterApprove.created).toBe(false)
+
+    // Declining doc assisted-fix resolves cleanly without public write and returns clear note
+    const declineDraft = bridge.enqueueAssistedFixProposalDraft({
+      repoKey: 'oss-compass-cann-demo/ops-nn',
+      source: 'gitcode',
+      number: 221,
+      assignees: ['eyehwan'],
+      title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README',
+    })
+    expect(declineDraft.created).toBe(true)
+    const declineRes = await bridge.resolveDraft({
+      draftId: declineDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'eyehwan',
+      override: { outcome: 'decline_assisted_fix' },
+    })
+    expect(declineRes.ok).toBe(true)
+    expect(declineRes.deliveryNote).toContain('暂不启动文档自动修复')
+
+    // WorkflowDispatch.startApprovedAssistedFix uses single-prefixed threadKey (gitcode:issue:N) + channel
+    const openedTriggers: Array<{ threads?: readonly { source: string; id: string }[]; channel?: { source: string; thread: string } }> = []
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      {
+        openTask: (trigger: { threads?: readonly { source: string; id: string }[]; channel?: { source: string; thread: string } }) => {
+          openedTriggers.push(trigger)
+          return 'ticket-doc-220'
+        },
+        steer: () => {},
+      } as never,
+      () => 'cann-bot',
+      () => {},
+      undefined,
+      undefined,
+      async () => 'code',
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+    await workflow.startApprovedAssistedFix({
+      source: 'gitcode',
+      number: 220,
+      operatorLogin: 'eyehwan',
+      instruction: '补齐 DOUBLE/INT64 支持说明',
+    })
+    expect(openedTriggers).toHaveLength(1)
+    expect(openedTriggers[0]?.threads).toEqual([{ source: 'gitcode', id: 'issue:220' }])
+    expect(openedTriggers[0]?.channel?.thread).toBe('gitcode:issue:220')
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('allows path-scoped committer to approve in-scope PR drafts via changedPaths while blocking out-of-scope PR drafts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-pe-committer-pr-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const postedComments: Array<{ num: number; body: string }> = []
+  const gitcodeForge = makeFakeForge({
+    source: 'gitcode',
+    hostLabel: 'GitCode',
+    repository: 'cann/ops-nn',
+    changedPaths: async (num: number) => (num === 501 ? ['ops/foreach/a.cc'] : ['scripts/deploy.sh']),
+    comment: async (num: number, body: string) => { postedComments.push({ num, body }) },
+    readFile: async (path: string) => {
+      if (path === '.community-workflow/policy.yaml') {
+        return [
+          'version: 2',
+          'service:',
+          '  rbac:',
+          '    admins: [eyehwan]',
+          '    maintainers: [eyehwan]',
+          '    community_roster:',
+          '      enabled: true',
+          '      repo: cann/community',
+          '      branch: master',
+          '      org_info_path: CANN/org-info.yaml',
+          '      sigs_dir: CANN/sigs',
+          '      sig_names: [sig-ops-nn]',
+        ].join('\n')
+      }
+      if (path === 'cann/community:CANN/org-info.yaml@master') {
+        return 'maintainers:\n  - gitcode_id: eyehwan\n'
+      }
+      if (path === 'cann/community:CANN/sigs/sig-ops-nn/sig-info.yaml@master') {
+        return [
+          'name: sig-ops-nn',
+          'maintainers:',
+          '  - gitcode_id: eyehwan',
+          'repositories:',
+          '  - repo:',
+          '      - cann/ops-nn',
+          '    entry_configs:',
+          '      - path: ops/foreach/**',
+          '        committers:',
+          '          - gitcode_id: sub-committer',
+        ].join('\n')
+      }
+      return undefined
+    },
+    listDirectory: async (path: string) => {
+      if (path === 'cann/community:CANN/sigs@master') {
+        return [{ name: 'sig-ops-nn', path: 'CANN/sigs/sig-ops-nn', type: 'dir' as const }]
+      }
+      return []
+    },
+  })
+  const forges = new ForgeRegistry({ gitcode: () => gitcodeForge })
+  store.saveSettings(SettingsSchema.parse({
+    executor: { defaultForge: 'gitcode' },
+    sources: { gitcode: { config: { repository: 'cann/ops-nn' } } },
+  }))
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+  })
+  try {
+    await bridge.refreshBaseline({ targetBranch: 'master', force: true })
+    expect(bridge.resolveActorRole({ login: 'sub-committer', isHuman: true, changedPaths: ['ops/foreach/a.cc'] })).toMatchObject({
+      role: 'committer',
+      committerScope: 'path_scoped',
+    })
+    bridge.stateStore.enqueueDraft({
+      draftId: 'pr-in-scope',
+      actionId: 'pr-in-scope',
+      repoKey: 'cann/ops-nn',
+      kind: 'post_comment',
+      scenarioId: 'pr_incremental_review',
+      routedMaintainers: ['sub-committer'],
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      payload: { source: 'gitcode', op: 'comment', targetNumber: 501, isPull: true, body: 'LGTM in ops/foreach' },
+    })
+    bridge.stateStore.enqueueDraft({
+      draftId: 'pr-out-of-scope',
+      actionId: 'pr-out-of-scope',
+      repoKey: 'cann/ops-nn',
+      kind: 'post_comment',
+      scenarioId: 'pr_incremental_review',
+      routedMaintainers: ['sub-committer'],
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      payload: { source: 'gitcode', op: 'comment', targetNumber: 502, isPull: true, body: 'LGTM in scripts' },
+    })
+
+    const inScope = await bridge.resolveDraft({
+      draftId: 'pr-in-scope',
+      decision: 'approved',
+      operatorLogin: 'sub-committer',
+      changedPaths: ['ops/foreach/a.cc'],
+    })
+    expect(inScope.ok).toBe(true)
+    expect(postedComments).toHaveLength(1)
+
+    const outScope = await bridge.resolveDraft({
+      draftId: 'pr-out-of-scope',
+      decision: 'approved',
+      operatorLogin: 'sub-committer',
+      changedPaths: ['scripts/deploy.sh'],
+    })
+    expect(outScope.ok).toBe(false)
+    expect(outScope.error).toContain('COMMITTER_OUT_OF_PATH_SCOPE')
   } finally {
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }

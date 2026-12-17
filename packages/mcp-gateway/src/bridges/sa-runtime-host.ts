@@ -165,6 +165,7 @@ export interface TargetCollaborationSignals {
   readonly headSha?: string
   readonly conflictEpoch?: string
   readonly prReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
+  readonly issueVerification?: ContributorWorkItemStatus['issueVerification']
   /** Latest timestamp when the Issue/PR author commented or pushed a new commit after review. */
   readonly latestAuthorActivityAt?: string
   /** Latest timestamp when a reviewer requested changes or a check/remediation was posted. */
@@ -320,6 +321,7 @@ export interface McpGatewayHost {
     readonly decision?: 'approve' | 'discard'
     readonly editedBody?: string
     readonly override?: DraftDecisionOverrideInput
+    readonly changedPaths?: readonly string[]
   }): Promise<{ readonly ok: boolean; readonly note?: string; readonly unblockedGate?: boolean; readonly cascadedCount?: number; readonly error?: string; readonly code?: string; readonly details?: Record<string, unknown> }>
   resolveTargetChangedPaths?(number: number, isPull: boolean): Promise<readonly string[]>
   listIndexedItems(): readonly IndexedCommunityItem[]
@@ -954,7 +956,10 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
     if (cachedRecentItems && cachedRecentItems.expiresAt > now) {
       return cachedRecentItems.items
     }
-    const rawList = await forge.listRecent(50).catch(() => [])
+    const rawList = await forge.listRecent(50).catch(() => undefined)
+    if (rawList === undefined) {
+      return cachedRecentItems?.items ?? []
+    }
     const normalized = rawList
       .map(item => coerceForgeCorpusItem(item))
       .filter((item): item is IndexedCommunityItem => item !== undefined)

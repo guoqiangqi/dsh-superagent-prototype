@@ -1099,7 +1099,7 @@ async function refreshAll(options = {}) {
     const sameRepoView = Boolean(state.viewer) && (
       candidateRepo === ALL_REPOS_VALUE
         ? Boolean(state.viewer.isAllReposView && state.workspaceSummary)
-        : sameRepoSlug(state.viewer.repository, candidateRepo)
+        : ((!candidateRepo && !state.viewer.isAllReposView) || sameRepoSlug(state.viewer.repository, candidateRepo))
     )
     if (!sameRepoView || candidateToken !== state.token) clearRepositoryView()
     if (background) {
@@ -2178,8 +2178,13 @@ function renderMaintainerInbox(container) {
       if (card.availableActions.includes('preempt_takeover') && card.goalTicketId && !isFrozen) {
         cardHtml += `<button class="btn danger" type="button" data-takeover-ticket="${esc(card.goalTicketId)}">紧急人工接管 (Preempt)</button>`
       }
+      const inferCardTargetKind = (c) => (
+        c.heldDraft
+          ? (c.heldDraft.isPull ? 'pr' : 'issue')
+          : (c.category === 'competing_pr_selection' || c.category === 'ci_infra_escalation' || String(c.stage || '').startsWith('P') ? 'pr' : 'issue')
+      )
       if (card.targetNumbers[0]) {
-        const kind = card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue'
+        const kind = inferCardTargetKind(card)
         const originUrl = buildPlatformItemUrl(state.maintainerInbox?.repository || state.repo, state.maintainerInbox?.platform || state.viewer?.platform, kind, card.targetNumbers[0])
         cardHtml += originUrl
           ? `<a class="btn" href="${esc(originUrl)}" target="_blank" rel="noopener noreferrer" data-open-origin="${esc(kind)}:${esc(card.targetNumbers[0])}">查看原帖</a>`
@@ -2187,7 +2192,9 @@ function renderMaintainerInbox(container) {
       }
       cardHtml += `</div>`
     } else if (card.targetNumbers[0]) {
-      const kind = card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue'
+      const kind = card.heldDraft
+        ? (card.heldDraft.isPull ? 'pr' : 'issue')
+        : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage || '').startsWith('P') ? 'pr' : 'issue')
       const originUrl = buildPlatformItemUrl(state.maintainerInbox?.repository || state.repo, state.maintainerInbox?.platform || state.viewer?.platform, kind, card.targetNumbers[0])
       cardHtml += `
         <div class="btn-row">
@@ -2198,7 +2205,7 @@ function renderMaintainerInbox(container) {
       `
     }
 
-    cardHtml += renderThreadPanel(card.cardId, card.category === 'competing_pr_selection' || card.heldDraft?.isPull ? 'pr' : 'issue', card.targetNumbers[0])
+    cardHtml += renderThreadPanel(card.cardId, card.heldDraft ? (card.heldDraft.isPull ? 'pr' : 'issue') : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage || '').startsWith('P') ? 'pr' : 'issue'), card.targetNumbers[0])
     cardHtml += `</article>`
     return cardHtml
   }
@@ -2253,7 +2260,12 @@ function renderMaintainerInbox(container) {
           <div class="receipt-item"${validDecisionTarget(r.targetKind, r.targetNumber) ? ' data-decision-row="single"' : ''}>
             <div><strong>${esc(r.stepLabel || receiptDisplay(r).action)}</strong>${r.targetState ? ` <span class="tag">${({ open: '进行中', merged: '已合入', closed: '已关闭' })[r.targetState] || ''}</span>` : ''} · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
             <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
-            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${/^https:\/\//i.test(r.targetUrl || '') ? `<a class="btn compact decision-pill" href="${esc(r.targetUrl)}" target="_blank" rel="noopener noreferrer">查看原帖</a>` : ''}</div>
+            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${(() => {
+              const url = /^https:\/\//i.test(r.targetUrl || '')
+                ? r.targetUrl
+                : buildPlatformItemUrl(r.repository || inbox.repository, r.platform || inbox.platform, r.targetKind, r.targetNumber)
+              return url ? `<a class="btn compact decision-pill" href="${esc(url)}" target="_blank" rel="noopener noreferrer">查看原帖</a>` : ''
+            })()}</div>
           </div>
         `).join('')}
       </div>
@@ -2783,6 +2795,7 @@ function renderNotificationsTab(container) {
     if (n.category === 'assigned_to_me') return { stepId: 'workflow-triage', stepLabel: '维护者分诊推荐' }
     if (/频控|安全风控|准入风控/.test(text)) return { stepId: 'intake-guard', stepLabel: '准入风控检查' }
     if (/同根|重复/.test(text)) return { stepId: 'intake-dedup', stepLabel: '同根查重与归并' }
+    if (/有效性验证|复现依据|复现证据|文档依据|需补充信息/.test(text)) return { stepId: 'issue-verify', stepLabel: '有效性验证' }
     if (/规范检查|issue-check|pr-check|模板/.test(text)) {
       return n.targetKind === 'pr' ? { stepId: 'pr-check', stepLabel: 'PR 规范检查' } : { stepId: 'issue-check', stepLabel: 'Issue 规范检查' }
     }
@@ -3125,6 +3138,9 @@ function renderContributorWorkTab(container) {
   }
   const contributorFocusFor = (item) => {
     if (item.remediationAction?.action === 'fix_issue_template') return { stepId: 'issue-check', stepLabel: 'Issue 规范检查' }
+    if (item.issueVerification && item.issueVerification.verdict && item.issueVerification.verdict !== 'valid') {
+      return { stepId: 'issue-verify', stepLabel: '有效性验证' }
+    }
     if (item.prReviewFeedback) return { stepId: 'review', stepLabel: 'AI 代码检视' }
     if (item.ciDiagnosis) return { stepId: 'ci-doctor', stepLabel: 'CI 失败诊断' }
     if (/频控|安全风控/.test(`${item.statusSummary || ''} ${item.waitingReason || ''}`)) return { stepId: 'intake-guard', stepLabel: '准入风控检查' }
@@ -3141,8 +3157,9 @@ function renderContributorWorkTab(container) {
     const isVerifyEvidence = ['needs_info', 'needs_more_info', 'invalid'].includes(verifyVerdict)
       || /有效性验证：待补充|待补充有效复现依据|待补充文档依据|复现证据/.test(item.statusSummary || '')
     if (item.kind === 'issue' && isVerifyEvidence) {
-      const detail = item.nextContributorAction || item.waitingReason || '补充有效复现证据、源码片段或最小复现用例后更新原帖'
-      return `请参考有效性验证结论为 ${label}${titlePart} 补充复现证据并更新原帖：${detail}。`
+      const isDocEvidence = /文档位置|文档路径|文档链接|文档问题|文档依据|Documentation|文档反馈/i.test(`${item.title || ''} ${item.statusSummary || ''} ${item.nextContributorAction || ''}`)
+      const detail = item.nextContributorAction || item.waitingReason || (isDocEvidence ? '补充具体文档路径与问题描述后更新原帖' : '补充有效复现证据、源码片段或最小复现用例后更新原帖')
+      return `请参考有效性验证结论为 ${label}${titlePart} ${isDocEvidence ? '补充文档依据' : '补充复现证据'}并更新原帖：${detail}。`
     }
     if (item.kind === 'issue' && (item.remediationAction?.action === 'fix_issue_template' || /规范|缺项|模板|待整改/.test(item.statusSummary || ''))) {
       return `请参考检查结果补齐 ${label}${titlePart} 的缺失内容并本地预检通过后更新。`
@@ -4175,18 +4192,18 @@ function startAutoRefreshLoop() {
 // (or focus moves elsewhere), including browsers that do not focus on mousedown.
 let transientClickGuardTimer = null
 function protectEditingAction(target, editor = document.activeElement) {
-  const button = target?.closest?.('button, input[type="submit"]')
+  const control = target?.closest?.('button, input[type="submit"], label.review-chip, [data-outcome-chip]')
   const surface = editor?.closest?.('form, .collab-card')
-  if (isEditing(editor) && button && surface?.contains(button)) {
-    editingAction = button
+  if (isEditing(editor) && control && surface?.contains(control)) {
+    editingAction = control
     return
   }
-  // Protect direct action button clicks from 15s background innerHTML redraws firing between mousedown and click.
-  if (button && button.closest?.('.collab-card, form, .notice-row')) {
-    editingAction = button
+  // Protect direct action button/chip/toolbar clicks from 15s background innerHTML redraws firing between mousedown and click.
+  if (control && control.closest?.('.collab-card, form, .inbox-row, .list-toolbar, .detail-panel')) {
+    editingAction = control
     clearTimeout(transientClickGuardTimer)
     transientClickGuardTimer = setTimeout(() => {
-      if (editingAction === button && !isEditing(document.activeElement)) {
+      if (editingAction === control && !isEditing(document.activeElement)) {
         editingAction = null
         renderGate.flush(false)
       }
@@ -4230,7 +4247,7 @@ function sendTwinAction(button, action, kind, number, onAccepted) {
     showToast('请从四视图打开此插件，再交给 Agent 处理。', true)
     return
   }
-  const target = { action, kind, number, platform: 'gitcode', repository: bootstrap.primaryRepo }
+  const target = { action, kind, number, platform: 'gitcode', repository: stripRepoPlatformPrefix(bootstrap.primaryRepo) }
   const requestId = safeRandomId()
   button.disabled = true
   const timer = setTimeout(() => {
@@ -4266,7 +4283,7 @@ async function handleTwinMessage(event) {
   if (!result.committed) return
   if (msg.status === 'passed') {
     const toast = document.getElementById('toastBar')
-    if (toast?.textContent === '左侧 Agent CLI 已接单') toast.className = 'toast-bar'
+    if (toast?.textContent?.startsWith('左侧 Agent CLI 已接单')) toast.className = 'toast-bar'
   }
   if (selectedDecision?.key === 'issue:' + msg.number && selectedDecision.repository === msg.repository) {
     await openDecisionView('issue', msg.number, undefined, msg.repository, 'gitcode', selectedDecision.focus)

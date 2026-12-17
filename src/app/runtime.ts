@@ -292,10 +292,17 @@ export class Runtime extends Service implements SourceHost {
             const ownerKind = ev.isPull ? 'pull' : 'issue'
             const ownerKey = ev.source === 'gitcode'
               ? KV.gitcode.owner(`${ownerKind}:${ev.targetNumber}`)
-              : KV.workflow.owner(`${ownerKind}:${ev.targetNumber}`)
+              : KV.workflow.owner(String(ev.targetNumber))
             const priorOwner = store.get(ownerKey)
             store.set(ownerKey, { ...(priorOwner ?? {}), login: ev.assignedLogin })
             this.itemCache.delete(`${ev.source}:${ownerKind}:${ev.targetNumber}`)
+            if (!ev.isPull) {
+              void workflowRef?.maybeProposeDocAssistedFix({
+                source: ev.source,
+                number: ev.targetNumber,
+                assignees: [ev.assignedLogin],
+              }).catch(err => log(`post-assign assisted-fix proposal #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
+            }
           }
           if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
             && ev.op === 'startAssistedFix' && ev.outcome !== 'decline_assisted_fix') {
@@ -1139,15 +1146,19 @@ export class Runtime extends Service implements SourceHost {
             const checkKey = host === 'gitcode' ? KV.gitcode.check(String(number)) : KV.issueCheck.result(String(number))
             if (!store.get(checkKey)?.passed) return
           }
-          // Never enter triage/auto-response while a pending `issue_root_cause_dedup` Maintainer review exists for this Issue.
+          // Never enter triage/auto-response while a pending admission/dedup/missing-info review exists for this Issue.
           const activeRepo = forges.get(host)?.repository?.toLowerCase()
-          const hasPendingDedupDraft = policyEngine.listDrafts('pending').some(d =>
+          const hasPendingPreTriageDraft = policyEngine.listDrafts('pending').some(d =>
             (!activeRepo || d.repoKey.toLowerCase() === activeRepo)
-            && d.scenarioId === 'issue_root_cause_dedup'
+            && (
+              d.scenarioId === 'issue_root_cause_dedup'
+              || d.scenarioId === 'intake_coarse_screening'
+              || d.scenarioId === 'issue_missing_info'
+            )
             && !Boolean(d.payload.isPull ?? d.payload.pull)
             && Number(d.payload.targetNumber ?? d.payload.number) === number,
           )
-          if (hasPendingDedupDraft) return
+          if (hasPendingPreTriageDraft) return
           const item = await loadCachedItem(number, false, host)
           await runItemGate(number, host, false, item, async () => {
             const autoResp = await community.autoRespondIssue(number, host, item)
