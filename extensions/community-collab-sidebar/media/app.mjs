@@ -329,6 +329,7 @@ function confirmContributorTodoItem(item) {
     updateAlertState()
   }
   renderTabs()
+  updateRepoSelectLabels()
   renderActiveTab()
 }
 function unconfirmContributorTodoItem(item) {
@@ -338,6 +339,7 @@ function unconfirmContributorTodoItem(item) {
   saveConfirmedTodoKeys(next)
   updateAlertState()
   renderTabs()
+  updateRepoSelectLabels()
   renderActiveTab()
 }
 function persistAlerts(key, value) {
@@ -481,7 +483,8 @@ function markNoticeIdsRead(ids) {
     /* ignore storage restriction in sandboxed webviews */
   }
   updateAlertState()
-  if (state.token) {
+  updateRepoSelectLabels()
+  if (state.token || twinProxy) {
     void apiFetch('/gateway/api/notifications/ack', {
       method: 'POST',
       body: JSON.stringify({ notificationIds: clean }),
@@ -899,9 +902,74 @@ function roleLabel(role, isAdmin = false, viewer = null) {
   }
 }
 
+function computeActiveRepoLiveBadges() {
+  if (!state.viewer || state.viewer.isAllReposView || !state.repo || state.repo === ALL_REPOS_VALUE) return null
+  const isMaint = Boolean(state.viewer.capabilities?.canViewMaintainerInbox)
+  const activeTodoKeys = getActiveTodoTargetKeys()
+  const unreadNotifications = countUnreadNotifications(activeTodoKeys)
+  const pendingDecisions = isMaint
+    ? (state.maintainerInbox?.attentionQuota?.condensedActionableCards
+      ?? (state.maintainerInbox?.cards ?? []).filter(c =>
+        c.authorityStatus === 'Hypothesis_Pending_Human_Decision'
+        && (c.scopeAccess !== 'out_of_scope_readonly' || Boolean(state.viewer?.candidateObservation)),
+      ).length)
+    : 0
+  const openContributorItems = (state.contributorOverview?.items ?? []).filter(
+    item => contributorNeedsAction(item) && !isContributorTodoConfirmed(item),
+  ).length
+  const urgentNotifications = (state.notificationsFeed?.items ?? []).filter(
+    n => n.deliveryLevel === 'urgent_popup'
+      && !getReadNoticeIds().has(n.notificationId)
+      && !isNotificationDuplicatedByActiveTodo(n, activeTodoKeys),
+  ).length
+  return {
+    repository: stripRepoPlatformPrefix(state.viewer.repository || state.repo),
+    platform: String(state.viewer.platform || resolveRepoPlatformKey(state.repo) || '').toLowerCase(),
+    pendingDecisions,
+    openContributorItems,
+    unreadNotifications,
+    urgentNotifications,
+  }
+}
+
+function syncActiveRepoWorkspaceSummary() {
+  const live = computeActiveRepoLiveBadges()
+  if (!live || !state.workspaceSummary?.repositories) return live
+  const bucket = state.workspaceSummary.repositories.find(r =>
+    sameRepoSlug(r.repository, live.repository)
+    && (!live.platform || !r.platform || String(r.platform).toLowerCase() === live.platform),
+  )
+  if (bucket) {
+    bucket.unreadNotifications = live.unreadNotifications
+    bucket.urgentNotifications = live.urgentNotifications
+    if (state.viewer?.capabilities?.canViewMaintainerInbox) {
+      bucket.pendingDecisions = live.pendingDecisions
+    }
+    bucket.actionNeededContributorItems = live.openContributorItems
+    if (state.workspaceSummary.totals) {
+      let sumPending = 0
+      let sumOpenContrib = 0
+      let sumUnread = 0
+      let sumUrgent = 0
+      for (const r of state.workspaceSummary.repositories) {
+        sumPending += r.pendingDecisions ?? 0
+        sumOpenContrib += r.openContributorItems ?? 0
+        sumUnread += r.unreadNotifications ?? 0
+        sumUrgent += r.urgentNotifications ?? 0
+      }
+      state.workspaceSummary.totals.pendingDecisions = sumPending
+      state.workspaceSummary.totals.openContributorItems = sumOpenContrib
+      state.workspaceSummary.totals.unreadNotifications = sumUnread
+      state.workspaceSummary.totals.urgentNotifications = sumUrgent
+    }
+  }
+  return live
+}
+
 function updateRepoSelectLabels() {
   const repoSelect = document.getElementById('repoSelect')
   if (!repoSelect || !state.multiRepo || !state.repositories.length) return
+  const liveActive = syncActiveRepoWorkspaceSummary()
   const summary = state.workspaceSummary
   const byScopedRepo = new Map()
   const byRepo = new Map()
@@ -924,9 +992,16 @@ function updateRepoSelectLabels() {
     ...state.repositories.map(r => {
       const slugLower = r.repository.toLowerCase()
       const bucket = (r.platform ? byScopedRepo.get(`${String(r.platform).toLowerCase()}:${slugLower}`) : undefined) ?? byRepo.get(slugLower)
+      const isLiveActive = Boolean(
+        liveActive
+        && sameRepoSlug(r.repository, liveActive.repository)
+        && (!liveActive.platform || !r.platform || String(r.platform).toLowerCase() === liveActive.platform),
+      )
+      const pendingDecisions = isLiveActive ? liveActive.pendingDecisions : (bucket?.pendingDecisions ?? 0)
+      const unreadNotifications = isLiveActive ? liveActive.unreadNotifications : (bucket?.unreadNotifications ?? 0)
       const badges = []
-      if (bucket?.pendingDecisions) badges.push(`待决 ${bucket.pendingDecisions}`)
-      if (bucket?.unreadNotifications) badges.push(`未读 ${bucket.unreadNotifications}`)
+      if (pendingDecisions) badges.push(`待决 ${pendingDecisions}`)
+      if (unreadNotifications) badges.push(`未读 ${unreadNotifications}`)
       const suffix = badges.length ? ` · ${badges.join(' · ')}` : ''
       const optionValue = (slugCounts.get(slugLower) > 1 && r.platform) ? `${r.platform}:${r.repository}` : r.repository
       return `<option value="${esc(optionValue)}">${esc(formatRepoWithPlatformText(r.repository, r.platform))}${esc(suffix)}</option>`
@@ -1047,7 +1122,6 @@ async function refreshAll(options = {}) {
     state.maintainerInbox = nextInbox
     if (nextWorkspaceSummary) {
       state.workspaceSummary = nextWorkspaceSummary
-      updateRepoSelectLabels()
     }
     const resolvedNotices = isMaintView
       ? (nextInbox?.notifications ?? [])
@@ -1063,6 +1137,7 @@ async function refreshAll(options = {}) {
       acknowledgedIds: serverAckIds,
       items: resolvedNotices,
     }
+    updateRepoSelectLabels()
 
     const validTabs = isMaintView
       ? ['inbox', 'notices', 'policy', 'precheck']

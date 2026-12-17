@@ -17,21 +17,34 @@ import type { Store } from './store.ts'
 const DISCLOSURE = 'This is by an automated agent, not a human.'
 /** Bump when a stored pass must be checked again. Older fingerprints are not treated as current. */
 const CHECK_REVISION = '2'
+const TEMPLATE_CACHE_TTL_MS = 5 * 60_000
+const TRANSIENT_RETRY_DELAYS_MS = [30_000, 65_000, 90_000] as const
+
+function isTransientForgeError(message: string): boolean {
+  return /\b429\b|too large|rate limit|timeout|timed out|\b50[0234]\b|ECONNRESET|ETIMEDOUT|fetch failed/i.test(message)
+}
 
 /**
  * Scans an issue on GitHub or GitCode when its title or body changes, reminds the author, and keeps the pass and fail labels in step.
- * Supports startup stale-fingerprint refresh, pending relay replay, and per-source concurrency deduplication.
+ * Supports startup stale-fingerprint refresh, pending relay replay, template caching, transient-error retry, and per-source concurrency deduplication.
  */
 export class IssueCheckDispatch {
   private readonly running = new Set<string>()
+  private readonly templateCache = new Map<string, { readonly at: number; readonly templates: readonly IssueTemplate[] }>()
+  private readonly retryTimers = new Map<string, { readonly attempts: number; readonly timer: ReturnType<typeof setTimeout> }>()
   private readonly forges: ForgeRegistry
   constructor(private readonly ctx: Context, commands: () => Commands,
     private readonly store: Pick<Store, 'get' | 'set' | 'keys'>, private readonly settings: () => Settings,
     private readonly signal: AbortSignal, private readonly log: (message: string) => void,
     private readonly tell?: (id: string, text: string) => void, forges?: ForgeRegistry,
     private readonly policyDecide?: (req: { trigger: 'issue.opened'; actorLogin: string; scenarioId: 'issue_missing_info' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
-    private readonly recordEvent?: (event: PipelineEventInput) => void) {
+    private readonly recordEvent?: (event: PipelineEventInput) => void,
+    private readonly onTransientRetry?: (number: number, source: ForgeSource) => Promise<void>) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
+    this.signal.addEventListener('abort', () => {
+      for (const entry of this.retryTimers.values()) clearTimeout(entry.timer)
+      this.retryTimers.clear()
+    }, { once: true })
   }
   /** Re-checks stored results from older revisions across all configured code hosts. */
   async refresh(): Promise<void> {
@@ -75,13 +88,43 @@ export class IssueCheckDispatch {
     const forge = this.forges.get(source)
     if (!forge) return
     this.running.add(lockKey)
-    try { await this.once(forge, number, config, forceRecheck) }
-    catch (error) {
+    try {
+      await this.once(forge, number, config, forceRecheck)
+      const pendingRetry = this.retryTimers.get(lockKey)
+      if (pendingRetry) {
+        clearTimeout(pendingRetry.timer)
+        this.retryTimers.delete(lockKey)
+      }
+    } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`issue check ${source} #${number} failed: ${message}`)
       if (!quiet) this.report(number, 'failed', false, undefined, message, false, source)
+      if (isTransientForgeError(message) && !this.signal.aborted) {
+        this.scheduleTransientRetry(number, source)
+      }
     }
     finally { this.running.delete(lockKey) }
+  }
+  private scheduleTransientRetry(number: number, source: ForgeSource): void {
+    const lockKey = `${source}:${number}`
+    const prev = this.retryTimers.get(lockKey)
+    const attempt = (prev?.attempts ?? 0) + 1
+    if (attempt > TRANSIENT_RETRY_DELAYS_MS.length) return
+    if (prev) clearTimeout(prev.timer)
+    const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt - 1]!
+    this.log(`issue check ${source} #${number}: scheduling transient retry #${attempt} in ${Math.round(delayMs / 1000)}s`)
+    const timer = setTimeout(() => {
+      if (this.signal.aborted) return
+      const current = this.retryTimers.get(lockKey)
+      if (current?.timer !== timer) return
+      this.retryTimers.delete(lockKey)
+      const runner = this.onTransientRetry
+        ? this.onTransientRetry(number, source)
+        : this.run(number, false, source)
+      void runner.catch(err => this.log(`issue check transient retry ${source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+    }, delayMs)
+    timer.unref?.()
+    this.retryTimers.set(lockKey, { attempts: attempt, timer })
   }
   private async once(forge: Forge, number: number, config: IssueCheckSettings, forceRecheck: boolean): Promise<void> {
     const resultKey = this.resultFamily(forge.source)(String(number))
@@ -128,9 +171,22 @@ export class IssueCheckDispatch {
     this.report(number, decision.status, decision.passed, decision.text, undefined, false, forge.source, analysis?.maintainer ?? undefined)
   }
   private async templates(forge: Forge): Promise<IssueTemplate[]> {
+    const cacheKey = `${forge.source}:${forge.repository.toLowerCase()}`
+    const now = Date.now()
+    const cached = this.templateCache.get(cacheKey)
+    if (cached && now - cached.at < TEMPLATE_CACHE_TTL_MS) {
+      return [...cached.templates]
+    }
     const dirs = forge.source === 'gitcode' ? ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE'] : ['.github/ISSUE_TEMPLATE']
+    let lastError: unknown
     for (const dir of dirs) {
-      const listed = await forge.listDirectory(dir, undefined, this.signal)
+      let listed: readonly { name: string; path: string; type: string }[]
+      try {
+        listed = await forge.listDirectory(dir, undefined, this.signal)
+      } catch (error) {
+        lastError = error
+        continue
+      }
       const files = listed.filter(item => item.type === 'file' && /\.(ya?ml|md)$/i.test(item.name) && !/^config\.ya?ml$/i.test(item.name))
       if (!files.length) continue
       const parsed = await Promise.all(files.map(async file => {
@@ -143,7 +199,17 @@ export class IssueCheckDispatch {
         }
       }))
       const valid = parsed.filter((item): item is IssueTemplate => !!item)
-      if (valid.length) return valid
+      if (valid.length) {
+        this.templateCache.set(cacheKey, { at: now, templates: valid })
+        return valid
+      }
+    }
+    if (lastError) {
+      if (cached) {
+        this.log(`issue template fetch failed for ${cacheKey}, reusing cached templates: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+        return [...cached.templates]
+      }
+      throw lastError
     }
     return []
   }

@@ -264,6 +264,10 @@ export class DedupDispatch {
 
     const raw = await dedupPlugin.analyze(model, dedupPrompt(current, candidates), this.signal)
     const judgment = parseDedupJudgment(raw, number, candidates)
+    if (!judgment) {
+      // Unparseable/empty model output: fail open without permanently caching `accept` so a retry can re-evaluate.
+      return { verdict: 'accept', blocked: false }
+    }
     const effectiveConfig: DedupSettings = reopenedAfterClose
       ? { ...config, autoCloseDuplicateIssue: false, autoConsolidateIssue: false, autoCloseDuplicatePull: false }
       : config
@@ -415,10 +419,18 @@ export class DedupDispatch {
     allCandidates: readonly { readonly item: CorpusItem; readonly score: number }[] = [],
   ): Promise<DedupDecision> {
     const target = decision.target!
+    const isNotFoundErr = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? '')
+      return /\b404\b|\b410\b|not found/i.test(msg)
+    }
     let live
     try {
       live = await forge.load(target.number, target.pull, this.signal)
-    } catch {
+    } catch (err) {
+      if (!isNotFoundErr(err)) {
+        // Transient platform error (e.g. HTTP 429 rate limit): never evict the indexed item or silently downgrade to `accept`.
+        return decision
+      }
       // Evict stale/deleted ghost item from local corpus so future searches never hit it again.
       this.corpus.deleteItem(forge.source, forge.repository, target.pull, target.number)
       const dupLabel = settings.duplicateLabel.toLowerCase()
@@ -446,8 +458,10 @@ export class DedupDispatch {
             verifiedLive.push(refreshed)
             if (verifiedLive.length >= 2) break
           }
-        } catch {
-          this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+        } catch (candErr) {
+          if (isNotFoundErr(candErr)) {
+            this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+          }
         }
       }
       if (verifiedLive.length > 0) {
@@ -554,8 +568,14 @@ export class DedupDispatch {
         this.sync.upsertItem(forge, refreshed)
         verified.push(refreshed)
         if (verified.length >= Math.max(1, Math.min(decision.related.length, 3))) break
-      } catch {
-        this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '')
+        if (/\b404\b|\b410\b|not found/i.test(msg)) {
+          this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+        } else {
+          verified.push(cand)
+          if (verified.length >= Math.max(1, Math.min(decision.related.length, 3))) break
+        }
       }
     }
     if (!verified.length) {

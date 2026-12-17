@@ -1020,6 +1020,10 @@ export class Runtime extends Service implements SourceHost {
         event => {
           const delivery = policyEngine.latestEgressForRelay({ source: event.source, place: 'issue', number: event.number, scenarioId: 'issue_missing_info' })
           recordDispatchEvent(event, event => corpus.recordEvent(event), delivery)
+        },
+        async (number, source) => {
+          await this.sourceDeps.checkIssue?.(number, source)
+          await this.sourceDeps.triageIssue?.(number, source)
         })
       const loadCachedItem = async (number: number, pull: boolean, host: 'github' | 'gitcode'): Promise<ForgeItem | undefined> => {
         const cacheKey = `${host}:${pull ? 'pull' : 'issue'}:${number}`
