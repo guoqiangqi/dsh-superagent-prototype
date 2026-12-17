@@ -367,20 +367,20 @@ export class GitcodeForge implements Forge {
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }
     }
-    const allItems = [
-      ...issues.map(row => toItem(row, false)),
-      ...pulls.map(row => toItem(row, true)),
-    ].filter(item => item.number > 0)
-    const items = Number.isFinite(sinceMs)
-      ? allItems.filter(item => {
-          if (!item.updatedAt) return true
-          const itemMs = Date.parse(item.updatedAt)
-          return !Number.isFinite(itemMs) || itemMs >= sinceMs
-        })
-      : allItems
-    const reachedBeforeSince = Number.isFinite(sinceMs) && items.length < allItems.length
-    const hasMore = !reachedBeforeSince && (issues.length >= perPage || pulls.length >= perPage)
-    return { items, hasMore }
+    // Issues and PRs paginate independently. An old PR must not stop a full page
+    // of recent Issues from advancing, or vice versa.
+    const recentPage = (rows: ExtendedRaw[], pull: boolean) => {
+      const items = rows.map(row => toItem(row, pull)).filter(item => {
+        if (!(item.number > 0)) return false
+        if (!Number.isFinite(sinceMs) || !item.updatedAt) return true
+        const itemMs = Date.parse(item.updatedAt)
+        return !Number.isFinite(itemMs) || itemMs >= sinceMs
+      })
+      return { items, hasMore: rows.length >= perPage && (sort !== 'updated' || items.length === rows.length) }
+    }
+    const issuePage = recentPage(issues, false)
+    const pullPage = recentPage(pulls, true)
+    return { items: [...issuePage.items, ...pullPage.items], hasMore: issuePage.hasMore || pullPage.hasMore }
   }
   async listRecent(limit: number, signal?: AbortSignal): Promise<CorpusItem[]> {
     const { items } = await this.listPage({ page: 1, perPage: Math.min(100, Math.max(10, limit)), sort: 'updated', direction: 'desc' }, signal)

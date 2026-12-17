@@ -27,13 +27,17 @@ ${body.replace(/^/gm, '        ')}
     validations:
       required: true`
 
-function serviceFor(source: string) {
+function serviceFor(source: string, fallback = false) {
   const repoKey = 'org/docs'
   const stateStore = new InMemoryPolicyStateStore()
   const engine = createCordisPolicyEngineService({ defaultRepoKey: repoKey, defaultBranch: 'master', sourceMode: 'hybrid', stateStore })
   const forge: SaForgeLike = new InMemoryAtomGitForge(repoKey)
-  forge.listDirectory = async dir => dir === '.gitcode/ISSUE_TEMPLATE'
-    ? ['invalid.yml', 'documentation.yml'].map(name => ({ name, type: 'file' as const, path: dir + '/' + name })) : []
+  forge.listDirectory = async dir => {
+    const names = fallback
+      ? (dir === '.gitcode/ISSUE_TEMPLATE' ? ['config.yml', 'broken.yml'] : [...Array.from({ length: 6 }, (_, i) => i + '.yml'), 'documentation.yml'])
+      : ['invalid.yml', 'documentation.yml']
+    return names.map(name => ({ name, type: 'file' as const, path: dir + '/' + name }))
+  }
   forge.readFile = async path => path.endsWith('/documentation.yml') ? source : 'body: ['
   const host = createSaPolicyEngineBridgeGatewayHost({
     getRepository: () => repoKey, getPrimarySource: () => 'gitcode', getForge: () => forge,
@@ -63,6 +67,7 @@ test('precheck uses required Markdown sections of an unlabeled textarea, never t
     assert.equal(result.readyToSubmit, false)
     const gap = result.findings.find(f => f.code === 'ISSUE_TEMPLATE_MISSING_FIELDS')
     assert.ok(gap)
+    assert.deepEqual(gap.missingFields, missing)
     assert.ok(gap.message.includes(missing.join('、')))
     if (missing.length === 1) assert.ok(!gap.message.includes(fields[0]!))
   }
@@ -114,4 +119,17 @@ body:
   assert.deepEqual(contract.issueTemplates?.[0]?.dropdowns?.[0], {
     label: '体验活动所处阶段', options: ['感知学习（了解基础概念、查阅开发资料等）', '环境安装部署', '算子编译'], multiple,
   })
+})
+
+test('precheck follows issue-check directory fallback and reads a valid seventh candidate', async () => {
+  const service = serviceFor(form, true)
+  const token = 'demo-pat-zhangyujia77'
+  const { contract } = await service.getPrecheckContract(token)
+  assert.deepEqual(contract.issueRequiredSections, fields)
+  const check = (body: string) => service.precheckSubmission(token, {
+    kind: 'issue', title: '[Documentation|文档反馈]: 文档公式有误', body,
+  })
+  const linked = body.replace('<!-- 请给出有问题的文档链接 -->', 'https://example.org/docs')
+  assert.equal((await check(linked)).readyToSubmit, false)
+  assert.equal((await check(linked.replace('<!-- 请给出问题文档片段或截图 -->', '索引范围写成了闭区间'))).readyToSubmit, true)
 })

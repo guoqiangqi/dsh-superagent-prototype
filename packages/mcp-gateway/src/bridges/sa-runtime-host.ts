@@ -39,6 +39,7 @@ import type {
   CollisionCandidate,
   ContributorAppealRecord,
   ContributorWorkItemStatus,
+  IssueCheckResult,
   DraftDecisionOverrideInput,
   MaintainerInboxCard,
   OutboundGovernanceReceipt,
@@ -112,12 +113,13 @@ export function openItemWaitingReason(
   assignees: readonly string[],
   kind: 'issue' | 'pr' = 'issue',
   labels: readonly string[] = [],
+  issuePassedLabel = 'issue-check-passed',
 ): string {
   const lower = labels.map(l => l.toLowerCase())
   if (assignees.length > 0) {
     return `已指派给 @${assignees.join('、@')}，等待责任人评审与跟进处理。`
   }
-  if (lower.includes('issue-check-passed') || lower.includes('pr-check-passed')) {
+  if (lower.includes(kind === 'issue' ? issuePassedLabel : 'pr-check-passed')) {
     return kind === 'pr'
       ? '规范性检查已通过，等待门禁回执与维护者/Committer 代码评审。'
       : '规范性检查已通过，等待维护者分诊并指派模块责任人。'
@@ -264,6 +266,33 @@ export interface PlatformThreadDetail {
   readonly url?: string
 }
 
+// Both host adapters must bind detail and comment reads to the same physical forge.
+export function scopedThreadForge(
+  forge: SaForgeLike | undefined, repository: string, platform: McpGatewayHost['platform'],
+): SaForgeLike {
+  if (!forge || forge.repository.toLowerCase() !== repository.toLowerCase()
+    || forge.source !== (platform === 'atomgit' ? 'gitcode' : platform)) {
+    throw new Error('Thread source is not bound to the selected repository')
+  }
+  return forge
+}
+
+export async function loadThreadDetail(forge: SaForgeLike, number: number, isPull: boolean): Promise<PlatformThreadDetail> {
+  const live = await forge.load(number, isPull)
+  if (live.number !== number || (live.pullRequest && !isPull)) throw new Error('Unexpected thread target')
+  const state = live.state.toLowerCase()
+  return {
+    kind: isPull ? 'pr' : 'issue', number, repository: forge.repository,
+    title: live.title, body: live.body ?? '',
+    state: live.merged || state === 'merged' ? 'merged' : state === 'open' || state === 'opened' ? 'open' : 'closed',
+    author: live.user.login,
+    labels: (live.labels ?? []).map(l => l.name),
+    assignees: (live.assignees ?? []).map(a => a.login),
+    changedPaths: isPull ? await forge.changedPaths(number).catch(() => []) : [],
+    updatedAt: live.updatedAt,
+  }
+}
+
 export interface McpGatewayHost {
   getIndexedItem?(kind: 'issue' | 'pr', number: number): IndexedCommunityItem | undefined | Promise<IndexedCommunityItem | undefined>
   getTargetDecisionTrace?(kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full'): TargetDecisionTrace | Promise<TargetDecisionTrace>
@@ -330,6 +359,9 @@ export interface McpGatewayHost {
     readonly cannTrustAdvisory?: CannTrustAdvisorySummary
     readonly cannTriageAdvisory?: CannTriageAdvisorySummary
   }>
+  /** Read the published check for an authored Issue. A forced refresh never reuses old evidence. */
+  getIssueCheck?(number: number, login: string): IssueCheckResult
+  refreshIssueCheck?(number: number, login: string): Promise<IssueCheckResult>
   getContributorStatuses(login: string): Promise<readonly ContributorWorkItemStatus[]>
   getStaticMaintainerCards(): Promise<readonly MaintainerInboxCard[]>
   markCardResolved(cardId: string, resolution: {
@@ -1141,65 +1173,12 @@ export function createSaMcpGatewayHost(options: CreateSaMcpGatewayHostOptions): 
       if (receipts.length > 500) receipts.length = 500
     },
     listAuditReceipts: () => receipts,
-    async listPlatformThreadComments(number: number, isPull: boolean): Promise<readonly SaForgeCommentLike[]> {
-      const forge = resolveActiveForge()
-      return forge.comments(number, isPull).catch(() => [])
+    async listPlatformThreadComments(number, isPull) {
+      const forge = scopedThreadForge(resolveActiveForge(), this.repository, this.platform)
+      return forge.comments(number, isPull)
     },
-    async getPlatformThreadDetail(number: number, isPull: boolean): Promise<PlatformThreadDetail | undefined> {
-      const forge = resolveActiveForge()
-      const kind: 'issue' | 'pr' = isPull ? 'pr' : 'issue'
-      const repo = forge.repository || options.repository
-      const buildUrl = () => {
-        if (!repo) return undefined
-        const cleanRepo = repo.replace(/^(?:github|gitcode|atomgit):/i, '')
-        if (forge.source === 'github') {
-          return `https://github.com/${cleanRepo}/${isPull ? 'pull' : 'issues'}/${number}`
-        }
-        return `https://gitcode.com/${cleanRepo}/${isPull ? 'pulls' : 'issues'}/${number}`
-      }
-      const indexed = (options.listCorpusItems?.() ?? cachedRecentItems?.items ?? []).find(
-        item => item.kind === kind && item.number === number,
-      )
-      try {
-        const live = await forge.load(number, isPull)
-        const changedPaths = isPull
-          ? await forge.changedPaths(number).catch(() => indexed?.changedPaths ?? [])
-          : []
-        const rawState = String(live.state ?? 'open').toLowerCase()
-        const state: 'open' | 'closed' | 'merged' = (live.merged || rawState === 'merged')
-          ? 'merged'
-          : (rawState === 'open' || rawState === 'opened' ? 'open' : 'closed')
-        return {
-          kind,
-          number,
-          repository: repo,
-          title: live.title || indexed?.title || `${isPull ? 'PR' : 'Issue'} #${number}`,
-          body: live.body ?? indexed?.body ?? '',
-          state,
-          author: live.user?.login || indexed?.author || 'unknown',
-          labels: (live.labels ?? []).map(l => l.name).filter(Boolean),
-          assignees: (live.assignees ?? []).map(a => a.login).filter(Boolean),
-          changedPaths,
-          ...(live.updatedAt ? { updatedAt: live.updatedAt } : indexed?.updatedAt ? { updatedAt: indexed.updatedAt } : {}),
-          ...(buildUrl() ? { url: buildUrl() } : {}),
-        }
-      } catch {
-        if (!indexed) return undefined
-        return {
-          kind,
-          number,
-          repository: repo,
-          title: indexed.title,
-          body: indexed.body,
-          state: indexed.state,
-          author: indexed.author,
-          labels: indexed.labels,
-          assignees: indexed.assignees,
-          changedPaths: indexed.changedPaths,
-          updatedAt: indexed.updatedAt,
-          ...(buildUrl() ? { url: buildUrl() } : {}),
-        }
-      }
+    async getPlatformThreadDetail(number, isPull) {
+      return loadThreadDetail(scopedThreadForge(resolveActiveForge(), this.repository, this.platform), number, isPull)
     },
   }
 }

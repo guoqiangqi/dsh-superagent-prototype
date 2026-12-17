@@ -1176,6 +1176,101 @@ locked_floors:
     store.close()
   })
 
+  it.each(['auto', 'ordinary', 'draft', 'disabled', 'silent-close', 'label-failure', 'close-failure', 'circuit'] as const)(
+    'rate-limit (%s) keeps the fifth-item receipt, live thread and corpus consistent through Gate ③',
+    async mode => {
+      const dir = createTempDir()
+      dirs.push(dir)
+      const store = new Store(join(dir, 'orchestrator.sqlite'))
+      const corpus = new CorpusStore(':memory:')
+      const repo = 'demo/ops-nn-stage-b'
+      const login = 'contributor'
+      const receipt = {
+        repo, login, number: 105, backgroundNumbers: [101, 102, 103, 104],
+        createdAt: new Date().toISOString(), runId: 'golden-funnel-stage-b-12345678-1234-1234-1234-123456789abc',
+      }
+      store.saveSettings(SettingsSchema.parse({
+        sources: { gitcode: { enabled: true, config: { repository: repo, twinMode: true } } },
+        policy: { sources: { gitcode: { allowed: [{ id: 'maint-alice' }] } } },
+        guard: { enabled: true, trustRoster: 'none', burstLimitPerTenMin: 4, autoCloseOnRateLimit: mode !== 'disabled' },
+      }))
+      const item: ForgeItem = {
+        number: 105, state: 'open', title: 'Fifth submission', body: 'Test case', user: { login }, labels: [], assignees: [],
+      }
+      corpus.upsert('gitcode', repo, [{
+        number: 105, pull: false, author: login, title: item.title, body: 'Test case', labels: [], state: 'open',
+        updatedAt: receipt.createdAt,
+      }])
+      let note = ''
+      let closeAttempts = 0
+      const forge = makeFakeForge({
+        source: 'gitcode', hostLabel: 'GitCode', repository: repo,
+        async load(number) { return { ...item, number } },
+        async comments() { return note ? [{ id: 55, actor: 'superagent-bot', text: note }] : [] },
+        async comment(_, body) { note = body },
+        async updateComment(id, body) { if (id === 55) note = body },
+        async setLabels(_, add) {
+          if (mode === 'label-failure') throw new Error('label denied')
+          item.labels = [{ name: add }]
+        },
+        async closeIssue() {
+          closeAttempts++
+          if (mode === 'close-failure') throw new Error('close denied')
+          if (mode !== 'silent-close') item.state = 'closed'
+        },
+      })
+      let ref: PolicyEngineBridge | undefined
+      const forges = new ForgeRegistry({ gitcode: () => ref?.wrapForge(forge) ?? forge })
+      const bridge = ref = new PolicyEngineBridge({
+        store, getRepository: () => repo, getForges: () => forges, initialGate3Enforced: true,
+      })
+      try {
+        bridge.applyPatchAndSyncSettings({
+          service: {
+            rbac: { admins: ['maint-alice'] },
+            ingress: { guard: { enabled: true, burst_limit_per_10m: mode === 'ordinary' ? 1 : 4 } },
+            egress: { scenarios: { intake_coarse_screening: mode === 'draft' ? 'draft' : 'auto', issue_root_cause_dedup: 'off' } },
+          },
+        }, 'maint-alice')
+        if (mode === 'circuit') {
+          bridge.tripCircuit({ targetKey: 'scenario:intake_coarse_screening', targetMode: 'shadow', trippedBy: 'human_emergency', reason: 'pause' })
+        }
+        const dispatch = new CommunityDispatch(new Context(), () => ({} as Commands), corpus, () => store.settings(),
+          new AbortController().signal, () => {}, undefined, forges, undefined, undefined, undefined, undefined,
+          bridge, () => mode === 'ordinary' ? undefined : receipt)
+        if (mode === 'ordinary') expect((await dispatch.guardItem(104, false, 'gitcode')).blocked).toBe(false)
+        const result = await dispatch.guardItem(105, false, 'gitcode')
+        expect(result).toMatchObject({ outcome: 'rate_limited', blocked: true })
+        expect(corpus.getDeveloperProfile('gitcode', repo, login)?.burstCount).toBe(mode === 'ordinary' ? 2 : 1)
+        if (mode === 'auto' || mode === 'ordinary') {
+          expect(item).toMatchObject({ state: 'closed', labels: [{ name: 'rate-limited' }] })
+          expect(corpus.getItem('gitcode', repo, false, 105)).toMatchObject({ state: 'closed', labels: ['rate-limited'] })
+          expect(note).toContain('已拦截并自动关闭')
+          expect(note).not.toMatch(/画像等级|信用分/)
+          expect(bridge.listDrafts('pending')).toHaveLength(0)
+          item.labels = [{ name: 'guard-override' }]
+          item.state = 'open'
+          expect(await dispatch.guardItem(105, false, 'gitcode')).toMatchObject({ blocked: false, reason: 'guard-override' })
+          expect(note).toContain('已放行')
+          expect(corpus.getItem('gitcode', repo, false, 105)).toMatchObject({ state: 'open', labels: ['guard-override'] })
+          expect(closeAttempts).toBe(1)
+        } else {
+          expect(item.state).toBe('open')
+          expect(corpus.getItem('gitcode', repo, false, 105)?.state).toBe('open')
+          expect(result.comment).not.toContain('已拦截并自动关闭')
+          expect(note).not.toContain('已拦截并自动关闭')
+          expect(closeAttempts).toBe(mode === 'close-failure' || mode === 'silent-close' ? 1 : 0)
+          if (mode === 'draft') expect(bridge.listDrafts('pending')).toHaveLength(1)
+          if (mode === 'circuit') expect(item.labels).toEqual([])
+        }
+      } finally {
+        bridge.dispose()
+        corpus.close()
+        store.close()
+      }
+    },
+  )
+
   it('prevents intake-guard edit-to-pass rate-limit self-DoS while still catching prompt injection added on edit', async () => {
     const dir = createTempDir()
     dirs.push(dir)
@@ -5228,6 +5323,7 @@ it('issue_root_cause_dedup resolveDraft supports explicit close_current and keep
     bridge.applyPatchAndSyncSettings({
       service: { rbac: { admins: ['maint-alice'], maintainers: ['maint-alice'] }, egress: { scenarios: { issue_root_cause_dedup: 'draft' } } },
     }, 'maint-alice')
+    // Case 1: Comment-only related draft, maintainer chooses `close_current` -> posts comment, adds duplicate, closes issue!
     bridge.stateStore.enqueueDraft({
       draftId: 'draft_dedup_close_1',
       actionId: 'act_dedup_close_1',
@@ -5254,6 +5350,7 @@ it('issue_root_cause_dedup resolveDraft supports explicit close_current and keep
     expect(deliveredEvents[0]).toEqual({ op: 'closeIssue', addLabels: ['duplicate'], removeLabels: ['dedup-override'] })
     expect(resolvedEvents[0]).toEqual({ outcome: 'close_current', unblocksGate: false, op: 'closeIssue' })
 
+    // Case 2: Comment + sibling closeIssue draft, maintainer chooses `keep_all_linked` -> posts comment, removes duplicate, NEVER closes, cascades sibling close draft & unblocks!
     events.length = 0
     bridge.stateStore.enqueueDraft({
       draftId: 'draft_dedup_keep_1',

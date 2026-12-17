@@ -33,7 +33,9 @@ export function renderRadarSvg(axes = [], opts = {}) {
   const grids = [0.25, 0.5, 0.75, 1].map(r => `<polygon class="radar-grid" points="${axes.map((_, i) => xy(point(i, n, 100 * r))).join(' ')}"/>`).join('')
   // A missing axis has no numeric coordinate. Do not close a polygon through N/A as zero.
   const shape = points.every(Boolean) ? `<polygon class="radar-area" points="${points.map(xy).join(' ')}"/>` : points.map((p, i) => p && points[(i + 1) % n] ? `<line class="radar-value" x1="${p[0]}" y1="${p[1]}" x2="${points[(i + 1) % n][0]}" y2="${points[(i + 1) % n][1]}"/>` : '').join('')
-  return `<svg class="decision-radar" viewBox="0 0 360 330" role="img" aria-label="${esc(opts.label || '多维评估雷达图')}">${grids}${shape}${axes.map((axis, i) => {
+  // Leave room for seven-character labels in the 15px embedded view.
+  const viewBox = axes.some(axis => String(axis.label).length > 6) ? '-16 0 392 330' : '0 0 360 330'
+  return `<svg class="decision-radar" viewBox="${viewBox}" role="img" aria-label="${esc(opts.label || '多维评估雷达图')}">${grids}${shape}${axes.map((axis, i) => {
     const end = point(i, n, 100); const label = point(i, n, 132); const p = points[i] ?? end
     return `<line class="radar-grid" x1="180" y1="165" x2="${end[0]}" y2="${end[1]}"/><g data-evidence-key="${esc(axis.key)}" tabindex="0" role="button" aria-label="查看${esc(axis.label)}依据"><circle class="${missing(axis) ? 'radar-na' : 'radar-dot'}" cx="${p[0]}" cy="${p[1]}" r="5"/><text x="${label[0]}" y="${label[1]}" text-anchor="middle">${esc(axis.label)}<tspan x="${label[0]}" dy="16">${missing(axis) ? 'N/A' : esc(axis.score)}</tspan></text></g>`
   }).join('')}</svg>${axes.some(missing) ? `<p class="decision-na-legend">${esc(opts.explanation || ({ trust: '冷启动保护：样本不足记 N/A，不按低分处理', process: '暂未采集到该维度公开验证结果，不按低分处理', triage: '部分评分维度缺少实时数据，记 N/A' }[opts.evaluationType || 'trust']))}</p>` : ''}`
@@ -242,6 +244,7 @@ function renderReviewFeedback(feedback) {
 }
 export function renderDecisionViewHtml(view, ui = {}) {
   if (!view) return '<div class="decision-empty">选择具体事项，查看决策轨迹与依据</div>'
+  const agentAction = ui.renderAgentAction?.(view)
   const repoMeta = view.repository ? `<div class="decision-repo-meta">${renderPlatformTag(view.platform)}<span>${esc(view.repository)}</span></div>` : ''
   const hasFocus = Boolean(ui.focus && (ui.focus.stepId || ui.focus.scenarioId || ui.focus.stepLabel))
   const scoped = hasFocus && !ui.showAllLanes
@@ -251,11 +254,12 @@ export function renderDecisionViewHtml(view, ui = {}) {
     ? `<div class="notice-box" data-decision-focus-banner="true" style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span><strong>${ui.showAllLanes ? '完整全景视图' : '当前聚焦待决策项'}：</strong>${esc(ui.focus.stepLabel || ui.focus.stepId || ui.focus.scenarioId)}</span><button type="button" class="btn compact" data-decision-toggle-scope="${ui.showAllLanes ? 'focused' : 'all'}">${ui.showAllLanes ? '仅看当前待决策项' : '展开全部泳道'}</button></div>`
     : ''
   const allowedAdvisories = hasFocus && !ui.showAllLanes && scoped.spec ? scoped.spec.advisories : null
-  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">${hasFocus && !ui.showAllLanes ? '当前决策轨迹与依据' : '作业流泳道图'}</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">评估依据与雷达图</button></nav><div class="decision-content">${focusBanner}${renderMaintainerAdvisories(view, allowedAdvisories)}${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui, hasFocus ? scoped.spec : null) : `${renderSwimlanesHtml(scoped.lanes, ui.selectedCardId, { autoOpenEvidence: hasFocus && !ui.showAllLanes })}${(!hasFocus || ui.showAllLanes || scoped.spec?.titles?.includes('AI 代码检视')) ? renderReviewFeedback(view.reviewFeedback) : ''}`}</div><footer class="decision-actions">${(view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
+  return `<header class="decision-header"><div>${repoMeta}<strong>${esc(String(view.kind || 'item').toUpperCase())} #${esc(view.number)} · ${esc(view.title)}</strong><p><span class="tag">${esc(renderStageLabel(view.stage, view.swimlanes))}</span> ${view.visibility === 'maintainer_full' ? '维护者完整决策视角' : '公开协同视角'}</p></div><button class="btn" data-decision-refresh>刷新</button><button class="btn" data-decision-close aria-label="关闭决策详情">关闭</button></header><nav class="decision-tabs"><button class="btn ${ui.tab !== 'evaluation' ? 'primary' : ''}" data-decision-tab="lanes">${hasFocus && !ui.showAllLanes ? '当前决策轨迹与依据' : '作业流泳道图'}</button><button class="btn ${ui.tab === 'evaluation' ? 'primary' : ''}" data-decision-tab="evaluation">评估依据与雷达图</button></nav><div class="decision-content">${focusBanner}${renderMaintainerAdvisories(view, allowedAdvisories)}${view.demo ? '<p class="notice-box">演示场景回执；画像与分诊来自本地插件评估，非生产运行记录。</p>' : ''}${view.truncated ? '<p class="notice-box">仅展示部分历史记录</p>' : ''}${view.takeover?.active ? `<p class="notice-box">人工接管中：@${esc(view.takeover.takenOverBy)} · ${esc(view.takeover.reason)}</p>` : ''}${ui.tab === 'evaluation' ? renderEvaluation(view, ui, hasFocus ? scoped.spec : null) : `${renderSwimlanesHtml(scoped.lanes, ui.selectedCardId, { autoOpenEvidence: hasFocus && !ui.showAllLanes })}${(!hasFocus || ui.showAllLanes || scoped.spec?.titles?.includes('AI 代码检视')) ? renderReviewFeedback(view.reviewFeedback) : ''}`}</div><footer class="decision-actions">${agentAction !== undefined ? agentAction : (view.nextActions ?? []).map((a, i) => `<button class="btn primary" data-decision-action="${i}">${esc(a.label)}</button>`).join('')}</footer>`
 }
 export function mountDecisionVisualizer(container, callbacks = {}) {
   let view = null; let ui = {}
-  const render = () => { container.innerHTML = renderDecisionViewHtml(view, ui) }
+  const identity = item => `${item?.repository || ''}|${item?.kind || ''}|${item?.number || ''}`
+  const render = () => { container.innerHTML = renderDecisionViewHtml(view, { ...ui, renderAgentAction: callbacks.renderAgentAction }) }
   const click = event => {
     const button = event.target.closest?.('[data-decision-tab], [data-evaluation], [data-candidate], [data-decision-card], [data-evidence-key], [data-decision-refresh], [data-decision-close], [data-decision-action], [data-decision-toggle-scope]')
     if (!button || !container.contains(button)) return
@@ -278,6 +282,7 @@ export function mountDecisionVisualizer(container, callbacks = {}) {
   container.addEventListener('click', click); container.addEventListener('keydown', key); render()
   return {
     update(next, opts = {}) {
+      if (identity(next) !== identity(view)) ui = {}
       view = next
       if (opts && Object.prototype.hasOwnProperty.call(opts, 'focus')) {
         const nextFocusKey = opts.focus ? `${opts.focus.stepId || ''}|${opts.focus.scenarioId || ''}|${opts.focus.stepLabel || ''}` : ''

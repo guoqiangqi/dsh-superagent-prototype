@@ -1,10 +1,16 @@
 import { mountDecisionVisualizer, formatReviewCategory } from './decision-visualizer.mjs'
-import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnreadNotifications as countUnread, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
+import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
 /**
  * Shared Client Controller for VS Code / Antigravity / OpenCode Sidebar Webview & Standalone IDE Split Preview (`app.mjs`).
  */
 const vscodeApi = typeof globalThis.acquireVsCodeApi === 'function' ? globalThis.acquireVsCodeApi() : null
 const bootstrap = globalThis.__COMMUNITY_BOOTSTRAP__ ?? {}
+// Only a server-injected proxy context selects Twin credentials. Query parameters cannot opt into this mode.
+const twinProxy = !vscodeApi && Boolean(bootstrap.stageId && bootstrap.role && bootstrap.primaryRepo)
+const twinHeaders = twinProxy && Number.isSafeInteger(bootstrap.stageGeneration)
+  ? { 'X-Twin-Generation': String(bootstrap.stageGeneration) } : {}
+const twinPlugin = twinProxy && bootstrap.embedMode === 'twin-plugin'
+const browserLogin = !vscodeApi && !twinProxy
 
 // Appearance: light / dark / system. "system" follows the host IDE theme inside a webview
 // (VS Code / Antigravity / Cursor body classes) and prefers-color-scheme in a plain browser.
@@ -73,7 +79,7 @@ const urlParams = new URLSearchParams(globalThis.location.search)
 const ALL_REPOS_VALUE = '__all__'
 
 function loadSavedPlatformTokens() {
-  if (vscodeApi) return {}
+  if (!browserLogin) return {}
   try {
     const raw = sessionStorage.getItem('communityCollabTokensByPlatform')
     const parsed = raw ? JSON.parse(raw) : null
@@ -84,6 +90,7 @@ function loadSavedPlatformTokens() {
 }
 
 function savePlatformToken(platform, tok) {
+  if (twinProxy) return
   const key = String(platform || '').trim().toLowerCase()
   if ((key !== 'github' && key !== 'gitcode') || !tok) return
   state.tokensByPlatform[key] = tok
@@ -120,10 +127,10 @@ function resolveTokenForRepo(repoName) {
 
 const state = {
   gatewayUrl: (bootstrap.gatewayUrl || urlParams.get('gateway') || globalThis.location.origin).replace(/\/+$/, ''),
-  sidebarOnly: bootstrap.embedMode === 'sidebar' || urlParams.get('embed') === 'sidebar' || Boolean(vscodeApi),
-  token: bootstrap.initialToken || (!vscodeApi ? sessionStorage.getItem('communityCollabToken') : '') || '',
+  sidebarOnly: twinPlugin || bootstrap.embedMode === 'sidebar' || urlParams.get('embed') === 'sidebar' || Boolean(vscodeApi),
+  token: bootstrap.initialToken || (browserLogin ? sessionStorage.getItem('communityCollabToken') : '') || '',
   tokensByPlatform: loadSavedPlatformTokens(),
-  repo: urlParams.get('repo') || (!vscodeApi ? sessionStorage.getItem('communityCollabRepo') : '') || '',
+  repo: twinProxy ? bootstrap.primaryRepo : urlParams.get('repo') || (browserLogin ? sessionStorage.getItem('communityCollabRepo') : '') || '',
   repositories: [],
   multiRepo: false,
   workspaceSummary: null,
@@ -251,12 +258,20 @@ function updateAlertState() {
     : { repository: context.repository, platform: resolveRepoPlatform(context.repository, context.platform), cards: state.maintainerInbox?.cards,
         items: state.notificationsFeed?.items, acknowledgedIds: getReadNoticeIds() }
   const next = evaluateAlerts(previous ?? {}, snapshot)
+  const acknowledged = new Set(snapshot.acknowledgedIds)
   if (!vscodeApi) persistAlerts(key, next)
   if (vscodeApi) {
     // IDE host owns presentation, including when the view is visible. No dual-end popup.
     vscodeApi.postMessage({ type: 'syncAlertState', ...context, viewerLogin: context.login,
       canViewMaintainerInbox: Boolean(state.viewer.capabilities.canViewMaintainerInbox), ...next })
   } else if (next.pendingUrgentAlert) showUrgentAlert(next.pendingUrgentAlert)
+  else if (currentAlert && !snapshot.items?.some(n => n.notificationId === currentAlert.targetId
+    && n.deliveryLevel === 'urgent_popup' && !acknowledged.has(n.notificationId))
+    && !next.activeCardIds.includes(currentAlert.targetId)) {
+    currentAlert = null
+    const popup = document.getElementById('urgentAlert')
+    if (popup) popup.hidden = true
+  }
 }
 function showUrgentAlert(alert) {
   currentAlert = alert
@@ -268,6 +283,7 @@ function showUrgentAlert(alert) {
 function navigateToAlert(alert) {
   state.activeTab = alert.targetTab
   state.noticeFilter = 'all'
+  state.allReposNoticeIntentFilter = 'all'
   state.threadModal = null
   renderTabs()
   renderGate.request(false)
@@ -375,8 +391,7 @@ function markNoticeIdsRead(ids) {
   }
 }
 
-function countUnreadNotifications() {
-  const activeTodoKeys = getActiveTodoTargetKeys()
+function countUnreadNotifications(activeTodoKeys) {
   const deduped = (state.notificationsFeed?.items ?? []).filter(
     n => !isNotificationDuplicatedByActiveTodo(n, activeTodoKeys),
   )
@@ -526,6 +541,7 @@ function renderThreadPanel(id, kind, number) {
   const modal = state.threadModal
   if (!modal || modal.anchorKey !== threadAnchorKey(id, kind, number)) return ''
   const t = modal.thread
+  const threadUrl = /^https?:\/\//i.test(t?.url || '') ? t.url : ''
   const stateLabel = t?.state === 'merged' ? '已合入' : t?.state === 'closed' ? '已关闭' : t?.state === 'open' ? '开启中' : ''
   const threadDetailHtml = t ? `
     <div class="sub-evidence">
@@ -534,7 +550,7 @@ function renderThreadPanel(id, kind, number) {
         <span class="meta-line">
           ${stateLabel ? `<span class="badge ${t.state === 'merged' ? 'ok' : t.state === 'open' ? 'warn' : ''}">${esc(stateLabel)}</span>` : ''}
           ${t.author ? `<span>@${esc(t.author)}</span>` : ''}
-          ${t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">打开原帖 ↗</a>` : ''}
+          ${threadUrl ? `<a href="${esc(threadUrl)}" target="_blank" rel="noopener">打开原帖 ↗</a>` : ''}
         </span>
       </div>
       ${(t.labels?.length || t.assignees?.length) ? `<div class="meta-line" style="margin:4px 0">
@@ -548,7 +564,7 @@ function renderThreadPanel(id, kind, number) {
   const commentsSectionHtml = modal.comments.length === 0
     ? '<div class="meta-line">当前原帖尚无公开评论。</div>'
     : `<div class="sub-evidence-title" style="margin-top:6px">公开评论与回执（共 ${modal.comments.length} 条）</div>`
-      + modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}${c.at ? ` · ${esc(c.at)}` : ''}</div><pre>${esc(cleanThreadBody(c.text) || c.text)}</pre></div>`).join('')
+      + modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}${c.at ? ` · ${esc(c.at)}` : ''}</div><pre>${esc(cleanThreadBody(c.text) || '（无公开正文）')}</pre></div>`).join('')
 
   return `<section class="thread-panel" data-thread-anchor="${esc(modal.anchorKey)}">
     <div class="card-meta-row"><strong>原帖内容与回执 (${esc(kind.toUpperCase())} #${esc(number)})</strong>
@@ -563,9 +579,9 @@ function bindThreadClose(container) {
 
 function contributorNeedsAction(item) {
   if (item.state === 'closed' || item.state === 'merged' || /已合入|已关闭/.test(item.statusSummary || '')) return false
+  if (item.remediationAction || item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested') return true
   if (/触发提交频控|等待人工安全复核|触发入口安全风控|待维护者复核|待维护者核验|等待维护者/.test(item.statusSummary || '')) return false
-  return Boolean(item.ciDiagnosis || item.mergeConflict || item.prReviewFeedback?.verdict === 'changes_requested')
-    || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(item.issueVerification?.verdict)
+  return ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(item.issueVerification?.verdict)
     || /待补充|待整改|未通过|重复|待你修改|待你核对|待核对|超出本仓范围/.test(item.statusSummary || '')
     || (item.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(item.statusSummary || ''))
 }
@@ -655,9 +671,10 @@ async function apiFetch(path, options = {}) {
   const effectiveRepo = rawRepo && rawRepo !== ALL_REPOS_VALUE ? rawRepo : ''
   const headers = {
     'content-type': 'application/json',
-    ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
+    ...(!twinProxy && effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
     ...(effectiveRepo ? { 'x-community-repo': effectiveRepo } : {}),
     ...(fetchOptions.headers ?? {}),
+    ...twinHeaders,
   }
   const res = await fetch(`${state.gatewayUrl}${path}`, {
     ...fetchOptions,
@@ -688,8 +705,9 @@ async function mcpRpcCall(method, params = {}, silentWire = false, tokenOverride
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
+      ...(!twinProxy && effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
       ...(effectiveRepo ? { 'x-community-repo': effectiveRepo } : {}),
+      ...twinHeaders,
     },
     body: JSON.stringify(payload),
   })
@@ -744,9 +762,15 @@ function syncShellMode() {
   const expandBtn = document.getElementById('btnExpandIdeStage')
   if (!shell) return
   shell.classList.toggle('ide-webview', Boolean(vscodeApi))
+  if (twinPlugin) {
+    shell.classList.add('twin-plugin-embed')
+    const brand = document.getElementById('pluginBrand')
+    if (brand) brand.textContent = 'CANNBot Plugin'
+    return
+  }
   if (state.sidebarOnly) {
     shell.classList.add('sidebar-only')
-    if (!vscodeApi && expandBtn) expandBtn.style.display = 'inline-block'
+    if (browserLogin && expandBtn) expandBtn.style.display = 'inline-block'
   } else {
     shell.classList.remove('sidebar-only')
     if (expandBtn) expandBtn.style.display = 'none'
@@ -811,7 +835,7 @@ async function switchToRepo(repoName, preferredTab = '') {
   clearRepositoryView()
   state.repo = repoName
   if (preferredTab) state.activeTab = preferredTab
-  if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', repoName)
+  if (browserLogin) sessionStorage.setItem('communityCollabRepo', repoName)
   await syncLiveGatewayBanner()
   const nextTok = resolveTokenForRepo(repoName)
   if (nextTok) {
@@ -976,7 +1000,10 @@ async function refreshAll(options = {}) {
       if (reconnect) reconnect.hidden = false
     } else {
       showToast(`加载失败：${err.message}`, true)
-      if (err?.status === 401) {
+      if (twinProxy && err?.status === 401) {
+        const body = document.getElementById('sidebarBody')
+        if (body) body.textContent = '角色身份校验失败，请在体验台检查本舞台的账号配置。'
+      } else if (err?.status === 401) {
         const body = document.getElementById('sidebarBody')
         const targetPlat = resolveRepoPlatformKey(candidateRepo)
         const platLabel = platformDisplayLabel(targetPlat) || (err?.code === 'INVALID_GITHUB_PAT' ? 'GitHub' : 'GitCode')
@@ -1045,7 +1072,7 @@ function renderPersonaSelector() {
   const sel = document.getElementById('personaSelect')
   const row = document.getElementById('personaSelectRow')
   if (!sel) return
-  if (!state.personas.length) {
+  if (twinProxy || !state.personas.length) {
     sel.style.display = 'none'
     if (row) row.style.display = 'none'
     return
@@ -1088,9 +1115,11 @@ function renderTabs() {
   }
 
   const isMaint = state.viewer.capabilities.canViewMaintainerInbox
-  const unreadNoticeCount = countUnreadNotifications()
+  const activeTodoKeys = getActiveTodoTargetKeys()
+  const unreadNoticeCount = countUnreadNotifications(activeTodoKeys)
   const hasUrgentNotice = (state.notificationsFeed?.items ?? []).some(
-    n => n.deliveryLevel === 'urgent_popup' && !getReadNoticeIds().has(n.notificationId),
+    n => n.deliveryLevel === 'urgent_popup' && !getReadNoticeIds().has(n.notificationId)
+      && !isNotificationDuplicatedByActiveTodo(n, activeTodoKeys),
   )
 
   const tabs = isMaint
@@ -1387,9 +1416,9 @@ function noticeTone(n, isRead) {
 }
 
 /** Single flat list row shared by all inbox-like views. `meta` entries are pre-escaped HTML. */
-function renderInboxRow({ alertId, tone, title, time, meta = [], summary, detailHtml = '', actions = '' }) {
+function renderInboxRow({ singleTarget, alertId, tone, title, time, meta = [], summary, detailHtml = '', actions = '' }) {
   return `
-    <article class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}>
+    <article${singleTarget ? ' data-decision-row="single"' : ''} class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}>
       <span class="inbox-dot" aria-hidden="true"></span>
       <div class="inbox-main">
         <div class="inbox-line1">
@@ -1499,6 +1528,7 @@ function renderAllReposWorkspaceTab(container) {
         ? `${it.title} · ${it.targetTitle}`
         : it.title
       return renderInboxRow({
+        singleTarget: it.targetNumbers?.length === 1 && validDecisionTarget(it.targetKind, firstTargetNum),
         tone: isUrgent ? 'urgent' : 'unread',
         title: displayTitle,
         meta: [
@@ -1513,6 +1543,7 @@ function renderAllReposWorkspaceTab(container) {
         detailHtml,
         actions: `
           ${decisionButton(it.targetKind, firstTargetNum, it.repository, undefined, it.platform)}
+          ${twinActionButton(it.targetKind, firstTargetNum, it.repository, it.remediationAction, it.kind === 'decision_card')}
           <button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(it))}" data-enter-tab="${esc(targetTab)}">打开处理</button>
         `,
       })
@@ -1576,6 +1607,7 @@ function renderAllReposNotificationsTab(container) {
     const intent = resolveNoticeIntent(n)
     const primaryLabel = intent === 'decision' ? '去决策' : intent === 'modify' ? '去修改' : '打开'
     return renderInboxRow({
+      singleTarget: validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
       tone,
       title: n.title,
@@ -1827,10 +1859,13 @@ function renderMaintainerInbox(container) {
           : '初步判断（待维护者确认）'
 
     const hasStructuredReview = Boolean(card.heldDraft?.structuredReview)
-    cardHtml += `<article data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
     const decisionKind = card.heldDraft
       ? (card.heldDraft.isPull ? 'pr' : 'issue')
       : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage).startsWith('P') ? 'pr' : 'issue')
+    const targets = new Set(card.targetNumbers ?? [])
+    if (card.heldDraft?.targetNumber) targets.add(card.heldDraft.targetNumber)
+    const singleTarget = targets.size === 1 && validDecisionTarget(decisionKind, [...targets][0])
+    cardHtml += `<article${singleTarget ? ' data-decision-row="single"' : ''} data-action-key="${esc(actionKey(card.heldDraft?.actionId || card.cardId))}" data-alert-id="${esc(card.cardId)}" class="collab-card ${isResolved ? 'resolved' : ''} ${isFrozen ? 'frozen' : ''}" ${isOutOfScope ? 'style="opacity:0.78;"' : ''}>`
     const cardRepo = inbox.repository || state.repo
     const cardPlatform = resolveRepoPlatform(cardRepo, inbox.platform || state.viewer?.platform)
     const cardFocus = card.heldDraft?.structuredReview?.analysis
@@ -1844,7 +1879,8 @@ function renderMaintainerInbox(container) {
           : card.category === 'ci_infra_escalation'
             ? { stepId: 'ci-doctor', scenarioId: 'pr_ci_diagnosis', stepLabel: 'CI 失败诊断' }
             : null)
-    cardHtml += `<div class="card-meta-row" style="margin-bottom:4px;"><div class="badge-group">${renderRepoWithPlatformHtml(cardRepo, cardPlatform, { short: true })}</div><div class="badge-group">${(card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number, cardRepo, (card.targetNumbers?.length ?? 0) > 1 ? `决策轨迹 #${number}` : '决策轨迹与依据', cardPlatform, cardFocus)).join('')}</div></div>`
+    cardHtml += `<div class="card-meta-row" style="margin-bottom:4px;"><div class="badge-group">${renderRepoWithPlatformHtml(cardRepo, cardPlatform, { short: true })}</div><div class="badge-group">${(card.heldDraft?.targetNumber ? [card.heldDraft.targetNumber] : card.targetNumbers ?? []).map(number => decisionButton(decisionKind, number, cardRepo, (card.targetNumbers?.length ?? 0) > 1 ? `决策轨迹 #${number}` : '决策轨迹与依据', cardPlatform, cardFocus)
+      + twinActionButton(decisionKind, number, cardRepo, null, true)).join('')}</div></div>`
     if (!hasStructuredReview) {
       cardHtml += `
         <div class="card-meta-row">
@@ -2143,7 +2179,7 @@ function renderMaintainerInbox(container) {
       <div class="collab-card">
         <div class="card-title" style="font-size:12px;">最近处理记录</div>
         ${inbox.recentAuditReceipts.map(r => `
-          <div class="receipt-item">
+          <div class="receipt-item"${validDecisionTarget(r.targetKind, r.targetNumber) ? ' data-decision-row="single"' : ''}>
             <div><strong>${esc(r.stepLabel || receiptDisplay(r).action)}</strong>${r.targetState ? ` <span class="tag">${({ open: '进行中', merged: '已合入', closed: '已关闭' })[r.targetState] || ''}</span>` : ''} · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
             <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
             <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${/^https:\/\//i.test(r.targetUrl || '') ? `<a class="btn compact decision-pill" href="${esc(r.targetUrl)}" target="_blank" rel="noopener noreferrer">查看原帖</a>` : ''}</div>
@@ -2508,11 +2544,10 @@ function noticeCategoryLabel(catOrNotice) {
   const notice = catOrNotice && typeof catOrNotice === 'object' ? catOrNotice : null
   const cat = notice ? notice.category : catOrNotice
   const nid = String(notice?.notificationId || '')
-  if (nid.startsWith('guard-fyi:') || (cat === 'check_remediation_required' && notice && resolveNoticeIntent(notice) === 'fyi')) {
-    return '准入风控知会'
-  }
+  if (nid.startsWith('guard-fyi:')) return '准入风控知会'
   if (nid.startsWith('guard-released:')) return '准入风控放行'
   if (cat === 'governance_decision_sync' && nid.startsWith('remediate:')) return '规范检查留痕'
+  if (nid.startsWith('unblocked:') && cat === 'gate_unblocked_progress') return '规范检查通过'
   switch (cat) {
     case 'assigned_to_me': return '指派给我'
     case 'co_review_paired': return '陪审结对'
@@ -2539,72 +2574,45 @@ function noticeCategoryLabel(catOrNotice) {
   }
 }
 
-function noticeFilterMatch(item, filter) {
-  if (filter === 'all') return true
-  if (filter === 'decision' || filter === 'modify' || filter === 'fyi') {
-    return resolveNoticeIntent(item) === filter
-  }
-  if (filter === 'assigned') {
-    return item.category === 'assigned_to_me'
-      || item.category === 'co_review_paired'
-      || item.category === 'triage_assigned_author'
-      || item.category === 'contributor_appeal'
-      || item.category === 'appeal_resolved'
-      || item.category === 'direct_mention_reply'
-      || item.category === 'quota_overflow_reroute'
-  }
-  if (filter === 'review_ci') {
-    return item.category === 'pr_review_feedback'
-      || item.category === 'author_updated_ready_for_rereview'
-      || item.category === 'pr_ready_to_merge'
-      || item.category === 'pr_merge_conflict'
-      || item.category === 'check_remediation_required'
-      || item.category === 'ci_failure_alert'
-      || item.category === 'gate_unblocked_progress'
-      || item.category === 'sla_timeout_escalation'
-  }
-  if (filter === 'sync') {
-    return item.category === 'lifecycle_terminal'
-      || item.category === 'submission_received'
-      || item.category === 'item_activity_digest'
-      || item.category === 'linked_item_progress'
-      || item.category === 'governance_decision_sync'
-      || item.category === 'ops_health_alert'
-  }
-  return true
-}
-
 function getActiveTodoTargetKeys() {
   const keys = new Set()
-  const addKey = (repo, kind, num) => {
+  const addKey = (repo, kind, num, platform) => {
     if (!kind || kind === 'repo' || !num) return
-    const r = String(repo || state.repo || '').trim().toLowerCase()
+    const r = repoSelector({ repository: repo || state.repo, platform })?.trim().toLowerCase()
+    if (!r || r === ALL_REPOS_VALUE) return
     keys.add(`${r}|${kind}:${num}`)
-    keys.add(`*|${kind}:${num}`)
   }
   const inboxRepo = state.maintainerInbox?.repository || state.repo
   for (const c of (state.maintainerInbox?.cards ?? [])) {
     if (c.authorityStatus !== 'Hypothesis_Pending_Human_Decision' || c.scopeAccess === 'out_of_scope_readonly') continue
-    const kind = c.heldDraft ? (c.heldDraft.isPull ? 'pr' : 'issue') : (c.category === 'competing_pr_selection' || c.category === 'ci_infra_escalation' ? 'pr' : 'issue')
+    const kind = c.heldDraft ? (c.heldDraft.isPull ? 'pr' : 'issue')
+      : (c.category === 'competing_pr_selection' || c.category === 'ci_infra_escalation' || String(c.stage).startsWith('P') ? 'pr' : 'issue')
     for (const num of (c.heldDraft?.targetNumber ? [c.heldDraft.targetNumber] : (c.targetNumbers ?? []))) {
-      addKey(inboxRepo, kind, num)
+      addKey(inboxRepo, kind, num, state.maintainerInbox.platform || state.viewer?.platform)
     }
   }
-  const contribRepo = state.viewer?.repository || state.repo
+  const contribRepo = state.contributorOverview?.repository || state.viewer?.repository || state.repo
   for (const it of (state.contributorOverview?.items ?? [])) {
     const closed = it.state === 'closed' || it.state === 'merged'
     if (!closed && contributorNeedsAction(it)) {
-      addKey(contribRepo, it.kind, it.number)
+      addKey(contribRepo, it.kind, it.number, it.platform || state.viewer?.platform)
     }
   }
   for (const p of (state.workspaceSummary?.pendingItems ?? [])) {
-    const isActionable = p.kind === 'decision_card' || (p.kind === 'contributor_work' && p.needsContributorAction === true)
+    const isActionable = (p.kind === 'decision_card' && p.scopeAccess !== 'out_of_scope_readonly')
+      || (p.kind === 'contributor_work' && p.needsContributorAction === true)
     if (!isActionable) continue
     for (const num of (p.targetNumbers ?? [])) {
-      addKey(p.repository, p.targetKind || 'issue', num)
+      addKey(p.repository, p.targetKind || 'issue', num, p.platform)
     }
   }
   return keys
+}
+
+function noticeRepoKey(n) {
+  const repository = n.repository || state.notificationsFeed?.repository || state.repo
+  const platform = n.platform || state.notificationsFeed?.platform || state.viewer?.platform
+  return repoSelector({ repository, platform })?.trim().toLowerCase()
 }
 
 function isNotificationDuplicatedByActiveTodo(n, activeKeys) {
@@ -2619,8 +2627,8 @@ function isNotificationDuplicatedByActiveTodo(n, activeKeys) {
     'contributor_appeal',
   ])
   if (!dupCategories.has(n.category)) return false
-  const r = String(n.repository || state.notificationsFeed?.repository || state.repo || '').trim().toLowerCase()
-  return activeKeys.has(`${r}|${n.targetKind}:${n.targetNumber}`) || activeKeys.has(`*|${n.targetKind}:${n.targetNumber}`)
+  const r = noticeRepoKey(n)
+  return activeKeys.has(`${r}|${n.targetKind}:${n.targetNumber}`)
 }
 
 function aggregateFyiNotifications(items) {
@@ -2642,7 +2650,11 @@ function aggregateFyiNotifications(items) {
       out.push({ primary: n, bundledIds: [n.notificationId], history: [] })
       continue
     }
-    const repoPart = String(n.repository || state.notificationsFeed?.repository || state.repo || '').trim().toLowerCase()
+    const repoPart = noticeRepoKey(n)
+    if (!repoPart || repoPart === ALL_REPOS_VALUE) {
+      out.push({ primary: n, bundledIds: [n.notificationId], history: [] })
+      continue
+    }
     const key = `${repoPart}|${n.targetKind}:${n.targetNumber}`
     const existing = groupIdx.get(key)
     if (existing === undefined) {
@@ -2674,10 +2686,12 @@ function renderNotificationsTab(container) {
   const unreadItems = activeFilter === 'read' ? [] : allUnread
   const readItems = activeFilter === 'unread' ? [] : allRead
 
+  const unreadCount = aggregateFyiNotifications(allUnread).length
+  const readCount = aggregateFyiNotifications(allRead).length
   const filters = [
-    { id: 'all', label: '全部', count: allItems.length },
-    { id: 'unread', label: '未读', count: allUnread.length },
-    { id: 'read', label: '已读', count: allRead.length },
+    { id: 'all', label: '全部', count: unreadCount + readCount },
+    { id: 'unread', label: '未读', count: unreadCount },
+    { id: 'read', label: '已读', count: readCount },
   ]
 
   let html = `
@@ -2700,7 +2714,7 @@ function renderNotificationsTab(container) {
     const noticeRepo = n.repository || state.notificationsFeed?.repository || state.repo
     const noticePlatform = resolveRepoPlatform(noticeRepo, n.platform || state.notificationsFeed?.platform || state.viewer?.platform)
     const aggregatedHistoryHtml = history.length > 0
-      ? `<details class="review-more" style="margin-top:4px;"><summary>已聚合 ${esc(history.length + 1)} 条同事项进展（展开历史）</summary><ul class="signal-list" style="margin-top:4px;">${history.map(h => `<li><strong>${esc(formatShortTime(h.timestamp))}</strong> · ${esc(h.title)}${h.summary ? ` — ${esc(h.summary)}` : ''}</li>`).join('')}</ul></details>`
+      ? `<details class="review-more" style="margin-top:4px;"><summary>已聚合 ${esc(history.length + 1)} 条同事项进展（展开历史）</summary><ul class="signal-list" style="margin-top:4px;">${history.map(h => `<li><strong>${esc(formatShortTime(h.timestamp))}</strong> · ${esc(noticeCategoryLabel(h))} · ${esc(h.title)}${h.summary ? ` — ${esc(h.summary)}` : ''}</li>`).join('')}</ul></details>`
       : ''
     const detailHtml = `${renderNoticeNextStepHtml(n)}${aggregatedHistoryHtml}`
     const actions = `
@@ -2709,6 +2723,7 @@ function renderNotificationsTab(container) {
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(bundledIds.join('||'))}">${ICONS.check}已知晓</button>` : ''}
     `
     return renderInboxRow({
+      singleTarget: validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
       tone,
       title: n.title,
@@ -2968,7 +2983,7 @@ function renderContributorWorkTab(container) {
     `
   }
 
-  if (actionItemsCount > 0) {
+  if (actionItemsCount > 0 && !twinPlugin) {
     const actionDescs = actionOpenItems.map(describeContributorActionItem)
     const uniqueLabels = [...new Set(actionDescs.map(d => d.kindLabel))]
     const hasPrHint = actionDescs.some(d => d.hintType === 'pr')
@@ -2986,7 +3001,7 @@ function renderContributorWorkTab(container) {
     `
   }
 
-  if (actionOpenItems.length === 0) {
+  if (actionOpenItems.length === 0 && !(twinPlugin && fyiOpenItems.length)) {
     html += fyiOpenItems.length > 0
       ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与频控/审核状态已归入「动态知会」，也可展开下方在途跟踪查看）。</div>'
       : (closedItems.length === 0
@@ -2994,7 +3009,7 @@ function renderContributorWorkTab(container) {
           : '<div class="notice-box">当前暂无需要你处理的待办事项。</div>')
   }
 
-  const repairLabel = vscodeApi ? '交给 Agent 修复' : '复制修复指令'
+  const repairLabel = twinPlugin && state.repo === bootstrap.primaryRepo ? '交给 Agent 查看' : vscodeApi ? '交给 Agent 修复' : '复制修复指令'
   const formatContributorReasonHtml = (raw) => {
     const cleaned = String(raw || '')
       .replace(/\\([|_()*[\]])/g, '$1')
@@ -3008,6 +3023,7 @@ function renderContributorWorkTab(container) {
     return `${lead ? `<div>${esc(lead)}</div>` : ''}<ul class="signal-list" style="margin-top:4px;">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>`
   }
   const contributorFocusFor = (item) => {
+    if (item.remediationAction?.action === 'fix_issue_template') return { stepId: 'issue-check', stepLabel: 'Issue 规范检查' }
     if (item.prReviewFeedback) return { stepId: 'review', stepLabel: 'AI 代码检视' }
     if (item.ciDiagnosis) return { stepId: 'ci-doctor', stepLabel: 'CI 失败诊断' }
     if (/频控|安全风控/.test(`${item.statusSummary || ''} ${item.waitingReason || ''}`)) return { stepId: 'intake-guard', stepLabel: '准入风控检查' }
@@ -3024,15 +3040,17 @@ function renderContributorWorkTab(container) {
     const hasPrReviewAction = !isClosed && Boolean(item.prReviewFeedback && item.prReviewFeedback.verdict === 'changes_requested')
     const needsAction = !isClosed && contributorNeedsAction(item)
     const actionDesc = needsAction ? describeContributorActionItem(item) : null
+    const embeddedIssue = twinPlugin && item.kind === 'issue' && !isClosed
+    const fixButton = isClosed ? '' : twinActionButton(item.kind, item.number, state.repo, item.remediationAction)
     const reviewApproved = item.prReviewFeedback?.verdict === 'approved'
     const repeatsReview = hasPrReview && item.prReviewFeedback.summary && item.waitingReason?.endsWith(item.prReviewFeedback.summary)
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
     const showDedicatedActionBox = !hasPrReview && needsAction && Boolean(actionDesc)
     let cardHtml = `
-      <article class="collab-card" ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
+      <article class="collab-card"${validDecisionTarget(item.kind, item.number) ? ' data-decision-row="single"' : ''} ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
         <div class="card-meta-row">
           <div class="badge-group">
-            ${renderRepoWithPlatformHtml(state.repo || state.viewer?.repository, item.platform || state.viewer?.platform, { short: true })}
+            ${twinPlugin ? '' : renderRepoWithPlatformHtml(state.repo || state.viewer?.repository, item.platform || state.viewer?.platform, { short: true })}
             <span class="tag ${isClosed ? (isMerged ? 'decision' : '') : (needsAction ? 'p0' : 'decision')}">${esc(item.kind.toUpperCase())} #${esc(item.number)}</span>
             ${isClosed
               ? `<span class="tag ${isMerged ? 'decision' : ''}">${isMerged ? '已合入' : '已关闭'}</span>`
@@ -3041,7 +3059,10 @@ function renderContributorWorkTab(container) {
             ${hasPrReview && !hasPrReviewAction ? `<span class="tag ${reviewApproved ? 'decision' : ''}">${reviewApproved ? 'PR 评审已通过' : 'PR 评审已评论'}</span>` : ''}
             ${item.linkedGoalTicketId && item.linkedGoalTicketId.toLowerCase() !== `${item.kind}#${item.number}` ? `<span class="tag">${esc(formatTargetRefLabel(item.linkedGoalTicketId))}</span>` : ''}
           </div>
-          ${decisionButton(item.kind, item.number, state.repo || state.viewer?.repository, '决策轨迹与依据', item.platform || state.viewer?.platform, contributorFocusFor(item))}
+          <div class="badge-group">
+            ${decisionButton(item.kind, item.number, state.repo || state.viewer?.repository, '决策轨迹与依据', item.platform || state.viewer?.platform, contributorFocusFor(item))}
+            ${fixButton}
+          </div>
         </div>
         <div class="card-title">${esc(item.title)}</div>
         <div style="font-size:12px;color:${statusColor};font-weight:600;">${esc(item.statusSummary)}</div>
@@ -3070,6 +3091,9 @@ function renderContributorWorkTab(container) {
             ${!repeatsReview && item.waitingReason ? `<div style="margin-top:5px;font-size:11.5px;"><strong>状态说明：</strong>${esc(item.waitingReason)}</div>` : ''}
             ${item.nextContributorAction ? `<div style="margin-top:4px;font-size:11.5px;"><strong>建议下一步：</strong>${esc(item.nextContributorAction)}</div>` : ''}
           </div>
+        ` : fixButton ? `
+          <div>按规范检查意见补齐原 Issue 的标题或正文，保存后自动复检，无需重新建单。</div>
+          <details><summary>查看打回原因</summary>${formatContributorReasonHtml(item.waitingReason)}</details>
         ` : showDedicatedActionBox ? `
           <div class="notice-box amber" style="font-size:11.5px;padding:7px 9px;margin-top:6px;">
             <div style="font-weight:600;margin-bottom:4px;">${esc(actionDesc.boxTitle)}</div>
@@ -3077,7 +3101,7 @@ function renderContributorWorkTab(container) {
             ${item.missingVerificationReceipts.length ? `<div style="margin-top:4px;"><strong>待补验证回执：</strong><code>${esc(item.missingVerificationReceipts.join(' / '))}</code></div>` : ''}
             <div style="margin-top:5px;"><strong>建议操作：</strong>${esc(item.nextContributorAction)}</div>
           </div>
-        ` : `
+        ` : embeddedIssue ? `<div>${esc(item.nextContributorAction || item.waitingReason)}</div>` : `
           <div class="sub-evidence">
             ${repeatsReview ? '' : `<div><strong>${isClosed ? '终态说明' : '当前状态说明'}：</strong>${formatContributorReasonHtml(item.waitingReason)}</div>`}
             ${!isClosed && item.pendingApproverRoles.length ? `<div><strong>待审批角色：</strong>${esc(item.pendingApproverRoles.join(' · '))}</div>` : ''}
@@ -3163,7 +3187,8 @@ function renderContributorWorkTab(container) {
   }
 
   if (fyiOpenItems.length > 0) {
-    const keepFyiOpen = container.querySelector('[data-fyi-open-items]')?.open
+    // An open Issue remains visible after a passing recheck. Keep manual disclosure choices.
+    const keepFyiOpen = (container.querySelector('[data-fyi-open-items]')?.open ?? twinPlugin)
       || fyiOpenItems.some(item => state.threadModal?.anchorKey === threadAnchorKey(`${item.kind}:${item.number}`, item.kind, item.number))
     html += `
       <details data-fyi-open-items class="compact-details" style="margin-top:8px;" ${keepFyiOpen ? 'open' : ''}>
@@ -3247,6 +3272,10 @@ function renderContributorWorkTab(container) {
 
   container.querySelectorAll('[data-send-agent-prompt]').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (twinPlugin && state.repo === bootstrap.primaryRepo) {
+        sendTwinAction(btn, 'inspect_item', 'pr', Number(btn.dataset.prNum))
+        return
+      }
       const prompt = btn.dataset.sendAgentPrompt
       if (!prompt?.trim()) {
         showToast('未收到修复指令，请刷新待办后重试。', true)
@@ -3508,6 +3537,11 @@ async function executeMcpAndEchoChat(userPrompt, toolName, args, context = undef
 }
 
 function bindGlobalChrome() {
+  if (twinProxy) {
+    for (const id of ['btnTogglePatInput', 'patInputRow', 'personaSelectRow', 'btnCopyMcpJson', 'btnResetDemo']) {
+      document.getElementById(id)?.remove?.()
+    }
+  }
   document.getElementById('personaSelect')?.addEventListener('change', async (e) => {
     const candidateToken = e.target.value
     try {
@@ -3766,7 +3800,7 @@ function bindGlobalChrome() {
     clearRepositoryView()
     state.repo = selected
     if (!selected) return
-    if (!vscodeApi) sessionStorage.setItem('communityCollabRepo', selected)
+    if (browserLogin) sessionStorage.setItem('communityCollabRepo', selected)
     const nextTok = resolveTokenForRepo(selected)
     if (nextTok) {
       state.token = nextTok
@@ -3791,6 +3825,8 @@ function bindGlobalChrome() {
   })
 
   globalThis.addEventListener('message', async (event) => {
+    if (twinPlugin) return handleTwinMessage(event)
+    if (twinProxy) return
     const msg = event.data
     if (msg?.type === 'syncAlertStateFromHost') {
       const key = buildAlertScopeKey(alertContext())
@@ -3819,6 +3855,9 @@ async function syncLiveGatewayBanner() {
   try {
     const reposInfo = await fetch(`${state.gatewayUrl}/gateway/api/repos`).then(r => r.json()).catch(() => null)
     const repos = Array.isArray(reposInfo?.repositories) ? reposInfo.repositories : []
+    if (twinProxy && !repos.some(r => r.repository === bootstrap.primaryRepo && r.platform === 'gitcode')) {
+      throw new Error('网关未绑定当前舞台主仓，请在体验台检查监听配置。')
+    }
     state.repositories = repos
     state.multiRepo = reposInfo?.mode === 'multi-repo' || repos.length > 1
 
@@ -3866,12 +3905,18 @@ async function syncLiveGatewayBanner() {
       snapEl.textContent = `Snapshot: ${health.policySnapshotId.trim().slice(0, 18)}`
     }
   } catch {
+    if (twinProxy) return false
     /* ignore banner probe error */
   }
 }
 
 async function bootstrapInitialAuth() {
-  await syncLiveGatewayBanner()
+  const ready = await syncLiveGatewayBanner()
+  if (twinProxy && (ready === false || !state.token)) {
+    const body = document.getElementById('sidebarBody')
+    if (body) body.textContent = '当前舞台主仓或身份不可用，请在体验台检查绑定后刷新。'
+    return
+  }
   if (state.multiRepo && !state.repo) {
     const body = document.getElementById('sidebarBody')
     if (body) {
@@ -3955,13 +4000,74 @@ document.getElementById('urgentAlertView')?.addEventListener('click', () => {
   document.getElementById('urgentAlert').hidden = true
 })
 document.getElementById('urgentAlertDismiss')?.addEventListener('click', () => { document.getElementById('urgentAlert').hidden = true })
+// Only a structured target crosses the frame boundary. The server revalidates all writes.
+const twinContextId = urlParams.get('contextId')
+const awaitingReceipts = new Map()
+function twinActionButton(kind, number, repository, action, inspect = false) {
+  if (!twinPlugin || repository !== bootstrap.primaryRepo || !Number.isSafeInteger(number) || number <= 0) return ''
+  const fix = kind === 'issue' && action?.action === 'fix_issue_template' && action.kind === kind
+    && action.repository === repository && action.platform === 'gitcode' && action.number === number
+    && bootstrap.role === 'contributor'
+  if (!fix && !inspect) return ''
+  return `<button type="button" class="btn compact ${fix ? 'primary' : ''}" data-twin-action="${fix ? 'fix_issue_template' : 'inspect_item'}" data-kind="${esc(kind)}" data-number="${number}">${fix ? '交给 Agent 修复' : '交给 Agent 查看'}</button>`
+}
+
+function sendTwinAction(button, action, kind, number) {
+  if (button.disabled || !twinPlugin || !Number.isSafeInteger(number) || number <= 0) return
+  if (!twinContextId || !window.parent || window.parent === window) {
+    showToast('请从四视图打开此插件，再交给 Agent 处理。', true)
+    return
+  }
+  const target = { action, kind, number, platform: 'gitcode', repository: bootstrap.primaryRepo }
+  const requestId = crypto.randomUUID()
+  button.disabled = true
+  const timer = setTimeout(() => {
+    awaitingReceipts.delete(requestId)
+    button.disabled = false
+    showToast('未收到接单回执，请先查看左栏状态。', true)
+  }, 3000)
+  awaitingReceipts.set(requestId, { timer, button })
+  window.parent.postMessage({
+    type: 'twin:dispatch', contextId: twinContextId, stageId: bootstrap.stageId, role: bootstrap.role, requestId, target,
+  }, location.origin)
+}
+
+async function handleTwinMessage(event) {
+  const msg = event.data
+  if (event.origin !== location.origin || !twinContextId || event.source !== window.parent || window.parent === window
+    || msg?.stageId !== bootstrap.stageId || msg.role !== bootstrap.role || msg.contextId !== twinContextId) return
+  if (msg.type === 'twin:receipt') {
+    const pending = awaitingReceipts.get(msg.requestId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    awaitingReceipts.delete(msg.requestId)
+    pending.button.disabled = false
+    showToast(msg.accepted ? '左侧 Agent CLI 已接单' : '左侧会话忙，请先核对当前操作。', !msg.accepted)
+    return
+  }
+  if (msg.type !== 'twin:refresh' || msg.repository !== bootstrap.primaryRepo ||
+      !Number.isSafeInteger(msg.number) || ![msg.repository, ALL_REPOS_VALUE].includes(state.repo)) return
+  const result = await refreshAll({ background: true })
+  if (!result.committed) return
+  if (msg.status === 'passed') {
+    const toast = document.getElementById('toastBar')
+    if (toast?.textContent === '左侧 Agent CLI 已接单') toast.className = 'toast-bar'
+  }
+  if (selectedDecision?.key === 'issue:' + msg.number && selectedDecision.repository === msg.repository) {
+    await openDecisionView('issue', msg.number, undefined, msg.repository, 'gitcode', selectedDecision.focus)
+  }
+}
+
 let decisionSeq = 0
 let selectedDecision = null
 let decisionTrigger = null
 let decisionRenderer = null
+function validDecisionTarget(kind, number) {
+  return ['issue', 'pr'].includes(kind) && Number.isSafeInteger(Number(number)) && Number(number) > 0
+}
 function decisionButton(kind, number, repository = '', label = '决策轨迹与依据', platform = '', focus = null) {
   const num = Number(number)
-  if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1) return ''
+  if (!validDecisionTarget(kind, num)) return ''
   const targetRepo = repoSelector({ repository: String(repository || '').trim(), platform })
   const key = `${kind}:${num}`
   const repoAttr = targetRepo && targetRepo !== ALL_REPOS_VALUE ? ` data-open-decision-repo="${esc(targetRepo)}"` : ''
@@ -3993,6 +4099,7 @@ async function openDecisionView(kind, number, trigger, repoOverride = '', platfo
   if (vscodeApi) { vscodeApi.postMessage({ type: 'openDecisionInspector', repository: targetRepo, kind, number: num, ...(focus ? { focus } : {}) }); return }
   const stage = document.getElementById('decisionStage')
   stage?.classList.add('decision-open')
+  if (twinPlugin) trigger?.scrollIntoView?.({ block: 'nearest' })
   if (stage) stage.innerHTML = '<p class="decision-empty" role="status">正在加载决策轨迹…</p>'
   try {
     const view = await apiFetch(`/gateway/api/items/${kind}/${num}/decision-view`, { repoOverride: targetRepo })
@@ -4001,7 +4108,10 @@ async function openDecisionView(kind, number, trigger, repoOverride = '', platfo
       ? { ...view, platform: platformOverride || resolveRepoPlatform(view.repository || targetRepo) || undefined }
       : view
     decisionRenderer?.update(enrichedView, { focus: focus || undefined })
-    stage?.querySelector('[data-decision-close]')?.focus()
+    if (twinPlugin) {
+      if (stage) stage.scrollTop = 0
+      trigger?.scrollIntoView?.({ block: 'nearest' })
+    } else stage?.querySelector('[data-decision-close]')?.focus()
   } catch (error) {
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
     if (stage) stage.innerHTML = `<div class="decision-empty"><p>${esc(error?.message || '决策轨迹加载失败')}</p><div style="display:flex;gap:8px;justify-content:center;margin-top:12px;"><button class="btn" type="button" data-decision-refresh>重试</button><button class="btn" type="button" data-decision-close>关闭</button></div></div>`
@@ -4010,6 +4120,8 @@ async function openDecisionView(kind, number, trigger, repoOverride = '', platfo
 function initDecisionWorkbench() {
   const stage = document.getElementById('decisionStage')
   if (stage) decisionRenderer = mountDecisionVisualizer(stage, { onClose: closeDecisionView,
+    renderAgentAction: twinPlugin ? view => twinActionButton(view.kind, view.number, view.repository,
+      view.remediationAction, bootstrap.role !== 'contributor' || view.kind === 'pr') : undefined,
     onRefresh: () => selectedDecision && openDecisionView(selectedDecision.kind, selectedDecision.number, undefined, selectedDecision.repository, selectedDecision.platform, selectedDecision.focus),
     onSendToAgent: async prompt => {
       if (typeof prompt !== 'string') return
@@ -4017,8 +4129,20 @@ function initDecisionWorkbench() {
       showToast(copied ? '协同指令已复制，可粘贴到真实 Coding Agent。' : '复制协同指令失败，请检查剪贴板权限。', !copied)
     } })
   document.addEventListener('click', event => {
-    const trigger = event.target.closest?.('[data-open-decision]')
-    if (!trigger) return
+    const dispatch = event.target.closest?.('[data-twin-action]')
+    if (dispatch) {
+      sendTwinAction(dispatch, dispatch.dataset.twinAction, dispatch.dataset.kind, Number(dispatch.dataset.number))
+      return
+    }
+    let trigger = event.target.closest?.('[data-open-decision]')
+    if (!trigger) {
+      const row = event.target.closest?.('[data-decision-row="single"]')
+      if (!row || !row.closest('#sidebarBody') || event.defaultPrevented) return
+      const interactive = event.target.closest('button, a, input, select, textarea, summary, details, label, [role="button"], [contenteditable="true"], [data-appeal-form]')
+      if ((interactive && row.contains(interactive)) || window.getSelection?.()?.toString()?.trim()) return
+      trigger = row.querySelector('[data-open-decision]')
+      if (!trigger) return
+    }
     const match = /^(issue|pr):([1-9]\d*)$/.exec(trigger.dataset.openDecision)
     const focus = (trigger.dataset.focusStepId || trigger.dataset.focusScenarioId || trigger.dataset.focusStepLabel)
       ? {
@@ -4033,14 +4157,40 @@ function initDecisionWorkbench() {
   const debug = document.getElementById('mcpDebugDrawer')
   if (debug) debug.hidden = urlParams.get('debug') !== 'mcp'
   const resizer = document.querySelector?.('.pane-resizer')
-  const resize = width => document.getElementById('ideShell')?.style.setProperty('--sidebar-width', `${Math.max(340, Math.min(width, (globalThis.innerWidth || 1200) - 390))}px`)
-  resizer?.addEventListener('pointerdown', event => {
-    resizer.setPointerCapture?.(event.pointerId)
-    const move = e => resize(e.clientX)
-    const stop = () => { resizer.removeEventListener('pointermove', move); resizer.removeEventListener('pointerup', stop); resizer.removeEventListener('pointercancel', stop) }
-    resizer.addEventListener('pointermove', move); resizer.addEventListener('pointerup', stop); resizer.addEventListener('pointercancel', stop)
-  })
-  resizer?.addEventListener('keydown', event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); resize(resizer.getBoundingClientRect().left + (event.key === 'ArrowLeft' ? -20 : 20)) } })
+  if (!vscodeApi && resizer) {
+    resizer.setAttribute('aria-orientation', 'horizontal')
+    resizer.setAttribute('aria-label', '调整待办列表和决策详情高度')
+    resizer.setAttribute('aria-valuemin', '30')
+    resizer.setAttribute('aria-valuemax', '72')
+    resizer.setAttribute('aria-valuenow', '44')
+    const resize = percent => {
+      const height = Math.max(30, Math.min(72, Math.round(percent)))
+      document.getElementById('ideShell').style.setProperty('--twin-top-height', height + '%')
+      resizer.setAttribute('aria-valuenow', String(height))
+    }
+    let pointer
+    resizer.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || pointer !== undefined) return
+      resizer.setPointerCapture(event.pointerId)
+      pointer = event.pointerId
+    })
+    resizer.addEventListener('pointermove', e => {
+      if (pointer === undefined || pointer !== e.pointerId) return
+      const bounds = document.getElementById('ideShell').getBoundingClientRect()
+      resize((e.clientY - bounds.top) * 100 / bounds.height)
+    })
+    const stop = event => {
+      if (pointer !== event.pointerId) return
+      pointer = undefined
+      if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId)
+    }
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) resizer.addEventListener(type, stop)
+    resizer.addEventListener('keydown', e => {
+      if (!['ArrowUp','ArrowDown'].includes(e.key)) return
+      e.preventDefault()
+      resize(Number(resizer.getAttribute('aria-valuenow')) + (e.key === 'ArrowUp' ? -4 : 4))
+    })
+  }
 }
 initDecisionWorkbench()
 initTheme()

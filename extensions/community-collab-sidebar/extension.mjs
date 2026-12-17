@@ -40,7 +40,7 @@ export class DecisionInspectorPanel {
       function theme() { const light = mode === 'light' || (mode === 'system' && (document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light'))); document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark'); document.documentElement.setAttribute('data-theme-mode', mode); }
       new MutationObserver(theme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
       const renderer = mountDecisionVisualizer(document.getElementById('inspector'), { onRefresh: () => api.postMessage({ type: 'refreshDecisionInspector' }), onClose: () => api.postMessage({ type: 'closeDecisionInspector' }), onSendToAgent: prompt => api.postMessage({ type: 'sendToCodingAgent', prompt }) });
-      window.addEventListener('message', ({data}) => { if (data.type === 'renderDecisionView') renderer.update(data.view); if (data.type === 'clearDecisionView') renderer.clear(); if (data.type === 'inspectorError') { renderer.clear(); document.getElementById('inspector').textContent = data.message; } if (data.type === 'themeMode') { mode = data.mode; theme(); } });
+      window.addEventListener('message', ({data}) => { if (data.type === 'renderDecisionView') renderer.update(data.view, { focus: data.focus }); if (data.type === 'clearDecisionView') renderer.clear(); if (data.type === 'inspectorError') { renderer.clear(); document.getElementById('inspector').textContent = data.message; } if (data.type === 'themeMode') { mode = data.mode; theme(); } });
       theme(); api.postMessage({ type: 'inspectorReady' });
     </script></body></html>`
     panel.onDidDispose(() => { if (this.panel === panel) { this.clear(); this.panel = null; this.ready = false } })
@@ -72,7 +72,11 @@ export class DecisionInspectorPanel {
     }
     if (!this.provider.savedToken) return
     this.ensurePanel()
-    this.target = { repository, ...(cleanPlatform ? { platform: cleanPlatform } : {}), kind, number }
+    const focus = Object.fromEntries(['stepId', 'scenarioId', 'stepLabel']
+      .filter(key => typeof target.focus?.[key] === 'string' && target.focus[key].trim())
+      .map(key => [key, target.focus[key].slice(0, 160)]))
+    this.target = { repository, ...(cleanPlatform ? { platform: cleanPlatform } : {}), kind, number,
+      ...(Object.keys(focus).length ? { focus } : {}) }
     const seq = ++this.requestSeq; const epoch = this.provider.epoch; const token = this.provider.savedToken; const panel = this.panel
     this.allowedPrompts = new Set(); this.pending = null; panel.webview.postMessage({ type: 'clearDecisionView' })
     const current = () => seq === this.requestSeq && epoch === this.provider.epoch && token === this.provider.savedToken && this.panel === panel
@@ -88,7 +92,7 @@ export class DecisionInspectorPanel {
       const view = await res.json()
       if (!current()) return
       this.allowedPrompts = new Set((view.nextActions ?? []).map(a => a.prompt))
-      const message = { type: 'renderDecisionView', view }
+      const message = { type: 'renderDecisionView', view, focus: this.target.focus }
       if (this.ready) panel.webview.postMessage(message); else this.pending = message
     } catch (error) {
       if (!current()) return

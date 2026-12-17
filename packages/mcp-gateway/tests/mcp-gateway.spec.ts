@@ -6162,6 +6162,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(rev1.decisionForm.defaultOutcome, 'keep_all_linked')
     assert.deepEqual(rev1.decisionForm.options.map(o => o.value), ['keep_all_linked', 'close_current', 'keep_independent'])
 
+    // Add companion closeIssue draft -> default shifts to close_current
     f.host.gatedForge.draftQueue.push({
       ...relatedDraft,
       actionId: 'draft_ev_dedup_close',
@@ -6173,6 +6174,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(rev2.decisionForm.defaultOutcome, 'close_current')
     assert.deepEqual(rev2.decisionForm.options.map(o => o.value), ['close_current', 'keep_all_linked', 'keep_independent'])
 
+    // Verify submit with close_current rewrites related text into duplicate-close comment and forwards finalOutcome
     let capturedExec: any
     f.host.executeHeldDraftAction = async (req: any) => {
       capturedExec = req
@@ -6188,6 +6190,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.match(String(capturedExec?.editedBody ?? ''), /重复单·已关闭当前单/)
     assert.match(String(capturedExec?.editedBody ?? ''), /#122/)
 
+    // Verify standalone root_cause_dedup card supports close_current_duplicate_decision
     const demoHost = await createThursdayDemoHost()
     let closedNum = 0
     const rawForge = demoHost.gatedForge as any

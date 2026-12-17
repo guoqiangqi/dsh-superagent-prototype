@@ -100,6 +100,7 @@ export interface PublicRepoPrecheckContract {
 }
 
 export interface PrecheckFinding {
+  readonly missingFields?: readonly string[]
   readonly severity: 'blocking' | 'warning' | 'info'
   readonly code: string
   readonly message: string
@@ -148,7 +149,20 @@ export interface PrecheckSubmissionResult {
 
 export type CommunityRepoPlatform = 'gitcode' | 'github' | 'atomgit'
 
+export interface IssueRemediationAction {
+  readonly action: 'fix_issue_template'
+  readonly platform: 'gitcode'
+  readonly repository: string
+  readonly kind: 'issue'
+  readonly number: number
+}
+
+export type IssueCheckResult =
+  | { readonly status: 'pending' | 'passed' }
+  | { readonly status: 'failed'; readonly action: IssueRemediationAction }
+
 export interface ContributorWorkItemStatus {
+  readonly remediationAction?: IssueRemediationAction
   readonly updatedAt?: string
   readonly number: number
   readonly kind: 'issue' | 'pr'
@@ -456,6 +470,7 @@ export interface ContributorAppealRecord {
 export type RoleNotificationActionIntent = 'fyi' | 'decision' | 'modify'
 
 export interface RoleNotificationItem {
+  readonly remediationAction?: IssueRemediationAction
   readonly deliveryLevel: 'urgent_popup' | 'unread_dot' | 'silent'
   /** Explicit action nature: `fyi` (仅知会，无需操作), `decision` (需维护者决策拍板), `modify` (需修改或回复处理). */
   readonly actionIntent?: RoleNotificationActionIntent
@@ -584,6 +599,7 @@ export interface ValidateRepoPolicyDraftResult {
 }
 
 export interface CrossRepoPendingItemSummary {
+  readonly remediationAction?: IssueRemediationAction
   readonly repository: string
   readonly platform?: CommunityRepoPlatform
   readonly kind: 'decision_card' | 'contributor_work'
@@ -709,6 +725,7 @@ export interface DecisionEvaluationCard {
   readonly avoidedOverloaded?: readonly string[]
 }
 export interface ItemDecisionView {
+  readonly remediationAction?: IssueRemediationAction
   readonly demo?: boolean
   readonly repository: string
   readonly platform?: CommunityRepoPlatform

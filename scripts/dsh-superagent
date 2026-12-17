@@ -39,6 +39,7 @@ ALLOWED_MCP_ENV_KEYS = (
     'COMMUNITY_ENABLE_PROFILE_PLUGINS',
     'CANN_CONTRIBUTOR_STORE_PATH',
     'CANN_PROFILE_AUTHOR_ALIASES_FILE',
+    'CANN_TWIN_PROFILE_AUTHOR_ALIASES_FILE',
     'CANN_PROFILE_REPO_ALIASES_JSON',
 )
 
@@ -61,10 +62,24 @@ def load_mcp_env(profile):
             val = val.strip().strip('"').strip("'")
             if key in ALLOWED_MCP_ENV_KEYS and val:
                 values[key] = val
+    common = 'CANN_PROFILE_AUTHOR_ALIASES_FILE'
+    isolated = 'CANN_TWIN_PROFILE_AUTHOR_ALIASES_FILE'
     for key in ALLOWED_MCP_ENV_KEYS:
+        # A caller may be launching a different profile from a Twin environment.
+        # Keep that profile's own configuration, never inherit Twin aliases.
+        if key in (common, isolated):
+            continue
         val = os.environ.get(key)
         if val is not None and val.strip():
             values[key] = val.strip()
+    if profile == 'twin-studio':
+        alias_path = os.environ.get(isolated, '').strip() or values.get(isolated)
+        if alias_path:
+            values[common] = values[isolated] = alias_path
+        else:
+            values.pop(common, None)
+    else:
+        values.pop(isolated, None)
     return values
 
 
@@ -219,7 +234,9 @@ def start(args):
         prune_logs(args.profile)
         # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
         mcp_env = load_mcp_env(args.profile)
-        env_prefix = (['env', *[f'{k}={v}' for k, v in sorted(mcp_env.items())]] if mcp_env else [])
+        # Clear stale tmux server variables before applying this profile's routes.
+        env_prefix = ['env', '-u', 'CANN_PROFILE_AUTHOR_ALIASES_FILE', '-u', 'CANN_TWIN_PROFILE_AUTHOR_ALIASES_FILE',
+                      *[f'{k}={v}' for k, v in sorted(mcp_env.items())]]
         command = ('umask 077; exec ' + shlex.join([*env_prefix, dsh, '--profile', args.profile, '--no-open'])
                    + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
         # Reuse an existing tmux session without disturbing other windows.

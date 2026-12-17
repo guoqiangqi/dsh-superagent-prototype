@@ -938,7 +938,8 @@ export class Runtime extends Service implements SourceHost {
         return woken
       }
       const community: CommunityDispatch = this.community = new CommunityDispatch(ctx, () => commands, corpus, () => store.settings(), this.lifetime, log, tell, forges,
-        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine)
+        () => this.paused(), source => dedup.ensureFresh(source), wakeWorker, rosterCache, policyEngine,
+        () => store.get(KV.gitcode.twinFunnel))
       const checks = new IssueCheckDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges,
         (req, opts) => policyEngine.decide(req, opts),
         event => {
@@ -1067,6 +1068,7 @@ export class Runtime extends Service implements SourceHost {
             const checkKey = host === 'gitcode' ? KV.gitcode.check(String(number)) : KV.issueCheck.result(String(number))
             if (!store.get(checkKey)?.passed) return
           }
+          // Never enter triage/auto-response while a pending `issue_root_cause_dedup` Maintainer review exists for this Issue.
           const activeRepo = forges.get(host)?.repository?.toLowerCase()
           const hasPendingDedupDraft = policyEngine.listDrafts('pending').some(d =>
             (!activeRepo || d.repoKey.toLowerCase() === activeRepo)

@@ -178,7 +178,7 @@ function applyCorsHeaders(
     if (!allowed) return false
     res.setHeader('access-control-allow-origin', origin)
     res.setHeader('vary', 'Origin')
-    res.setHeader('access-control-allow-headers', 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, x-community-token, x-community-repo, x-community-platform')
+    res.setHeader('access-control-allow-headers', 'authorization, content-type, accept, mcp-session-id, mcp-protocol-version, x-community-token, x-community-repo, x-community-platform, x-community-repo-scope')
     res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
   }
   return true
@@ -258,6 +258,83 @@ export interface CreateGatewayHttpServerOptions {
   readonly allowedHosts?: readonly string[]
 }
 
+type RepoBundle = NonNullable<ReturnType<NonNullable<CreateGatewayHttpServerOptions['resolveRepoService']>>>
+
+// Scoped auxiliary repositories are read-only. New tools need an explicit read classification.
+const AUXILIARY_READ_TOOLS = new Set([
+  'community_list_repositories', 'community_workspace_summary', 'community_get_item_journey',
+  'community_whoami', 'community_get_precheck_contract', 'community_precheck_submission',
+  'community_my_work_status', 'community_my_notifications', 'community_diagnose_my_pr_ci',
+  'community_maintainer_inbox', 'community_inspect_policy', 'community_validate_repo_policy_draft',
+])
+const AUXILIARY_READ_POSTS = new Set(['/gateway/api/contributor/precheck', '/gateway/api/policy/validate'])
+const READ_ONLY_ERROR = { code: 'SCOPED_REPO_READ_ONLY', error: '共享辅仓仅允许读取，请在当前舞台主仓执行写操作。' }
+
+function denyScope(): never {
+  throw new GatewayDomainError(403, 'REPO_OUT_OF_SCOPE', '目标仓不在当前舞台范围内，或舞台绑定不可用。')
+}
+
+/**
+ * The first entry is the required primary. Resolve only qualified, registered peers, never global
+ * aliases. Looking up work/notifications can sync host state, so filtering a response is too late.
+ */
+function scopedRouter(
+  raw: string | string[], peers: readonly PeerRepositorySummary[],
+  resolveRepo: CreateGatewayHttpServerOptions['resolveRepoService'],
+) {
+  if (typeof raw !== 'string' || !resolveRepo) denyScope()
+  const keys = raw.split(',').map(key => key.trim().toLowerCase())
+  const entries = new Map<PeerRepositorySummary, RepoBundle>()
+  for (const key of new Set(keys)) {
+    if (!/^(gitcode|github):[^\s,:/]+\/[^\s,:/]+$/.test(key)) denyScope()
+    const matches = peers.filter(p => p.platform + ':' + p.repository.toLowerCase() === key)
+    if (!matches.length && key !== keys[0]) continue
+    if (matches.length !== 1) denyScope()
+    const peer = matches[0]!
+    const target = resolveRepo(peer.platform + ':' + peer.repository)
+    if (!target) denyScope()
+    entries.set(peer, target)
+  }
+  const available = [...entries.keys()]
+  const primary = entries.get(available[0]!)!
+  function select(selector: string, platform = '') {
+    if (!selector.trim()) denyScope()
+    const name = selector.trim().toLowerCase()
+    const matches = available.filter(p => {
+      if (platform && platform !== p.platform) return false
+      const id = p.id.toLowerCase()
+      const slug = p.repository.toLowerCase()
+      return [slug, p.platform + ':' + slug, id, id + ':' + p.platform, p.platform + ':' + id].includes(name)
+    })
+    if (matches.length !== 1) denyScope()
+    return matches[0]!
+  }
+  return {
+    peers: available,
+    primary,
+    target: (peer: PeerRepositorySummary) => entries.get(peer)!,
+    resolve(selector: string) {
+      const peer = select(selector)
+      return { ...entries.get(peer)!, readOnly: peer !== available[0] }
+    },
+    httpSelector(req: IncomingMessage, url: URL) {
+      const parts = (name: string) => {
+        const header = req.headers['x-community-' + name]
+        return [...(header === undefined ? [] : [String(header)]), ...url.searchParams.getAll(name)]
+      }
+      const platforms = parts('platform').map(v => v.trim().toLowerCase())
+      if (platforms.some(v => !v || v !== platforms[0])) denyScope()
+      const selectors = [...parts('repo'), ...url.searchParams.getAll('repository')]
+      const selected = selectors.map(value => select(value, platforms[0]))
+      const peer = selected[0] ?? available[0]!
+      if (selected.some(p => p !== peer) || (platforms[0] && platforms[0] !== peer.platform)) denyScope()
+      return peer.platform + ':' + peer.repository
+    },
+  }
+}
+
+type ScopedRouter = ReturnType<typeof scopedRouter>
+
 export function createGatewayRequestHandler(
   options: CreateGatewayHttpServerOptions,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -274,8 +351,14 @@ export function createGatewayRequestHandler(
   const WORKSPACE_SUMMARY_CACHE_TTL_MS = 8_000
   const workspaceSummaryCache = new Map<string, { readonly expiresAt: number; readonly value: CrossRepoAggregatedWorkspaceView }>()
   const workspaceSummaryInFlight = new Map<string, Promise<CrossRepoAggregatedWorkspaceView>>()
-  const invalidateWorkspaceSummaryCache = (): void => {
-    workspaceSummaryCache.clear()
+  const invalidateWorkspaceSummaryCache = (selector?: string): void => {
+    // Deleting the pending promise also prevents its completion from repopulating the cache.
+    for (const cache of [workspaceSummaryCache, workspaceSummaryInFlight]) {
+      for (const key of cache.keys()) {
+        const peers = key.split('::')[1]
+        if (!selector || !peers || peers.split('|').includes(selector.toLowerCase())) cache.delete(key)
+      }
+    }
   }
   const workspaceSummaryKey = (token: string | undefined, peerRepos: readonly PeerRepositorySummary[]): string => {
     const tokenHash = createHash('sha256').update(token ?? '').digest('hex').slice(0, 16)
@@ -283,7 +366,7 @@ export function createGatewayRequestHandler(
     return `${tokenHash}::${repoKey}`
   }
 
-  const extractInlineRepoSelector = (rpcItem: unknown): { readonly repo?: string; readonly stripped: unknown; readonly invalid?: boolean } => {
+  const extractInlineRepoSelector = (rpcItem: unknown, scoped: boolean): { readonly repo?: string; readonly stripped: unknown; readonly invalid?: boolean } => {
     if (!rpcItem || typeof rpcItem !== 'object') return { stripped: rpcItem }
     const reqObj = rpcItem as Record<string, unknown>
     const params = reqObj.params
@@ -302,7 +385,7 @@ export function createGatewayRequestHandler(
     }
     const fromParams = pickRepoField(paramsObj)
     if (fromParams.invalid) return { invalid: true, stripped: rpcItem }
-    if ((reqObj.method === 'tools/call' || reqObj.method === 'prompts/get') && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
+    if ((scoped || reqObj.method === 'tools/call' || reqObj.method === 'prompts/get') && paramsObj.arguments && typeof paramsObj.arguments === 'object') {
       const fromArgs = pickRepoField(paramsObj.arguments as Record<string, unknown>)
       if (fromArgs.invalid || (fromParams.selector && fromArgs.selector && fromParams.selector !== fromArgs.selector)) {
         return { invalid: true, stripped: rpcItem }
@@ -319,8 +402,9 @@ export function createGatewayRequestHandler(
     token: string | undefined,
     isMultiRepo: boolean,
     peerRepos: readonly PeerRepositorySummary[],
+    scope?: ScopedRouter,
   ): Promise<CrossRepoAggregatedWorkspaceView> => {
-    const cacheKey = workspaceSummaryKey(token, peerRepos)
+    const cacheKey = (scope ? 'scoped:' : '') + workspaceSummaryKey(token, peerRepos)
     const cached = workspaceSummaryCache.get(cacheKey)
     if (cached && cached.expiresAt > Date.now()) return cached.value
     const pending = workspaceSummaryInFlight.get(cacheKey)
@@ -338,6 +422,7 @@ export function createGatewayRequestHandler(
     }
 
     const resolveTargetService = (item: PeerRepositorySummary): CommunityMcpGatewayService => {
+      if (scope) return scope.target(item).service
       if (peerRepos.length > 0 && options.resolveRepoService) {
         const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
         const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
@@ -383,17 +468,13 @@ export function createGatewayRequestHandler(
         const assignedDecisions = unresolvedCards.filter(c => c.routingBucket === 'assigned_to_me')
 
         const openMyItems = (myWork.items ?? []).filter(i => i.state !== 'closed' && i.state !== 'merged' && !/已合入|已关闭/.test(i.statusSummary))
-        const actionMyItems = openMyItems.filter(i =>
-          !/触发提交频控|等待人工安全复核|触发入口安全风控|待维护者复核|待维护者核验|等待维护者/.test(i.statusSummary)
-          && (
-            Boolean(i.ciDiagnosis)
-            || Boolean(i.mergeConflict)
-            || Boolean(i.prReviewFeedback && i.prReviewFeedback.verdict === 'changes_requested')
-            || ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(i.issueVerification?.verdict ?? '')
+        const actionMyItems = openMyItems.filter(i => {
+          if (i.remediationAction || i.ciDiagnosis || i.mergeConflict || i.prReviewFeedback?.verdict === 'changes_requested') return true
+          if (/触发提交频控|等待人工安全复核|触发入口安全风控|待维护者复核|待维护者核验|等待维护者/.test(i.statusSummary)) return false
+          return ['out_of_scope', 'invalid', 'needs_info', 'needs_more_info'].includes(i.issueVerification?.verdict ?? '')
             || /待补充|待整改|未通过|重复|待你修改|待你核对|待核对|超出本仓范围/.test(i.statusSummary)
             || (i.prReviewFeedback?.verdict !== 'commented' && /评审意见/.test(i.statusSummary))
-          ),
-        )
+        })
 
         const resolvedPlatform = item.platform ?? (viewer.platform as 'gitcode' | 'github' | 'atomgit' | undefined)
         const pendingItems: CrossRepoPendingItemSummary[] = [
@@ -436,20 +517,22 @@ export function createGatewayRequestHandler(
               ...(approvalContentPreview ? { approvalContentPreview } : {}),
             }
           }),
-          ...actionMyItems.map(st => {
+          ...openMyItems.map(st => {
+            const needsAction = actionMyItems.includes(st)
             return {
               repository: item.repository,
               ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
               kind: 'contributor_work' as const,
               id: `${st.kind}#${st.number}`,
-              priority: 'P1' as const,
+              priority: needsAction ? 'P1' as const : 'P2' as const,
               title: `${st.kind === 'pr' ? 'PR' : 'Issue'} #${st.number} ${st.title}`,
               summary: `${st.statusSummary} — ${st.waitingReason}`,
               targetKind: st.kind,
               targetNumbers: [st.number],
               targetTitle: st.title,
               stage: st.stage,
-              needsContributorAction: true,
+              needsContributorAction: needsAction,
+              ...(needsAction && st.remediationAction ? { remediationAction: st.remediationAction } : {}),
             }
           }),
         ]
@@ -511,6 +594,7 @@ export function createGatewayRequestHandler(
         }
       }
       if (firstAuthErr) throw firstAuthErr
+      if (scope) throw new GatewayDomainError(409, 'SCOPED_REPOS_UNAVAILABLE', '当前舞台仓库暂不可用。')
       const authFallback = await fallbackService.authenticate(token)
       return {
         mode: isMultiRepo ? 'multi-repo' : 'single-repo',
@@ -594,6 +678,7 @@ export function createGatewayRequestHandler(
     workspaceSummaryInFlight.set(cacheKey, task)
     try {
       const value = await task
+      if (workspaceSummaryInFlight.get(cacheKey) !== task) return value
       workspaceSummaryCache.set(cacheKey, { expiresAt: Date.now() + WORKSPACE_SUMMARY_CACHE_TTL_MS, value })
       if (workspaceSummaryCache.size > 64) {
         const oldest = workspaceSummaryCache.keys().next().value
@@ -613,23 +698,61 @@ export function createGatewayRequestHandler(
     httpRepoSelector: string,
     isMultiRepo: boolean,
     peerRepos: readonly PeerRepositorySummary[],
+    scope?: ScopedRouter,
   ): Promise<JsonRpcResponse | null> => {
+    const defaultDispatcher = scope?.primary.dispatcher ?? fallbackDispatcher
     if (!rpcItem || typeof rpcItem !== 'object') {
-      return fallbackDispatcher.dispatch(rpcItem, token)
+      return defaultDispatcher.dispatch(rpcItem, token)
     }
     const reqObj = rpcItem as JsonRpcRequest
     const hasId = Object.prototype.hasOwnProperty.call(reqObj, 'id') && reqObj.id !== undefined
     const id = reqObj.id ?? null
     if (reqObj.jsonrpc !== '2.0' || typeof reqObj.method !== 'string') {
-      return fallbackDispatcher.dispatch(rpcItem, token)
+      return defaultDispatcher.dispatch(rpcItem, token)
     }
     if (!hasId || reqObj.method.startsWith('notifications/')) {
       return null
     }
 
+    const paramsObj = (reqObj.params && typeof reqObj.params === 'object') ? reqObj.params : {}
+    const handshake = reqObj.method === 'initialize' || reqObj.method === 'ping'
+    const listRepos = reqObj.method === 'tools/call' && paramsObj.name === 'community_list_repositories'
+    const workspace = (reqObj.method === 'tools/call' && paramsObj.name === 'community_workspace_summary')
+      || (reqObj.method === 'resources/read' && paramsObj.uri === 'community://workspace/all-repos-summary')
+    const { repo: inlineRepo, stripped, invalid } = extractInlineRepoSelector(rpcItem, Boolean(scope))
+    if (invalid && (scope || !(handshake || listRepos || workspace))) {
+      return {
+        jsonrpc: '2.0', id,
+        error: {
+          code: -32602,
+          message: '目标仓库参数为空或冲突。请用 repo=github:owner/repo 或 repo=gitcode:owner/repo 指定唯一目标。',
+          data: { code: 'INVALID_REPO_SELECTOR' },
+        },
+      }
+    }
+    // Explicit per-call inline `repo`/`repository` overrides connection-level `X-Community-Repo` default header.
+    const effectiveSelector = inlineRepo || httpRepoSelector || ''
+    let scopedTarget: RepoBundle | undefined
+    if (scope) {
+      try {
+        const target = scope.resolve(effectiveSelector)
+        if (target.readOnly && reqObj.method === 'tools/call'
+          && (typeof paramsObj.name !== 'string' || !AUXILIARY_READ_TOOLS.has(paramsObj.name))) {
+          return { jsonrpc: '2.0', id, error: {
+            code: -32003, message: READ_ONLY_ERROR.error, data: { code: READ_ONLY_ERROR.code, status: 403 },
+          } }
+        }
+        scopedTarget = target
+      } catch {
+        return { jsonrpc: '2.0', id, error: {
+          code: -32602, message: '目标仓不在当前舞台范围内。', data: { code: 'REPO_OUT_OF_SCOPE' },
+        } }
+      }
+    }
+
     // Protocol-level handshake methods work identically regardless of repo selector
-    if (reqObj.method === 'initialize' || reqObj.method === 'ping') {
-      const res = await fallbackDispatcher.dispatch(rpcItem, token)
+    if (handshake) {
+      const res = await defaultDispatcher.dispatch(rpcItem, token)
       if (res && reqObj.method === 'initialize' && isMultiRepo && res.result && typeof res.result === 'object') {
         ;(res.result as Record<string, unknown>).instructions =
           '面向开源社区贡献者与维护者的原位无感协同 MCP 网关（当前同等托管多个仓库，不存在默认仓；请先调用 community_list_repositories 查看可用仓库，并通过 X-Community-Repo 请求头、?repo= 参数或工具参数 repo 指定目标仓库）。'
@@ -637,9 +760,8 @@ export function createGatewayRequestHandler(
       return res
     }
 
-    const paramsObj = (reqObj.params && typeof reqObj.params === 'object') ? reqObj.params : {}
     // Peer repository discovery tool works without any repo selector (all repos are equal peers)
-    if (reqObj.method === 'tools/call' && paramsObj.name === 'community_list_repositories') {
+    if (listRepos) {
       try {
         const entries: Array<Record<string, unknown>> = []
         const targets = peerRepos.length > 0 && options.resolveRepoService
@@ -656,7 +778,7 @@ export function createGatewayRequestHandler(
         for (const item of targets) {
           const ambiguous = (slugCounts.get(item.repository.toLowerCase()) ?? 0) > 1
           const qualified = item.platform ? `${item.platform}:${item.repository}` : undefined
-          const svc = (peerRepos.length > 0 && options.resolveRepoService)
+          const svc = scope ? scope.target(item).service : (peerRepos.length > 0 && options.resolveRepoService)
             ? (ambiguous
               ? ((qualified ? options.resolveRepoService(qualified)?.service : undefined)
                 ?? options.resolveRepoService(item.id)?.service
@@ -725,12 +847,9 @@ export function createGatewayRequestHandler(
     }
 
     // Cross-repo workspace aggregation tool & resource work without any repo selector
-    if (
-      (reqObj.method === 'tools/call' && paramsObj.name === 'community_workspace_summary')
-      || (reqObj.method === 'resources/read' && paramsObj.uri === 'community://workspace/all-repos-summary')
-    ) {
+    if (workspace) {
       try {
-        const summary = await buildCrossRepoWorkspaceSummary(token, isMultiRepo, peerRepos)
+        const summary = await buildCrossRepoWorkspaceSummary(token, isMultiRepo, peerRepos, scope)
         if (reqObj.method === 'resources/read') {
           return {
             jsonrpc: '2.0',
@@ -760,20 +879,6 @@ export function createGatewayRequestHandler(
         return { jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } }
       }
     }
-
-    const { repo: inlineRepo, stripped, invalid } = extractInlineRepoSelector(rpcItem)
-    if (invalid) {
-      return {
-        jsonrpc: '2.0', id,
-        error: {
-          code: -32602,
-          message: '目标仓库参数为空或冲突。请用 repo=github:owner/repo 或 repo=gitcode:owner/repo 指定唯一目标。',
-          data: { code: 'INVALID_REPO_SELECTOR' },
-        },
-      }
-    }
-    // Explicit per-call inline `repo`/`repository` overrides connection-level `X-Community-Repo` default header.
-    const effectiveSelector = inlineRepo || httpRepoSelector || ''
 
     // Unpinned discovery uses the union of authorized tools and prompts. Execution authenticates again on the chosen repository.
     const WORKSPACE_SUMMARY_RESOURCE = {
@@ -861,7 +966,7 @@ export function createGatewayRequestHandler(
           },
         }
       }
-      const matched = options.resolveRepoService(effectiveSelector)
+      const matched = scopedTarget ?? options.resolveRepoService(effectiveSelector)
       if (!matched) {
         return {
           jsonrpc: '2.0',
@@ -906,7 +1011,7 @@ export function createGatewayRequestHandler(
       }
     }
 
-    return fallbackDispatcher.dispatch(stripped, token)
+    return defaultDispatcher.dispatch(stripped, token)
   }
 
   return async (req, res) => {
@@ -946,7 +1051,21 @@ export function createGatewayRequestHandler(
       return
     }
 
-    const peerRepos = listPeerRepos()
+    const allPeers = listPeerRepos()
+    const rawScope = req.headers['x-community-repo-scope']
+    let scope: ScopedRouter | undefined
+    let scopedSelector: string | undefined
+    if (rawScope !== undefined) {
+      try {
+        scope = scopedRouter(rawScope, allPeers, options.resolveRepoService)
+        scopedSelector = scope.httpSelector(req, url)
+        res.setHeader('x-community-repo-scope', rawScope)
+      } catch {
+        sendJson(res, 403, { error: '舞台仓库范围或选仓参数无效。', code: 'REPO_OUT_OF_SCOPE' })
+        return
+      }
+    }
+    const peerRepos = scope?.peers ?? allPeers
     const isMultiRepo = Boolean(options.resolveRepoService) && peerRepos.length > 1
     const normalizeAllReposSelector = (raw: string): string => {
       const trimmed = raw.trim()
@@ -969,7 +1088,7 @@ export function createGatewayRequestHandler(
     // A POST batch can target different repositories, even when the connection header is stale.
     // Validate its effective selector per JSON-RPC item in dispatchSingleRpc, after inline overrides.
     const routePerRpc = pathname === '/mcp' && method === 'POST'
-    if (!routePerRpc && rawRepoSelector && hasAmbiguousRepoSlug && !platformSelector && !rawHasPlatformPrefix) {
+    if (!scope && !routePerRpc && rawRepoSelector && hasAmbiguousRepoSlug && !platformSelector && !rawHasPlatformPrefix) {
       const candidates = peerRepos.filter(p => p.repository.toLowerCase() === rawRepoSelector.toLowerCase())
       sendJson(res, 400, {
         error: `仓库 "${rawRepoSelector}" 同时托管在多个平台（${candidates.map(c => `${c.platform ?? 'unknown'}:${c.repository}`).join('、')}），请通过 ?platform=、X-Community-Platform 请求头或 platform:owner/repo 明确指定目标平台。`,
@@ -980,12 +1099,20 @@ export function createGatewayRequestHandler(
       })
       return
     }
-    const repoSelector = (rawRepoSelector && platformSelector && !rawHasPlatformPrefix)
+    const repoSelector = scopedSelector ?? ((rawRepoSelector && platformSelector && !rawHasPlatformPrefix)
       ? `${platformSelector}:${rawRepoSelector}`
-      : rawRepoSelector
+      : rawRepoSelector)
 
     let service: CommunityMcpGatewayService | undefined
-    if (!routePerRpc && repoSelector && options.resolveRepoService) {
+    if (scope) {
+      const target = scope.resolve(repoSelector)
+      if (target.readOnly && pathname.startsWith('/gateway/api/') && method !== 'GET' && method !== 'HEAD'
+        && !(method === 'POST' && AUXILIARY_READ_POSTS.has(pathname))) {
+        sendJson(res, 403, READ_ONLY_ERROR)
+        return
+      }
+      service = target.service
+    } else if (!routePerRpc && repoSelector && options.resolveRepoService) {
       const bareMatchesRequestedPlatform = Boolean(
         platformSelector
         && rawRepoSelector
@@ -1083,7 +1210,7 @@ export function createGatewayRequestHandler(
           }
           const batchResponses = []
           for (const item of rpcBody) {
-            const itemRes = await dispatchSingleRpc(item, token, repoSelector, isMultiRepo, peerRepos)
+            const itemRes = await dispatchSingleRpc(item, token, repoSelector, isMultiRepo, peerRepos, scope)
             if (itemRes !== null) batchResponses.push(itemRes)
           }
           if (batchResponses.length === 0) {
@@ -1094,7 +1221,7 @@ export function createGatewayRequestHandler(
           sendJson(res, 200, batchResponses)
           return
         }
-        const rpcRes = await dispatchSingleRpc(rpcBody, token, repoSelector, isMultiRepo, peerRepos)
+        const rpcRes = await dispatchSingleRpc(rpcBody, token, repoSelector, isMultiRepo, peerRepos, scope)
         if (rpcRes === null) {
           res.writeHead(202)
           res.end()
@@ -1106,10 +1233,8 @@ export function createGatewayRequestHandler(
 
       // 2. Peer repository discovery & health endpoints (no default repo assumed in multi-repo mode!)
       if (pathname === '/gateway/api/repos' && method === 'GET') {
-        const snap = fallbackService.getHealthSnapshot()
-        const repos = peerRepos.length > 0
-          ? peerRepos
-          : [{ id: 'single', repository: snap.repository, platform: snap.platform }]
+        const snap = peerRepos.length ? undefined : fallbackService.getHealthSnapshot()
+        const repos = snap ? [{ id: 'single', repository: snap.repository, platform: snap.platform }] : peerRepos
         sendJson(res, 200, {
           ok: true,
           mode: isMultiRepo ? 'multi-repo' : 'single-repo',
@@ -1151,7 +1276,7 @@ export function createGatewayRequestHandler(
 
       // Cross-repo workspace summary works WITHOUT `X-Community-Repo` (aggregates all peer repos for the authenticated user)
       if (pathname === '/gateway/api/workspace/summary' && method === 'GET') {
-        const summary = await buildCrossRepoWorkspaceSummary(token, isMultiRepo, peerRepos)
+        const summary = await buildCrossRepoWorkspaceSummary(token, isMultiRepo, peerRepos, scope)
         sendJson(res, 200, summary)
         return
       }
@@ -1159,6 +1284,17 @@ export function createGatewayRequestHandler(
       if (pathname.startsWith('/gateway/api/')) {
         const activeSvc = requirePeerService()
         if (!activeSvc) return
+
+        if (pathname === '/gateway/api/workspace/refresh' && method === 'POST') {
+          const body = await readJsonBody(req)
+          if (body.kind !== 'issue' || typeof body.number !== 'number' || Object.keys(body).some(k => !['kind', 'number'].includes(k))) {
+            throw new GatewayDomainError(400, 'INVALID_TARGET', '需要指定 Issue 类型和编号。')
+          }
+          const result = await activeSvc.refreshIssueCheck(token, body.number)
+          invalidateWorkspaceSummaryCache(scope ? repoSelector : undefined)
+          sendJson(res, 200, result)
+          return
+        }
 
         if (method === 'GET' && pathname.startsWith('/gateway/api/items/')) {
           const target = /^\/gateway\/api\/items\/(issue|pr)\/([1-9]\d*)\/decision-view$/.exec(pathname)
@@ -1328,7 +1464,7 @@ export function createGatewayRequestHandler(
         if (threadMatch && method === 'GET') {
           const isPull = threadMatch[1] === 'pr'
           const num = Number(threadMatch[2])
-          const { thread, comments } = await activeSvc.getThreadDetail(token, num, isPull)
+          const { thread, comments } = await activeSvc.getThreadDetail(token, num, isPull, scopedSelector)
           sendJson(res, 200, { kind: threadMatch[1], number: num, thread, comments })
           return
         }

@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { REDACTED_SECRET, Settings as SettingsService } from '../src/app/settings.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
@@ -307,7 +307,7 @@ it('delegates a mention on the poll after the cursor exists, and ignores the age
     maintainersFile: '', ownersFile: '', observeIssues: false, observePulls: false, observeComments: false, observeCi: false }
   const rows = new Map<string, unknown>()
   const delegated: Trigger[] = []
-  const ctx = { state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
+  const ctx = { atomic: (run: () => void) => run(), state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
     report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
     delegate: async (trigger: Trigger) => { delegated.push(trigger) } } as unknown as SourceContext
   const signal = new AbortController().signal
@@ -432,6 +432,7 @@ it('captures PR inline diff comments and nested replies during pollRound', async
   const rows = new Map<string, unknown>([[KV.gitcode.since, '2026-09-09T00:00:00.000Z']])
   const delegated: Trigger[] = []
   const ctx = {
+    atomic: (run: () => void) => run(),
     state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
     report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
     delegate: async (trigger: Trigger) => { delegated.push(trigger) },
@@ -461,6 +462,7 @@ it('routes bot comments on GitCode to ctx.receive (for Policy machineGate) inste
   const delegated: Trigger[] = []
   const received: Trigger[] = []
   const ctx = {
+    atomic: (run: () => void) => run(),
     state: { get: (key: string) => rows.get(key), set: (key: string, value: unknown) => { rows.set(String(key), value) }, keys: () => [] },
     report: () => {}, config: () => config, threads: { subscribed: () => [] }, tickets: { open: () => [] },
     delegate: async (trigger: Trigger) => { delegated.push(trigger) },
@@ -995,3 +997,158 @@ it('sanitizes Worker gitcode CLI outbound writes (pr create, pr edit, api POST) 
 })
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+
+/** Exercise the real poll round and GitCode pagination with a clock and an isolated transport. */
+async function withIssuePoll(run: (fixture: {
+  rows: Map<string, unknown>
+  checked: number[]
+  triaged: number[]
+  since: string[]
+  reports: Array<{ values?: Record<string, string> }>
+  poll: (time: string, observe?: boolean, fail?: boolean) => Promise<number>
+}) => Promise<void>) {
+  const config = gitcodeKind.schema.parse({
+    repository: 'demo/ops-nn-stage-b', token: 'test', login: 'bot', twinMode: true,
+    observeIssues: true, observePulls: true, pollSeconds: 60,
+  })
+  const rows = new Map<string, unknown>()
+  const checked: number[] = [], triaged: number[] = [], since: string[] = []
+  const reports: Array<{ values?: Record<string, string> }> = []
+  const ctx = {
+    state: {
+      get: (key: string) => rows.get(key),
+      set: (key: string, value: unknown) => { rows.set(key, value) },
+      keys: () => [],
+    },
+    config: () => config, atomic: (work: () => void) => work(),
+    threads: { subscribed: () => [], describe() {}, patch() {} }, tickets: { open: () => [] },
+    report: (_: string, value: {}) => reports.push(value), delegate() {},
+    checkIssue: (n: number) => checked.push(n), triagePull: (n: number) => triaged.push(n),
+  } as unknown as SourceContext
+  let failed = false
+  const poll = (time: string, observe = true, fail = false) => {
+    vi.setSystemTime(new Date('2026-11-30T10:' + time + 'Z'))
+    failed = fail
+    config.observeIssues = config.observePulls = observe
+    return pollRound(ctx, config, new AbortController().signal)
+  }
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.stubGlobal('fetch', async (url: string) => {
+    const { pathname, searchParams } = new URL(url)
+    if (!/\/(issues|pulls)$/.test(pathname)) return json([])
+    if (pathname.endsWith('/issues')) since.push(searchParams.get('since')!)
+    if (failed) return new Response('', { status: 503 })
+    return json(['00:00', '00:00.500', '00:10', '01:10'].map((time, i) => ({
+      number: i + 1, user: { login: 'alice' }, title: 'Test', state: 'open',
+      created_at: '2026-11-30T10:' + time + 'Z',
+    })).filter(row => Date.parse(row.created_at) <= Date.now()))
+  })
+  try { await run({ rows, checked, triaged, since, reports, poll }) }
+  finally { vi.unstubAllGlobals(); vi.useRealTimers() }
+}
+
+it('anchors enabled GitCode streams together before the first fetch and preserves them through failure', () =>
+  withIssuePoll(async ({ rows, poll, checked, triaged, since, reports }) => {
+    await poll('00:00.500')
+    expect(reports[0]?.values?.issuesPolledAt).toBeUndefined()
+    expect(since).toEqual([])
+    const anchor = '2026-11-30T10:00:00.500Z'
+    expect(rows.get(KV.gitcode.since)).toBe(anchor)
+    for (const id of ['issues', 'pulls']) expect(rows.get(KV.gitcode.stream(id))).toMatchObject({ started: { [id]: anchor } })
+    await expect(poll('00:30', true, true)).rejects.toThrow('GitCode reads failed')
+    await poll('01:00')
+    expect(since).toEqual(Array(2).fill('2026-11-30T09:59:55.500Z'))
+    // A remote second before the exact millisecond anchor is not evidence for replay.
+    expect(checked).toEqual([2, 3])
+    expect(triaged).toEqual([2, 3])
+    expect(reports.at(-1)?.values).toMatchObject({
+      issueStartedAt: anchor, issuesPolledAt: '2026-11-30T10:01:00.000Z', twinMode: 'true', repository: 'demo/ops-nn-stage-b',
+    })
+  }))
+
+it('does not backfill disabled GitCode streams or lose a new item when the first re-enabled read fails', () =>
+  withIssuePoll(async ({ rows, poll, checked, triaged }) => {
+    await poll('00:00')
+    await poll('00:05', false)
+    expect(rows.get(KV.gitcode.stream('issues'))).toBeUndefined()
+    await expect(poll('01:00', true, true)).rejects.toThrow('GitCode reads failed')
+    await poll('02:00')
+    expect(checked).toEqual([4])
+    expect(triaged).toEqual([4])
+  }))
+
+it('keeps a populated GitCode stream when restoring a global cursor and clips API lookback to 14 days', () =>
+  withIssuePoll(async ({ rows, poll, since, checked }) => {
+    const prior = { since: '2026-11-01T00:00:00Z', started: { issues: '2026-10-01T00:00:00Z' } }
+    rows.set(KV.gitcode.stream('issues'), prior)
+    await poll('00:30')
+    expect(rows.get(KV.gitcode.stream('issues'))).toEqual(prior)
+    await poll('01:00')
+    expect(since).toEqual(['2026-11-16T10:01:00.000Z'])
+    expect(rows.get(KV.gitcode.stream('issues'))).toMatchObject({ started: prior.started })
+    expect(checked).toEqual([1, 2, 3])
+  }))
+
+it('drops old stream anchors when GitCode observation is disabled and enabled between polls', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gitcode-streams-'))
+  const store = new Store(join(dir, 'db'))
+  try {
+    const save = (observeIssues: boolean) => store.saveSettings({ sources: { gitcode: {
+      enabled: true, config: { repository: 'demo/repo', observeIssues, observePulls: true },
+    } } })
+    save(true)
+    const at = '2026-10-01T00:00:00Z'
+    store.set(KV.gitcode.since, at)
+    for (const id of ['issues', 'pulls']) store.set(KV.gitcode.stream(id), { since: at, started: { [id]: at } })
+    save(false)
+    save(true)
+    expect(store.get(KV.gitcode.stream('issues'))?.started.issues).not.toBe(at)
+    expect(store.get(KV.gitcode.stream('pulls'))?.started.pulls).toBe(at)
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('falls back from config-only or invalid GitCode forms, rejects missing fields and rechecks the same Issue', async () => {
+  const records = new Map<string, unknown>()
+  const labels: string[] = [], comments: string[] = []
+  let body = '## Problem\n\nCold start'
+  const forge = {
+    source: 'gitcode', repository: 'demo/ops-nn-stage-b',
+    load: async (n: number) => ({ number: n, title: '[Bug]: Cold start', body, state: 'open', user: { login: 'alice' } }),
+    listDirectory: async (dir: string) => (dir.startsWith('.gitcode') ? ['config.yml', 'empty.yml'] : ['bug.yml'])
+      .map(name => ({ type: 'file', name, path: dir + '/' + name })),
+    readFile: async (path: string) => path.endsWith('bug.yml')
+      ? 'name: Bug\ntitle: "[Bug]:"\nbody:\n  - type: textarea\n    attributes: { label: Steps }\n    validations: { required: true }' : 'body: []',
+    comments: async () => comments.map((text, id) => ({ id: id + 1, text })),
+    setLabels: async (_: number, added: string) => { labels.push(added) },
+    comment: async (_: number, text: string) => { comments.push(text) },
+    updateComment: async (id: number, text: string) => { comments[id - 1] = text },
+  } as unknown as Forge
+  const checks = new IssueCheckDispatch(new Context(), () => ({}) as Commands,
+    { get: k => records.get(String(k)) as never, set: (k, v) => { records.set(String(k), v) }, keys: () => [] },
+    () => SettingsSchema.parse({ issueCheck: { enabled: true } }), new AbortController().signal, () => {}, undefined,
+    new ForgeRegistry({ gitcode: () => forge }))
+  await checks.run(12, false, 'gitcode')
+  expect(labels).toEqual(['issue-check-failed'])
+  expect(comments[0]).toContain('未通过')
+  body += '\n\n## Steps\n\nCreate an Issue between two polls.'
+  await checks.run(12, false, 'gitcode')
+  expect(labels).toEqual(['issue-check-failed', 'issue-check-passed'])
+  expect(comments).toHaveLength(1)
+  expect(comments[0]).toContain('规范性检查：通过')
+})
+
+it('keeps paging fresh GitCode issues when the independent PR stream crossed since, and vice versa', async () => {
+  const since = '2026-12-17T00:00:00Z'
+  for (const fresh of ['issues', 'pulls']) {
+    const client = new GitcodeClient({ owner: 'acme', repo: 'demo', token: 'test', fetch: async input => {
+      const url = new URL(String(input))
+      expect(url.searchParams.get('direction')).toBe('desc')
+      const updated_at = url.pathname.endsWith('/' + fresh) ? since : '2026-12-16T00:00:00Z'
+      return Response.json(Array.from({ length: 10 }, (_, i) => ({ number: 1 + i, updated_at })))
+    } })
+    const page = await new GitcodeForge(client, 'bot').listPage({ since, direction: 'asc', page: 1, perPage: 20 })
+    expect(page.hasMore).toBe(true)
+    expect(page.items).toHaveLength(10)
+    expect(page.items.every(row => row.pull === (fresh === 'pulls'))).toBe(true)
+  }
+})

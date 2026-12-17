@@ -1,3 +1,4 @@
+import { issueCheckLabels } from './published-issue-check.ts'
 import { isDocumentationIssue } from '../../../policy-engine/src/adapters/dsh-sa/issue-verification.ts'
 import { matchIssueTemplate } from './issue-template-match.ts'
 import { compareNotifications, compareWorkItems, effectiveItemStage, parseTimestampMs } from './workflow-presentation.ts'
@@ -44,6 +45,7 @@ import {
 import type {
   ContributorAppealRecord,
   ContributorWorkItemStatus,
+  IssueCheckResult,
   DraftDecisionOverrideInput,
   MaintainerInboxCard,
   MaintainerInboxView,
@@ -64,6 +66,7 @@ import {
   detectPublicDesensitizationViolation,
   isValidGovernanceMarkerId,
   redactDiagnosticText,
+  redactThreadText,
   renderConfirmedPublicComment,
   scanTextForSecrets,
 } from './desensitize.ts'
@@ -179,6 +182,17 @@ export class CommunityMcpGatewayService {
     return this.auth.resolveIdentity(token, this.host.hub.currentPolicy(), explicitRoot)
   }
 
+  async refreshIssueCheck(token: string | undefined, number: number): Promise<IssueCheckResult> {
+    const viewer = await this.authenticate(token)
+    if (!Number.isSafeInteger(number) || number < 1) throw new GatewayDomainError(400, 'INVALID_TARGET', 'Issue 编号无效')
+    if (this.host.platform !== 'gitcode' || viewer.platform !== 'gitcode' || viewer.authMode !== 'gitcode_pat_verified'
+      || viewer.role !== 'contributor' || viewer.capabilities.canViewMaintainerInbox
+      || viewer.repository.toLowerCase() !== this.host.repository.toLowerCase() || !this.host.refreshIssueCheck) {
+      throw new GatewayDomainError(403, 'ISSUE_REFRESH_UNAVAILABLE', '请使用当前舞台的独立贡献者身份。')
+    }
+    return this.host.refreshIssueCheck(number, viewer.login)
+  }
+
   async getItemDecisionView(token: string | undefined, kind: 'issue' | 'pr', number: number): Promise<ItemDecisionView> {
     const viewer = await this.authenticate(token)
     if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number <= 0) throw new GatewayDomainError(400, 'INVALID_TARGET', '事项类型或编号无效')
@@ -213,7 +227,12 @@ export class CommunityMcpGatewayService {
     }
     const trace: TargetDecisionTrace = await this.host.getTargetDecisionTrace?.(kind, number, full ? 'full' : 'public')
       ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
-    if (!full) return buildPublicItemDecisionView(item, this.host.repository, trace, this.host.platform)
+    if (!full) {
+      const result = kind === 'issue' && item.author === viewer.login && !viewer.capabilities.canViewMaintainerInbox
+        ? this.host.getIssueCheck?.(number, viewer.login) : undefined
+      return buildPublicItemDecisionView(item, this.host.repository, trace, this.host.platform,
+        result?.status === 'failed' ? result.action : undefined)
+    }
     const seed: MaintainerInboxCard = card ?? { cardId: `trace-${kind}-${number}`, category: 'held_draft', priority: 'P2', stage: item.stage,
       title: item.title, summary: '', rawEventsCondensed: 0, savedDownstreamRuns: 0, savedNpuJobs: 0, targetNumbers: [number], routedMaintainers: [], pairedCoReviewers: [], authorityStatus: 'Hypothesis_Pending_Human_Decision', availableActions: [] }
     const profiles = await this.host.enrichDecisionCardProfiles?.({ card: seed, ...item, includeTriage: true }) ?? seed
@@ -415,6 +434,7 @@ export class CommunityMcpGatewayService {
             findings.push({
               severity,
               code: 'ISSUE_TEMPLATE_MISSING_FIELDS',
+              missingFields: scan.missingFields,
               message: `仓库 Issue 模板「${scan.template.name}」中，以下必填项缺失或填写有误：${scan.missingFields.join('、')}。`,
               remediation: `请按模板补齐或更正上述内容后再提交。${choices.join('')}`,
             })
@@ -616,15 +636,15 @@ export class CommunityMcpGatewayService {
   async getMyWorkStatus(
     token: string | undefined,
     filterNumber?: number,
+    filterKind?: 'issue' | 'pr',
   ): Promise<{
     readonly viewer: ResolvedCommunityIdentity
     readonly items: readonly ContributorWorkItemStatus[]
   }> {
     const viewer = await this.authenticate(token)
     const all = await this.host.getContributorStatuses(viewer.login)
-    const filtered = filterNumber !== undefined
-      ? all.filter(i => i.number === filterNumber)
-      : all
+    const filtered = all.filter(i => (filterNumber === undefined || i.number === filterNumber)
+      && (filterKind === undefined || i.kind === filterKind))
     // Enforce contributor-facing CI diagnostic redaction across all host implementations
     const items = [...filtered].sort(compareWorkItems).map(item => (
       item.ciDiagnosis
@@ -637,6 +657,9 @@ export class CommunityMcpGatewayService {
         }
         : item
     ))
+    if (viewer.capabilities.canViewMaintainerInbox) {
+      return { viewer, items: items.map(({ remediationAction: _, ...item }) => item) }
+    }
     return { viewer, items }
   }
 
@@ -1886,6 +1909,7 @@ export class CommunityMcpGatewayService {
     const strictCase = ctx.compiled.admission.sigRoster?.strictCaseGitcodeId ?? true
     // Reading the author's statuses may refresh the live platform overlay.
     const myStatuses = await this.host.getContributorStatuses(viewer.login)
+    const issueLabels = issueCheckLabels(this.host.getPrecheckRules?.())
     const indexed = this.host.listIndexedItems()
     const indexedMap = new Map(indexed.map(i => [`${i.kind}:${i.number}`, i]))
     const approvedAssignments = this.host.listApprovedAssignments?.() ?? []
@@ -2088,7 +2112,7 @@ export class CommunityMcpGatewayService {
 
       const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
       const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
-      const hasBlockingLabel = lowerLabels.includes('issue-check-failed')
+      const hasBlockingLabel = lowerLabels.includes(issueLabels.failed)
         || lowerLabels.includes('pr-check-failed')
         || lowerLabels.includes('needs-human-review')
         || lowerLabels.includes('duplicate')
@@ -2107,6 +2131,8 @@ export class CommunityMcpGatewayService {
       const hasActiveConfirmBlockReceipt = Boolean(
         latestReviewReceipt
         && !isGuardConfirmBlockReceipt
+        && !(st.kind === 'issue' && latestReviewReceipt.action === 'review_decision:confirm_block'
+          && this.host.getIssueCheck?.(st.number, viewer.login).status === 'passed')
         && (latestReviewReceipt.action === 'review_decision:confirm_block'
           || latestReviewReceipt.action === 'review_decision:confirm_duplicate'
           || latestReviewReceipt.action === 'review_decision:close_current')
@@ -2120,7 +2146,7 @@ export class CommunityMcpGatewayService {
         || isGuardConfirmBlockReceipt
         || lowerLabels.includes('needs-human-review')
         || /安全复核|安全风控/.test(st.statusSummary)
-      ) && !lowerLabels.includes('issue-check-failed')
+      ) && !lowerLabels.includes(issueLabels.failed)
         && !lowerLabels.includes('pr-check-failed')
         && !lowerLabels.includes('duplicate')
         && !verifyNeedsAttention
@@ -2131,7 +2157,7 @@ export class CommunityMcpGatewayService {
         || (!/待维护者复核|待维护者核验|等待维护者/.test(st.statusSummary) && /待补充|待整改|未通过|重复|超出本仓范围/.test(st.statusSummary))
       )
       const willEmitUnblocked = !isGuardOnlyHold && !willEmitRemediate && (
-        lowerLabels.includes('issue-check-passed')
+        lowerLabels.includes(issueLabels.passed)
         || lowerLabels.includes('pr-check-passed')
         || lowerLabels.includes('passed')
       )
@@ -2259,8 +2285,9 @@ export class CommunityMcpGatewayService {
             ? `${label} 初步判断：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
             : `${label} 存在前置检查阻塞`
         pushNotice({
-          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => ['issue-check-failed', 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
+          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => [issueLabels.failed, 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
           category: 'check_remediation_required',
+          ...(!viewer.capabilities.canViewMaintainerInbox && st.remediationAction ? { remediationAction: st.remediationAction } : {}),
           severity: 'action_needed',
           audienceReason: '你是作者',
           targetKind: st.kind,
@@ -2986,7 +3013,7 @@ export class CommunityMcpGatewayService {
         || n.notificationId.startsWith('appeal-resolved:')
       ),
     )
-    const historyKey = `${repo.toLowerCase()}::${viewer.role}::${viewer.login.toLowerCase()}`
+    const historyKey = `${viewer.platform}::${repo.toLowerCase()}::${viewer.role}::${viewer.login}`
     let viewerHistory = this.contributorNoticeHistory.get(historyKey)
     if (!viewerHistory) {
       viewerHistory = new Map<string, RoleNotificationItem>()
@@ -3023,7 +3050,7 @@ export class CommunityMcpGatewayService {
         cur => cur.targetKind === prev.targetKind && cur.targetNumber === prev.targetNumber && cur.notificationId !== histId,
       )
       if (!hasNewerMilestoneForTarget) continue
-      const { recommendedAction: _dropAction, localCodingAgentCommand: _dropCmd, ...restPrev } = prev
+      const { recommendedAction: _dropAction, localCodingAgentCommand: _dropCmd, remediationAction: _dropRepair, ...restPrev } = prev
       byId.set(histId, {
         ...restPrev,
         category: 'governance_decision_sync',
@@ -4244,44 +4271,55 @@ export class CommunityMcpGatewayService {
   }
 
   async getThreadComments(token: string | undefined, number: number, isPull: boolean) {
-    await this.authenticate(token)
-    return this.host.listPlatformThreadComments(number, isPull)
+    return (await this.getThreadDetail(token, number, isPull)).comments
   }
 
-  async getThreadDetail(token: string | undefined, number: number, isPull: boolean) {
-    await this.authenticate(token)
+  async getThreadDetail(token: string | undefined, number: number, isPull: boolean, selector?: string) {
+    const viewer = await this.authenticate(token)
+    if (!Number.isSafeInteger(number) || number <= 0) throw new GatewayDomainError(400, 'INVALID_TARGET', '事项编号无效')
+    const { repository, platform } = this.host
     const kind: 'issue' | 'pr' = isPull ? 'pr' : 'issue'
-    const [detailFromHost, comments] = await Promise.all([
-      this.host.getPlatformThreadDetail?.(number, isPull).catch(() => undefined),
+    const mismatch = () => new GatewayDomainError(403, 'REPO_OUT_OF_SCOPE', '原帖与当前仓库或目标不匹配')
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || repository.split('/').some(part => part === '.' || part === '..')
+      || viewer.repository.toLowerCase() !== repository.toLowerCase() || viewer.platform !== platform
+      || (selector && selector.toLowerCase() !== (platform + ':' + repository).toLowerCase())) throw mismatch()
+
+    // Hosts without a platform reader can serve their own public index. Never use a stale copy on access errors.
+    const [item, rows] = await Promise.all([
+      this.host.getPlatformThreadDetail
+        ? this.host.getPlatformThreadDetail(number, isPull)
+        : this.host.listIndexedItems().find(i => i.kind === kind && i.number === number),
       this.host.listPlatformThreadComments(number, isPull),
-    ])
-    let thread = detailFromHost
-    if (!thread) {
-      const indexed = this.host.listIndexedItems().find(item => item.kind === kind && item.number === number)
-      if (indexed) {
-        const cleanRepo = this.host.repository.replace(/^(?:github|gitcode|atomgit):/i, '')
-        const url = cleanRepo
-          ? (this.host.platform === 'github'
-              ? `https://github.com/${cleanRepo}/${isPull ? 'pull' : 'issues'}/${number}`
-              : `https://gitcode.com/${cleanRepo}/${isPull ? 'pulls' : 'issues'}/${number}`)
-          : undefined
-        thread = {
-          kind,
-          number,
-          repository: this.host.repository,
-          title: indexed.title,
-          body: indexed.body,
-          state: indexed.state,
-          author: indexed.author,
-          labels: indexed.labels,
-          assignees: indexed.assignees,
-          changedPaths: indexed.changedPaths,
-          updatedAt: indexed.updatedAt,
-          ...(url ? { url } : {}),
-        }
-      }
-    }
-    return { thread: thread ?? null, comments }
+    ]).catch(() => { throw new GatewayDomainError(404, 'THREAD_UNAVAILABLE', '当前无法读取原帖') })
+    if (repository !== this.host.repository || platform !== this.host.platform
+      || (item && (item.kind !== kind || item.number !== number
+        || ('repository' in item && item.repository.toLowerCase() !== repository.toLowerCase())))) throw mismatch()
+    const url = platform === 'github'
+      ? `https://github.com/${repository}/${isPull ? 'pull' : 'issues'}/${number}`
+      : `https://gitcode.com/${repository}/${isPull ? 'pulls' : 'issues'}/${number}`
+    // Explicit projection: no private host properties, arbitrary links, local file names or draft comments.
+    const thread = item ? {
+      kind, number, repository, url,
+      title: redactThreadText(item.title),
+      body: redactThreadText(item.body),
+      state: item.state,
+      author: redactThreadText(item.author),
+      labels: item.labels.map(redactThreadText),
+      assignees: item.assignees.map(redactThreadText),
+      changedPaths: item.changedPaths.filter(path => !/^(?:[\\/]|[a-z]:)/i.test(path)
+        && !path.split(/[\\/]/).includes('..') && !SENSITIVE_FILE_PATTERNS.some(rx => rx.test(path))).map(redactThreadText),
+      ...(item.updatedAt ? { updatedAt: redactThreadText(item.updatedAt) } : {}),
+    } : null
+    const comments = rows.flatMap(row => {
+      const { state, reviewState } = row as { state?: string; reviewState?: string }
+      if (/^(pending|draft|dismissed|deleted)$/i.test(reviewState ?? state ?? '')) return []
+      return [{
+        id: row.id, actor: redactThreadText(row.actor), text: redactThreadText(row.text),
+        ...(row.at ? { at: redactThreadText(row.at) } : {}),
+        ...(row.replyTo != null ? { replyTo: row.replyTo } : {}),
+      }]
+    })
+    return { thread, comments }
   }
 
   async resetDemo(token: string | undefined) {

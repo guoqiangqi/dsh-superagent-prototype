@@ -131,7 +131,7 @@ export class IssueCheckDispatch {
     const dirs = forge.source === 'gitcode' ? ['.gitcode/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE'] : ['.github/ISSUE_TEMPLATE']
     for (const dir of dirs) {
       const listed = await forge.listDirectory(dir, undefined, this.signal)
-      const files = listed.filter(item => item.type === 'file' && /\.(ya?ml|md)$/i.test(item.name))
+      const files = listed.filter(item => item.type === 'file' && /\.(ya?ml|md)$/i.test(item.name) && !/^config\.ya?ml$/i.test(item.name))
       if (!files.length) continue
       const parsed = await Promise.all(files.map(async file => {
         try {
@@ -142,7 +142,8 @@ export class IssueCheckDispatch {
           return undefined
         }
       }))
-      return parsed.filter((item): item is IssueTemplate => !!item)
+      const valid = parsed.filter((item): item is IssueTemplate => !!item)
+      if (valid.length) return valid
     }
     return []
   }

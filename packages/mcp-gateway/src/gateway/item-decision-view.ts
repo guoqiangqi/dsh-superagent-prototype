@@ -507,7 +507,8 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
 }
 
 /** Public assembly deliberately never accesses profile, caches, drafts or policy reasoning. */
-export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE, platform?: CommunityRepoPlatform): ItemDecisionView {
+export function buildPublicItemDecisionView(item: IndexedCommunityItem, repository: string, trace = EMPTY_TRACE, platform?: CommunityRepoPlatform,
+  remediationAction?: ItemDecisionView['remediationAction']): ItemDecisionView {
   const pipelineEvents = trace.pipelineEvents ?? EMPTY_TRACE.pipelineEvents
   const feedback = item.kind === 'pr' ? resolveReviewFeedback(trace.prReviewFeedback, pipelineEvents.events,
     { number: item.number, repository, platform, reviewPendingForHead: trace.reviewPendingForHead }) : undefined
@@ -537,6 +538,8 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
   const issueCheckPassed = item.kind === 'issue'
     && item.labels.some(label => /^issue-check-passed$/i.test(label))
     && !item.labels.some(label => /^(?:issue-check-failed|needs-human-review|duplicate)$/i.test(label))
+  const repair = item.kind === 'issue' && item.state === 'open' && !issueCheckPassed && platform === 'gitcode'
+    && remediationAction?.repository === repository && remediationAction.number === item.number ? remediationAction : undefined
   const contributorPrompt = item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested'
     ? `目标 ${platformPrefix}repository=${repository}，kind=pr，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 获取结构化 reviewFeedback（共 ${reviewFeedback.findingCount} 条评审意见），逐项定位对应文件与行号修复并跑通本地检查后推送更新。`
     : reviewFeedback?.verdict === 'commented'
@@ -544,7 +547,7 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
       : issueCheckPassed
         ? `目标 ${platformPrefix}repository=${repository}，kind=issue，number=${item.number}。规范检查已通过。请阅读原帖已发布说明，只处理维护者明确点名且原文尚未提供的事项。`
         : `目标 ${platformPrefix}repository=${repository}，kind=${item.kind}，number=${item.number}。请先核对 MCP 目标仓库与 repository 一致，再调用 community_get_item_journey 查看该事项，结合公开反馈补充证据、修复问题并运行本地检查。`
-  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: effectiveItemStage(item, feedback?.verdict, feedback?.currentHeadReviewed), visibility: 'contributor_public', swimlanes, ...(reviewFeedback ? { reviewFeedback } : {}),
+  const view: ItemDecisionView = { ...(trace.demo ? { demo: true } : {}), repository, ...(platform ? { platform } : {}), kind: item.kind, number: item.number, title: item.title, stage: effectiveItemStage(item, feedback?.verdict, feedback?.currentHeadReviewed), visibility: 'contributor_public', swimlanes, ...(repair ? { remediationAction: repair } : {}), ...(reviewFeedback ? { reviewFeedback } : {}),
     evaluations: [{ id: 'process', title: '事项过程质量评估', axes: labels.map((label, i) => {
       const event = [...eventsList].sort((a, b) => epoch(b.createdAt) - epoch(a.createdAt) || b.id - a.id).find(e => (e.plugin === plugins[i] || (plugins[i] === 'review' && e.plugin === 'reviewer')) && PUBLIC_PLUGINS.has(e.plugin))
       const labelPassed = !event && (
@@ -565,7 +568,7 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
               : event ? `已执行检查（结果：${outcomeSummary(event.outcome)}），尚未形成通过结论` : '暂未触发该阶段公开检查'
       return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence }
     }) }],
-    nextActions: item.state !== 'open' ? [] : [{ label: item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : reviewFeedback?.verdict === 'commented' ? '交给 Coding Agent 核对评审' : issueCheckPassed ? '交给 Coding Agent 核对公开说明' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
+    nextActions: item.state !== 'open' ? [] : [{ label: repair ? '交给 Coding Agent 整改' : item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : reviewFeedback?.verdict === 'commented' ? '交给 Coding Agent 核对评审' : issueCheckPassed ? '交给 Coding Agent 核对公开说明' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
   const safe = sanitizeStrings(view)
   if (process.env.NODE_ENV !== 'production' && detectPublicDesensitizationViolation(JSON.stringify(safe)).violated) throw new Error('Public decision view contains internal metrics')
   return safe

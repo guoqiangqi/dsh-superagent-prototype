@@ -24,6 +24,7 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
+import { KV } from '../kv.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
@@ -177,9 +178,17 @@ function setupView(runtime: HttpHost) {
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
+  const gc = settings.sources.gitcode
+  const health = { ...runtime.health }
+  const watch = health.gitcode?.values
+  // Do not advertise a previous activation's successful poll after a settings change.
+  if (watch?.issuesPolledAt && (!gc?.enabled || !gc.config.observeIssues || !gc.config.twinMode
+    || gc.config.repository !== watch.repository || runtime.store.get(KV.gitcode.stream('issues'))?.started.issues !== watch.issueStartedAt)) {
+    health.gitcode = { ...health.gitcode!, values: {} }
+  }
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
+    masterId: runtime.masterId, paused: settings.paused, health }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,

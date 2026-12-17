@@ -29,6 +29,7 @@ import {
   redactSandboxOutput, verdictLabel, type IssueVerificationDraft, type SandboxVerificationOutcome,
 } from '../plugins/auto-responder/verify.ts'
 import { CI_DOCTOR_MARKER, diagnoseCiFailure, type CiDoctorService, type GateRuleHit, type GateRulesService } from '../plugins/ci-doctor/plugin.ts'
+import { formatRateLimitComment } from '../plugins/intake-guard/scan.ts'
 import {
   GUARD_MARKER, evaluateGuard, recordDeveloperSignal, touchDeveloperProfile,
   type GuardDecision, type IntakeGuard, type ProfileContext,
@@ -43,6 +44,17 @@ import {
   STALE_MARKER, evaluateStale, type StaleLifecycleService,
 } from '../plugins/stale-lifecycle/plugin.ts'
 
+
+function matchesTwinFunnel(raw: unknown, repo: string, login: string, number: number): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const row = raw as Record<string, unknown>
+  const nums = row.backgroundNumbers
+  const age = typeof row.createdAt === 'string' ? Date.now() - Date.parse(row.createdAt) : NaN
+  return row.repo === repo && row.login === login && row.number === number
+    && typeof row.runId === 'string' && /^golden-funnel-stage-[a-z0-9-]+-[a-f0-9-]{36}$/.test(row.runId)
+    && age >= 0 && age < 600_000 && Array.isArray(nums) && nums.length === 4 && new Set(nums).size === 4
+    && nums.every(n => Number.isSafeInteger(n) && n > 0 && n < number)
+}
 
 export interface StaleSweepSummary {
   scanned: number
@@ -77,6 +89,7 @@ export class CommunityDispatch {
     private readonly wakeWorker?: (source: ForgeSource, number: number, headSha: string, payload: Record<string, unknown>) => boolean,
     rosterCache?: ExternalFileCache,
     private readonly policyEngine?: PolicyEngineBridge,
+    private readonly readTwinFunnel?: () => unknown,
   ) {
     this.forges = forges ?? new ForgeRegistry({ github: () => new GithubForge(commands) })
     this.rosterCache = rosterCache ?? new ExternalFileCache(180_000)
@@ -112,9 +125,9 @@ export class CommunityDispatch {
    * never double-count developer profiles or events for unchanged items.
    */
   /** Resolves effective Intake Guard settings with Policy Engine L-Sys > L-Org > L-Repo clamping applied. */
-  private effectiveGuardConfig() {
+  private effectiveGuardConfig(repoKey: string) {
     const base = this.settings().guard
-    const engineGuard = this.policyEngine?.serviceRules().ingress.guard
+    const engineGuard = this.policyEngine?.serviceRules(repoKey).ingress.guard
     if (!engineGuard) return base
     return {
       ...base,
@@ -127,10 +140,10 @@ export class CommunityDispatch {
   }
 
   async guardItem(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<GuardDecision> {
-    const config = this.effectiveGuardConfig()
-    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     const forge = this.forges.get(source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
+    const config = this.effectiveGuardConfig(forge.repository)
+    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     try {
       const item = preloaded ?? await forge.load(number, pull, this.signal)
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
@@ -141,6 +154,11 @@ export class CommunityDispatch {
       if (labels.includes('guard-override')) {
         const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
         if (cached?.result.blocked) {
+          if (cached.result.outcome === 'rate_limited') {
+            this.corpus.patchItemMeta(forge.source, forge.repository, pull, number, {
+              state: 'open', replaceLabels: item.labels.map(l => l.name),
+            })
+          }
           this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
           await this.updateExisting(
             forge, number, pull, GUARD_MARKER,
@@ -200,11 +218,11 @@ export class CommunityDispatch {
         trustedLogins: config.trustedLogins,
       }
       const isEdit = Boolean(cached)
-      const compiledPolicy = this.policyEngine?.getCompiled()
-      const guardEgressMode = compiledPolicy?.egress.scenarios.intake_coarse_screening
+      const compiledPolicy = this.policyEngine?.getCompiled(forge.repository)
+      const guardEgressMode = compiledPolicy?.egress?.scenarios?.intake_coarse_screening
       const willAutoCloseRateLimited = guardEgressMode === 'auto' && config.autoCloseOnRateLimit !== false
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
-      const decision = plugin
+      let decision = plugin
         ? plugin.check(
             this.corpus,
             profileCtx,
@@ -227,6 +245,23 @@ export class CommunityDispatch {
           return res
         })()
 
+      // A verified Twin rehearsal can add a rate limit only. Never change trust, bypass an
+      // existing denial, or attach a demo count to a different item or to an edit.
+      const gc = this.settings().sources.gitcode
+      if (this.readTwinFunnel && !decision.blocked && !pull && !isEdit && !profileCtx.isMaintainerOrAllowed
+        && !inTrusted && source === 'gitcode' && gc?.enabled && gc.config.twinMode === true
+        && gc.config.repository === forge.repository) {
+        let receipt: unknown
+        try { receipt = this.readTwinFunnel() } catch { /* No receipt, ordinary guard still applies. */ }
+        if (matchesTwinFunnel(receipt, forge.repository, login, number) && config.burstLimitPerTenMin < 5) {
+          const reason = '演练单在 10 分钟内提交 5 条，超过当前演练频控上限 ' + config.burstLimitPerTenMin + ' 条。'
+          decision = {
+            outcome: 'rate_limited', blocked: true, quarantine: false, reason,
+            comment: formatRateLimitComment(willAutoCloseRateLimited, reason),
+          }
+        }
+      }
+
       // First-round profile plugins are shadow-only. A comparison must never quarantine a contributor.
       if (!profileCtx.isMaintainerOrAllowed && !inTrusted && this.policyEngine?.getFeatureFlags().externalProfilePlugins) {
         const extTrust = await this.policyEngine.evaluateExternalContributorTrust({
@@ -245,6 +280,9 @@ export class CommunityDispatch {
         })
       }
 
+      // Reserve the blocked decision before I/O, but do not cache an unconfirmed closure.
+      const autoCloseComment = decision.outcome === 'rate_limited' && willAutoCloseRateLimited ? decision.comment : undefined
+      if (autoCloseComment) decision = { ...decision, comment: formatRateLimitComment(false) }
       this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, decision)
       this.corpus.recordEvent({
         source: forge.source,
@@ -272,35 +310,32 @@ export class CommunityDispatch {
         if (decision.quarantine) {
           await forge.setLabels(number, config.quarantineLabel, '', this.signal, pull).catch(() => {})
         }
-        if (decision.outcome === 'rate_limited' && willAutoCloseRateLimited) {
-          await forge.setLabels(number, 'rate-limited', '', this.signal, pull).catch(() => {})
-        }
         if (decision.comment) {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
           await this.publishOnce(forge, number, pull, comments, GUARD_MARKER, decision.comment)
+            .catch(() => this.log(`intake-guard ${source} #${number} feedback failed`))
         }
-        if (decision.outcome === 'rate_limited' && willAutoCloseRateLimited) {
-          const policyActor = compiledPolicy?.service.rbac.admins[0]
-            ?? compiledPolicy?.service.rbac.maintainers[0]
-            ?? forge.login
-            ?? 'dsh-superagent'
-          const closeAction = async () => {
-            if (pull) await forge.closePull(number, this.signal)
-            else await forge.closeIssue(number, 'not_planned', this.signal)
-          }
-          await (this.policyEngine
-            ? this.policyEngine.withExplicitMandate(
-                policyActor,
-                { targetNumber: number, isPull: pull, scenarioId: 'intake_coarse_screening' },
-                closeAction,
-              )
-            : closeAction()).catch(err => {
-              this.log(`intake-guard auto-close ${source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`)
+        if (autoCloseComment && this.policyEngine && compiledPolicy && item.number === number) {
+          const actor = compiledPolicy.service.rbac.admins[0] ?? compiledPolicy.service.rbac.maintainers[0] ?? forge.login
+          const closed = await this.closeRateLimited(forge, item, pull, actor, this.policyEngine).catch(() => false)
+          if (closed) {
+            // Gate ③ only creates comments on open threads. Update our own original receipt after readback.
+            const pending = decision.comment
+            decision = { ...decision, comment: autoCloseComment }
+            this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, decision)
+            this.corpus.patchItemMeta(forge.source, forge.repository, pull, number, {
+              state: 'closed', addLabels: ['rate-limited'],
             })
-          this.corpus.patchItemMeta(forge.source, forge.repository, pull, number, {
-            state: 'closed',
-            addLabels: ['rate-limited'],
-          })
+            const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+            const own = comments.findLast(c => c.actor === forge.login && !c.replyTo
+              && c.text.replace(/\r\n/g, '\n').trim() === pending?.trim())
+            if (own) {
+              await forge.updateComment(own.rawId ?? own.id, autoCloseComment, pull, this.signal, number)
+                .catch(() => this.log(`intake-guard ${source} #${number} closure feedback failed`))
+            }
+          } else {
+            this.log(`intake-guard auto-close ${source} #${number} not confirmed`)
+          }
         }
         this.notifyMain({
           source: forge.source, plugin: 'intake-guard', place: kind, number,
@@ -326,6 +361,27 @@ export class CommunityDispatch {
     }
   }
 
+  /** Gate ③ can defer a write without throwing. Require the label and final state on the same live item. */
+  private async closeRateLimited(
+    forge: Forge, item: ForgeItem, pull: boolean, actor: string, policy: PolicyEngineBridge,
+  ): Promise<boolean> {
+    const { number } = item
+    const matches = (current: ForgeItem) => current.number === number && current.user.login === item.user.login
+      && current.title === item.title && current.body === item.body && !current.merged
+      && current.labels.some(l => sameName(l.name, 'rate-limited'))
+      && !current.labels.some(l => sameName(l.name, 'guard-override'))
+    await forge.setLabels(number, 'rate-limited', '', this.signal, pull)
+    const labeled = await forge.load(number, pull, this.signal)
+    if (!matches(labeled) || labeled.state !== 'open') return false
+    await policy.withExplicitMandate(
+      actor,
+      { targetNumber: number, isPull: pull, repoKey: forge.repository, scenarioId: 'intake_coarse_screening' },
+      () => pull ? forge.closePull(number, this.signal) : forge.closeIssue(number, 'not_planned', this.signal),
+    )
+    const closed = await forge.load(number, pull, this.signal)
+    return matches(closed) && closed.state === 'closed'
+  }
+
   /**
    * 1b. Comment / `@mention` security & rate-limit guard so attackers cannot bypass `intake-guard` via follow-up comments.
    */
@@ -336,10 +392,10 @@ export class CommunityDispatch {
     login: string
     text: string
   }): Promise<GuardDecision> {
-    const config = this.effectiveGuardConfig()
-    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     const forge = this.forges.get(input.source)
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
+    const config = this.effectiveGuardConfig(forge.repository)
+    if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     try {
       const resolvedCommentActor = this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true }, forge.repository)
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
@@ -1292,7 +1348,7 @@ export class CommunityDispatch {
     if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
     const resolvedTrust = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
     if (resolvedTrust?.isMaintainer || resolvedTrust?.isCommitter) return true
-    if (this.effectiveGuardConfig().trustedLogins.some(t => sameName(t, login))) return true
+    if (this.effectiveGuardConfig(forge.repository).trustedLogins.some(t => sameName(t, login))) return true
     return this.isRosterMaintainer(forge, login)
   }
 

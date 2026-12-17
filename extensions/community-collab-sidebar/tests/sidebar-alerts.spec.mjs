@@ -148,7 +148,7 @@ test('real extension host rejects a stale hidden request after repository switch
 })
 
 // Execute the real browser controller with a minimal DOM boundary. No copied refresh logic.
-function browserHarness() {
+function browserHarness(overrides = {}) {
   const elements = new Map(); const globalEvents = new Map(); const documentEvents = new Map(); const intervals = []
   function element(id) {
     if (!elements.has(id)) elements.set(id, { id, textContent: '', innerHTML: '', hidden: true, style: {}, className: '', dataset: {}, value: '', classList: { add() {}, remove() {}, toggle() {} }, appendChild() {},
@@ -162,10 +162,10 @@ function browserHarness() {
     location: { search: '?repo=org/old', origin: context.gatewayUrl }, localStorage: { getItem: key => storage.get(key), setItem: (key, val) => storage.set(key, val) },
     sessionStorage: { getItem: () => '', setItem() {} }, addEventListener: (name, fn) => globalEvents.set(name, fn),
     buildAlertScopeKey, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
-    fetch: async () => { throw new Error('not configured') } }
+    fetch: async () => { throw new Error('not configured') }, ...overrides }
   const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/gm, '')
     .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
-    + '\n;globalThis.app = { state, refreshAll, startAutoRefreshLoop, loadThreadModal, handleActionError, receiptDisplay };'
+    + '\n;globalThis.app = { state, refreshAll, bootstrapInitialAuth, startAutoRefreshLoop, loadThreadModal, handleActionError, receiptDisplay };'
   // Keep production binding and rendering; suppress only initial network bootstrap and timer start.
   vm.runInNewContext(source, sandbox)
   return { sandbox, elements, element, document, intervals, events: globalEvents, app: sandbox.app }
@@ -265,7 +265,7 @@ const superagentPkgUrl = existsSync(new URL('../../../superagent/package.json', 
   ? new URL('../../../superagent/package.json', import.meta.url)
   : new URL('../../package.json', import.meta.url)
 const { JSDOM } = createRequire(superagentPkgUrl)('jsdom')
-function domHarness({ hostState, savedState } = {}) {
+function domHarness({ hostState, savedState, twin, sidebarOnly } = {}) {
   const dom = new JSDOM(readFileSync(new URL('../media/index.html', import.meta.url), 'utf8'), {
     url: `${context.gatewayUrl}/?repo=org/repo`, runScripts: 'outside-only', pretendToBeVisual: true,
   })
@@ -274,6 +274,12 @@ function domHarness({ hostState, savedState } = {}) {
   window.CSS = { escape: value => String(value).replace(/[^a-zA-Z0-9_-]/g, c => `\\${c}`) }
   Object.assign(window, { ...visualizer, buildAlertScopeKey, buildWorkspaceAlertSnapshot, countUnread: countUnreadNotifications, evaluateAlerts, isEditing, createRenderGate, mergeAlertState,
     fetch: async () => { throw new Error('unexpected fetch') } })
+  if (sidebarOnly) window.history.replaceState({}, '', '?embed=sidebar')
+  if (twin) {
+    window.__COMMUNITY_BOOTSTRAP__ = { ...twin, embedMode: 'twin-plugin', gatewayUrl: context.gatewayUrl }
+    window.history.replaceState({}, '', '?contextId=15')
+    Object.defineProperty(window, 'parent', { configurable: true, value: { postMessage: (msg, origin) => posted.push({ msg, origin }) } })
+  }
   if (hostState) {
     window.__COMMUNITY_BOOTSTRAP__ = { gatewayUrl: context.gatewayUrl, alertScopes: { [buildAlertScopeKey(context)]: hostState } }
     window.acquireVsCodeApi = () => ({ getState: () => ({ alertScopes: { [buildAlertScopeKey(context)]: savedState } }), setState() {}, postMessage: msg => posted.push(msg) })
@@ -281,7 +287,7 @@ function domHarness({ hostState, savedState } = {}) {
   window.HTMLElement.prototype.scrollIntoView = function () { this.dataset.scrolled = 'true' }
   const source = readFileSync(new URL('../media/app.mjs', import.meta.url), 'utf8').replace(/^import .*\n/gm, '')
     .replace('void bootstrapInitialAuth()', '').replace('startAutoRefreshLoop()\n', '')
-    + '\n;globalThis.app = {state, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, openDecisionView, closeDecisionView, clearDecisionView, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels, syncLiveGatewayBanner};'
+    + '\n;globalThis.app = {state, apiFetch, mcpRpcCall, renderActiveTab, renderGate, navigateToAlert, alertScopes, updateAlertState, openDecisionView, closeDecisionView, clearDecisionView, clearRepositoryView, refreshAll, loadThreadModal, closeThreadModal, renderTabs, updateRepoSelectLabels, syncLiveGatewayBanner};'
   vm.runInContext(source, dom.getInternalVMContext())
   Object.assign(window.app.state, { token: 'old-token', repo: context.repository, activeTab: 'precheck',
     viewer: { login: context.login, platform: context.platform, role: 'maintainer', capabilities: { canViewMaintainerInbox: true, canValidateRepoPolicyDraft: true } },
@@ -943,7 +949,9 @@ test('IDE inspector reuses panel, queues first payload until ready, rejects out-
   try {
     const requests = []
     h.provider.fetchImpl = (url, init) => new Promise(resolve => requests.push({ url, init, resolve }))
-    const first = h.messages.fire({ type: 'openDecisionInspector', repository: context.repository, kind: 'pr', number: 7 })
+    const focus = { stepId: 'pr-check', stepLabel: 'PR 规范检查' }
+    const first = h.messages.fire({ type: 'openDecisionInspector', repository: context.repository, kind: 'pr', number: 7,
+      focus: { ...focus, unrelated: 'test-pat' } })
     assert.equal(panels.length, 1)
     assert.equal(requests[0].init.headers.Authorization, 'Bearer test-pat')
     requests[0].resolve({ ok: true, json: async () => decisionFixture() }); await first
@@ -951,6 +959,8 @@ test('IDE inspector reuses panel, queues first payload until ready, rejects out-
     assert.equal(panel.posted.some(m => m.type === 'renderDecisionView'), false)
     await panel.messages.fire({ type: 'inspectorReady' })
     assert.equal(panel.posted.filter(m => m.type === 'renderDecisionView').length, 1)
+    assert.deepEqual(panel.posted.find(m => m.type === 'renderDecisionView').focus, focus)
+    assert.deepEqual(h.provider.inspector.target.focus, focus)
     assert.doesNotMatch(panel.webview.html + JSON.stringify(panel.posted), /test-pat|initialToken/)
     await panel.messages.fire({ type: 'sendToCodingAgent', prompt: decisionFixture().nextActions[0].prompt })
     assert.equal(clipboard.at(-1), decisionFixture().nextActions[0].prompt)
@@ -1034,6 +1044,7 @@ test('platform badges render in repo selector, cross-repo alerts, and decision d
         { id: 'ops-math', repository: 'sunmao666/ops-math', platform: 'gitcode', role: 'maintainer', pendingDecisions: 1, openContributorItems: 0, unreadNotifications: 0, urgentNotifications: 0 },
       ],
       pendingItems: [
+        { repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'multi', priority: 'P0', title: '聚合', targetKind: 'issue', targetNumbers: [4, 5] },
         { repository: 'sunmao666/ops-math', platform: 'gitcode', kind: 'decision_card', id: 'c-3', priority: 'P0', title: 'Issue #3 待决', summary: '摘要', targetKind: 'issue', targetNumbers: [3] },
       ],
       notifications: [],
@@ -1053,7 +1064,11 @@ test('platform badges render in repo selector, cross-repo alerts, and decision d
       reqs.push({ url, headers: init.headers })
       return { ok: true, json: async () => ({ ...decisionFixture(3), kind: 'issue', repository: 'sunmao666/ops-math', platform: 'gitcode' }) }
     }
-    btn.click()
+    const multi = h.document.querySelector('[data-open-decision="issue:4"]').closest('.inbox-row')
+    assert.equal(multi.querySelectorAll('[data-open-decision]').length, 1)
+    multi.querySelector('.inbox-title').click()
+    assert.equal(reqs.length, 0)
+    btn.closest('.inbox-row').querySelector('.inbox-title').click()
     await tick()
     assert.equal(reqs.length, 1)
     assert.match(String(reqs[0].url), /\/gateway\/api\/items\/issue\/3\/decision-view$/)
@@ -1507,7 +1522,7 @@ test('secondary Issue/PR filter filters pending items, renders approval content 
   } finally { h.dom.window.close() }
 })
 
-test('notifications tab distinguishes decision / modify / fyi pills, hides next-step for fyi, and filters by actionIntent', async () => {
+test('notifications tab distinguishes decision / modify / fyi pills, hides next-step for fyi, and filters by read status', async () => {
   const h = domHarness()
   try {
     h.app.state.multiRepo = false
@@ -1795,4 +1810,370 @@ test('browser repair actions copy the actual review or CI prompt and report clip
     assert.match(h.document.querySelector('#toastBar').textContent, /复制失败/)
     assert.doesNotMatch(h.document.querySelector('#toastBar').textContent, /注入|已复制/)
   } finally { h.dom.window.close() }
+})
+
+
+test('Twin plugin ignores stale tabs and token updates, preserving browser Basic authentication', async () => {
+  const stored = []
+  const primaryRepo = 'demo/ops-nn-stage-b'
+  const h = browserHarness({
+    __COMMUNITY_BOOTSTRAP__: { embedMode: 'twin-plugin', stageId: 'stage-b', role: 'contributor', primaryRepo,
+      gatewayUrl: 'http://localhost/proxy/stage-b/contributor', initialToken: 'twin-proxy-token-contributor' },
+    sessionStorage: { getItem(k) { stored.push(k); return '{"gitcode":"shared"}' }, setItem(k) { stored.push(k) } },
+  })
+  const calls = []
+  h.sandbox.fetch = async (url, init) => {
+    calls.push([url, init])
+    if (url.endsWith('/repos')) return Response.json({ mode: 'multi-repo', repositories: [
+      { repository: 'demo/community', platform: 'gitcode' }, { repository: primaryRepo, platform: 'gitcode' },
+    ] })
+    if (url.endsWith('/health')) return Response.json({})
+    return Response.json({ error: 're-authenticate' }, { status: 401 })
+  }
+  await h.app.bootstrapInitialAuth()
+  assert.deepEqual(stored, [])
+  assert.equal(h.app.state.repo, primaryRepo)
+  const who = calls.find(([url]) => url.endsWith('/whoami'))
+  assert.equal(who[1].headers.authorization, undefined)
+  assert.equal(who[1].headers['x-community-repo'], primaryRepo)
+  assert.doesNotMatch(h.element('sidebarBody').innerHTML, /data-open-platform-pat/)
+  await h.events.get('message')({ data: { type: 'tokenUpdated', token: 'other-role' } })
+  assert.equal(calls.filter(([url]) => url.endsWith('/whoami')).length, 1)
+})
+
+test('Twin plugin sends structured, current Issue actions, waits for matching receipts and clears resolved alerts', async () => {
+  const twin = { role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository }
+  const h = domHarness({ twin })
+  const { window, app, posted, document } = h
+  try {
+    const target = { action: 'fix_issue_template', kind: 'issue', number: 19, platform: 'gitcode', repository: context.repository }
+    const issue = { kind: 'issue', number: 19, state: 'open', stage: 'I0', title: '样本', pendingApproverRoles: [], missingVerificationReceipts: [], remediationAction: target }
+    const viewer = { login: 'alice', platform: 'gitcode', role: 'contributor', capabilities: {} }
+    Object.assign(app.state, { viewer, activeTab: 'my-work', contributorOverview: { viewer, repository: context.repository, items: [issue] },
+      notificationsFeed: { items: [], acknowledgedIds: [] } })
+    app.updateAlertState()
+    app.state.notificationsFeed.items = [{ ...notice('remediate:issue:19:test'), targetKind: 'issue', targetNumber: 19, remediationAction: target }]
+    app.updateAlertState()
+    app.renderActiveTab()
+    assert.equal(document.getElementById('urgentAlert').hidden, false)
+    const button = document.querySelector('[data-twin-action="fix_issue_template"]')
+    assert.match(document.querySelector('#sidebarBody').textContent, /补齐原 Issue/)
+    assert.doesNotMatch(document.querySelector('#sidebarBody').textContent, /待审批角色|推送新 commit/)
+    button.click()
+    button.click()
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].origin, context.gatewayUrl)
+    const task = posted[0].msg
+    assert.deepEqual(JSON.parse(JSON.stringify(task.target)), target)
+    assert.equal(task.type, 'twin:dispatch')
+    assert.equal(task.contextId, '15')
+    const receipt = { type: 'twin:receipt', contextId: '15', stageId: 'stage-b', role: 'contributor', requestId: task.requestId, accepted: true }
+    function reply(data, origin = context.gatewayUrl) {
+      window.dispatchEvent(new window.MessageEvent('message', { source: window.parent, origin, data }))
+    }
+    reply(receipt, 'https://unrelated.invalid')
+    reply({ ...receipt, contextId: '14' })
+    assert.doesNotMatch(document.getElementById('toastBar').textContent, /已接单/)
+    reply(receipt)
+    assert.match(document.getElementById('toastBar').textContent, /已接单/)
+    window.fetch = async () => Response.json({ ...target, title: '样本', remediationAction: target, swimlanes: [] })
+    await app.openDecisionView('issue', 19, button, context.repository, 'gitcode')
+    assert.ok(document.querySelector('#decisionStage [data-twin-action="fix_issue_template"]'))
+    const divider = document.querySelector('.pane-resizer')
+    assert.equal(divider.getAttribute('aria-orientation'), 'horizontal')
+    divider.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    assert.equal(divider.getAttribute('aria-valuenow'), '48')
+    app.closeDecisionView()
+    // The same milestone id remains in the timeline. Its old actionable popup must disappear.
+    app.state.notificationsFeed.items = [{
+      ...notice('remediate:issue:19:test', 'unread_dot', 19), targetKind: 'issue',
+      severity: 'info', category: 'governance_decision_sync', actionIntent: 'fyi',
+    }]
+    delete issue.remediationAction
+    issue.statusSummary = '规范检查通过'
+    app.updateAlertState()
+    app.renderActiveTab()
+    assert.equal(document.getElementById('urgentAlert').hidden, true)
+    assert.equal(document.querySelector('[data-twin-action="fix_issue_template"]'), null)
+    const kept = document.querySelector('[data-fyi-open-items]')
+    assert.equal(kept.open, true)
+    assert.match(kept.textContent, /规范检查通过/)
+    assert.match(kept.textContent, /样本/)
+    assert.equal(kept.querySelector('.tag.p0'), null)
+  } finally { window.close() }
+})
+
+
+test('Twin uses only its server-provided generation on REST and MCP, including generation zero', async () => {
+  for (const generation of [0, 7, undefined]) {
+    const twin = generation === undefined ? undefined
+      : { stageGeneration: generation, role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository }
+    const h = domHarness({ twin })
+    try {
+      const requests = []
+      h.window.fetch = async (url, init) => { requests.push(init); return Response.json({ result: {} }) }
+      h.window.history.replaceState({}, '', '?stageGeneration=8888')
+      await h.app.apiFetch('/gateway/api/maintainer/drafts/test', { method: 'POST', body: '{}' })
+      await h.app.mcpRpcCall('tools/call', {}, true)
+      assert.equal(requests.length, 2)
+      for (const { headers } of requests) {
+        assert.equal(headers['X-Twin-Generation'], twin ? String(generation) : undefined)
+        assert.equal(headers['content-type'], 'application/json')
+        if (twin) assert.equal(headers.authorization, undefined)
+      }
+    } finally { h.dom.window.close() }
+  }
+})
+
+test('a guard hold stays FYI while a structured fix remains actionable, and raw mirror markers stay hidden', async () => {
+  const h = domHarness()
+  try {
+    const item = workItem(42, { kind: 'issue', statusSummary: '触发提交频控，等待人工安全复核' })
+    setWork(h, [item, { ...item, number: 43, title: '规范整改', remediationAction: { action: 'fix_issue_template' } }])
+    h.app.renderActiveTab()
+    const group = h.document.querySelector('[data-fyi-open-items]')
+    assert.equal(group.open, false)
+    assert.match(group.textContent, /work-42/)
+    assert.doesNotMatch(group.textContent, /规范整改/)
+    assert.match(h.document.querySelector('#sidebarBody').textContent, /你有 1 项待处理/)
+    h.window.fetch = async () => Response.json({
+      thread: { title: '原始问题', state: 'open', author: 'alice', body: '[Twin Mirror] 内容<!--hidden-->',
+        labels: ['needs-human-review'], url: 'javascript:alert(1)' },
+      comments: [{ id: 2, actor: 'bob', text: '<!--hidden-->' }],
+    })
+    group.open = true
+    group.querySelector('[data-contrib-view-thread]').click()
+    await tick()
+    const panel = h.document.querySelector('.thread-panel')
+    assert.match(panel.textContent, /原始问题/)
+    assert.match(panel.textContent, /内容/)
+    assert.doesNotMatch(panel.textContent, /Twin Mirror|hidden/)
+    assert.equal(panel.querySelector('a'), null)
+  } finally { h.dom.window.close() }
+})
+
+test('guard hold, manual release, historical remediation and norm pass keep distinct labels after read filtering', () => {
+  const h = domHarness()
+  try {
+    h.app.state.activeTab = 'notices'
+    const rows = [
+      ['guard-fyi:issue:42:rate_limited', 'governance_decision_sync'],
+      ['guard-released:issue:42:receipt', 'governance_decision_sync'],
+      ['remediate:issue:42:prev', 'governance_decision_sync'],
+      ['unblocked:issue:42', 'gate_unblocked_progress'],
+    ]
+    h.app.state.notificationsFeed = { items: rows.map(([id, category], i) => ({
+      ...notice(id, i === 3 ? 'unread_dot' : 'silent', 42), category, targetKind: 'issue', severity: 'info', actionIntent: 'fyi',
+    })) }
+    h.app.renderActiveTab()
+    h.document.querySelector('[data-notice-filter="unread"]').click()
+    const body = h.document.querySelector('#sidebarBody')
+    assert.match(body.textContent, /规范检查通过/)
+    assert.doesNotMatch(body.textContent, /准入风控|整改提醒|规范检查留痕/)
+    h.document.querySelector('[data-notice-filter="read"]').click()
+    assert.match(body.textContent, /准入风控知会/)
+    assert.match(body.textContent, /准入风控放行/)
+    assert.match(body.textContent, /规范检查留痕/)
+    assert.doesNotMatch(body.textContent, /规范检查通过|整改提醒/)
+  } finally { h.dom.window.close() }
+})
+
+test('Twin decision focus keeps verified remediation, toggles scope and survives refresh', async () => {
+  const h = domHarness({ twin: { role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository } })
+  try {
+    const target = { action: 'fix_issue_template', platform: 'gitcode', repository: context.repository, kind: 'issue', number: 12 }
+    const item = workItem(12, { kind: 'issue', remediationAction: target, waitingReason: '频控已放行，等待补齐' })
+    h.app.state.viewer = { login: 'alice', platform: 'gitcode', role: 'contributor', capabilities: {} }
+    setWork(h, [item])
+    h.app.renderActiveTab()
+    const view = { ...decisionFixture(12), kind: 'issue', remediationAction: target, platform: 'gitcode',
+      visibility: 'contributor_public', evaluations: [] }
+    view.swimlanes[0].cards[0].title = 'Issue 规范检查'
+    h.window.fetch = async () => Response.json(view)
+    h.document.querySelector('[data-open-decision="issue:12"][data-focus-step-id="issue-check"]').click()
+    await tick()
+    const stage = h.document.querySelector('#decisionStage')
+    assert.equal(stage.querySelectorAll('.decision-lane').length, 1)
+    assert.match(stage.querySelector('.decision-inspection h3').textContent, /决策依据.*Issue 规范检查/)
+    assert.ok(stage.querySelector('[data-twin-action="fix_issue_template"]'))
+    stage.querySelector('[data-decision-toggle-scope="all"]').click()
+    assert.equal(stage.querySelectorAll('.decision-lane').length, 5)
+    stage.querySelector('[data-decision-toggle-scope="focused"]').click()
+    delete view.remediationAction
+    stage.querySelector('[data-decision-refresh]').click()
+    await tick()
+    assert.equal(stage.querySelectorAll('.decision-lane').length, 1)
+    assert.equal(stage.querySelector('[data-twin-action="fix_issue_template"]'), null)
+  } finally { h.window.close() }
+})
+
+test('FYI history and active-todo suppression are scoped by host, repository and Issue/PR kind', () => {
+  const h = domHarness()
+  try {
+    const repository = 'org/repo'
+    const row = { targetKind: 'issue', targetNumber: 42, repository, platform: 'gitcode', severity: 'info',
+      actionIntent: 'fyi', deliveryLevel: 'unread_dot', category: 'governance_decision_sync' }
+    const action = { ...row, actionIntent: 'modify', category: 'check_remediation_required', deliveryLevel: 'urgent_popup' }
+    Object.assign(h.app.state, {
+      activeTab: 'notices',
+      repositories: [{ repository, platform: 'gitcode' }, { repository, platform: 'github' }],
+      viewer: { platform: 'gitcode', login: 'alice', role: 'contributor', capabilities: {} },
+      contributorOverview: { repository, items: [workItem(42, { kind: 'issue', remediationAction: { action: 'fix_issue_template' } })] },
+      notificationsFeed: { repository, items: [
+        { ...action, notificationId: 'duplicate', title: 'already shown' },
+        { ...row, notificationId: 'a', title: 'first' },
+        { ...row, notificationId: 'b', title: 'second' },
+        { ...action, notificationId: 'other-repo', repository: 'org/other', title: 'another project' },
+        { ...action, notificationId: 'other-host', platform: 'github', title: 'another platform' },
+        { ...action, notificationId: 'other-kind', targetKind: 'pr', title: 'another kind' },
+      ] },
+    })
+    h.app.renderTabs()
+    h.app.renderActiveTab()
+    const body = h.document.querySelector('#sidebarBody')
+    assert.equal(h.document.querySelector('[data-tab="notices"] .tab-count').textContent, '4')
+    assert.equal(body.querySelector('[data-notice-filter="unread"] .seg-count').textContent, '4')
+    assert.doesNotMatch(body.textContent, /already shown/)
+    assert.match(body.textContent, /聚合 2 条/)
+    for (const id of ['other-repo', 'other-host', 'other-kind']) assert.ok(body.querySelector('[data-alert-id="' + id + '"]'))
+    body.querySelector('[data-mark-notice-read="a||b"]').click()
+    assert.deepEqual([...h.app.state.notificationsFeed.acknowledgedIds], ['a', 'b'])
+    body.querySelector('[data-notice-filter="unread"]').click()
+    assert.equal(body.querySelectorAll('[data-mark-notice-read]').length, 3)
+  } finally { h.window.close() }
+})
+
+test('desktop, sidebar-only and Twin stack decision detail and resize relative to the shell', async () => {
+  const css = readFileSync(new URL('../media/styles.css', import.meta.url), 'utf8')
+  for (const options of [{}, { sidebarOnly: true }, { twin: { role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository } }]) {
+    const { app, document, window } = domHarness(options)
+    try {
+      document.head.appendChild(document.createElement('style')).textContent = css
+      const shell = document.querySelector('#ideShell')
+      assert.equal(shell.classList.contains('sidebar-only'), !!options.sidebarOnly)
+      const bar = shell.querySelector('.pane-resizer')
+      const stage = shell.querySelector('#decisionStage')
+      const style = el => window.getComputedStyle(el)
+      assert.equal(style(stage).display, 'none')
+      assert.equal(style(bar).display, 'none')
+      assert.equal(bar.getAttribute('aria-orientation'), 'horizontal')
+      window.fetch = async () => Response.json({ ...decisionFixture(), kind: 'issue' })
+      await app.openDecisionView('issue', 7)
+      assert.equal(style(shell).display, 'grid')
+      assert.match(style(shell).gridTemplateRows, /44%.*6px.*1fr/)
+      assert.equal(style(bar).cursor, 'row-resize')
+      assert.equal(style(stage).display, 'block')
+      assert.notEqual(style(stage).position, 'fixed')
+      assert.equal(!!stage.querySelector('[data-decision-action]'), !options.twin)
+      const key = key => bar.dispatchEvent(new window.KeyboardEvent('keydown', { key }))
+      key('ArrowUp')
+      assert.equal(bar.getAttribute('aria-valuenow'), '40')
+      key('ArrowDown')
+      assert.equal(bar.getAttribute('aria-valuenow'), '44')
+      shell.getBoundingClientRect = () => ({ top: 100, height: 500 })
+      let captured = false
+      bar.setPointerCapture = () => { captured = true }
+      bar.hasPointerCapture = () => captured
+      bar.releasePointerCapture = () => { captured = false }
+      const fire = (name, clientY) => bar.dispatchEvent(Object.assign(new window.MouseEvent(name, { clientY }), { pointerId: 1 }))
+      for (const end of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        fire('pointerdown', 300)
+        fire('pointermove', 400)
+        assert.equal(shell.style.getPropertyValue('--twin-top-height'), '60%')
+        fire(end, 400)
+        fire('pointermove', 100)
+        assert.equal(bar.getAttribute('aria-valuenow'), '60')
+        assert.equal(captured, false)
+      }
+      app.closeDecisionView()
+      assert.equal(style(stage).display, 'none')
+    } finally { window.close() }
+  }
+})
+
+test('only a concrete row opens from its title or padding, never its controls or selected text', async () => {
+  const h = domHarness()
+  const { window, document, app } = h
+  try {
+    const requests = []
+    window.fetch = async url => { requests.push(url); return Response.json(decisionFixture()) }
+    setWork(h, [workItem(7, { statusSummary: '待整改' })])
+    app.renderActiveTab()
+    const row = document.querySelector('[data-open-decision="pr:7"]').closest('.collab-card')
+    const controls = row.appendChild(document.createElement('div'))
+    controls.innerHTML = '<button></button><input><a></a><select></select><textarea></textarea><details><summary></summary></details><label></label><span role="button"></span><span contenteditable="true"></span><div data-appeal-form></div>'
+    for (const control of controls.querySelectorAll('*')) control.click()
+    const title = row.querySelector('.card-title')
+    window.getSelection().selectAllChildren(title)
+    title.click()
+    assert.equal(requests.length, 0)
+    window.getSelection().removeAllRanges()
+    title.click()
+    await tick()
+    assert.equal(requests.length, 1)
+    assert.ok(document.querySelector('#decisionStage.decision-open'))
+    app.closeDecisionView()
+    row.click()
+    await tick()
+    assert.equal(requests.length, 2)
+    app.closeDecisionView()
+    setInbox(h, [decisionCard('one'), decisionCard('two', { targetNumbers: [7,8] })])
+    app.renderActiveTab()
+    document.querySelector('[data-alert-id="two"]').click()
+    assert.equal(requests.length, 2)
+    document.querySelector('[data-alert-id="one"]').click()
+    await tick()
+    assert.equal(requests.length, 3)
+  } finally { window.close() }
+})
+
+test('same decision keeps candidate, a different number, kind or repository resets the tab and candidate', () => {
+  const dom = new JSDOM('<main></main>')
+  const root = dom.window.document.querySelector('main')
+  const renderer = visualizer.mountDecisionVisualizer(root)
+  let view = decisionFixture()
+  renderer.update(view)
+  for (const change of [{ number: 8 }, { repository: 'other/repo' }, { kind: 'issue' }]) {
+    root.querySelector('[data-decision-tab="evaluation"]').click()
+    root.querySelector('[data-evaluation="triage"]').click()
+    root.querySelector('[data-candidate="bob"]').click()
+    renderer.update({ ...view })
+    assert.match(root.textContent, /候选二/)
+    view = { ...view, ...change }
+    renderer.update(view)
+    assert.equal(root.querySelectorAll('.decision-lane').length, 5)
+    root.querySelector('[data-decision-tab="evaluation"]').click()
+    assert.ok(root.querySelector('.decision-radar'))
+    root.querySelector('[data-evaluation="triage"]').click()
+    assert.match(root.textContent, /候选一/)
+  }
+  renderer.dispose()
+  dom.window.close()
+})
+
+test('a surrounding disclosure allows row clicks, a disclosure inside the row does not', async () => {
+  const h = domHarness()
+  const { window, document, app } = h
+  try {
+    const requests = []
+    window.fetch = async url => { requests.push(url); return Response.json(decisionFixture()) }
+    setWork(h, [workItem(7)])
+    app.renderActiveTab()
+    const group = document.querySelector('details[data-fyi-open-items]')
+    group.open = true
+    const row = group.querySelector('[data-decision-row="single"]')
+    const detail = row.appendChild(document.createElement('details'))
+    detail.innerHTML = '<summary>反馈</summary><span>正文</span>'
+    detail.querySelector('summary').click()
+    detail.querySelector('span').click()
+    assert.equal(requests.length, 0)
+    for (const target of [row.querySelector('.card-title'), row]) {
+      target.click()
+      await tick()
+      assert.ok(document.querySelector('#decisionStage.decision-open'))
+      app.closeDecisionView()
+    }
+    assert.equal(requests.length, 2)
+    assert.ok(requests.every(url => url.endsWith('/items/pr/7/decision-view')))
+  } finally { window.close() }
 })

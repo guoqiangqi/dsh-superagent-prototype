@@ -140,6 +140,7 @@ const MCP_TOOLS: readonly McpToolDescriptor[] = [
       type: 'object',
       properties: {
         number: { type: 'integer', description: '可选指定 Issue 或 PR 编号；不填则返回本人全部在途事项' },
+        kind: { type: 'string', enum: ['issue', 'pr'], description: '同号事项按类型区分' },
       },
       additionalProperties: false,
     },
@@ -678,7 +679,8 @@ export class McpProtocolDispatcher {
 
       case 'community_my_work_status': {
         const num = typeof args.number === 'number' ? args.number : undefined
-        return this.service.getMyWorkStatus(token, num)
+        const kind = args.kind === undefined ? undefined : z.enum(['issue', 'pr']).parse(args.kind)
+        return this.service.getMyWorkStatus(token, num, kind)
       }
 
       case 'community_my_notifications': {

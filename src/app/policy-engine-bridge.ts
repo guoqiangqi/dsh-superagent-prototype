@@ -1475,10 +1475,10 @@ export class PolicyEngineBridge {
   /** Runs an explicit human-command or policy-authorized auto workflow action inside a Gate ③ explicit mandate scope. */
   withExplicitMandate<T>(
     actorLogin: string,
-    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean; readonly scenarioId?: ScenarioId },
+    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean; readonly scenarioId?: ScenarioId; readonly repoKey?: string },
     fn: () => Promise<T>,
   ): Promise<T> {
-    const compiled = this.getCompiled()
+    const compiled = this.getCompiled(opts.repoKey)
     const mandate: GoalMandateDraft = {
       actorLogin,
       strength: 'explicit',
@@ -2983,6 +2983,7 @@ export class PolicyEngineBridge {
             deliveredOp = 'closeIssue'
           }
           closedByCompanion = true
+          // Mirror high-confidence automatic dedup behavior: also notify the canonical target Issue/PR when referenced.
           const refSource = `${typeof existing.payload.body === 'string' ? existing.payload.body : ''}\n${typeof input.editedBody === 'string' ? input.editedBody : ''}`
           const refNums = [...refSource.matchAll(/#([1-9]\d*)/g)]
             .map(m => Number(m[1]))

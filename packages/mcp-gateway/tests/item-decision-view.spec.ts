@@ -812,3 +812,43 @@ test('guard-override upgrades 准入风控检查 to done, unlabeled set_labels d
   assert.equal(labelCard.executionState, 'disabled')
   assert.equal(labelCard.status, 'skipped')
 })
+
+test('Issue remediation names only the verified target, independently from issue-verify guidance', async () => {
+  const { host, service } = serviceFor('contributor', {
+    login: item.author, capabilities: {
+      canViewMaintainerInbox: false, canQueryOwnProgress: true, canAccessAdminConsole: false,
+      canViewCandidateCoReview: false, canInitiatePreemptTakeover: false, canApproveDraftAndDecision: false,
+      canValidateRepoPolicyDraft: false, canPrecheckContract: true,
+    },
+  })
+  Object.defineProperty(host, 'platform', { value: 'gitcode' })
+  const action = { action: 'fix_issue_template', kind: 'issue', number: 1, platform: 'gitcode', repository: host.repository } as const
+  const current = { ...item, kind: 'issue', state: 'open', labels: ['issue-check-failed'], stage: 'I0' } as const
+  host.getIndexedItem = () => current
+  host.getTargetDecisionTrace = () => emptyTrace
+  host.getIssueCheck = () => ({ status: 'failed', action })
+  const view = await service.getItemDecisionView('token', 'issue', 1)
+  assert.deepEqual(view.remediationAction, action)
+  assert.match(view.nextActions[0]!.label, /整改/)
+  host.getIndexedItem = () => ({ ...current, author: 'someone-else' })
+  assert.equal((await service.getItemDecisionView('token', 'issue', 1)).remediationAction, undefined)
+  host.getIndexedItem = () => ({ ...current, labels: ['issue-check-passed'] })
+  host.getIssueCheck = () => ({ status: 'passed' })
+  host.getTargetDecisionTrace = () => ({ ...emptyTrace, publishedIssueVerification: { verdict: 'needs_info' } })
+  const verified = await service.getItemDecisionView('token', 'issue', 1)
+  assert.equal(verified.remediationAction, undefined)
+  assert.doesNotMatch(verified.nextActions[0]!.label, /整改/)
+})
+
+test('terminal rate-limit evidence is public, proposed draft content stays in the maintainer trace', () => {
+  const current = { ...item, kind: 'issue' as const, state: 'closed' as const, labels: ['rate-limited'] }
+  const currentTrace = { ...emptyTrace, drafts: [{
+    draftId: 'guard', actionId: 'guard', kind: 'post_comment', scenarioId: 'intake_coarse_screening',
+    status: 'pending', routedMaintainers: ['maint-a'], createdAt: '', proposedSummary: 'unpublished-guard-assessment',
+  }] }
+  const pub = buildPublicItemDecisionView(current, 'org/repo', currentTrace)
+  assert.match(pub.swimlanes[4]!.cards.find(c => c.id === 'terminal')!.summary, /频控.*关闭/)
+  assert.doesNotMatch(JSON.stringify(pub), /unpublished-guard-assessment|maint-a/)
+  const full = buildFullItemDecisionView(current, 'org/repo', currentTrace, {})
+  assert.match(JSON.stringify(full.swimlanes), /unpublished-guard-assessment/)
+})

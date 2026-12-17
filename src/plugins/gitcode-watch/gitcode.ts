@@ -287,8 +287,18 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
   const started = new Date().toISOString()
   const round: Round = { started, signal, failures: [], dropped: [] }
   const since = ctx.state.get(KV.gitcode.since)
+  // The global cursor can advance even if one stream fails. Persist each start before
+  // any network work, using this enable time (never a stale global cursor).
+  ctx.atomic(() => {
+    if (!since) ctx.state.set(KV.gitcode.since, started)
+    for (const [id, enabled] of [['issues', config.observeIssues], ['pulls', config.observePulls]] as const) {
+      const key = KV.gitcode.stream(id)
+      const prior = ctx.state.get(key)
+      if (enabled && !prior?.started?.[id]) ctx.state.set(key, { since: cursorAt(started), started: { [id]: started } })
+      if (!enabled && prior) ctx.state.set(key, undefined)
+    }
+  })
   if (!since) {
-    ctx.state.set(KV.gitcode.since, started)
     ctx.report('gitcode', { state: 'ready', detail: `正在监听 ${config.repository}，从现在开始。`, at: started })
     return config.pollSeconds
   }
@@ -298,10 +308,8 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
     catch (error) { if (!signal.aborted) round.failures.push(`${label}: ${String(error)}`) }
   }
   if (config.observeIssues) await runStep('issues', () => readIssues(ctx, config, round))
-  else ctx.state.set(KV.gitcode.stream('issues'), undefined)
 
   if (config.observePulls) await runStep('pulls', () => readPulls(ctx, config, round))
-  else ctx.state.set(KV.gitcode.stream('pulls'), undefined)
 
   await runStep('known-pulls', () => syncKnownPulls(ctx, config, round))
 
@@ -331,10 +339,17 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
     }
   })
 
+  if (signal.aborted) return config.pollSeconds
   ctx.state.set(KV.gitcode.since, cursorAt(started))
   if (round.failures.length) throw new Error(`${round.failures.length} GitCode reads failed: ${round.failures.slice(0, 3).join('; ')}`)
   const dropped = round.dropped.length ? `; deleted on GitCode: ${round.dropped.join(', ')}` : ''
-  ctx.report('gitcode', { state: 'ready', detail: `正在监听 ${config.repository}${dropped}`, at: started })
+  const issueStartedAt = ctx.state.get(KV.gitcode.stream('issues'))?.started.issues
+  // The initial cursor-only round deliberately has no poll receipt.
+  const values = config.observeIssues && issueStartedAt && issueStartedAt <= started ? {
+    repository: config.repository, twinMode: String(config.twinMode === true), pollSeconds: String(config.pollSeconds),
+    issueStartedAt, issuesPolledAt: started,
+  } : undefined
+  ctx.report('gitcode', { state: 'ready', detail: `正在监听 ${config.repository}${dropped}`, at: started, ...(values ? { values } : {}) })
   return config.pollSeconds
 }
 
@@ -366,7 +381,9 @@ async function readIssues(ctx: SourceContext, config: GitcodeConfig, round: Roun
         ...(provenance.unwrapped ? { provenance } : {}) }, config.login))
     }
   }
-  ctx.state.set(KV.gitcode.stream('issues'), { since: cursorAt(round.started), started: { issues: startedAt } })
+  if (ctx.state.get(KV.gitcode.stream('issues'))?.started.issues === startedAt) {
+    ctx.state.set(KV.gitcode.stream('issues'), { since: cursorAt(round.started), started: { issues: startedAt } })
+  }
 }
 
 async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round): Promise<void> {
@@ -394,7 +411,9 @@ async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round
         ...(provenance.unwrapped ? { provenance } : {}) }, config.login))
     }
   }
-  ctx.state.set(KV.gitcode.stream('pulls'), { since: cursorAt(round.started), started: { pulls: startedAt } })
+  if (ctx.state.get(KV.gitcode.stream('pulls'))?.started.pulls === startedAt) {
+    ctx.state.set(KV.gitcode.stream('pulls'), { since: cursorAt(round.started), started: { pulls: startedAt } })
+  }
 }
 
 /** Pull requests a ticket follows, and ones triage already recorded, even when this page did not list them. */

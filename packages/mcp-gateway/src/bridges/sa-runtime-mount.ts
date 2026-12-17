@@ -1,3 +1,4 @@
+import { issueCheckLabels, latestIssueReport, publishedIssueCheck } from '../gateway/published-issue-check.ts'
 import { publishedIssueVerification } from '../gateway/published-issue-verification.ts'
 import { isDocumentationIssue } from '../../../policy-engine/src/adapters/dsh-sa/issue-verification.ts'
 import { matchesReviewedHead, resolveReviewFeedback, reviewConclusion, reviewedCommit } from '../gateway/review-verdict.ts'
@@ -45,6 +46,8 @@ import {
   isSaTicketBoundToTarget,
   normalizeWorkflowStage,
   openItemWaitingReason,
+  scopedThreadForge,
+  loadThreadDetail,
   parseCommunityTargetRef,
   type ConfirmedDecisionRecord,
   type DirectMentionSignal,
@@ -65,6 +68,7 @@ import type {
   CannTrustAdvisorySummary,
   ContributorAppealRecord,
   ContributorWorkItemStatus,
+  IssueCheckResult,
   DraftDecisionOverrideInput,
   MaintainerInboxCard,
   OutboundGovernanceReceipt,
@@ -366,6 +370,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
   let fallbackGatedForge: PolicyGatedForge | undefined
   // List endpoints can omit the roster. An explicit [] means the last assignment was removed.
   type RecentItem = Omit<IndexedCommunityItem, 'assignees'> & { readonly assignees?: readonly string[] }
+  // Each bridge belongs to a single repository. Ignore earlier reads once an explicit refresh lands.
+  let refreshRevision = 0
+  const refreshing = new Map<number, symbol>()
   let cachedRecentItems: { readonly expiresAt: number; readonly items: readonly RecentItem[] } | undefined
   let cachedIssueTemplates: { readonly repoKey: string; readonly expiresAt: number; readonly items: readonly RepoIssueTemplateSummary[] } | undefined
   const reviewJudgmentCache = new Map<string, ReviewCommentJudgment>()
@@ -382,6 +389,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
     readonly conflictEpoch?: string
     readonly updatedAt?: string
     readonly commentsLoaded?: boolean
+    readonly checkAuthor?: string
+    readonly publicCheck?: 'failed' | 'passed'
+    readonly targetedIssue?: IndexedCommunityItem
     readonly issueVerification?: ContributorWorkItemStatus['issueVerification']
     readonly platformReviewFeedback?: ContributorWorkItemStatus['prReviewFeedback']
     readonly remediationSummary?: string
@@ -598,6 +608,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ...item,
       ...(hit.state ? { state: hit.state } : {}),
       ...(hit.title ? { title: hit.title } : {}),
+      ...(hit.targetedIssue ? { author: hit.targetedIssue.author, body: hit.targetedIssue.body } : {}),
       ...(hit.labels ? { labels: hit.labels } : {}),
       ...(hit.assignees ? { assignees: hit.assignees } : {}),
       ...(hit.updatedAt && parseTimestampMs(hit.updatedAt) > parseTimestampMs(item.updatedAt) ? { updatedAt: hit.updatedAt } : {}),
@@ -620,6 +631,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     number: number,
     opts?: {
       readonly force?: boolean
+      readonly refreshId?: symbol
       readonly authorLogin?: string
       readonly includeComments?: boolean
       readonly seedState?: 'open' | 'closed' | 'merged'
@@ -650,8 +662,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
     ) {
       return hit
     }
+    const revision = refreshRevision
     const loaded = await forge.load(number, kind === 'pr').catch(() => undefined)
-    if (!loaded || typeof loaded !== 'object') return hit
+    if (!loaded || typeof loaded !== 'object') return opts?.refreshId ? undefined : hit
+    if (kind === 'issue' && (loaded.number !== number || loaded.pullRequest)) return undefined
+    if (opts?.refreshId && (!loaded.user?.login || loaded.user.login !== opts.authorLogin)) return undefined
     const rec = loaded as unknown as Record<string, unknown>
     const liveState = parseLoadedState(rec)
     const liveTitle = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined
@@ -668,7 +683,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ? (rec.user as { login: string }).login
       : opts?.authorLogin
 
-    let remediationSummary: string | undefined = hit?.remediationSummary
+    let remediationSummary: string | undefined
+    let publicCheck: 'failed' | 'passed' | undefined
+    const checkLabels = issueCheckLabels(kind === 'issue' ? options.getPrecheckRules?.() : undefined)
     const headChanged = Boolean(liveHeadSha && hit?.headSha && liveHeadSha !== hit.headSha)
     let prReviewFeedback = isTerminalState(liveState) ? undefined : hit?.platformReviewFeedback
     // A metadata-only refresh cannot renew an Issue report without reading the published comment.
@@ -685,7 +702,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const effectiveLabels = liveLabels ?? hit?.labels ?? []
     if (opts?.includeComments && effectiveState === 'open' && typeof forge.comments === 'function') {
       const lowerLabels = effectiveLabels.map(l => l.toLowerCase())
-      const needsRemediation = lowerLabels.includes('issue-check-failed')
+      const needsRemediation = lowerLabels.includes(checkLabels.failed)
         || lowerLabels.includes('pr-check-failed')
         || lowerLabels.includes('needs-human-review')
         || lowerLabels.includes('duplicate')
@@ -694,10 +711,20 @@ export function createSaPolicyEngineBridgeGatewayHost(
       commentsLoaded = loadedComments !== undefined
       if (kind === 'issue' && loadedComments) {
         issueVerification = publishedIssueVerification(loadedComments, forge.login, forge.source)
+        if (forge.source === 'gitcode' && forge.repository.toLowerCase() === options.getRepository().toLowerCase()
+          && loaded.user?.login && loaded.user.login.toLowerCase() !== forge.login.toLowerCase() && liveLabels && liveState === 'open') {
+          publicCheck = publishedIssueCheck(loadedComments, forge.login)
+        }
       }
       const author = liveAuthor ?? ''
       if (needsRemediation) {
-        remediationSummary = extractGovernanceRemediationSummary(comments, author, lowerLabels)
+        if (kind === 'issue' && lowerLabels.includes(checkLabels.failed)) {
+          // Legacy reports can supply explanatory text. Only a verified result authorizes a repair.
+          const report = latestIssueReport(comments, forge.login)
+          if (report && publicCheck !== 'passed') remediationSummary = extractGovernanceRemediationSummary([report], author, lowerLabels)
+        } else {
+          remediationSummary = extractGovernanceRemediationSummary(comments, author, lowerLabels)
+        }
       }
       const reviewJudgments = kind === 'pr' ? await reviewJudgmentsFor(comments, author, forge.login) : new Map<string, ReviewCommentJudgment>()
       if (kind === 'pr') {
@@ -717,6 +744,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
       recentComments = collab.recentComments
     }
 
+    if (opts?.refreshId) {
+      if (refreshing.get(number) !== opts.refreshId) return undefined
+    } else if (kind === 'issue' && (revision !== refreshRevision || refreshing.has(number))) {
+      return liveItemMetaCache.get(cacheKey)
+    }
     const activityDigest = updateObservedActivity(cacheKey, {
       ...(liveState ? { state: liveState } : {}),
       ...(liveLabels ? { labels: liveLabels } : {}),
@@ -730,8 +762,15 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const oldest = liveItemMetaCache.keys().next().value
       if (oldest !== undefined) liveItemMetaCache.delete(oldest)
     }
+    // A newly created Issue can precede its list entry or fall outside the first page.
+    const targetedIssue: IndexedCommunityItem | undefined = opts?.refreshId && liveAuthor && liveState && liveLabels && liveTitle
+      ? { kind, number, title: liveTitle, state: liveState, author: liveAuthor, labels: liveLabels,
+          body: loaded.body ?? '', assignees: liveAssignees ?? [], changedPaths: [], stage: 'I0', updatedAt: liveUpdatedAt ?? '' }
+      : undefined
     const entry = {
       expiresAt: now + 15_000,
+      ...(targetedIssue ? { targetedIssue } : {}),
+      ...(publicCheck ? { publicCheck, checkAuthor: loaded.user.login } : {}),
       kind,
       number,
       ...(liveState ? { state: liveState } : {}),
@@ -1466,6 +1505,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
     for (const item of explicit ?? []) {
       byKey.set(`${item.kind}:${item.number}`, item)
     }
+    for (const [cacheKey, entry] of liveItemMetaCache) {
+      if (!entry.targetedIssue || entry.expiresAt <= Date.now() || cacheKey !== makeLiveCacheKey('issue', entry.number)) continue
+      const key = 'issue:' + entry.number
+      if (!byKey.has(key)) byKey.set(key, entry.targetedIssue)
+    }
     for (const item of recent ?? []) {
       const k = `${item.kind}:${item.number}`
       const prev = byKey.get(k)
@@ -1493,11 +1537,13 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ? (forge as SaForgeLike).listRecent!.bind(forge)
       : undefined
     if (!listRecentFn) {
-      return explicit.map(applyLiveOverlay)
+      return mergeCorpusAndRecentItems(explicit, undefined)
     }
     const now = Date.now()
     if (!cachedRecentItems || cachedRecentItems.expiresAt <= now) {
+      const revision = refreshRevision
       const rawList = await listRecentFn(40).catch(() => [])
+      if (revision !== refreshRevision) return mergeCorpusAndRecentItems(options.listCorpusItems?.(), cachedRecentItems?.items)
       const normalized = rawList.flatMap((raw): RecentItem[] => {
         const item = coerceForgeCorpusItem(raw)
         if (!item) return []
@@ -1512,6 +1558,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const changedTitle = Boolean(prev && item.title && prev.title !== item.title)
         const changedLabels = Boolean(prev && (prev.labels.length !== item.labels.length || prev.labels.some((l, idx) => l !== item.labels[idx])))
         if (isTerminalState(item.state) || changedState || changedTitle || changedLabels) {
+          const target = liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))
+          if (target?.targetedIssue && target.expiresAt > now) continue
           syncObservedToHost({
             kind: item.kind,
             number: item.number,
@@ -1675,6 +1723,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
       if (extracted.kind && extracted.numbers[0]) addTarget(extracted.kind, extracted.numbers[0])
     }
     // 4. Open corpus items triggering static maintainer cards, open PRs, assigned/remediation threads, plus recently updated open issues
+    const failedIssueLabel = issueCheckLabels(options.getPrecheckRules?.()).failed
     const openByRecency = [...mergedCorpus]
       .filter(ci => ci.state === 'open')
       .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
@@ -1684,7 +1733,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         || ci.assignees.length > 0
         || ci.labels.includes('needs-human-review')
         || ci.labels.includes('duplicate')
-        || ci.labels.includes('issue-check-failed')
+        || ci.labels.some(l => l.toLowerCase() === failedIssueLabel)
         || ci.labels.includes('pr-check-failed')
       ) {
         addTarget(ci.kind, ci.number)
@@ -1745,6 +1794,39 @@ export function createSaPolicyEngineBridgeGatewayHost(
     ...(entry.latestCommentAtByActor ? { latestCommentAtByActor: entry.latestCommentAtByActor } : {}),
     ...(entry.activityDigest ? { activityDigest: entry.activityDigest } : {}),
   })
+
+  const getIssueCheck = (number: number, login: string): IssueCheckResult => {
+    const hit = liveItemMetaCache.get(makeLiveCacheKey('issue', number))
+    if (resolveHostPlatform() !== 'gitcode' || !login || hit?.checkAuthor?.toLowerCase() !== login.toLowerCase() || !hit.publicCheck
+      || hit.expiresAt <= Date.now() || hit.state !== 'open' || !hit.commentsLoaded) return { status: 'pending' }
+    const labels = hit.labels?.map(label => label.toLowerCase()) ?? []
+    const rules = options.getPrecheckRules?.()
+    const check = issueCheckLabels(rules)
+    if (!labels.includes(check[hit.publicCheck]) || (labels.includes(check.failed) && labels.includes(check.passed))) return { status: 'pending' }
+    if (hit.publicCheck === 'passed') return { status: 'passed' }
+    if (rules?.issueCheckEnabled === false || labels.includes('duplicate') || labels.includes('needs-human-review')
+      || isAnyBoundTicketTakenOver(undefined, number, false)) return { status: 'pending' }
+    return {
+      status: 'failed',
+      action: { action: 'fix_issue_template', platform: 'gitcode', repository: options.getRepository(), kind: 'issue', number },
+    }
+  }
+
+  const refreshIssueCheck = async (number: number, login: string): Promise<IssueCheckResult> => {
+    const key = makeLiveCacheKey('issue', number)
+    const refreshId = Symbol()
+    refreshing.set(number, refreshId)
+    try {
+      const fresh = await refreshLiveItemState('issue', number, { force: true, includeComments: true, refreshId, authorLogin: login })
+      if (refreshing.get(number) !== refreshId) return { status: 'pending' }
+      refreshRevision++
+      cachedRecentItems = undefined
+      if (!fresh) liveItemMetaCache.delete(key)
+      return getIssueCheck(number, login)
+    } finally {
+      if (refreshing.get(number) === refreshId) refreshing.delete(number)
+    }
+  }
 
   const getPolicyInspection = (snapshot: CompiledPolicy['snapshot']) => {
     const repo = options.getRepository().trim()
@@ -1822,16 +1904,15 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const entries = await forge.listDirectory(dir).catch(() => [])
         const candidateFiles = entries
           .filter(e => e.type === 'file' && /\.(?:ya?ml|md)$/i.test(e.name) && !/^config\.ya?ml$/i.test(e.name))
-          .slice(0, 6)
-        if (candidateFiles.length === 0) continue
-        const loaded = await Promise.all(
-          candidateFiles.map(async f => {
+        // Limit concurrency, not the set of templates checked by the server.
+        for (let start = 0; start < candidateFiles.length; start += 6) {
+          const loaded = await Promise.all(candidateFiles.slice(start, start + 6).map(async f => {
             const content = await forge.readFile(f.path).catch(() => undefined)
             return content ? summarize(f.name, content) : undefined
-          }),
-        )
-        for (const tpl of loaded) {
-          if (tpl) templates.push(tpl)
+          }))
+          for (const tpl of loaded) {
+            if (tpl) templates.push(tpl)
+          }
         }
         if (templates.length > 0) break
       }
@@ -2037,6 +2118,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
     },
     listOpenGoalTickets,
     syncLiveStates,
+    getIssueCheck,
+    refreshIssueCheck,
     listCollaborationSignals: (): readonly TargetCollaborationSignals[] => {
       const repoPrefix = `${(options.getRepository() || 'default/repo').toLowerCase()}:`
       const out: TargetCollaborationSignals[] = []
@@ -2115,6 +2198,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
     async getContributorStatuses(login: string): Promise<readonly ContributorWorkItemStatus[]> {
       const forge = options.getForge()
       const allItems = await loadCorpusItemsAsync()
+      const check = issueCheckLabels(options.getPrecheckRules?.())
       const authored = allItems.filter(item => item.author.toLowerCase() === login.toLowerCase())
       // Prioritize open items first, then at most 5 recently closed/merged items so terminal state sync is visible without flooding.
       const openAuthored = authored.filter(i => i.state === 'open').sort(compareWorkItems)
@@ -2178,7 +2262,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
 
         const lowerLabels = effectiveLabels.map(l => l.toLowerCase())
         const isQuarantined = lowerLabels.includes('needs-human-review')
-        const checkFailed = lowerLabels.includes('issue-check-failed') || lowerLabels.includes('pr-check-failed')
+        const checkFailed = lowerLabels.includes(item.kind === 'issue' ? check.failed : 'pr-check-failed')
+        const published = item.kind === 'issue' && checkFailed ? getIssueCheck(item.number, login) : undefined
         const isDuplicate = lowerLabels.includes('duplicate')
         const issueVerifyRaw = item.kind === 'issue' ? publicVerification(item.number) : undefined
         const issueVerifyVerdict = issueVerifyRaw?.verdict
@@ -2214,7 +2299,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || lowerLabels.includes('conflict')
         )
         const conflictTargetBranch = options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch
-        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'full')).catch(() => undefined)
+        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'public')).catch(() => undefined)
         const pendingTargetDrafts = options.policyEngine.listDrafts('pending', 100).filter(d => {
           const dNum = Number(d.payload?.targetNumber)
           const dIsPull = Boolean(d.payload?.isPull)
@@ -2239,7 +2324,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || Boolean(latestGuardEvent?.blocked)
           || isGuardRateLimited
         )
-        const guardHoldSuffix = guardDraft ? '（待维护者复核）' : '（维护者已确认暂缓）'
+        const guardHoldSuffix = guardDraft ? '（待维护者复核）' : ''
         const scenarioDisplayName = (scenarioId?: string): string => {
           switch (scenarioId) {
             case 'intake_coarse_screening': return '入口安全风控与预检'
@@ -2256,9 +2341,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const pendingDraftWaitingReason = (() => {
           if (pendingTargetDrafts.length === 0) return undefined
           const labels = [...new Set(pendingTargetDrafts.map(d => scenarioDisplayName(d.scenarioId)))]
-          const maintainers = [...new Set(pendingTargetDrafts.flatMap(d => d.routedMaintainers ?? []).filter(Boolean))]
-          const who = maintainers.length > 0 ? `维护者（${maintainers.slice(0, 3).map(m => `@${m}`).join('、')}）` : '维护者'
-          return `已完成「${labels.join(' / ')}」，处理意见已暂存，正等待${who}确认执行。`
+          return `已完成「${labels.join(' / ')}」，处理意见已暂存，正等待维护者确认执行。`
         })()
         results.push({
           number: item.number,
@@ -2268,6 +2351,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           title: effectiveTitle,
           author: item.author,
           stage: effectiveStage,
+          ...(published?.status === 'failed' ? { remediationAction: published.action } : {}),
           statusSummary: isQuarantined
             ? '等待人工安全复核'
             : isGuardRateLimited
@@ -2300,7 +2384,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
                 ? '触发入口安全风控拦截，已暂缓自动化处理并转交维护者人工核验放行。'
                 : checkFailed
                   ? (remediationSummary
-                      ? `规范检查未通过（已打标 ${lowerLabels.includes('pr-check-failed') ? 'pr-check-failed' : 'issue-check-failed'}）：${remediationSummary}`
+                      ? `规范检查未通过（已打标 ${item.kind === 'pr' ? 'pr-check-failed' : check.failed}）：${remediationSummary}`
                       : '缺少必填环境/复现信息或模板字段，按模板编辑原帖正文后系统将自动复检')
                   : isDuplicate
                     ? (remediationSummary
@@ -2308,8 +2392,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
                         : '检测到与已有社区单据高度相似，请确认是否同根或提交独立根因说明')
                     : (isOutOfScope || isVerifyInvalid) && issueVerifyRaw?.summary
                       ? redactDiagnosticText(issueVerifyRaw.summary, 240)
-                      : targetTrace?.takeover?.active
-                        ? `已由维护者 @${targetTrace.takeover.takenOverBy} 人工接管处理${targetTrace.takeover.reason ? `（${targetTrace.takeover.reason}）` : ''}。`
+                      : isAnyBoundTicketTakenOver(undefined, item.number, item.kind === 'pr')
+                        ? '已由维护者人工接管处理。'
                         : hasPrReviewAction
                           ? `已发布 ${prReviewFeedback!.findingCount} 条 PR 评审意见（${prReviewFeedback!.reviewers.join('、')}）：${prReviewFeedback!.summary}`
                           : hasPrReviewApproved
@@ -2324,7 +2408,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
                                     ? pendingDraftWaitingReason
                                     : checkStatus?.state === 'pending'
                                       ? '平台 CI 门禁检查仍在进行中，等待最新回执返回。'
-                                      : openItemWaitingReason(effectiveAssignees, item.kind, effectiveLabels),
+                                      : openItemWaitingReason(effectiveAssignees, item.kind, effectiveLabels, check.passed),
           pendingApproverRoles: effectiveAssignees.length > 0
             ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
@@ -2773,9 +2857,13 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
       return alerts
     },
-    async listPlatformThreadComments(number: number, isPull: boolean) {
-      const forge = options.getForge()
-      return forge ? forge.comments(number, isPull).catch(() => []) : []
+    async listPlatformThreadComments(number, isPull) {
+      const forge = scopedThreadForge(options.getForge(), options.getRepository(), resolveHostPlatform())
+      return forge.comments(number, isPull)
+    },
+    async getPlatformThreadDetail(number, isPull) {
+      const forge = scopedThreadForge(options.getForge(), options.getRepository(), resolveHostPlatform())
+      return loadThreadDetail(forge, number, isPull)
     },
     async enrichDecisionCardProfiles(input) {
       const author = input.author?.trim()

@@ -7,6 +7,7 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
+import { cursorAt } from '../sources/poll.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
 
@@ -190,7 +191,22 @@ export class Store implements Repositories {
   saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] }): Settings {
     const settings = SettingsSchema.parse(value)
     return this.atomic(() => {
-      this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
+      // A switch can go off and back on while the GitCode watcher sleeps. Retire
+      // only the affected cursor in the same transaction as the settings change.
+      const savedAt = new Date().toISOString()
+      const before = this.settingsVersions.current()?.settings.sources?.gitcode
+      const after = settings.sources.gitcode
+      for (const [id, option] of [['issues', 'observeIssues'], ['pulls', 'observePulls']] as const) {
+        const wasOn = before?.enabled && before.config[option] === true
+        const enabled = after?.enabled && after.config[option] === true
+        if (wasOn === enabled && before?.config.repository === after?.config.repository) continue
+        const key = KV.gitcode.stream(id)
+        if (wasOn) this.delete(key)
+        if (enabled && this.get(KV.gitcode.since) && !this.get(key)) {
+          this.set(key, { since: cursorAt(savedAt), started: { [id]: savedAt } })
+        }
+      }
+      this.settingsVersions.save(revision => ({ ...record, revision, savedAt, settings }))
       if (record.block) this.set(KV.settings.block(record.block), this.blockRevision(record.block) + 1)
       return settings
     })

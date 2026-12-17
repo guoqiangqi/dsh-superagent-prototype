@@ -124,10 +124,7 @@ function redactStructuredInternalSubtrees(input: string): string {
   return parts.join('')
 }
 
-/** Redacts secrets and internal reputation metrics from CI/sandbox diagnostic snippets before contributor display. */
-export function redactDiagnosticText(rawText: string, maxChars = 280): string {
-  if (!rawText) return ''
-  let sanitized = rawText.replace(/<!--[\s\S]*?-->/g, ' ')
+function redactSensitiveFields(sanitized: string): string {
   for (const rule of SECRET_RULE_DEFS) {
     sanitized = sanitized.replace(cloneRegex(rule.regex), '[REDACTED_SECRET]')
   }
@@ -135,6 +132,26 @@ export function redactDiagnosticText(rawText: string, maxChars = 280): string {
   for (const pattern of INTERNAL_METRIC_PATTERNS) {
     sanitized = sanitized.replace(cloneRegex(pattern), '[REDACTED_INTERNAL_METRIC]')
   }
+  return sanitized
+}
+
+/** The original thread is Markdown. Preserve its layout and confirmed publication markers. */
+export function redactThreadText(text: string): string {
+  const publicText = text.replace(/<!--[\s\S]*?(?:-->|$)/g, marker => {
+    const id = /^<!-- dsh-superagent-confirm:(\S+) -->$/.exec(marker)?.[1]
+    return (id && isValidGovernanceMarkerId(id)) || SA_TRUSTED_PLUGIN_MARKERS.includes(marker) ? marker : ''
+  })
+  return redactSensitiveFields(publicText)
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED_SECRET]')
+    .replace(/['"]?\b(?:trustScore|burnoutRisk|burnout_risk|activeWipWeighted|active_wip_weighted|loadHeadroom|load_headroom|capacityVerified|capacity_verified|maintainerWorkload|maintainer_workload|workload)\b['"]?(?:\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,\s}]+))?/gi, '[REDACTED_INTERNAL_METRIC]')
+    .replace(/(?:^|(?<=[\s"'\x60(]))(?:\/(?:Users|home|root|private|var|tmp)\/|[A-Za-z]:[\\/])[^\s"'\x60)]*/g, '[REDACTED_PATH]')
+}
+
+/** Redacts secrets and internal reputation metrics from CI/sandbox diagnostic snippets before contributor display. */
+export function redactDiagnosticText(rawText: string, maxChars = 280): string {
+  if (!rawText) return ''
+  let sanitized = rawText.replace(/<!--[\s\S]*?-->/g, ' ')
+  sanitized = redactSensitiveFields(sanitized)
   sanitized = sanitized.replace(/\s+/g, ' ').trim()
   return sanitized.length > maxChars ? `${sanitized.slice(0, maxChars - 1)}…` : sanitized
 }

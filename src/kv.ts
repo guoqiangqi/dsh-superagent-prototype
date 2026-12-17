@@ -67,6 +67,8 @@ export const KV = {
    * These stay off the GitHub keys so issue 12 on one host is not issue 12 on the other.
    */
   gitcode: { since: record<string>('gitcode-since'),
+    /** One verified, expiring Twin Studio rehearsal. Never supplied by an issue body. */
+    twinFunnel: record<unknown>('twin-issue-funnel'),
     cursor: family<string, [number: string]>('gitcode-cursor:'),
     stream: family<{ since: string; started: Record<string, string> }, [stream: string]>('gitcode-stream:'),
     owner: family<{ login: string; sha?: string }, [number: string]>('gitcode-owner:'),
