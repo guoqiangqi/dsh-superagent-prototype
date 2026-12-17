@@ -1,4 +1,4 @@
-import { mountDecisionVisualizer, formatReviewCategory } from './decision-visualizer.mjs'
+import { mountDecisionVisualizer, formatReviewCategory, formatWorkflowStageLabel } from './decision-visualizer.mjs'
 import { buildAlertScopeKey, buildWorkspaceAlertSnapshot, evaluateAlerts, isEditing, createRenderGate, mergeAlertState } from './alert-engine.mjs'
 /**
  * Shared Client Controller for VS Code / Antigravity / OpenCode Sidebar Webview & Standalone IDE Split Preview (`app.mjs`).
@@ -1187,25 +1187,8 @@ function renderCrossRepoAlertBanner() {
   `
 }
 
-const STAGE_LABELS = {
-  I0: 'I0 提交接入',
-  I1: 'I1 规范检查与分诊',
-  I2: 'I2 方案与修复推进',
-  I3: 'I3 已关闭结单',
-  P0: 'P0 PR 接入',
-  P1: 'P1 准入检查',
-  P2: 'P2 查重与分诊',
-  P3: 'P3 构建与门禁',
-  P4: 'P4 实机验证',
-  P5: 'P5 代码评审',
-  P6: 'P6 整改复审',
-  P7: 'P7 待合入',
-  P8: 'P8 已合入/结单',
-}
-
 function formatStageBadge(stage) {
-  const code = String(stage || '').trim().toUpperCase()
-  return STAGE_LABELS[code] || code || ''
+  return formatWorkflowStageLabel(stage)
 }
 
 function matchesTargetFilter(kind, numbers) {
@@ -1314,6 +1297,7 @@ function renderActiveTab() {
     } else {
       renderAllReposWorkspaceTab(body)
     }
+    reconcileDecisionViewWithActiveList()
     return
   }
 
@@ -1338,6 +1322,7 @@ function renderActiveTab() {
       void switchToRepo(ALL_REPOS_VALUE, 'all-todos')
     })
   }
+  reconcileDecisionViewWithActiveList()
 }
 
 const ICONS = {
@@ -1394,9 +1379,9 @@ function resolveNoticeIntent(n) {
 
 function renderNoticeIntentPill(n) {
   const intent = resolveNoticeIntent(n)
-  if (intent === 'decision') return '<span class="intent-pill intent-decision">需维护者决策</span>'
-  if (intent === 'modify') return '<span class="intent-pill intent-modify">需修改处理</span>'
-  return '<span class="intent-pill intent-fyi">仅知会 · 无需操作</span>'
+  if (intent === 'decision') return '<span class="intent-pill intent-decision">需决策</span>'
+  if (intent === 'modify') return '<span class="intent-pill intent-modify">需修改</span>'
+  return '<span class="intent-pill intent-fyi">仅知会</span>'
 }
 
 function renderNoticeNextStepHtml(n) {
@@ -1416,7 +1401,7 @@ function noticeTone(n, isRead) {
 }
 
 /** Single flat list row shared by all inbox-like views. `meta` entries are pre-escaped HTML. */
-function renderInboxRow({ singleTarget, alertId, tone, title, time, meta = [], summary, detailHtml = '', actions = '' }) {
+function renderInboxRow({ singleTarget, alertId, tone, title, subtitle = '', time, meta = [], summary, detailHtml = '', actions = '' }) {
   return `
     <article${singleTarget ? ' data-decision-row="single"' : ''} class="inbox-row tone-${esc(tone)}"${alertId ? ` data-alert-id="${esc(alertId)}"` : ''}>
       <span class="inbox-dot" aria-hidden="true"></span>
@@ -1425,6 +1410,7 @@ function renderInboxRow({ singleTarget, alertId, tone, title, time, meta = [], s
           <span class="inbox-title">${esc(title)}</span>
           ${time ? `<span class="inbox-time">${esc(time)}</span>` : ''}
         </div>
+        ${subtitle ? `<div class="inbox-target-title" title="${esc(subtitle)}">${esc(subtitle)}</div>` : ''}
         ${meta.length ? `<div class="inbox-meta">${meta.filter(Boolean).join('<span class="sep">·</span>')}</div>` : ''}
         ${summary ? `<div class="inbox-summary">${esc(summary)}</div>` : ''}
         ${detailHtml}
@@ -1740,6 +1726,7 @@ function renderAllReposNotificationsTab(container) {
       void switchToRepo(btn.dataset.enterRepo, btn.dataset.enterTab || 'notices')
     })
   })
+  reconcileDecisionViewWithActiveList()
 }
 
 // ============================================================================
@@ -2705,6 +2692,18 @@ function renderNotificationsTab(container) {
     </div>
   `
 
+  const noticeFocusFor = (n) => {
+    const text = `${n.title || ''} ${n.summary || ''}`
+    if (n.category === 'pr_review_feedback') return { stepId: 'review', stepLabel: 'AI 代码检视' }
+    if (n.category === 'ci_failure_alert') return { stepId: 'ci-doctor', stepLabel: 'CI 失败诊断' }
+    if (n.category === 'assigned_to_me') return { stepId: 'workflow-triage', stepLabel: '维护者分诊推荐' }
+    if (/频控|安全风控|准入风控/.test(text)) return { stepId: 'intake-guard', stepLabel: '准入风控检查' }
+    if (/同根|重复/.test(text)) return { stepId: 'intake-dedup', stepLabel: '同根查重与归并' }
+    if (/规范检查|issue-check|pr-check|模板/.test(text)) {
+      return n.targetKind === 'pr' ? { stepId: 'pr-check', stepLabel: 'PR 规范检查' } : { stepId: 'issue-check', stepLabel: 'Issue 规范检查' }
+    }
+    return null
+  }
   const renderNoticeGroup = (group, isRead) => {
     const n = group.primary
     const bundledIds = group.bundledIds || [n.notificationId]
@@ -2713,12 +2712,19 @@ function renderNotificationsTab(container) {
     const targetRef = n.targetKind !== 'repo' && n.targetNumber ? `${n.targetKind === 'pr' ? 'PR' : 'Issue'} #${n.targetNumber}` : ''
     const noticeRepo = n.repository || state.notificationsFeed?.repository || state.repo
     const noticePlatform = resolveRepoPlatform(noticeRepo, n.platform || state.notificationsFeed?.platform || state.viewer?.platform)
+    const stageBadgeText = n.stage ? formatStageBadge(n.stage) : ''
+    const titleHasStage = Boolean(stageBadgeText && String(n.title || '').includes(stageBadgeText))
+    const titleHasTargetRef = Boolean(targetRef && String(n.title || '').includes(targetRef))
+    const rawTargetTitle = String(n.targetTitle || '').trim()
+    const subtitle = rawTargetTitle && !String(n.title || '').includes(rawTargetTitle) ? rawTargetTitle : ''
+    const catLabel = noticeCategoryLabel(n)
+    const showCatLabel = Boolean(catLabel && catLabel !== '提交已受理' && !String(n.title || '').includes(catLabel))
     const aggregatedHistoryHtml = history.length > 0
       ? `<details class="review-more" style="margin-top:4px;"><summary>已聚合 ${esc(history.length + 1)} 条同事项进展（展开历史）</summary><ul class="signal-list" style="margin-top:4px;">${history.map(h => `<li><strong>${esc(formatShortTime(h.timestamp))}</strong> · ${esc(noticeCategoryLabel(h))} · ${esc(h.title)}${h.summary ? ` — ${esc(h.summary)}` : ''}</li>`).join('')}</ul></details>`
       : ''
     const detailHtml = `${renderNoticeNextStepHtml(n)}${aggregatedHistoryHtml}`
     const actions = `
-      ${decisionButton(n.targetKind, n.targetNumber, noticeRepo, undefined, noticePlatform)}
+      ${decisionButton(n.targetKind, n.targetNumber, noticeRepo, undefined, noticePlatform, noticeFocusFor(n))}
       ${targetRef ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(bundledIds.join('||'))}">${ICONS.check}已知晓</button>` : ''}
     `
@@ -2727,12 +2733,14 @@ function renderNotificationsTab(container) {
       alertId: n.notificationId,
       tone,
       title: n.title,
+      subtitle,
       time: formatShortTime(n.timestamp),
       meta: [
         renderNoticeIntentPill(n),
-        renderRepoWithPlatformHtml(noticeRepo, noticePlatform, { short: true }),
-        `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(noticeCategoryLabel(n))}</span>`,
-        targetRef ? esc(targetRef) : '',
+        stageBadgeText && !titleHasStage ? `<span class="stage-pill">${esc(stageBadgeText)}</span>` : '',
+        twinPlugin ? '' : renderRepoWithPlatformHtml(noticeRepo, noticePlatform, { short: true }),
+        showCatLabel ? `<span class="${tone === 'urgent' ? 'flag-urgent' : tone === 'success' ? 'flag-success' : ''}">${esc(catLabel)}</span>` : '',
+        targetRef && !titleHasTargetRef ? esc(targetRef) : '',
         history.length > 0 ? `<span class="tag">聚合 ${esc(history.length + 1)} 条</span>` : '',
       ],
       summary: n.summary,
@@ -4076,31 +4084,105 @@ function decisionButton(kind, number, repository = '', label = '决策轨迹与�
     : ''
   return `<button class="btn compact decision-pill ${selectedDecision?.key === key && (!targetRepo || selectedDecision?.repository === targetRepo) ? 'decision-selected' : ''}" type="button" data-open-decision="${key}"${repoAttr}${platform ? ` data-open-decision-platform="${esc(platform)}"` : ''}${focusAttrs}>${esc(label)}</button>`
 }
+function readFocusFromTrigger(trigger) {
+  if (!trigger?.dataset) return null
+  if (!trigger.dataset.focusStepId && !trigger.dataset.focusScenarioId && !trigger.dataset.focusStepLabel) return null
+  return {
+    stepId: trigger.dataset.focusStepId || '',
+    scenarioId: trigger.dataset.focusScenarioId || '',
+    stepLabel: trigger.dataset.focusStepLabel || '',
+  }
+}
+function sameDecisionFocus(a, b) {
+  return (a?.stepId || '') === (b?.stepId || '')
+    && (a?.scenarioId || '') === (b?.scenarioId || '')
+    && (a?.stepLabel || '') === (b?.stepLabel || '')
+}
+function findMatchingDecisionTrigger(selection) {
+  if (!selection) return null
+  const body = document.getElementById('sidebarBody')
+  if (!body) return null
+  const buttons = [...body.querySelectorAll('[data-open-decision]')]
+  return buttons.find(b =>
+    b.dataset.openDecision === selection.key
+    && (!b.dataset.openDecisionRepo || !selection.repository || b.dataset.openDecisionRepo === selection.repository),
+  ) ?? null
+}
+function syncDecisionSelectionHighlight() {
+  document.querySelectorAll('.decision-active-row').forEach(el => el.classList.remove('decision-active-row'))
+  document.querySelectorAll('[data-open-decision]').forEach(b => {
+    const matched = Boolean(
+      selectedDecision
+      && b.dataset.openDecision === selectedDecision.key
+      && (!b.dataset.openDecisionRepo || !selectedDecision.repository || b.dataset.openDecisionRepo === selectedDecision.repository),
+    )
+    b.classList.toggle('decision-selected', matched)
+    if (matched) {
+      b.closest('[data-decision-row="single"], .collab-card, .inbox-row')?.classList.add('decision-active-row')
+    }
+  })
+}
+function reconcileDecisionViewWithActiveList() {
+  if (!selectedDecision) return
+  if (!selectedDecision.boundToList) {
+    const matched = findMatchingDecisionTrigger(selectedDecision)
+    if (matched) {
+      selectedDecision.boundToList = true
+      syncDecisionSelectionHighlight()
+    }
+    return
+  }
+  if (['precheck', 'contract', 'policy'].includes(state.activeTab)) {
+    clearDecisionView()
+    return
+  }
+  const matchedTrigger = findMatchingDecisionTrigger(selectedDecision)
+  if (!matchedTrigger) {
+    clearDecisionView()
+    return
+  }
+  syncDecisionSelectionHighlight()
+  const nextFocus = readFocusFromTrigger(matchedTrigger)
+  const focusChanged = !sameDecisionFocus(selectedDecision.focus, nextFocus)
+  if (!vscodeApi && focusChanged) {
+    void openDecisionView(
+      selectedDecision.kind,
+      selectedDecision.number,
+      undefined,
+      matchedTrigger.dataset.openDecisionRepo || selectedDecision.repository,
+      matchedTrigger.dataset.openDecisionPlatform || selectedDecision.platform,
+      nextFocus,
+      { silent: true, boundToList: true },
+    )
+  }
+}
 function clearDecisionView() {
   ++decisionSeq
   selectedDecision = null
   decisionRenderer?.clear()
   document.getElementById('decisionStage')?.classList.remove('decision-open')
   document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.remove('decision-selected'))
+  document.querySelectorAll('.decision-active-row').forEach(el => el.classList.remove('decision-active-row'))
 }
 function closeDecisionView() { clearDecisionView(); decisionTrigger?.focus?.(); decisionTrigger = null }
-async function openDecisionView(kind, number, trigger, repoOverride = '', platformOverride = '', focus = null) {
+async function openDecisionView(kind, number, trigger, repoOverride = '', platformOverride = '', focus = null, opts = {}) {
   const num = Number(number)
   const targetRepo = String(repoOverride || (state.repo && state.repo !== ALL_REPOS_VALUE ? state.repo : '')).trim()
   if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1 || !targetRepo) return
   if (trigger) decisionTrigger = trigger
   const seq = ++decisionSeq
   const context = captureActionContext()
-  selectedDecision = { kind, number: num, repository: targetRepo, platform: platformOverride, focus: focus || null, key: `${kind}:${num}`, context }
-  document.querySelectorAll('[data-open-decision]').forEach(b => b.classList.toggle(
-    'decision-selected',
-    b.dataset.openDecision === selectedDecision.key && (!b.dataset.openDecisionRepo || b.dataset.openDecisionRepo === targetRepo),
-  ))
+  const silent = Boolean(opts.silent)
+  const boundToList = opts.boundToList !== undefined
+    ? Boolean(opts.boundToList)
+    : Boolean(trigger && trigger.closest?.('#sidebarBody'))
+  selectedDecision = { kind, number: num, repository: targetRepo, platform: platformOverride, focus: focus || null, key: `${kind}:${num}`, context, boundToList }
+  syncDecisionSelectionHighlight()
   if (vscodeApi) { vscodeApi.postMessage({ type: 'openDecisionInspector', repository: targetRepo, kind, number: num, ...(focus ? { focus } : {}) }); return }
   const stage = document.getElementById('decisionStage')
   stage?.classList.add('decision-open')
-  if (twinPlugin) trigger?.scrollIntoView?.({ block: 'nearest' })
-  if (stage) stage.innerHTML = '<p class="decision-empty" role="status">正在加载决策轨迹…</p>'
+  if (!silent && twinPlugin) trigger?.scrollIntoView?.({ block: 'nearest' })
+  if (!silent && stage) stage.innerHTML = '<p class="decision-empty" role="status">正在加载决策轨迹…</p>'
   try {
     const view = await apiFetch(`/gateway/api/items/${kind}/${num}/decision-view`, { repoOverride: targetRepo })
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
@@ -4108,10 +4190,12 @@ async function openDecisionView(kind, number, trigger, repoOverride = '', platfo
       ? { ...view, platform: platformOverride || resolveRepoPlatform(view.repository || targetRepo) || undefined }
       : view
     decisionRenderer?.update(enrichedView, { focus: focus || undefined })
-    if (twinPlugin) {
-      if (stage) stage.scrollTop = 0
-      trigger?.scrollIntoView?.({ block: 'nearest' })
-    } else stage?.querySelector('[data-decision-close]')?.focus()
+    if (!silent) {
+      if (twinPlugin) {
+        if (stage) stage.scrollTop = 0
+        trigger?.scrollIntoView?.({ block: 'nearest' })
+      } else stage?.querySelector('[data-decision-close]')?.focus()
+    }
   } catch (error) {
     if (seq !== decisionSeq || !actionContextCurrent(context)) return
     if (stage) stage.innerHTML = `<div class="decision-empty"><p>${esc(error?.message || '决策轨迹加载失败')}</p><div style="display:flex;gap:8px;justify-content:center;margin-top:12px;"><button class="btn" type="button" data-decision-refresh>重试</button><button class="btn" type="button" data-decision-close>关闭</button></div></div>`

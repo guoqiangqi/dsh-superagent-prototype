@@ -1624,6 +1624,19 @@ details.inbox-section > summary:hover { color: var(--ca-fg); }
   overflow: hidden;
 }
 .tone-read .inbox-title { font-weight: 400; color: var(--ca-muted); }
+.inbox-target-title {
+  font-size: 11.5px;
+  color: var(--ca-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.35;
+}
+.decision-active-row {
+  border-color: rgba(56, 139, 253, 0.72) !important;
+  box-shadow: inset 3px 0 0 var(--ca-blue);
+  background: rgba(56, 139, 253, 0.08);
+}
 .inbox-time { font-size: 11px; color: var(--ca-dim); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .inbox-meta {
   display: flex;

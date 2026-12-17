@@ -5861,7 +5861,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     const feed = await svc.getRoleNotifications('pat-submitter-t49')
     const submittedNotice = feed.items.find(n => n.targetNumber === issueNum && n.category === 'submission_received')
     assert.ok(submittedNotice, 'submitter must receive submission_received notification immediately after submitting Issue/PR')
-    assert.match(submittedNotice!.title, /已收到你提交的 Issue #509/)
+    assert.match(submittedNotice!.title, /Issue #509 已受理/)
+    assert.match(submittedNotice!.summary, /结论：/)
 
     // 2. SA-configured token resolves directly without external API call; SA fallback grants maintainer (unless active candidate)
     const callsBeforeSa = externalApiCalls

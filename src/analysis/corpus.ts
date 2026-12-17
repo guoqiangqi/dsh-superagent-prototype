@@ -1060,6 +1060,24 @@ export class CorpusStore {
     })
   }
 
+  /** Removes a single deleted/ghost item from `corpus_item`, `corpus_fts`, and `corpus_signal`. */
+  deleteItem(source: string, repo: string, pull: boolean, number: number): void {
+    if (this.closed) return
+    const kind = pull ? 'pull' : 'issue'
+    this.db.exec('BEGIN')
+    try {
+      const rows = this.db.prepare('SELECT rowid FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?').all(source, repo, kind, number) as { rowid: number }[]
+      const delFts = this.db.prepare('DELETE FROM corpus_fts WHERE rowid = ?')
+      for (const r of rows) delFts.run(r.rowid)
+      this.db.prepare('DELETE FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?').run(source, repo, kind, number)
+      this.db.prepare('DELETE FROM corpus_signal WHERE source = ? AND repo = ? AND kind = ? AND number = ?').run(source, repo, kind, number)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   /** Clears indexed items and sync cursors (preserving historical dedup metrics) so a fresh backfill can run. */
   reset(source?: string, repo?: string): void {
     if (this.closed) return

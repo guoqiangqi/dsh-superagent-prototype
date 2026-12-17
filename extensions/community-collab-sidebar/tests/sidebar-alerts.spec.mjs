@@ -1487,10 +1487,10 @@ test('secondary Issue/PR filter filters pending items, renders approval content 
     }
     h.app.renderActiveTab()
 
-    // Verify human-readable stage & concrete approval content are rendered
+    // Verify swimlane-aligned stage & concrete approval content are rendered
     const bodyHtml = h.document.querySelector('#sidebarBody').innerHTML
-    assert.match(bodyHtml, /I1 规范检查与分诊/)
-    assert.match(bodyHtml, /P5 代码评审/)
+    assert.match(bodyHtml, /I1 · Issue 分诊派单/)
+    assert.match(bodyHtml, /P5 · AI 代码检视/)
     assert.match(bodyHtml, /标签 \+issue-check-failed/)
     assert.match(bodyHtml, /缺少复现步骤与环境版本信息/)
 
@@ -1578,9 +1578,9 @@ test('notifications tab distinguishes decision / modify / fyi pills, hides next-
     h.app.renderActiveTab()
 
     const bodyHtml = h.document.querySelector('#sidebarBody').innerHTML
-    assert.match(bodyHtml, /intent-decision[^>]*>需维护者决策/)
-    assert.match(bodyHtml, /intent-modify[^>]*>需修改处理/)
-    assert.match(bodyHtml, /intent-fyi[^>]*>仅知会 · 无需操作/)
+    assert.match(bodyHtml, /intent-decision[^>]*>需决策/)
+    assert.match(bodyHtml, /intent-modify[^>]*>需修改/)
+    assert.match(bodyHtml, /intent-fyi[^>]*>仅知会/)
     assert.match(bodyHtml, /下一步决策：.*请维护者核对门禁并合入/)
     assert.match(bodyHtml, /下一步修改：.*请按评审意见修改代码并重新推送/)
     assert.doesNotMatch(bodyHtml, /不应渲染的提示/, 'fyi notifications must never display next-step box')
@@ -2175,5 +2175,51 @@ test('a surrounding disclosure allows row clicks, a disclosure inside the row do
     }
     assert.equal(requests.length, 2)
     assert.ok(requests.every(url => url.endsWith('/items/pr/7/decision-view')))
+  } finally { window.close() }
+})
+
+test('decision view links tightly with active list: switches on click, auto-closes when item disappears or tab switches', async () => {
+  const h = domHarness()
+  const { window, document, app } = h
+  try {
+    const requested = []
+    window.fetch = async url => {
+      requested.push(String(url))
+      const m = /\/items\/(issue|pr)\/(\d+)\/decision-view/.exec(String(url))
+      return Response.json(decisionFixture({ kind: m?.[1] || 'pr', number: Number(m?.[2] || 7), title: `Item #${m?.[2] || 7}` }))
+    }
+    setWork(h, [
+      { ...workItem(7), statusSummary: '存在前置规范检查阻塞', waitingReason: '缺少关联 Issue' },
+      { ...workItem(8), statusSummary: '存在前置规范检查阻塞', waitingReason: '描述过短' },
+    ])
+    app.renderActiveTab()
+
+    // Click item #7 -> opens decision view and highlights row #7
+    const btn7 = document.querySelector('[data-open-decision="pr:7"]')
+    btn7.click()
+    await tick()
+    assert.ok(document.querySelector('#decisionStage.decision-open'))
+    assert.ok(btn7.closest('[data-decision-row="single"]').classList.contains('decision-active-row'))
+
+    // Switch to item #8 -> switches decision view and moves active highlight to #8
+    const btn8 = document.querySelector('[data-open-decision="pr:8"]')
+    btn8.click()
+    await tick()
+    assert.ok(requested.some(u => u.includes('/items/pr/8/decision-view')))
+    assert.ok(!btn7.closest('[data-decision-row="single"]').classList.contains('decision-active-row'))
+    assert.ok(btn8.closest('[data-decision-row="single"]').classList.contains('decision-active-row'))
+
+    // Remove item #8 (e.g. closed/resolved) -> decision view auto-closes
+    setWork(h, [{ ...workItem(7), statusSummary: '存在前置规范检查阻塞', waitingReason: '缺少关联 Issue' }])
+    app.renderActiveTab()
+    assert.ok(!document.querySelector('#decisionStage.decision-open'), 'evidence card must auto-close when active item leaves the list')
+
+    // Re-open item #7, then switch to non-item tab ('precheck') -> decision view auto-closes
+    document.querySelector('[data-open-decision="pr:7"]').click()
+    await tick()
+    assert.ok(document.querySelector('#decisionStage.decision-open'))
+    app.state.activeTab = 'precheck'
+    app.renderActiveTab()
+    assert.ok(!document.querySelector('#decisionStage.decision-open'), 'evidence card must auto-close on non-item tabs')
   } finally { window.close() }
 })

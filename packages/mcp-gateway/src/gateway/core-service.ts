@@ -1,7 +1,7 @@
 import { issueCheckLabels } from './published-issue-check.ts'
 import { isDocumentationIssue } from '../../../policy-engine/src/adapters/dsh-sa/issue-verification.ts'
 import { matchIssueTemplate } from './issue-template-match.ts'
-import { compareNotifications, compareWorkItems, effectiveItemStage, parseTimestampMs } from './workflow-presentation.ts'
+import { compareNotifications, compareWorkItems, effectiveItemStage, formatWorkflowStageLabel, parseTimestampMs } from './workflow-presentation.ts'
 import { buildPublicItemDecisionView, buildFullItemDecisionView } from './item-decision-view.ts'
 import type { IndexedCommunityItem, TargetCollaborationSignals } from '../bridges/sa-runtime-host.ts'
 import type { ItemDecisionView, TargetDecisionTrace } from '../types.ts'
@@ -2163,10 +2163,21 @@ export class CommunityMcpGatewayService {
       )
 
       // Legacy hosts may include the stage suffix in the summary as well.
-      const statusSummary = st.statusSummary.replace(/\s*[（(](?:当前阶段\s*)?[IP]\d+[)）]\s*$/, '')
+      const statusSummary = st.statusSummary.replace(/\s*[（(](?:当前阶段\s*)?[IP]\d+[)）]\s*$/, '').trim()
+      const stageLabel = formatWorkflowStageLabel(st.stage) || st.stage
       // Avoid emitting a duplicate receipt card when a more specific intake/gate status notice
       // (guard hold, remediation block, or gate unblocked) already reports the exact same state.
       if (st.prReviewFeedback || (!isGuardOnlyHold && !willEmitRemediate && !willEmitUnblocked)) {
+        const conciseWait = st.waitingReason
+          .replace(/^Issue\s*已进入自动化治理队列[，,。]?\s*/i, '')
+          .replace(/^PR\s*已进入自动化治理队列[，,。]?\s*/i, '')
+          .trim()
+        const leadStatus = statusSummary && !/^(?:Issue|PR)\s*已提交$/i.test(statusSummary)
+          ? `${statusSummary}（${stageLabel}）`
+          : `已受理并进入 ${stageLabel}`
+        const conclusionText = st.prReviewFeedback
+          ? `结论：已进入 ${stageLabel}，代码评审意见已生成。`
+          : `结论：${leadStatus}${conciseWait ? `；${conciseWait}` : ''}`
         pushNotice({
           notificationId: `submitted:${st.kind}:${st.number}`,
           category: 'submission_received',
@@ -2175,11 +2186,10 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `已收到你提交的 ${label}：${st.title}`,
+          stage: st.stage,
+          title: `${label} 已受理 · ${stageLabel}`,
           // Keep receipt text distinct from the dedicated review notice, including after a refresh.
-          summary: st.prReviewFeedback
-            ? `PR 已提交（当前阶段 ${st.stage}）。`
-            : `${statusSummary}（当前阶段 ${st.stage}）。${st.waitingReason}`,
+          summary: conclusionText,
           ...(!st.prReviewFeedback ? { recommendedAction: st.nextContributorAction } : {}),
           timestamp: ts,
           repository: repo,
@@ -2198,6 +2208,7 @@ export class CommunityMcpGatewayService {
           targetKind: 'pr',
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: st.stage,
           title: needFix
             ? `PR #${st.number} 评审要求修改，需处理`
             : `PR #${st.number} 评审知会 · ${fb.verdictLabel}`,
@@ -2219,8 +2230,9 @@ export class CommunityMcpGatewayService {
           targetKind: 'pr',
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: st.stage,
           title: `PR #${st.number} CI 门禁失败（${ci.jobName} · ${ci.category}）`,
-          summary: `CI 作业 ${ci.jobName} 失败，诊断分类：${ci.category}。`,
+          summary: `结论：CI 作业 ${ci.jobName} 失败（${ci.category}），请按建议修复。`,
           recommendedAction: redactDiagnosticText(ci.suggestedFix, 180),
           localCodingAgentCommand: ci.localCodingAgentCommand,
           timestamp: ts,
@@ -2249,8 +2261,9 @@ export class CommunityMcpGatewayService {
           targetKind: 'pr',
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: st.stage,
           title: `PR #${st.number} 与目标分支 ${targetBranch} 存在合并冲突`,
-          summary: `当前分支与目标分支 ${targetBranch} 存在冲突，无法自动合并。`,
+          summary: `结论：当前分支与目标分支 ${targetBranch} 存在冲突，无法自动合并。`,
           recommendedAction: `请在本地同步 ${targetBranch} 分支、解决冲突并强制推送分支更新。`,
           localCodingAgentCommand: st.mergeConflictAction?.localCodingAgentCommand ?? `@community-collab 目标 platform=${this.host.platform ?? 'gitcode'} repository=${repo} PR #${st.number}：请先核对目标仓库一致，执行 git fetch origin && git rebase origin/${targetBranch}，解决合并冲突并跑通单测后推送更新`,
           timestamp: ts,
@@ -2270,20 +2283,21 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: st.stage,
           title: isGuardRateLimited
-            ? `${label} 触发准入提交频控暂缓（${confirmedByMaintainer ? '维护者已确认' : '知会'}）`
-            : `${label} 触发入口安全风控，${confirmedByMaintainer ? '维护者已确认暂缓' : '已转交维护者复核（知会）'}`,
-          summary: st.waitingReason,
+            ? `${label} 触发提交频控（${confirmedByMaintainer ? '维护者已确认' : '已自动拦停'}）`
+            : `${label} 触发入口安全风控（${confirmedByMaintainer ? '维护者已确认暂缓' : '已转维护者复核'}）`,
+          summary: `结论：${st.waitingReason}`,
           timestamp: ts,
           repository: repo,
         })
       } else if (willEmitRemediate) {
         const verificationOnly = verifyNeedsAttention && !hasBlockingLabel && !hasActiveConfirmBlockReceipt
         const blockedTitle = lowerLabels.includes('duplicate')
-          ? `${label} 已标记为重复事项`
+          ? `${label} 命中重复事项`
           : verificationOnly
-            ? `${label} 初步判断：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
-            : `${label} 存在前置检查阻塞`
+            ? `${label} 核验结论：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
+            : `${label} 规范检查未通过，需补充`
         pushNotice({
           notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => [issueLabels.failed, 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
           category: 'check_remediation_required',
@@ -2293,10 +2307,13 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: st.stage,
           title: blockedTitle,
           summary: hasActiveConfirmBlockReceipt
-            ? '维护者已确认前置规范检查未通过。'
-            : verificationOnly ? st.statusSummary : `${label} 存在前置检查阻塞，当前阶段 ${st.stage}。`,
+            ? '结论：维护者已确认前置规范检查未通过，请按要求补齐。'
+            : verificationOnly
+              ? `结论：${statusSummary}`
+              : `结论：${st.waitingReason || `前置检查未通过（${stageLabel}）`}`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2310,8 +2327,9 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `${label} 前置检查已通过，正在推进中`,
-          summary: `前置规范检查已通过并放行，当前处于阶段 ${st.stage}，后续流程将自动同步`,
+          stage: st.stage,
+          title: `${label} 规范检查通过 · ${stageLabel}`,
+          summary: `结论：前置规范检查已通过并放行，已进入 ${stageLabel} 自动推进。`,
           timestamp: ts,
           repository: repo,
         })
@@ -2357,7 +2375,8 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `${label} ${waitDesc}`,
-          summary: `${label} ${waitDesc}，当前阶段 ${st.stage}。`,
+          stage: st.stage,
+          summary: `结论：${waitDesc}（${stageLabel}）。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,

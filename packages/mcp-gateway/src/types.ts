@@ -481,6 +481,8 @@ export interface RoleNotificationItem {
   readonly targetKind: 'issue' | 'pr' | 'repo'
   readonly targetNumber?: number
   readonly targetTitle?: string
+  /** Optional workflow stage aligned to the swimlane definitions (`I0-I3`, `P0-P8`). */
+  readonly stage?: WorkflowStage
   readonly title: string
   readonly summary: string
   readonly recommendedAction?: string

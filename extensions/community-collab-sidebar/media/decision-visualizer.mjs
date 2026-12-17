@@ -2,10 +2,24 @@
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 const statusLabels = { done: '已完成', running: '执行中', pending_approval: '待维护者审发', blocked: '门禁阻断', skipped: '已跳过', unknown: '未知或未观测', idle: '待进入' }
 const levelLabels = { community: '社区级', repository: '仓库级', plugin: '插件策略' }
-const stageLabels = {
-  I0: 'I0 · 入口初筛', I1: 'I1 · 分诊与复现', I2: 'I2 · 核验与修复', I3: 'I3 · 已闭环',
-  P0: 'P0 · 准入预检', P1: 'P1 · 查重与评估', P2: 'P2 · 资源调度', P3: 'P3 · CI 编排',
-  P4: 'P4 · CI 门禁验证', P5: 'P5 · AI 代码检视', P6: 'P6 · 增量复审交互', P7: 'P7 · 人工终审待合', P8: 'P8 · 合入与交付闭环',
+export const WORKFLOW_STAGE_LABELS = Object.freeze({
+  I0: 'I0 · Issue 准入查重',
+  I1: 'I1 · Issue 分诊派单',
+  I2: 'I2 · Issue 辅助修复',
+  I3: 'I3 · 验收与交付闭环',
+  P0: 'P0 · PR 准入查重',
+  P1: 'P1 · PR 评估调度',
+  P2: 'P2 · PR 评估调度',
+  P3: 'P3 · CI 编排',
+  P4: 'P4 · CI 门禁验证',
+  P5: 'P5 · AI 代码检视',
+  P6: 'P6 · AI 代码检视',
+  P7: 'P7 · PR 合入验收',
+  P8: 'P8 · PR 合入验收与交付闭环',
+})
+export function formatWorkflowStageLabel(stage) {
+  const key = String(stage || '').trim().toUpperCase()
+  return WORKFLOW_STAGE_LABELS[key] || stage || ''
 }
 function renderStageLabel(stage, swimlanes) {
   const key = String(stage || '').trim().toUpperCase()
@@ -14,7 +28,7 @@ function renderStageLabel(stage, swimlanes) {
     const terminal = cards.find(c => c?.id === 'terminal')
     if (terminal?.title) return `${key} · ${terminal.title}`
   }
-  return stageLabels[key] || stage || '—'
+  return WORKFLOW_STAGE_LABELS[key] || stage || '—'
 }
 const platformLabels = { github: 'GitHub', gitcode: 'GitCode', atomgit: 'AtomGit' }
 function renderPlatformTag(platform) {

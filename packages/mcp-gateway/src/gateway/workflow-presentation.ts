@@ -4,6 +4,32 @@ import type { ContributorWorkItemStatus, RoleNotificationItem } from '../types.t
 
 const VALID_STAGE_SET: ReadonlySet<string> = new Set<string>(WORKFLOW_STAGES)
 
+/**
+ * Single-source-of-truth workflow stage labels aligned directly to swimlane definitions:
+ * - Issue swimlanes: Issue 准入查重 -> Issue 沙箱复现 / Issue 分诊派单 -> Issue 辅助修复 -> 验收与交付闭环
+ * - PR swimlanes:    PR 准入查重 -> PR 评估调度 -> AI 代码检视 -> CI 智能编排 -> PR 合入验收与交付闭环
+ */
+export const WORKFLOW_STAGE_LABELS: Readonly<Record<WorkflowStage, string>> = Object.freeze({
+  I0: 'I0 · Issue 准入查重',
+  I1: 'I1 · Issue 分诊派单',
+  I2: 'I2 · Issue 辅助修复',
+  I3: 'I3 · 验收与交付闭环',
+  P0: 'P0 · PR 准入查重',
+  P1: 'P1 · PR 评估调度',
+  P2: 'P2 · PR 评估调度',
+  P3: 'P3 · CI 编排',
+  P4: 'P4 · CI 门禁验证',
+  P5: 'P5 · AI 代码检视',
+  P6: 'P6 · AI 代码检视',
+  P7: 'P7 · PR 合入验收',
+  P8: 'P8 · PR 合入验收与交付闭环',
+})
+
+export function formatWorkflowStageLabel(stage?: string): string {
+  const key = String(stage ?? '').trim().toUpperCase()
+  return (WORKFLOW_STAGE_LABELS as Record<string, string>)[key] ?? (stage || '')
+}
+
 export function parseTimestampMs(value?: string): number {
   const ms = Date.parse(value ?? '')
   return Number.isFinite(ms) ? ms : 0

@@ -257,9 +257,11 @@ export class DedupDispatch {
       : config
     let decision = decideDedup({ current, candidates, judgment, settings: effectiveConfig })
 
-    // Live target verification before mutating/closing so stale local index entries never cause wrong closes or comments.
+    // Live target verification before mutating/closing so stale/deleted local index entries never cause wrong closes or silent misses.
     if (decision.target && (decision.verdict === 'duplicate' || decision.verdict === 'consolidate')) {
-      decision = await this.verifyLiveTarget(forge, current, decision, effectiveConfig)
+      decision = await this.verifyLiveTarget(forge, current, decision, effectiveConfig, candidates)
+    } else if (decision.verdict === 'related' && decision.related.length > 0) {
+      decision = await this.verifyLiveRelated(forge, current, decision, candidates)
     }
 
     const compiledPolicy = this.policyEngine?.getCompiled(forge.repository)
@@ -386,7 +388,8 @@ export class DedupDispatch {
 
   /**
    * Re-checks the chosen target item against the live Forge before executing a duplicate/consolidate action.
-   * - If the target disappeared or cannot be loaded, safely falls back to `accept`.
+   * - If the target disappeared (e.g. deleted on Forge), evicts the ghost entry from `corpus.sqlite` and falls back
+   *   to verifying the next live candidate as a Maintainer-reviewed `related` match instead of silently dropping to `accept`.
    * - If `consolidate` was chosen but the target is no longer open, downgrades to `duplicate` (without target comment) or `related`.
    */
   private async verifyLiveTarget(
@@ -394,12 +397,59 @@ export class DedupDispatch {
     current: CorpusItem,
     decision: DedupDecision,
     settings: DedupSettings,
+    allCandidates: readonly { readonly item: CorpusItem; readonly score: number }[] = [],
   ): Promise<DedupDecision> {
     const target = decision.target!
     let live
     try {
       live = await forge.load(target.number, target.pull, this.signal)
     } catch {
+      // Evict stale/deleted ghost item from local corpus so future searches never hit it again.
+      this.corpus.deleteItem(forge.source, forge.repository, target.pull, target.number)
+      const dupLabel = settings.duplicateLabel.toLowerCase()
+      const seen = new Set<string>([`${target.pull ? 'pull' : 'issue'}:${target.number}`, `${current.pull ? 'pull' : 'issue'}:${current.number}`])
+      const fallbackPool: CorpusItem[] = []
+      for (const cand of [...decision.related, ...allCandidates.map(c => c.item)]) {
+        const k = `${cand.pull ? 'pull' : 'issue'}:${cand.number}`
+        if (seen.has(k)) continue
+        seen.add(k)
+        fallbackPool.push(cand)
+      }
+      const verifiedLive: CorpusItem[] = []
+      for (const cand of fallbackPool.slice(0, 4)) {
+        try {
+          const loaded = await forge.load(cand.number, cand.pull, this.signal)
+          const refreshed: CorpusItem = {
+            ...cand,
+            title: loaded.title || cand.title,
+            body: loaded.body ?? cand.body,
+            state: loaded.state === 'open' ? 'open' : 'closed',
+            labels: (loaded.labels ?? []).map(l => l.name),
+          }
+          this.sync.upsertItem(forge, refreshed)
+          if (!refreshed.labels.some(l => l.toLowerCase() === dupLabel)) {
+            verifiedLive.push(refreshed)
+            if (verifiedLive.length >= 2) break
+          }
+        } catch {
+          this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+        }
+      }
+      if (verifiedLive.length > 0) {
+        const reason = decision.reason || `命中相似历史单 #${verifiedLive[0]!.number}，建议维护者审核确认是否同根归并。`
+        return {
+          verdict: 'related',
+          confidence: 'medium',
+          blocked: false,
+          closeCurrent: false,
+          requiresReview: true,
+          addDuplicateLabel: false,
+          target: verifiedLive[0],
+          related: verifiedLive,
+          comment: relatedComment({ pull: current.pull, items: verifiedLive.map(item => ({ item })), reason, confidence: 'medium' }),
+          reason,
+        }
+      }
       return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
     }
     const liveState = live.state === 'open' ? 'open' : 'closed'
@@ -461,6 +511,49 @@ export class DedupDispatch {
       }
     }
     return { ...decision, target: refreshedTarget }
+  }
+
+  /** Prunes any deleted/ghost items from a `related` decision before posting comments or raising a Maintainer draft. */
+  private async verifyLiveRelated(
+    forge: Forge,
+    current: CorpusItem,
+    decision: DedupDecision,
+    allCandidates: readonly { readonly item: CorpusItem; readonly score: number }[] = [],
+  ): Promise<DedupDecision> {
+    const verified: CorpusItem[] = []
+    const checked = new Set<string>([`${current.pull ? 'pull' : 'issue'}:${current.number}`])
+    const tryList = [...decision.related, ...allCandidates.map(c => c.item)]
+    for (const cand of tryList) {
+      const k = `${cand.pull ? 'pull' : 'issue'}:${cand.number}`
+      if (checked.has(k)) continue
+      checked.add(k)
+      try {
+        const loaded = await forge.load(cand.number, cand.pull, this.signal)
+        const refreshed: CorpusItem = {
+          ...cand,
+          title: loaded.title || cand.title,
+          body: loaded.body ?? cand.body,
+          state: loaded.state === 'open' ? 'open' : 'closed',
+          labels: (loaded.labels ?? []).map(l => l.name),
+        }
+        this.sync.upsertItem(forge, refreshed)
+        verified.push(refreshed)
+        if (verified.length >= Math.max(1, Math.min(decision.related.length, 3))) break
+      } catch {
+        this.corpus.deleteItem(forge.source, forge.repository, cand.pull, cand.number)
+      }
+    }
+    if (!verified.length) {
+      return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
+    }
+    const reason = decision.reason || `检测到与历史单 #${verified[0]!.number} 疑似同根，供维护者审核确认。`
+    return {
+      ...decision,
+      ...(decision.target ? { target: verified[0] } : {}),
+      related: verified,
+      comment: relatedComment({ pull: current.pull, items: verified.map(item => ({ item })), reason, confidence: decision.confidence }),
+      reason,
+    }
   }
 
   private async publishComment(forge: Forge, number: number, pull: boolean, comments: readonly ForgeComment[], text: string): Promise<void> {

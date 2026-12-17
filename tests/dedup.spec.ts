@@ -440,7 +440,92 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       expect(store2.prune('gitcode', 'acme/repo', 3)).toBe(1)
       expect(store2.count('gitcode', 'acme/repo')).toBe(3)
       expect(store2.searchHybrid('gitcode', 'acme/repo', { number: 99, pull: false, state: 'open', author: 'u', labels: [], title: 'Open 40', body: 'a' }).some(h => h.item.number === 40)).toBe(true)
+
+      // Single-item ghost deletion evicts deleted item from corpus_item and FTS cleanly
+      store2.deleteItem('gitcode', 'acme/repo', false, 40)
+      expect(store2.count('gitcode', 'acme/repo')).toBe(2)
+      expect(store2.searchHybrid('gitcode', 'acme/repo', { number: 99, pull: false, state: 'open', author: 'u', labels: [], title: 'Open 40', body: 'a' }).some(h => h.item.number === 40)).toBe(false)
       store2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('evicts deleted ghost target from corpus and falls back to remaining live candidate for maintainer review', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dedup-ghost-'))
+    try {
+      const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+      // Seed ghost deleted #142 + real live #144 into corpus
+      corpus.upsert('gitcode', 'demo/ops-nn', [
+        {
+          number: 142, pull: false, state: 'open', author: 'u1', labels: [],
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool CheckInputOutputShape',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool function.',
+        },
+        {
+          number: 144, pull: false, state: 'closed', author: 'u1', labels: [],
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool setEpsTiling.',
+        },
+      ])
+      const commentsPosted: Array<{ number: number; body: string }> = []
+      const liveItems = new Map<number, ForgeItem>([
+        [144, {
+          number: 144, state: 'closed', title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool setEpsTiling.',
+          user: { login: 'u1' }, labels: [], assignees: [],
+        }],
+        [149, {
+          number: 149, state: 'open', title: 'fix(rms_norm_v2): return false instead of ge::GRAPH_FAILED in bool CheckTilingShape',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool CheckTilingShape.',
+          user: { login: 'u2' }, labels: [], assignees: [],
+        }],
+      ])
+      const forge: Forge = {
+        source: 'gitcode', hostLabel: 'GitCode', repository: 'demo/ops-nn', login: 'bot',
+        load: async (num) => {
+          const item = liveItems.get(num)
+          if (!item) throw new Error('404 Not Found')
+          return item
+        },
+        listRecent: async () => [],
+        comments: async () => [],
+        changedPaths: async () => [],
+        hasRepositoryWrite: async () => true,
+        maintainers: async () => '',
+        readFile: async () => undefined,
+        listDirectory: async () => [],
+        comment: async (num, body) => { commentsPosted.push({ number: num, body }) },
+        updateComment: async () => {},
+        addAssignee: async () => {},
+        setLabels: async () => {},
+        closeIssue: async () => {},
+        closePull: async () => {},
+        merge: async () => ({ merged: true }),
+        loadOpenPull: async () => undefined,
+        pullFiles: async () => [],
+        reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+        publishReview: async () => 0,
+        prepareReviewWorktree: async () => '/tmp',
+      }
+      const forges = new ForgeRegistry({ gitcode: () => forge })
+      const kv = new Map<string, unknown>()
+      const store = { get: (k: string) => kv.get(k), set: (k: string, v: unknown) => { kv.set(k, v) }, delete: (k: string) => { kv.delete(k) } } as any
+      const ctx = new Context()
+      ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+      ctx.reflect.provide('superagentDedup', {
+        analyze: async () => JSON.stringify({ verdict: 'duplicate', confidence: 'high', target: 142, related: [144], reason: '相同 OP_CHECK_NULL_WITH_CONTEXT 误用根因' }),
+      })
+      const settings = SettingsSchema.parse({ dedup: { enabled: true, autoCloseDuplicateIssue: true } })
+      const dispatch = new DedupDispatch(ctx, () => ({} as Commands), store, () => settings, new AbortController().signal, () => {}, undefined, forges, corpus)
+      const outcome = await dispatch.run(149, false, 'gitcode', liveItems.get(149))
+      // Must evict ghost #142 and fall back to verified live #144 instead of silently returning `accept`
+      expect(outcome.verdict).toBe('related')
+      expect(outcome.target).toBe(144)
+      expect(commentsPosted.length).toBe(1)
+      expect(commentsPosted[0]!.body).toContain('#144')
+      expect(corpus.searchHybrid('gitcode', 'demo/ops-nn', { number: 999, pull: false, state: 'open', author: 'u', labels: [], title: 'CheckInputOutputShape', body: 'OP_CHECK_NULL_WITH_CONTEXT' }).some(h => h.item.number === 142)).toBe(false)
+      corpus.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
