@@ -380,7 +380,7 @@ export function listMcpPromptsForRank(rank: number, selector?: 'required' | 'opt
     },
     ...(rank >= ROLE_RANK.committer ? [{
       name: 'triage-maintainer-inbox',
-      description: '按维护者注意力配额汇总待决卡片与待审草稿，逐项辅助拍板',
+      description: '汇总维护者待决卡片与待审草稿，逐项辅助拍板',
       arguments: repoArgs,
     }] : []),
   ]
@@ -638,7 +638,7 @@ export class McpProtocolDispatcher {
             )
           }
           return {
-            description: '维护者配额内待决事项原位审阅与拍板',
+            description: '维护者待决事项原位审阅与拍板',
             messages: [{
               role: 'user',
               content: {

@@ -4776,11 +4776,12 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       'maintainer must receive sla_timeout_escalation for >24h pending draft',
     )
 
-    // Check fallback Maintainer `TaoAnqi` feed: receives `quota_overflow_reroute` because `east_yang` is saturated
+    // Check fallback Maintainer `TaoAnqi` feed: maintainer quota overflow alerts are disabled, while PR ready-to-merge still delivers
     const taoFeed = await svc.getRoleNotifications('demo-pat-TaoAnqi')
-    assert.ok(
+    assert.equal(
       taoFeed.items.some(n => n.category === 'quota_overflow_reroute'),
-      'fallback maintainer TaoAnqi must receive quota_overflow_reroute when peer quota saturates',
+      false,
+      'quota_overflow_reroute must stay disabled when maintainer approval quota checks are turned off',
     )
     assert.ok(
       taoFeed.items.some(n => n.category === 'pr_ready_to_merge' && n.targetNumber === 101),
@@ -5298,15 +5299,8 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     for (let n = 392; n < 399; n++) { f.add(n); f.seed(`quota-${n}`, n) }
     const quota = () => f.service.getRoleNotifications('demo-pat-Nice_try')
     const saturated = await quota()
-    assert.ok(id(saturated, 'quota_overflow_reroute'))
-    await f.service.ackRoleNotifications('demo-pat-Nice_try', [id(saturated, 'quota_overflow_reroute')])
-    await f.service.getRoleNotifications('demo-pat-TaoAnqi')
-    f.add(399); f.seed('quota-399', 399)
-    assert.equal(id(await quota(), 'quota_overflow_reroute'), id(saturated, 'quota_overflow_reroute'))
-    const drafts = f.host.gatedForge.draftQueue.splice(0)
-    assert.equal(id(await quota(), 'quota_overflow_reroute'), undefined)
-    f.host.gatedForge.draftQueue.push(...drafts)
-    assert.notEqual(id(await quota(), 'quota_overflow_reroute'), id(saturated, 'quota_overflow_reroute'))
+    // Maintainer approval quota overflow reroute is disabled; must never emit quota_overflow_reroute.
+    assert.equal(id(saturated, 'quota_overflow_reroute'), undefined)
   })
 
   it('T42: overlapping maintainers produce one remote write and structured HTTP/MCP 409, including late retry', async () => {

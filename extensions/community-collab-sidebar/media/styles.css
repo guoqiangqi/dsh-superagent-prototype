@@ -2169,3 +2169,6 @@ html, body, .sidebar-panel, .sidebar-header, .nav-tabs, .inbox-row { transition:
   .twin-plugin-embed:has(> .decision-open) .sidebar-header { display: none; }
   .twin-plugin-embed .notice-box.amber > div { margin: 0; }
 }
+.contributor-no-decision { grid-template-rows: 1fr !important; }
+.contributor-no-decision #decisionStage,
+.contributor-no-decision .pane-resizer { display: none !important; }

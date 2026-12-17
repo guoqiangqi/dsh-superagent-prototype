@@ -1559,7 +1559,8 @@ export class CommunityMcpGatewayService {
     const repoPoolCount = unresolvedCards.filter(c => c.routingBucket === 'repo_pool').length
     const outOfScopeCount = combined.filter(c => c.routingBucket === 'out_of_scope').length
     const viewerPersonalPending = assignedToMeCount > 0 ? assignedToMeCount : unresolvedCards.length
-    const quotaBoundedCards = combined.slice(0, Math.max(maxPending, combined.length))
+    // Maintainer approval quota checks & overflow alerts are disabled.
+    const quotaBoundedCards = combined
     const rawTotal = combined.reduce((acc, c) => acc + c.rawEventsCondensed, 0)
     const reductionPct = rawTotal > 0
       ? Math.max(0, Math.round(((rawTotal - unresolvedCards.length) / rawTotal) * 1000) / 10)
@@ -1616,18 +1617,9 @@ export class CommunityMcpGatewayService {
       : allReceipts
     ).slice(0, 15)
 
-    const pendingCountByMaintainer = new Map<string, number>()
-    for (const c of repositoryPendingCards) {
-      for (const m of c.routedMaintainers) {
-        const key = m.trim().toLowerCase()
-        if (!key) continue
-        pendingCountByMaintainer.set(key, (pendingCountByMaintainer.get(key) ?? 0) + 1)
-      }
-    }
-    const saturatedMaintainers = [...pendingCountByMaintainer.entries()]
-      .filter(([, count]) => count >= maxPending)
-      .map(([login]) => login)
-    const overflowDetected = saturatedMaintainers.length > 0 || repositoryPendingCards.length > maxPending
+    // Maintainer approval quota enforcement & overflow notifications are disabled.
+    const saturatedMaintainers: string[] = []
+    const overflowDetected = false
 
     const notifications = await this.buildRoleNotificationsForViewer(viewer, {
       compiled,
@@ -1635,7 +1627,7 @@ export class CommunityMcpGatewayService {
       activeTakeovers,
       recentAuditReceipts,
       quotaContext: {
-        quotaSaturated: viewerPersonalPending >= maxPending,
+        quotaSaturated: false,
         fallbackMaintainers: fallbacks,
         repoPoolCount,
         maxPendingPerMaintainer: maxPending,
@@ -1696,8 +1688,8 @@ export class CommunityMcpGatewayService {
       viewer,
       attentionQuota: {
         maxPendingPerMaintainer: maxPending,
-        currentPendingForViewer: Math.min(viewerPersonalPending, maxPending),
-        quotaSaturated: viewerPersonalPending >= maxPending,
+        currentPendingForViewer: viewerPersonalPending,
+        quotaSaturated: false,
         fallbackMaintainers: fallbacks,
         rawIncomingLastHour: rawTotal,
         condensedActionableCards: unresolvedCards.length,
@@ -2088,6 +2080,7 @@ export class CommunityMcpGatewayService {
       if (st.state === 'closed' || st.state === 'merged') {
         const lowerClosedLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
         const isRateLimitAutoClosed = st.state === 'closed' && lowerClosedLabels.includes('rate-limited')
+        const isDuplicateClosed = st.state === 'closed' && lowerClosedLabels.includes('duplicate')
         pushNotice({
           notificationId: `terminal:${st.kind}:${st.number}:${st.state}`,
           category: 'lifecycle_terminal',
@@ -2098,12 +2091,21 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: (isRateLimitAutoClosed || isDuplicateClosed)
+            ? (st.kind === 'pr' ? 'P0' : 'I0')
+            : (st.kind === 'pr' ? 'P8' : 'I3'),
           title: isRateLimitAutoClosed
             ? `${label} 触发提交频控红线，已自动拦截并关闭`
-            : `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}：${st.title}`,
+            : isDuplicateClosed
+              ? `${label} 命中重复单，已归并关闭`
+              : `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}`,
           summary: isRateLimitAutoClosed
-            ? `短时间内提交频率超出红线，系统已自动拦截并关闭本单（已贴 rate-limited 标签）。如为正常反馈，可联系维护者添加 guard-override 标签并重新打开。`
-            : `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}。`,
+            ? '原因：短时间内提交频率超出红线（已贴 rate-limited），系统已自动拦截并关闭；如属正常反馈，可联系维护者添加 guard-override 放行重开。'
+            : isDuplicateClosed
+              ? '原因：同根查重判定本单与历史单重复（已贴 duplicate），已自动归并关闭并同步知会。'
+              : st.state === 'merged'
+                ? '原因：PR 已合入目标分支，相关评审与门禁待办已自动收口。'
+                : '原因：工单已在代码托管平台关闭，相关在途待办已同步结单。',
           timestamp: ts,
           repository: repo,
         })
@@ -2150,13 +2152,22 @@ export class CommunityMcpGatewayService {
         && !lowerLabels.includes('pr-check-failed')
         && !lowerLabels.includes('duplicate')
         && !verifyNeedsAttention
-      const willEmitRemediate = !isGuardOnlyHold && (
+      const pendingDedupDraft = this.host.gatedForge.draftQueue.find(d =>
+        d.scenarioId === 'issue_root_cause_dedup'
+        && Number(d.payload?.targetNumber) === st.number
+        && Boolean(d.payload?.isPull) === (st.kind === 'pr'),
+      )
+      const hasPendingDedupDraft = Boolean(pendingDedupDraft)
+      const effectiveNoticeStage = (hasPendingDedupDraft || isGuardOnlyHold || hasBlockingLabel)
+        ? (st.kind === 'pr' ? 'P0' : 'I0')
+        : st.stage
+      const willEmitRemediate = !isGuardOnlyHold && !hasPendingDedupDraft && (
         hasBlockingLabel
         || verifyNeedsAttention
         || hasActiveConfirmBlockReceipt
         || (!/待维护者复核|待维护者核验|等待维护者/.test(st.statusSummary) && /待补充|待整改|未通过|重复|超出本仓范围/.test(st.statusSummary))
       )
-      const willEmitUnblocked = !isGuardOnlyHold && !willEmitRemediate && (
+      const willEmitUnblocked = !isGuardOnlyHold && !hasPendingDedupDraft && !willEmitRemediate && (
         lowerLabels.includes(issueLabels.passed)
         || lowerLabels.includes('pr-check-passed')
         || lowerLabels.includes('passed')
@@ -2164,10 +2175,36 @@ export class CommunityMcpGatewayService {
 
       // Legacy hosts may include the stage suffix in the summary as well.
       const statusSummary = st.statusSummary.replace(/\s*[（(](?:当前阶段\s*)?[IP]\d+[)）]\s*$/, '').trim()
-      const stageLabel = formatWorkflowStageLabel(st.stage) || st.stage
+      const stageLabel = formatWorkflowStageLabel(effectiveNoticeStage) || effectiveNoticeStage
+      if (hasPendingDedupDraft) {
+        const draftPayload = pendingDedupDraft?.payload as Record<string, unknown> | undefined
+        const draftReason = typeof draftPayload?.reason === 'string' && draftPayload.reason.trim()
+          ? draftPayload.reason.trim()
+          : (typeof draftPayload?.actionSummary === 'string' && draftPayload.actionSummary.trim()
+              ? draftPayload.actionSummary.trim()
+              : '')
+        pushNotice({
+          notificationId: `dedup-pending:${st.kind}:${st.number}`,
+          category: 'governance_decision_sync',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          audienceReason: '你是作者',
+          targetKind: st.kind,
+          targetNumber: st.number,
+          targetTitle: st.title,
+          stage: effectiveNoticeStage,
+          title: `${label} 命中疑似同根，待维护者裁决 · ${stageLabel}`,
+          summary: draftReason
+            ? `结论：系统检测到与历史单疑似同根（${draftReason}），已暂停后续检查并转交维护者裁决归并或保留，无需重复提交。`
+            : '结论：系统检测到与历史单疑似同根，已暂停后续检查并转交维护者裁决归并或保留，无需重复提交。',
+          timestamp: ts,
+          repository: repo,
+        })
+      }
       // Avoid emitting a duplicate receipt card when a more specific intake/gate status notice
-      // (guard hold, remediation block, or gate unblocked) already reports the exact same state.
-      if (st.prReviewFeedback || (!isGuardOnlyHold && !willEmitRemediate && !willEmitUnblocked)) {
+      // (guard hold, pending dedup review, remediation block, or gate unblocked) already reports the exact same state.
+      if (st.prReviewFeedback || (!isGuardOnlyHold && !hasPendingDedupDraft && !willEmitRemediate && !willEmitUnblocked)) {
         const conciseWait = st.waitingReason
           .replace(/^Issue\s*已进入自动化治理队列[，,。]?\s*/i, '')
           .replace(/^PR\s*已进入自动化治理队列[，,。]?\s*/i, '')
@@ -2186,7 +2223,7 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: st.stage,
+          stage: effectiveNoticeStage,
           title: `${label} 已受理 · ${stageLabel}`,
           // Keep receipt text distinct from the dedicated review notice, including after a refresh.
           summary: conclusionText,
@@ -2199,6 +2236,7 @@ export class CommunityMcpGatewayService {
       if (st.prReviewFeedback) {
         const fb = st.prReviewFeedback
         const needFix = fb.verdict === 'changes_requested'
+        const touchedFiles = [...new Set((fb.findings ?? []).map(f => f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : '').filter(Boolean))].slice(0, 3)
         pushNotice({
           notificationId: `pr-review:${st.number}:${fb.verdict}:${fb.revisionFingerprint ?? shortFingerprint([fb.findings, fb.summary])}`,
           category: 'pr_review_feedback',
@@ -2212,7 +2250,7 @@ export class CommunityMcpGatewayService {
           title: needFix
             ? `PR #${st.number} 评审要求修改，需处理`
             : `PR #${st.number} 评审知会 · ${fb.verdictLabel}`,
-          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条评审意见`,
+          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条评审意见${touchedFiles.length ? `｜涉事位置：${touchedFiles.join(', ')}` : ''}`,
           ...(needFix ? { recommendedAction: st.nextContributorAction || '请按评审意见修改代码并推送新提交，系统将自动触发增量复审。' } : {}),
           ...(needFix ? { localCodingAgentCommand: fb.localCodingAgentCommand } : {}),
           timestamp: fb.findings[0]?.updatedAt ?? ts,
@@ -2222,6 +2260,7 @@ export class CommunityMcpGatewayService {
 
       if (st.ciDiagnosis) {
         const ci = st.ciDiagnosis
+        const affected = ci.affectedFiles?.length ? `｜涉事文件：${ci.affectedFiles.slice(0, 3).join(', ')}` : ''
         pushNotice({
           notificationId: `ci-fail:${st.number}:${ci.jobName}`,
           category: 'ci_failure_alert',
@@ -2232,7 +2271,7 @@ export class CommunityMcpGatewayService {
           targetTitle: st.title,
           stage: st.stage,
           title: `PR #${st.number} CI 门禁失败（${ci.jobName} · ${ci.category}）`,
-          summary: `结论：CI 作业 ${ci.jobName} 失败（${ci.category}），请按建议修复。`,
+          summary: `结论：CI 作业 ${ci.jobName} 失败（${ci.category}）${affected}。`,
           recommendedAction: redactDiagnosticText(ci.suggestedFix, 180),
           localCodingAgentCommand: ci.localCodingAgentCommand,
           timestamp: ts,
@@ -2283,7 +2322,7 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: st.stage,
+          stage: effectiveNoticeStage,
           title: isGuardRateLimited
             ? `${label} 触发提交频控（${confirmedByMaintainer ? '维护者已确认' : '已自动拦停'}）`
             : `${label} 触发入口安全风控（${confirmedByMaintainer ? '维护者已确认暂缓' : '已转维护者复核'}）`,
@@ -2299,7 +2338,7 @@ export class CommunityMcpGatewayService {
             ? `${label} 核验结论：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
             : `${label} 规范检查未通过，需补充`
         pushNotice({
-          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => [issueLabels.failed, 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : st.stage])}`,
+          notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => [issueLabels.failed, 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : effectiveNoticeStage])}`,
           category: 'check_remediation_required',
           ...(!viewer.capabilities.canViewMaintainerInbox && st.remediationAction ? { remediationAction: st.remediationAction } : {}),
           severity: 'action_needed',
@@ -2307,13 +2346,13 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: st.stage,
+          stage: effectiveNoticeStage,
           title: blockedTitle,
           summary: hasActiveConfirmBlockReceipt
-            ? '结论：维护者已确认前置规范检查未通过，请按要求补齐。'
+            ? '结论：维护者已确认前置规范检查未通过。'
             : verificationOnly
               ? `结论：${statusSummary}`
-              : `结论：${st.waitingReason || `前置检查未通过（${stageLabel}）`}`,
+              : `结论：${statusSummary || '前置检查未通过'}（${stageLabel}）。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
           repository: repo,
@@ -2327,7 +2366,7 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: st.stage,
+          stage: effectiveNoticeStage,
           title: `${label} 规范检查通过 · ${stageLabel}`,
           summary: `结论：前置规范检查已通过并放行，已进入 ${stageLabel} 自动推进。`,
           timestamp: ts,
@@ -2351,6 +2390,7 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
+          stage: effectiveNoticeStage,
           title: `${label} 准入风控已由维护者核验放行`,
           summary: `维护者 @${guardReleaseReceipt.operatorLogin} 已放行先前的准入风控暂缓，本单已进入后续自动化处理流程。`,
           timestamp: guardReleaseReceipt.timestamp,
@@ -2375,7 +2415,7 @@ export class CommunityMcpGatewayService {
           targetNumber: st.number,
           targetTitle: st.title,
           title: `${label} ${waitDesc}`,
-          stage: st.stage,
+          stage: effectiveNoticeStage,
           summary: `结论：${waitDesc}（${stageLabel}）。`,
           recommendedAction: st.nextContributorAction,
           timestamp: ts,
@@ -2421,7 +2461,7 @@ export class CommunityMcpGatewayService {
         targetKind: item.kind,
         targetNumber: item.number,
         targetTitle: item.title,
-        title: `你负责的 ${label} ${item.state === 'merged' ? '已合入' : '已关闭'}：${item.title}`,
+        title: `你负责的 ${label} ${item.state === 'merged' ? '已合入' : '已关闭'}`,
         summary: `该工单已进入终态，相关待办与草稿已自动结单。`,
         timestamp: item.updatedAt || nowIso,
         repository: repo,
@@ -2607,6 +2647,34 @@ export class CommunityMcpGatewayService {
               titleParts.push(`状态${stateText}`)
               detailParts.push(`状态变更：${stateText}`)
             }
+            const addedLower = new Set(digest.addedLabels.map(l => l.trim().toLowerCase()))
+            const removedLower = new Set(digest.removedLabels.map(l => l.trim().toLowerCase()))
+            const currentLower = new Set((targetItem?.labels ?? []).map(l => l.trim().toLowerCase()))
+            const reasonNotes: string[] = []
+            if (addedLower.has('rate-limited') || (digest.stateChange?.to === 'closed' && currentLower.has('rate-limited'))) {
+              reasonNotes.push('触发准入提交频控红线，系统已自动拦截并关闭')
+            } else if (addedLower.has('duplicate') || (digest.stateChange?.to === 'closed' && currentLower.has('duplicate'))) {
+              reasonNotes.push('同根查重判定为重复单，已标记并归并关闭')
+            } else if (addedLower.has('needs-human-review')) {
+              reasonNotes.push('触发入口安全风控阈值，已隔离等待维护者复核')
+            } else if (addedLower.has('guard-override') || (removedLower.has('rate-limited') && digest.stateChange?.to === 'open')) {
+              reasonNotes.push('维护者已放行风控拦截并恢复自动化处理')
+            } else if (addedLower.has('dedup-override')) {
+              reasonNotes.push('维护者已裁定为独立事项并解除同根拦截')
+            } else if (addedLower.has('issue-check-failed') || addedLower.has('pr-check-failed')) {
+              reasonNotes.push('前置规范检查未通过，待作者补齐必填要素后自动复检')
+            } else if (addedLower.has('issue-check-passed') || addedLower.has('pr-check-passed')) {
+              reasonNotes.push('前置规范检查已通过，已解锁下游分诊/评审流程')
+            } else if (addedLower.has('good-first-issue')) {
+              reasonNotes.push('已识别为适合新手参与的入门友好任务（GFI）')
+            } else if (digest.stateChange?.to === 'merged') {
+              reasonNotes.push('PR 已合入目标分支，相关在途待办同步收口')
+            } else if (digest.stateChange?.to === 'closed' && nonSelfComments.length === 0) {
+              reasonNotes.push('工单已在平台关闭，相关待办同步结单')
+            }
+            const digestSummary = reasonNotes.length > 0
+              ? `原因：${reasonNotes.join('；')}｜${detailParts.join('｜')}`
+              : detailParts.join('｜')
             activityDigestCandidates.push({
               sig,
               targetItem,
@@ -2615,13 +2683,14 @@ export class CommunityMcpGatewayService {
               isAssignedToViewer,
               isPriorReviewer,
               updatedAt: digest.updatedAt || targetItem?.updatedAt || nowIso,
-              title: `${label} 动态汇总（${titleParts.join(' · ')}）${targetItem?.title ? `：${targetItem.title}` : ''}`,
-              summary: detailParts.join('｜'),
+              title: `${label} 动态汇总（${titleParts.join(' · ')}）`,
+              summary: digestSummary,
               fingerprint: shortFingerprint([
                 nonSelfComments.map(activityCommentKey),
                 digest.addedLabels,
                 digest.removedLabels,
                 includeStateChange && digest.stateChange ? `${digest.stateChange.from}->${digest.stateChange.to}` : '',
+                reasonNotes,
               ]),
             })
           }
@@ -2650,7 +2719,7 @@ export class CommunityMcpGatewayService {
           targetKind: sig.kind,
           targetNumber: sig.number,
           ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
-          title: `${label} 作者${updateKind}，可进行复审${targetItem?.title ? `：${targetItem.title}` : ''}`,
+          title: `${label} 作者${updateKind}，可进行复审`,
           summary: `作者${targetAuthor ? ` @${targetAuthor}` : ''} 在你上次评审/整改反馈后${updateKind}，请复核修改是否满足要求。`,
           recommendedAction: sig.kind === 'pr'
             ? '请查看最新提交差异并确认评审结论，避免作者长时间等待。'
@@ -2679,7 +2748,7 @@ export class CommunityMcpGatewayService {
             targetKind: 'pr',
             targetNumber: sig.number,
             ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
-            title: `PR #${sig.number} 评审通过且无冲突，已具备合入条件${targetItem?.title ? `：${targetItem.title}` : ''}`,
+            title: `PR #${sig.number} 评审通过且无冲突，已具备合入条件`,
             summary: `评审方 ${sig.prReviewFeedback.reviewers.join('、')} 已给出通过结论，当前无阻塞标签与合并冲突。`,
             recommendedAction: '请确认门禁状态后执行最终合入，避免长期搁置产生新的主干冲突。',
             timestamp: sig.prReviewFeedback.findings[0]?.updatedAt ?? targetItem?.updatedAt ?? nowIso,
@@ -2861,37 +2930,7 @@ export class CommunityMcpGatewayService {
         })
       }
 
-      const peerSaturated = (ctx.quotaContext?.saturatedMaintainers ?? []).filter(
-        m => !matchesLogin(m, viewer.login, strictCase),
-      )
-      if (
-        ctx.quotaContext?.overflowDetected
-        && (
-          isFallbackViewer
-          || (viewer.role === 'maintainer' && (ctx.quotaContext.repoPoolCount > 0 || peerSaturated.length > 0))
-        )
-      ) {
-        const satList = peerSaturated.length > 0 ? peerSaturated : ctx.quotaContext.saturatedMaintainers
-        const satSuffix = satList.length > 0 ? `（@${satList.join(', @')} 已达单人上限 ${ctx.quotaContext.maxPendingPerMaintainer} 项）` : ''
-        const quotaEpochSuffix = this.quotaState.epoch > 1 ? `:r${this.quotaState.epoch}` : ''
-        const latestOverflowTs = ctx.visibleCards
-          .map(c => c.heldDraft?.createdAt)
-          .filter((t): t is string => Boolean(t))
-          .sort()
-          .at(-1) ?? nowIso
-        pushNotice({
-          notificationId: `quota-overflow:${repo}:${[...ctx.quotaContext.saturatedMaintainers].sort().join(',')}${quotaEpochSuffix}`,
-          category: 'quota_overflow_reroute',
-          severity: 'action_needed',
-          audienceReason: isFallbackViewer ? '备选维护者接力' : '同仓配额分担',
-          targetKind: 'repo',
-          title: `维护者审批配额饱和${satSuffix}，当前有 ${Math.max(ctx.quotaContext.repoPoolCount, 1)} 项待分担`,
-          summary: `主路由维护者待决配额已满，系统已将溢出事项开放至公共待决池，请备选维护者协助分流审批。`,
-          recommendedAction: '请前往「待决审批」优先认领公共池中的高优待决事项。',
-          timestamp: latestOverflowTs,
-          repository: repo,
-        })
-      }
+      // Maintainer approval quota overflow reroute alerts are currently disabled.
     }
 
     // 6. Read-only Ops Health Alerts ONLY for PolicyV2 `rbac.admins` (never exposes Admin Panel write endpoints!)

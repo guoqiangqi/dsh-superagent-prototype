@@ -703,11 +703,36 @@ export class Runtime extends Service implements SourceHost {
         },
         getPrecheckRules,
         getIndexedItem: (kind: 'issue' | 'pr', number: number) => {
-          const { source, item } = resolveIndexedTarget(kind, number, sourceOverride)
+          const { source, repo, item } = resolveIndexedTarget(kind, number, sourceOverride)
           if (!item) return undefined
           const bound = openTicketBindingMap(source).get(`${kind}:${number}`)
+          const lowerLabels = (item.labels ?? []).map(l => l.toLowerCase())
+          const hasPendingAdmission = policyEngine.listDrafts('pending', 200).some(d =>
+            d.repoKey === repo
+            && Number(d.payload?.targetNumber) === number
+            && Boolean(d.payload?.isPull) === (kind === 'pr')
+            && (d.scenarioId === 'intake_coarse_screening'
+              || d.scenarioId === 'issue_root_cause_dedup'
+              || d.scenarioId === 'issue_missing_info'),
+          )
+          const issueCheckPassedLabel = store.settings().issueCheck.passedLabel.toLowerCase()
+          const prCheckPassedLabel = store.settings().prCheck.passedLabel.toLowerCase()
+          const closedAtIntake = item.state !== 'open'
+            && (lowerLabels.includes('rate-limited') || lowerLabels.includes('duplicate'))
+          const blockedAtIntake = lowerLabels.includes('needs-human-review')
+            || lowerLabels.includes('rate-limited')
+            || lowerLabels.includes('duplicate')
+            || lowerLabels.includes('issue-check-failed')
+            || lowerLabels.includes('pr-check-failed')
+            || hasPendingAdmission
+          const passedIntake = kind === 'pr'
+            ? lowerLabels.includes(prCheckPassedLabel)
+            : lowerLabels.includes(issueCheckPassedLabel)
+          const stage = item.state !== 'open'
+            ? (closedAtIntake ? (kind === 'pr' ? 'P0' : 'I0') : (kind === 'pr' ? 'P8' : 'I3'))
+            : (bound?.stage ?? (blockedAtIntake || !passedIntake ? (kind === 'pr' ? 'P0' : 'I0') : (kind === 'pr' ? 'P1' : 'I1')))
           return { ...item, kind, assignees: [], changedPaths: item.changedPaths ?? [],
-            stage: item.state !== 'open' ? (kind === 'pr' ? 'P8' : 'I3') : bound?.stage ?? (kind === 'pr' ? 'P1' : 'I1'),
+            stage,
             goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
         },
         getTargetDecisionTrace: (kind: 'issue' | 'pr', number: number, visibility?: 'public' | 'full') => {
@@ -770,13 +795,35 @@ export class Runtime extends Service implements SourceHost {
             ? raw
             : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
           const bindings = openTicketBindingMap(sourceOverride)
+          const pendingAdmissionKeys = new Set(
+            policyEngine.listDrafts('pending', 200)
+              .filter(d => d.repoKey === repo && (
+                d.scenarioId === 'intake_coarse_screening'
+                || d.scenarioId === 'issue_root_cause_dedup'
+                || d.scenarioId === 'issue_missing_info'
+              ))
+              .map(d => `${d.payload?.isPull ? 'pr' : 'issue'}:${Number(d.payload?.targetNumber)}`),
+          )
+          const issueCheckPassedLabel = store.settings().issueCheck.passedLabel.toLowerCase()
+          const prCheckPassedLabel = store.settings().prCheck.passedLabel.toLowerCase()
           return fallbackRaw.map(item => {
             const kind = (item.pull ? 'pr' : 'issue') as 'pr' | 'issue'
             const bound = bindings.get(`${kind}:${item.number}`)
-            const needsAttn = item.labels.includes('needs-human-review')
-              || item.labels.includes('issue-check-failed')
-              || item.labels.includes('pr-check-failed')
-            const stage = bound?.stage ?? (needsAttn ? (item.pull ? 'P0' : 'I0') : (item.pull ? 'P1' : 'I1'))
+            const lowerLabels = item.labels.map(l => l.toLowerCase())
+            const blockedAtIntake = lowerLabels.includes('needs-human-review')
+              || lowerLabels.includes('rate-limited')
+              || lowerLabels.includes('duplicate')
+              || lowerLabels.includes('issue-check-failed')
+              || lowerLabels.includes('pr-check-failed')
+              || pendingAdmissionKeys.has(`${kind}:${item.number}`)
+            const passedIntake = item.pull
+              ? lowerLabels.includes(prCheckPassedLabel)
+              : lowerLabels.includes(issueCheckPassedLabel)
+            const stage = bound?.stage ?? (
+              blockedAtIntake || !passedIntake
+                ? (item.pull ? 'P0' : 'I0')
+                : (item.pull ? 'P1' : 'I1')
+            )
             return {
               kind,
               number: item.number,

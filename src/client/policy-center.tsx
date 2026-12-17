@@ -1160,8 +1160,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const egressRows: MatrixRow[] = effective ? [
     {
       id: 'egress-ceiling',
-      name: '自动化上限与维护者配额',
-      desc: '硬底线限制全社区最高外发级别；单维护者待审超额自动降级。',
+      name: '自动化外发上限',
+      desc: '硬底线限制全社区最高外发级别（维护者审批配额已关闭）。',
       lSys: <span className="dt-tag" data-tone="danger">熔断仅单向降级</span>,
       lOrg: <div className="dt-policy-tier-stack">
         <div className="dt-policy-tier-row dt-policy-tier-floor">
@@ -1171,19 +1171,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <option value="">不限</option><option value="off">off</option><option value="shadow">shadow</option><option value="draft">draft</option><option value="auto">auto</option>
           </select>
         </div>
-        <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底配额</span>
-          <input type="number" min={1} max={100} value={orgForm.defMaxPending} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defMaxPending: e.target.value }))} style={{ width: '64px' }} />
-        </div>
       </div>,
-      lRepo: repoReadCell(
-        'service.egress.attention.max_pending_per_maintainer',
-        `配额 ${maxPending}`,
-        <label>配额: <input type="number" min={1} max={100} value={maxPending} disabled={repoDisabled} onChange={e => setMaxPending(e.target.value)} style={{ width: '68px' }} /></label>,
-      ),
-      effectiveValue: `上限 ${orgFloor?.maxEgressMode ?? '不限'} · 配额 ${effective.service.egress?.attention?.maxPendingPerMaintainer ?? 5}`,
-      origin: orgFloor?.maxEgressMode ? 'l-org' : originOf('service.egress.attention.max_pending_per_maintainer'),
+      lRepo: <span className="dt-hint">遵循组织上限</span>,
+      effectiveValue: `上限 ${orgFloor?.maxEgressMode ?? '不限'}`,
+      origin: orgFloor?.maxEgressMode ? 'l-org' : 'l-sys',
     },
     ...SCENARIO_META.map(sc => {
       const field = `service.egress.scenarios.${sc.id}`

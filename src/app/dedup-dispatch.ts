@@ -179,11 +179,21 @@ export class DedupDispatch {
 
     const key = this.recordKey(forge.source, pull, number)
     const prior = this.store.get(key)
-    const reopenedAfterClose = Boolean(prior?.closed)
+    const hasPendingDedupDraftNow = () => Boolean(this.policyEngine?.listDrafts('pending', 200).some(d =>
+      d.repoKey === forge.repository
+      && d.scenarioId === 'issue_root_cause_dedup'
+      && Number(d.payload?.targetNumber) === number
+      && Boolean(d.payload?.isPull) === pull,
+    ))
+    const pendingDraftActive = hasPendingDedupDraftNow()
+    const reopenedAfterClose = Boolean(prior?.closed) && !pendingDraftActive
     const baseFingerprint = `${item.title}\n${item.body ?? ''}`
     const headSha = item.head?.sha ?? ''
     // Fast-path cache hit when title/body and headSha are unchanged (avoids redundant changedPaths API calls).
     if (prior && (prior.fingerprint === `${baseFingerprint}\n${headSha}` || (prior.headSha === headSha && prior.fingerprint.startsWith(`${baseFingerprint}\n`)))) {
+      if (pendingDraftActive) {
+        return { verdict: prior.verdict as DedupVerdict, blocked: true, ...(prior.target ? { target: prior.target } : {}) }
+      }
       if (reopenedAfterClose && prior.blocked) {
         this.corpus.recordMetric(forge.source, forge.repository, { reopened: 1 })
         this.store.set(key, { ...prior, blocked: false })
@@ -236,7 +246,9 @@ export class DedupDispatch {
     this.sync.upsertItem(forge, current)
     await this.sync.ensureFresh(forge, config.lookbackLimit, this.signal)
 
-    const candidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
+    const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
+    // Never treat a closed flood/rate-limited rejection as a canonical target for later submissions.
+    const candidates = rawCandidates.filter(c => !(c.item.state !== 'open' && c.item.labels.some(l => l.toLowerCase() === 'rate-limited')))
     if (!candidates.length) {
       this.corpus.recordMetric(forge.source, forge.repository, { evaluated: 1 })
       this.store.set(key, { fingerprint, verdict: 'accept', blocked: false })
@@ -281,7 +293,7 @@ export class DedupDispatch {
       if (!autoExecuteHighConfidence || !this.policyEngine) return fn()
       return this.policyEngine.withExplicitMandate(
         policyActor,
-        { targetNumber: targetNum, isPull: targetPull, scenarioId: 'issue_root_cause_dedup' },
+        { targetNumber: targetNum, isPull: targetPull, scenarioId: 'issue_root_cause_dedup', forceScenarioAuto: true },
         fn,
       )
     }
@@ -326,13 +338,14 @@ export class DedupDispatch {
       })
     }
 
-    // Low/medium-confidence dedup awaiting Maintainer review in `draft` mode blocks downstream
-    // `issue-check` & `triageIssue` until the Maintainer decides whether to close or keep the item.
+    // Low/medium-confidence dedup awaiting Maintainer review in `draft` mode (or any held dedup draft)
+    // blocks downstream `issue-check` & `triageIssue` until the Maintainer decides whether to close or keep the item.
+    const heldAsPendingDraft = hasPendingDedupDraftNow()
+    const actuallyClosed = Boolean(decision.closeCurrent && !heldAsPendingDraft)
     const pendingHumanReviewBlock = Boolean(
-      decision.requiresReview
+      (heldAsPendingDraft || (decision.requiresReview && dedupEgressMode === 'draft'))
       && decision.verdict !== 'accept'
-      && !decision.closeCurrent
-      && dedupEgressMode === 'draft',
+      && !actuallyClosed,
     )
     const effectiveBlocked = decision.blocked || pendingHumanReviewBlock
 
@@ -341,7 +354,7 @@ export class DedupDispatch {
       ...(decision.verdict === 'duplicate' ? { duplicate: 1 } : {}),
       ...(decision.verdict === 'consolidate' ? { consolidated: 1 } : {}),
       ...(decision.verdict === 'related' ? { related: 1 } : {}),
-      ...(decision.closeCurrent ? { closed: 1 } : {}),
+      ...(actuallyClosed ? { closed: 1 } : {}),
     })
     this.corpus.recordEvent({
       source: forge.source,
@@ -351,7 +364,7 @@ export class DedupDispatch {
       number,
       outcome: decision.verdict,
       blocked: effectiveBlocked,
-      savedWork: decision.blocked,
+      savedWork: effectiveBlocked,
       detail: decision.reason,
     })
     if (decision.verdict === 'duplicate') {
@@ -371,7 +384,7 @@ export class DedupDispatch {
       fingerprint, verdict: decision.verdict, blocked: effectiveBlocked,
       ...(headSha ? { headSha } : {}),
       ...(relatedTargets.length ? { relatedTargets } : {}),
-      ...(decision.closeCurrent ? { closed: true } : prior?.closed ? { closed: true } : {}),
+      ...(actuallyClosed ? { closed: true } : (!heldAsPendingDraft && prior?.closed) ? { closed: true } : {}),
       ...(targetNumber ? { target: targetNumber } : {}),
     })
     if (decision.verdict !== 'accept') {

@@ -398,6 +398,7 @@ export class PolicyEngineBridge {
   private readonly scopeStorage = new AsyncLocalStorage<{
     readonly scope: EgressExecutionScope
     readonly authorSelfService?: { readonly number?: number; readonly isPull?: boolean }
+    readonly forceScenarioAuto?: ScenarioId
   }>()
   private readonly refreshContextStorage = new AsyncLocalStorage<{ readonly repoKey: string; fetchedYaml?: string }>()
   private readonly sigRosterLoaders = new Map<string, ForgeCommunityRosterLoader>()
@@ -1475,7 +1476,7 @@ export class PolicyEngineBridge {
   /** Runs an explicit human-command or policy-authorized auto workflow action inside a Gate ③ explicit mandate scope. */
   withExplicitMandate<T>(
     actorLogin: string,
-    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean; readonly scenarioId?: ScenarioId; readonly repoKey?: string },
+    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean; readonly scenarioId?: ScenarioId; readonly forceScenarioAuto?: boolean; readonly repoKey?: string },
     fn: () => Promise<T>,
   ): Promise<T> {
     const compiled = this.getCompiled(opts.repoKey)
@@ -1498,7 +1499,11 @@ export class PolicyEngineBridge {
       ...(opts.changedPaths ? { changedPaths: opts.changedPaths } : {}),
       ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
     }
-    return this.scopeStorage.run({ scope, ...(opts.authorSelfService ? { authorSelfService: { number: opts.targetNumber, isPull: opts.isPull } } : {}) }, fn)
+    return this.scopeStorage.run({
+      scope,
+      ...(opts.authorSelfService ? { authorSelfService: { number: opts.targetNumber, isPull: opts.isPull } } : {}),
+      ...(opts.forceScenarioAuto && opts.scenarioId ? { forceScenarioAuto: opts.scenarioId } : {}),
+    }, fn)
   }
 
   /**
@@ -1521,7 +1526,22 @@ export class PolicyEngineBridge {
     const gated = new PolicyGatedForge(forge, {
       getCompiledPolicy: () => {
         const compiled = this.getCompiled(repoKey)
-        if (this.gate3Enforced || this.sourceMode === 'repo-strict') return compiled
+        const forceAutoScenario = bridge.scopeStorage.getStore()?.forceScenarioAuto
+        if (this.gate3Enforced || this.sourceMode === 'repo-strict') {
+          if (forceAutoScenario) {
+            const currentMode = compiled.service.egress.scenarios[forceAutoScenario]
+            const circuits = this.service.getCircuitBreaker().snapshot()
+            if (currentMode === 'draft' && !circuits.has(`scenario:${forceAutoScenario}`)) {
+              const scenarios = { ...compiled.service.egress.scenarios, [forceAutoScenario]: 'auto' as const }
+              return {
+                ...compiled,
+                service: { ...compiled.service, egress: { ...compiled.service.egress, scenarios } },
+                egress: { ...compiled.egress, scenarios },
+              }
+            }
+          }
+          return compiled
+        }
         // In observe mode with active circuit breakers or human takeovers, enforce ONLY tripped scenarios
         // and takeover freezes at Gate ③; un-tripped scenarios pass through as 'auto' so unrelated plugins continue normally.
         const circuits = this.service.getCircuitBreaker().snapshot()
@@ -1613,15 +1633,8 @@ export class PolicyEngineBridge {
         }
         return true
       },
-      getMaintainerPendingCounts: () => {
-        const counts: Record<string, number> = {}
-        for (const draft of this.stateStore.listDrafts({ repoKey, status: 'pending', limit: 500 })) {
-          for (const login of draft.routedMaintainers) {
-            counts[login] = (counts[login] ?? 0) + 1
-          }
-        }
-        return counts
-      },
+      // Maintainer approval quota checks are currently disabled; return empty pending counts so Gate ③ never reroutes or caps approvals by quota.
+      getMaintainerPendingCounts: () => ({}),
       getPolicyDiffsSinceSnapshot: (snapshotId) => {
         const matched = this.listRetroactiveDiffs(50, repoKey).filter(r => r.fromSnapshotId === snapshotId)
         return matched.length > 0 ? matched.flatMap(r => [...r.diffs]) : undefined

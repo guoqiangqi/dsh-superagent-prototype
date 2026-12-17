@@ -2045,6 +2045,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
             const changedPaths = kind === 'pr' && typeof forge.changedPaths === 'function'
               ? await forge.changedPaths(number).catch(() => [])
               : []
+            const lowerLoadedLabels = labels.map(l => l.toLowerCase())
+            const blockedLoaded = lowerLoadedLabels.some(l =>
+              l === 'needs-human-review' || l === 'rate-limited' || l === 'duplicate'
+              || l === 'issue-check-failed' || l === 'pr-check-failed',
+            )
+            const passedLoaded = kind === 'pr'
+              ? lowerLoadedLabels.includes('pr-check-passed')
+              : lowerLoadedLabels.includes('issue-check-passed') || assignees.length > 0
             return {
               kind,
               number,
@@ -2055,7 +2063,13 @@ export function createSaPolicyEngineBridgeGatewayHost(
               labels,
               assignees,
               changedPaths,
-              stage: kind === 'pr' ? (state !== 'open' ? 'P8' : 'P1') : (state !== 'open' ? 'I3' : 'I1'),
+              stage: kind === 'pr'
+                ? (state !== 'open'
+                    ? (lowerLoadedLabels.includes('rate-limited') || lowerLoadedLabels.includes('duplicate') ? 'P0' : 'P8')
+                    : (!blockedLoaded && passedLoaded ? 'P1' : 'P0'))
+                : (state !== 'open'
+                    ? (lowerLoadedLabels.includes('rate-limited') || lowerLoadedLabels.includes('duplicate') ? 'I0' : 'I3')
+                    : (!blockedLoaded && passedLoaded ? 'I1' : 'I0')),
               updatedAt: loaded.updatedAt ?? '',
             }
           }
@@ -2080,7 +2094,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
           labels: [],
           assignees: [],
           changedPaths: [],
-          stage: kind === 'pr' ? 'P1' : 'I1',
+          stage: kind === 'pr'
+            ? (persistedDraft.scenarioId === 'intake_coarse_screening' || persistedDraft.scenarioId === 'issue_root_cause_dedup' ? 'P0' : 'P1')
+            : (persistedDraft.scenarioId === 'intake_coarse_screening' || persistedDraft.scenarioId === 'issue_root_cause_dedup' || persistedDraft.scenarioId === 'issue_missing_info' ? 'I0' : 'I1'),
           updatedAt: persistedDraft.resolvedAt ?? persistedDraft.createdAt ?? '',
         }
       }
@@ -2234,6 +2250,8 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const publicRef = formatCommunityTargetRef(item.kind, item.number)
         if (isTerminalState(effectiveState)) {
           const isMerged = effectiveState === 'merged'
+          const lowerClosedLabels = effectiveLabels.map(l => l.toLowerCase())
+          const closedAtIntake = !isMerged && (lowerClosedLabels.includes('rate-limited') || lowerClosedLabels.includes('duplicate'))
           results.push({
             number: item.number,
             kind: item.kind,
@@ -2241,11 +2259,15 @@ export function createSaPolicyEngineBridgeGatewayHost(
             updatedAt: liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.updatedAt ?? item.updatedAt,
             title: effectiveTitle,
             author: item.author,
-            stage: item.kind === 'pr' ? 'P8' : 'I3',
+            stage: closedAtIntake ? (item.kind === 'pr' ? 'P0' : 'I0') : (item.kind === 'pr' ? 'P8' : 'I3'),
             statusSummary: isMerged ? 'PR 已合入 (merged)' : `${item.kind === 'pr' ? 'PR' : 'Issue'} 已关闭 (closed)`,
             waitingReason: isMerged
               ? '该 PR 已合入目标分支，相关评审与门禁待办已同步结单。'
-              : '该工单已在平台关闭，相关整改与评审待办已同步关闭。',
+              : lowerClosedLabels.includes('rate-limited')
+                ? '原因：触发准入提交频控红线（已贴 rate-limited），系统已自动拦截并关闭。'
+                : lowerClosedLabels.includes('duplicate')
+                  ? '原因：同根查重判定本单与历史单重复（已贴 duplicate），已自动归并关闭。'
+                  : '该工单已在平台关闭，相关整改与评审待办已同步关闭。',
             pendingApproverRoles: [],
             missingVerificationReceipts: [],
             nextContributorAction: isMerged
@@ -2271,7 +2293,6 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
         const documentationIssue = (isVerifyInvalid || isOutOfScope) && isDocumentationIssue({ title: effectiveTitle, labels: effectiveLabels, body: item.body })
         if (item.kind === 'pr') prReviewFeedback = await resolveLiveReview(item.number)
-        const effectiveStage = effectiveItemStage({ ...item, state: effectiveState, labels: effectiveLabels }, prReviewFeedback?.verdict, prReviewFeedback?.currentHeadReviewed)
         const checkStatus = item.kind === 'pr' && forge?.checkStatus
           ? await forge.checkStatus(item.number).catch(() => undefined)
           : undefined
@@ -2305,6 +2326,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
           const dIsPull = Boolean(d.payload?.isPull)
           return dNum === item.number && dIsPull === (item.kind === 'pr') && matchesDraftScope(d.payload?.source, d.repoKey)
         })
+        const hasPendingAdmissionDraft = pendingTargetDrafts.some(d =>
+          d.scenarioId === 'intake_coarse_screening'
+          || d.scenarioId === 'issue_root_cause_dedup'
+          || d.scenarioId === 'issue_missing_info',
+        )
         const hasGuardOverride = lowerLabels.includes('guard-override')
         const guardCacheEntry = targetTrace?.pluginCaches?.find(c => c.plugin === 'intake-guard')?.result as
           | { readonly outcome?: string; readonly blocked?: boolean; readonly reason?: string }
@@ -2319,6 +2345,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || (latestGuardEvent?.blocked === true && latestGuardEvent.outcome === 'rate_limited')
           || (Boolean(guardDraft) && /提交频控|频率超限|提交频率/.test(guardDraftBody))
         )
+        const effectiveStage = (hasPendingAdmissionDraft || isGuardRateLimited || isQuarantined || checkFailed || isDuplicate)
+          ? (item.kind === 'pr' ? 'P0' : 'I0')
+          : effectiveItemStage({ ...item, state: effectiveState, labels: effectiveLabels }, prReviewFeedback?.verdict, prReviewFeedback?.currentHeadReviewed)
         const isGuardBlocked = !hasGuardOverride && (
           Boolean(guardCacheEntry?.blocked)
           || Boolean(latestGuardEvent?.blocked)

@@ -56,11 +56,18 @@ export function resolveWorkflowStage(input: {
   readonly currentHeadReviewed?: boolean
   readonly ticketDelivery?: boolean
   readonly ticketActive?: boolean
+  readonly hasPendingAdmissionDraft?: boolean
   readonly fallbackStage?: WorkflowStage
 }): WorkflowStage {
   const isPull = input.kind === 'pr'
-  if (input.state && input.state !== 'open') return isPull ? 'P8' : 'I3'
-  if (input.labels?.some(l => /^(needs-human-review|issue-check-failed|pr-check-failed)$/i.test(l))) {
+  if (input.state && input.state !== 'open') {
+    if (input.labels?.some(l => /^(rate-limited|duplicate)$/i.test(l))) {
+      return isPull ? 'P0' : 'I0'
+    }
+    return isPull ? 'P8' : 'I3'
+  }
+  if (input.hasPendingAdmissionDraft
+    || input.labels?.some(l => /^(needs-human-review|rate-limited|duplicate|issue-check-failed|pr-check-failed)$/i.test(l))) {
     return isPull ? 'P0' : 'I0'
   }
   if (isPull && input.reviewVerdict === 'changes_requested') return 'P6'

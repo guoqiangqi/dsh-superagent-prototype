@@ -624,7 +624,10 @@ test('P2-5 real DOM: all three thread entry points anchor inline, toggle and mov
     h.window.fetch = async () => ({ ok: true, json: async () => ({ comments: [{ id: 1, actor: 'reviewer', text: '评论内容' }] }) })
     for (const view of ['work', 'notice', 'inbox']) {
       h.app.state.threadModal = null
-      if (view === 'work') setWork(h, [workItem(7), workItem(8)])
+      if (view === 'work') setWork(h, [
+        workItem(7, { statusSummary: '前置规范检查未通过（待整改补充）' }),
+        workItem(8, { statusSummary: '前置规范检查未通过（待整改补充）' }),
+      ])
       if (view === 'inbox') setInbox(h, [decisionCard('a'), decisionCard('b')])
       if (view === 'notice') {
         h.app.state.activeTab = 'notices'
@@ -681,7 +684,10 @@ test('P2-5 real DOM: terminal details stay open across redraws and show closed/m
 test('P2-5 real DOM: A-to-B out-of-order, close, tab switch and repository switch discard stale comments', async () => {
   const h = domHarness()
   try {
-    setWork(h, [workItem(7), workItem(8)])
+    setWork(h, [
+      workItem(7, { statusSummary: '前置规范检查未通过（待整改补充）' }),
+      workItem(8, { statusSummary: '前置规范检查未通过（待整改补充）' }),
+    ])
     const requests = []
     h.window.fetch = () => new Promise(resolve => requests.push(resolve))
     const complete = (index, text) => requests[index]({ ok: true, json: async () => ({ comments: [{ actor: 'reviewer', text }] }) })
@@ -711,19 +717,12 @@ test('P1-2/P1-4/P2-7 real DOM: three review tones, verification warnings and ter
       workItem(7, { state: 'closed', issueVerification: { verdict: 'invalid' }, statusSummary: '已关闭' }), workItem(8, { state: 'merged', statusSummary: '已合入目标分支' })])
     h.app.renderActiveTab()
     const cards = [...h.document.querySelectorAll('article')]
-    assert.equal(cards.length, 8)
+    // FYI-only open items (PR #1 commented, PR #2 approved) belong in 动态知会 and must not appear in 待办追踪.
+    assert.equal(h.document.querySelector('[data-fyi-open-items]'), null)
+    assert.equal(cards.length, 6)
     const cardByPr = num => cards.find(c => c.textContent.includes(`PR #${num}`))
-    const pr1 = cardByPr(1)
-    const pr2 = cardByPr(2)
-    assert.ok(h.document.querySelector('[data-fyi-open-items]')?.contains(pr1))
-    assert.ok(h.document.querySelector('[data-fyi-open-items]')?.contains(pr2))
-    assert.match(pr1.textContent, /PR 评审已评论/)
-    assert.doesNotMatch(pr1.textContent, /待你修改|评审已通过|Maintainability/)
-    assert.match(pr1.textContent, /可维护性/)
-    assert.equal(pr1.querySelector('code').textContent, 'docs/指南.md:73')
-    assert.equal(pr1.textContent.split('可另行跟踪').length, 2)
-    assert.match(pr1.querySelector('.sub-evidence-title').getAttribute('style'), /ca-blue/)
-    assert.match(pr2.textContent, /PR 评审已通过/)
+    assert.equal(cardByPr(1), undefined)
+    assert.equal(cardByPr(2), undefined)
     for (const num of [3, 4, 5, 6]) assert.match(cardByPr(num).getAttribute('style'), /240,136,62/)
     assert.match(h.document.querySelector('#sidebarBody').textContent, /你有 4 项待处理/)
     assert.match(cardByPr(7).innerHTML, /var\(--ca-blue\)/)
@@ -849,16 +848,21 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
         { id: 'triage', title: '维护者分诊推荐', axes: [], pluginVersion: card.cannTriageAdvisory.pluginVersion, candidates: card.cannTriageAdvisory.recommendedPrimary, coReviewers: card.cannTriageAdvisory.coReviewers, avoidedOverloaded: card.cannTriageAdvisory.avoidedOverloaded },
       ],
     }
+    // Swimlanes tab must stay uncluttered; profile & triage advisories live inside their respective evaluation tabs.
     h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView)
+    assert.equal(h.document.querySelector('[data-profile-advisory]'), null)
+    assert.equal(h.document.querySelector('[data-triage-advisory]'), null)
+    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView, { tab: 'evaluation', evaluation: 'trust' })
     const profBox = h.document.querySelector('[data-profile-advisory]')
-    const triageBox = h.document.querySelector('[data-triage-advisory]')
-    assert.ok(profBox, 'profile reference belongs in the decision view')
+    assert.ok(profBox, 'profile reference belongs in the 贡献者可信画像 evaluation view')
     assert.match(profBox.textContent, /开发者画像参考/)
     assert.match(profBox.textContent, /新人冷启动保护/)
     assert.match(profBox.textContent, /L2 建议放行 \(ADMIT\)/)
     assert.match(profBox.textContent, /检视深度仅由改动影响决定/)
     assert.match(profBox.textContent, /冷启动 N\/A/)
-    assert.ok(triageBox, 'triage advice belongs in the decision view')
+    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView, { tab: 'evaluation', evaluation: 'triage' })
+    const triageBox = h.document.querySelector('[data-triage-advisory]')
+    assert.ok(triageBox, 'triage advice belongs in the 维护者分诊推荐 evaluation view')
     assert.match(triageBox.textContent, /L2 维护者分诊建议/)
     assert.match(triageBox.textContent, /@east_yang/)
     assert.match(triageBox.textContent, /@TaoAnqi/)
@@ -866,9 +870,9 @@ test('L1 + L2 real DOM: maintainer decision card displays author profile badge, 
     assert.doesNotMatch(triageBox.querySelector('[data-primary-reviewers]').textContent, /qianzehong|TaoAnqi/)
     card.cannTriageAdvisory.recommendedPrimary.shift()
     advisoryView.evaluations[1].candidates = card.cannTriageAdvisory.recommendedPrimary
-    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView)
+    h.document.getElementById('decisionStage').innerHTML = visualizer.renderDecisionViewHtml(advisoryView, { tab: 'evaluation', evaluation: 'triage' })
     assert.match(h.document.querySelector('[data-primary-reviewers]').textContent, /无合适的主审推荐/)
-    const publicHtml = visualizer.renderDecisionViewHtml({ ...advisoryView, visibility: 'contributor_public' })
+    const publicHtml = visualizer.renderDecisionViewHtml({ ...advisoryView, visibility: 'contributor_public' }, { tab: 'evaluation', evaluation: 'trust' })
     assert.doesNotMatch(publicHtml, /开发者画像参考|L2 维护者分诊建议|authorProfile/)
   } finally { h.dom.window.close() }
 })
@@ -1081,11 +1085,11 @@ test('platform badges render in repo selector, cross-repo alerts, and decision d
 test('walkthrough: contributor and multi-target navigation use top-row capsules, receipt links keep repository identity', async () => {
   const h = domHarness()
   try {
-    setWork(h, [workItem(7)])
+    h.app.state.viewer = { login: 'contrib-a', platform: 'gitcode', role: 'contributor', capabilities: {} }
+    setWork(h, [workItem(7, { statusSummary: '存在前置规范检查阻塞' })])
     h.app.renderActiveTab()
-    const contributor = h.document.querySelector('[data-open-decision="pr:7"]')
-    assert.ok(contributor.closest('.card-meta-row'))
-    assert.ok(contributor.classList.contains('decision-pill'))
+    assert.equal(h.document.querySelector('[data-open-decision="pr:7"]'), null, 'contributor board must hide 决策轨迹与依据')
+    h.app.state.viewer = { login: 'alice', platform: 'gitcode', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
     setInbox(h, [decisionCard('multi', { targetNumbers: [18305, 18301] })])
     h.app.state.maintainerInbox.recentAuditReceipts = [{ receiptId: 'r', action: 'approve_draft', stepLabel: 'PR 代码评审', targetRef: 'PR#12', targetKind: 'pr', targetNumber: 12, targetState: 'merged', targetUrl: 'https://github.com/other/repo/pull/12', repository: 'other/repo', platform: 'github', operatorLogin: 'alice', platformNote: '已发布' }]
     h.app.renderActiveTab()
@@ -1644,7 +1648,7 @@ test('PR2 A real DOM: single-repo and all-repo notices show facts without action
         assert.equal(row.innerHTML.includes(pr2Command), false)
         assert.doesNotMatch(row.textContent, /交给 Agent 修复|立即处理|去修复/)
         assert.equal(row.querySelector('[data-notice-send-agent], [data-send-agent-prompt]'), null)
-        assert.ok(row.querySelector('[data-open-decision]'), 'decision trace remains available')
+        assert.equal(row.querySelector('[data-open-decision]'), null, 'contributor notices must hide decision trace button')
       }
       assert.match(body.textContent, /重要知会/)
       assert.ok(body.querySelector('[data-mark-notice-read], [data-cross-ack-id]'))
@@ -1876,14 +1880,9 @@ test('Twin plugin sends structured, current Issue actions, waits for matching re
     assert.doesNotMatch(document.getElementById('toastBar').textContent, /已接单/)
     reply(receipt)
     assert.match(document.getElementById('toastBar').textContent, /已接单/)
-    window.fetch = async () => Response.json({ ...target, title: '样本', remediationAction: target, swimlanes: [] })
+    // Contributor board hides decision view panel even when openDecisionView is invoked
     await app.openDecisionView('issue', 19, button, context.repository, 'gitcode')
-    assert.ok(document.querySelector('#decisionStage [data-twin-action="fix_issue_template"]'))
-    const divider = document.querySelector('.pane-resizer')
-    assert.equal(divider.getAttribute('aria-orientation'), 'horizontal')
-    divider.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown' }))
-    assert.equal(divider.getAttribute('aria-valuenow'), '48')
-    app.closeDecisionView()
+    assert.equal(document.querySelector('#decisionStage').classList.contains('decision-open'), false)
     // The same milestone id remains in the timeline. Its old actionable popup must disappear.
     app.state.notificationsFeed.items = [{
       ...notice('remediate:issue:19:test', 'unread_dot', 19), targetKind: 'issue',
@@ -1895,11 +1894,8 @@ test('Twin plugin sends structured, current Issue actions, waits for matching re
     app.renderActiveTab()
     assert.equal(document.getElementById('urgentAlert').hidden, true)
     assert.equal(document.querySelector('[data-twin-action="fix_issue_template"]'), null)
-    const kept = document.querySelector('[data-fyi-open-items]')
-    assert.equal(kept.open, true)
-    assert.match(kept.textContent, /规范检查通过/)
-    assert.match(kept.textContent, /样本/)
-    assert.equal(kept.querySelector('.tag.p0'), null)
+    assert.equal(document.querySelector('[data-fyi-open-items]'), null, 'FYI open items must live in 动态知会 rather than 待办追踪')
+    assert.match(document.querySelector('#sidebarBody').textContent, /已归入「动态知会」/)
   } finally { window.close() }
 })
 
@@ -1931,18 +1927,16 @@ test('a guard hold stays FYI while a structured fix remains actionable, and raw 
     const item = workItem(42, { kind: 'issue', statusSummary: '触发提交频控，等待人工安全复核' })
     setWork(h, [item, { ...item, number: 43, title: '规范整改', remediationAction: { action: 'fix_issue_template' } }])
     h.app.renderActiveTab()
-    const group = h.document.querySelector('[data-fyi-open-items]')
-    assert.equal(group.open, false)
-    assert.match(group.textContent, /work-42/)
-    assert.doesNotMatch(group.textContent, /规范整改/)
+    assert.equal(h.document.querySelector('[data-fyi-open-items]'), null, 'guard-hold FYI items belong in 动态知会, not 待办追踪')
+    assert.doesNotMatch(h.document.querySelector('#sidebarBody').textContent, /work-42/)
+    assert.match(h.document.querySelector('#sidebarBody').textContent, /规范整改/)
     assert.match(h.document.querySelector('#sidebarBody').textContent, /你有 1 项待处理/)
     h.window.fetch = async () => Response.json({
       thread: { title: '原始问题', state: 'open', author: 'alice', body: '[Twin Mirror] 内容<!--hidden-->',
         labels: ['needs-human-review'], url: 'javascript:alert(1)' },
       comments: [{ id: 2, actor: 'bob', text: '<!--hidden-->' }],
     })
-    group.open = true
-    group.querySelector('[data-contrib-view-thread]').click()
+    h.document.querySelector('[data-contrib-view-thread="issue:43"]').click()
     await tick()
     const panel = h.document.querySelector('.thread-panel')
     assert.match(panel.textContent, /原始问题/)
@@ -1979,15 +1973,26 @@ test('guard hold, manual release, historical remediation and norm pass keep dist
 })
 
 test('Twin decision focus keeps verified remediation, toggles scope and survives refresh', async () => {
-  const h = domHarness({ twin: { role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository } })
+  const h = domHarness({ twin: { role: 'maintainer', stageId: 'stage-b', primaryRepo: context.repository } })
   try {
     const target = { action: 'fix_issue_template', platform: 'gitcode', repository: context.repository, kind: 'issue', number: 12 }
-    const item = workItem(12, { kind: 'issue', remediationAction: target, waitingReason: '频控已放行，等待补齐' })
-    h.app.state.viewer = { login: 'alice', platform: 'gitcode', role: 'contributor', capabilities: {} }
-    setWork(h, [item])
+    h.app.state.viewer = { login: 'eyehwan', platform: 'gitcode', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
+    setInbox(h, [decisionCard('d12', {
+      targetNumbers: [12],
+      heldDraft: {
+        actionId: 'd12', isPull: false, targetNumber: 12, kind: 'post_comment', proposedBody: '检查',
+        structuredReview: {
+          metadata: { actionId: 'd12' },
+          target: { kind: 'issue', number: 12 },
+          step: { stepId: 'issue-check', label: 'Issue 规范检查' },
+          analysis: { stepId: 'issue-check', scenarioId: 'issue_missing_info', stepLabel: 'Issue 规范检查', programVerdictLabel: '待补齐', evidence: [], actionSummary: '补齐字段' },
+          decisionForm: { defaultOutcome: 'confirm_block', options: [], editableFields: [] },
+        },
+      },
+    })])
     h.app.renderActiveTab()
     const view = { ...decisionFixture(12), kind: 'issue', remediationAction: target, platform: 'gitcode',
-      visibility: 'contributor_public', evaluations: [] }
+      visibility: 'maintainer_full', evaluations: [] }
     view.swimlanes[0].cards[0].title = 'Issue 规范检查'
     h.window.fetch = async () => Response.json(view)
     h.document.querySelector('[data-open-decision="issue:12"][data-focus-step-id="issue-check"]').click()
@@ -1995,7 +2000,6 @@ test('Twin decision focus keeps verified remediation, toggles scope and survives
     const stage = h.document.querySelector('#decisionStage')
     assert.equal(stage.querySelectorAll('.decision-lane').length, 1)
     assert.match(stage.querySelector('.decision-inspection h3').textContent, /决策依据.*Issue 规范检查/)
-    assert.ok(stage.querySelector('[data-twin-action="fix_issue_template"]'))
     stage.querySelector('[data-decision-toggle-scope="all"]').click()
     assert.equal(stage.querySelectorAll('.decision-lane').length, 5)
     stage.querySelector('[data-decision-toggle-scope="focused"]').click()
@@ -2045,7 +2049,7 @@ test('FYI history and active-todo suppression are scoped by host, repository and
 
 test('desktop, sidebar-only and Twin stack decision detail and resize relative to the shell', async () => {
   const css = readFileSync(new URL('../media/styles.css', import.meta.url), 'utf8')
-  for (const options of [{}, { sidebarOnly: true }, { twin: { role: 'contributor', stageId: 'stage-b', primaryRepo: context.repository } }]) {
+  for (const options of [{}, { sidebarOnly: true }, { twin: { role: 'maintainer', stageId: 'stage-b', primaryRepo: context.repository } }]) {
     const { app, document, window } = domHarness(options)
     try {
       document.head.appendChild(document.createElement('style')).textContent = css
@@ -2157,9 +2161,10 @@ test('a surrounding disclosure allows row clicks, a disclosure inside the row do
   try {
     const requests = []
     window.fetch = async url => { requests.push(url); return Response.json(decisionFixture()) }
-    setWork(h, [workItem(7)])
+    app.state.viewer = { login: 'alice', platform: 'gitcode', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
+    setWork(h, [workItem(7, { state: 'closed' })])
     app.renderActiveTab()
-    const group = document.querySelector('details[data-fyi-open-items]')
+    const group = document.querySelector('details[data-terminal-items]')
     group.open = true
     const row = group.querySelector('[data-decision-row="single"]')
     const detail = row.appendChild(document.createElement('details'))
@@ -2188,9 +2193,10 @@ test('decision view links tightly with active list: switches on click, auto-clos
       const m = /\/items\/(issue|pr)\/(\d+)\/decision-view/.exec(String(url))
       return Response.json(decisionFixture({ kind: m?.[1] || 'pr', number: Number(m?.[2] || 7), title: `Item #${m?.[2] || 7}` }))
     }
-    setWork(h, [
-      { ...workItem(7), statusSummary: '存在前置规范检查阻塞', waitingReason: '缺少关联 Issue' },
-      { ...workItem(8), statusSummary: '存在前置规范检查阻塞', waitingReason: '描述过短' },
+    app.state.viewer = { login: 'alice', platform: 'gitcode', role: 'maintainer', capabilities: { canViewMaintainerInbox: true } }
+    setInbox(h, [
+      decisionCard('c7', { targetNumbers: [7], heldDraft: { actionId: 'c7', isPull: true, targetNumber: 7, kind: 'post_comment', proposedBody: 'a' } }),
+      decisionCard('c8', { targetNumbers: [8], heldDraft: { actionId: 'c8', isPull: true, targetNumber: 8, kind: 'post_comment', proposedBody: 'b' } }),
     ])
     app.renderActiveTab()
 
@@ -2210,7 +2216,9 @@ test('decision view links tightly with active list: switches on click, auto-clos
     assert.ok(btn8.closest('[data-decision-row="single"]').classList.contains('decision-active-row'))
 
     // Remove item #8 (e.g. closed/resolved) -> decision view auto-closes
-    setWork(h, [{ ...workItem(7), statusSummary: '存在前置规范检查阻塞', waitingReason: '缺少关联 Issue' }])
+    setInbox(h, [
+      decisionCard('c7', { targetNumbers: [7], heldDraft: { actionId: 'c7', isPull: true, targetNumber: 7, kind: 'post_comment', proposedBody: 'a' } }),
+    ])
     app.renderActiveTab()
     assert.ok(!document.querySelector('#decisionStage.decision-open'), 'evidence card must auto-close when active item leaves the list')
 

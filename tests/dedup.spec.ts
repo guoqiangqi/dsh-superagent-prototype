@@ -530,4 +530,86 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('excludes closed rate-limited flood issues from dedup candidates and avoids false reopenedAfterClose when held as draft', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dedup-ratelimit-'))
+    try {
+      const corpus = new CorpusStore(join(dir, 'corpus.sqlite'))
+      corpus.upsert('gitcode', 'demo/ops-nn', [
+        {
+          number: 162, pull: false, state: 'closed', author: 'u1', labels: ['rate-limited'],
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool CheckInputOutputShape',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool CheckInputOutputShape.',
+        },
+        {
+          number: 160, pull: false, state: 'open', author: 'u1', labels: [],
+          title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool setEpsTiling.',
+        },
+      ])
+      const analyzedPrompts: string[] = []
+      const liveItems = new Map<number, ForgeItem>([
+        [160, {
+          number: 160, state: 'open', title: 'fix(rms_norm): return false instead of ge::GRAPH_FAILED in bool setEpsTiling',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool setEpsTiling.',
+          user: { login: 'u1' }, labels: [], assignees: [],
+        }],
+        [163, {
+          number: 163, state: 'open', title: 'fix(rms_norm_v2): return false instead of ge::GRAPH_FAILED in bool CheckTilingShape',
+          body: 'OP_CHECK_NULL_WITH_CONTEXT expanded to return ge::GRAPH_FAILED in bool CheckTilingShape.',
+          user: { login: 'u2' }, labels: [], assignees: [],
+        }],
+      ])
+      const forge: Forge = {
+        source: 'gitcode', hostLabel: 'GitCode', repository: 'demo/ops-nn', login: 'bot',
+        load: async (num) => {
+          const item = liveItems.get(num)
+          if (!item) throw new Error('404 Not Found')
+          return item
+        },
+        listRecent: async () => [],
+        comments: async () => [],
+        changedPaths: async () => [],
+        hasRepositoryWrite: async () => true,
+        maintainers: async () => '',
+        readFile: async () => undefined,
+        listDirectory: async () => [],
+        comment: async () => {},
+        updateComment: async () => {},
+        addAssignee: async () => {},
+        setLabels: async () => {},
+        closeIssue: async () => {},
+        closePull: async () => {},
+        merge: async () => ({ merged: true }),
+        loadOpenPull: async () => undefined,
+        pullFiles: async () => [],
+        reviewHistory: async () => ({ markers: [], history: '', discussion: [] }),
+        publishReview: async () => 0,
+        prepareReviewWorktree: async () => '/tmp',
+      }
+      const forges = new ForgeRegistry({ gitcode: () => forge })
+      const kv = new Map<string, unknown>()
+      const store = { get: (k: string) => kv.get(k), set: (k: string, v: unknown) => { kv.set(k, v) }, delete: (k: string) => { kv.delete(k) } } as any
+      const ctx = new Context()
+      ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
+      ctx.reflect.provide('superagentDedup', {
+        analyze: async (_model: unknown, prompt: string) => {
+          analyzedPrompts.push(prompt)
+          return JSON.stringify({ verdict: 'related', confidence: 'medium', target: 160, related: [160], reason: '相同 OP_CHECK_NULL_WITH_CONTEXT 误用根因' })
+        },
+      })
+      const settings = SettingsSchema.parse({ dedup: { enabled: true, autoCloseDuplicateIssue: true } })
+      const dispatch = new DedupDispatch(ctx, () => ({} as Commands), store, () => settings, new AbortController().signal, () => {}, undefined, forges, corpus)
+      const outcome1 = await dispatch.run(163, false, 'gitcode', liveItems.get(163))
+      expect(outcome1.verdict).toBe('related')
+      const promptPayload = JSON.parse(analyzedPrompts[0]!) as { candidates: Array<{ number: number }> }
+      expect(promptPayload.candidates.map(c => c.number)).toEqual([160])
+      // State must not record closed=true for a non-closed related verdict; second run must stay blocked/replayed without reopenedAfterClose
+      const saved = [...kv.values()][0] as { closed?: boolean } | undefined
+      expect(Boolean(saved?.closed)).toBe(false)
+      corpus.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

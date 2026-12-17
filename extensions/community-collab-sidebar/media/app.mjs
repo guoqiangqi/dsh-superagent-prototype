@@ -1287,6 +1287,7 @@ function renderActiveTab() {
     ++state.threadRequestSeq
     state.threadModal = null
   }
+  syncDecisionAvailability()
   syncTargetFilterControls()
   const body = document.getElementById('sidebarBody')
   if (!body || !state.viewer) return
@@ -1514,7 +1515,7 @@ function renderAllReposWorkspaceTab(container) {
         ? `${it.title} · ${it.targetTitle}`
         : it.title
       return renderInboxRow({
-        singleTarget: it.targetNumbers?.length === 1 && validDecisionTarget(it.targetKind, firstTargetNum),
+        singleTarget: !isContributorOnlyViewer() && it.targetNumbers?.length === 1 && validDecisionTarget(it.targetKind, firstTargetNum),
         tone: isUrgent ? 'urgent' : 'unread',
         title: displayTitle,
         meta: [
@@ -1593,7 +1594,7 @@ function renderAllReposNotificationsTab(container) {
     const intent = resolveNoticeIntent(n)
     const primaryLabel = intent === 'decision' ? '去决策' : intent === 'modify' ? '去修改' : '打开'
     return renderInboxRow({
-      singleTarget: validDecisionTarget(n.targetKind, n.targetNumber),
+      singleTarget: !isContributorOnlyViewer() && validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
       tone,
       title: n.title,
@@ -1739,36 +1740,9 @@ function renderMaintainerInbox(container) {
     return
   }
 
-  const q = inbox.attentionQuota
-  const totalSavedRuns = inbox.cards.reduce((s, c) => s + c.savedDownstreamRuns, 0)
-  const totalSavedNpu = inbox.cards.reduce((s, c) => s + c.savedNpuJobs, 0)
   const isCandidate = Boolean(inbox.viewer.candidateObservation)
 
-  let html = `
-    <div class="quota-banner">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-        <div class="quota-headline">${esc(q.attentionReductionRatio)}</div>
-        ${inbox.repository ? `<span class="tag" style="font-family:var(--font-mono);">${esc(inbox.repository)}</span>` : ''}
-      </div>
-      <div class="kpi-mini-grid">
-        <div class="kpi-cell">
-          <div class="kpi-val">${esc(q.currentPendingForViewer)} / ${esc(q.maxPendingPerMaintainer)}</div>
-          <div class="kpi-lbl">维护者配额令牌桶</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-val" style="color:var(--ca-green);">${esc(totalSavedRuns)} 次</div>
-          <div class="kpi-lbl">节省评审/普通 CI</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-val" style="color:var(--ca-blue);">${esc(totalSavedNpu)} 卡时</div>
-          <div class="kpi-lbl">保护 NPU 真机排卡</div>
-        </div>
-      </div>
-      <div style="font-size:11px;color:var(--text-muted);">
-        满额顺延替补：${q.fallbackMaintainers?.length ? q.fallbackMaintainers.map(m => `@${esc(m)}`).join(', ') : '暂未配置'} · 新贡献者冷启动默认 N/A 正常放行（0 误拦）
-      </div>
-    </div>
-  `
+  let html = ''
 
   const unreadAssigned = (state.notificationsFeed?.items ?? []).filter(
     n => (
@@ -1778,7 +1752,6 @@ function renderMaintainerInbox(container) {
       || n.category === 'pr_ready_to_merge'
       || n.category === 'direct_mention_reply'
       || n.category === 'sla_timeout_escalation'
-      || n.category === 'quota_overflow_reroute'
     ) && !getReadNoticeIds().has(n.notificationId),
   )
   if (unreadAssigned.length > 0) {
@@ -2729,7 +2702,7 @@ function renderNotificationsTab(container) {
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(bundledIds.join('||'))}">${ICONS.check}已知晓</button>` : ''}
     `
     return renderInboxRow({
-      singleTarget: validDecisionTarget(n.targetKind, n.targetNumber),
+      singleTarget: !isContributorOnlyViewer() && validDecisionTarget(n.targetKind, n.targetNumber),
       alertId: n.notificationId,
       tone,
       title: n.title,
@@ -3009,9 +2982,9 @@ function renderContributorWorkTab(container) {
     `
   }
 
-  if (actionOpenItems.length === 0 && !(twinPlugin && fyiOpenItems.length)) {
+  if (actionOpenItems.length === 0) {
     html += fyiOpenItems.length > 0
-      ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与频控/审核状态已归入「动态知会」，也可展开下方在途跟踪查看）。</div>'
+      ? '<div class="notice-box">当前暂无需要你处理或修改的待办事项（在途进展与等待维护者处理的事项已归入「动态知会」）。</div>'
       : (closedItems.length === 0
           ? '<div class="notice-box">当前暂无由你提交的在途 Issue / PR，新提单后将在 15 秒内自动同步显示。</div>'
           : '<div class="notice-box">当前暂无需要你处理的待办事项。</div>')
@@ -3055,7 +3028,7 @@ function renderContributorWorkTab(container) {
     const statusColor = isClosed ? (isMerged ? 'var(--ca-green)' : 'var(--ca-blue)') : (needsAction ? 'var(--ca-amber)' : 'var(--ca-green)')
     const showDedicatedActionBox = !hasPrReview && needsAction && Boolean(actionDesc)
     let cardHtml = `
-      <article class="collab-card"${validDecisionTarget(item.kind, item.number) ? ' data-decision-row="single"' : ''} ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
+      <article class="collab-card"${!isContributorOnlyViewer() && validDecisionTarget(item.kind, item.number) ? ' data-decision-row="single"' : ''} ${isClosed ? 'style="opacity:0.78;"' : needsAction ? 'style="border-color:rgba(240,136,62,0.55);"' : ''}>
         <div class="card-meta-row">
           <div class="badge-group">
             ${twinPlugin ? '' : renderRepoWithPlatformHtml(state.repo || state.viewer?.repository, item.platform || state.viewer?.platform, { short: true })}
@@ -3192,20 +3165,6 @@ function renderContributorWorkTab(container) {
 
   for (const item of actionOpenItems) {
     html += renderWorkCard(item)
-  }
-
-  if (fyiOpenItems.length > 0) {
-    // An open Issue remains visible after a passing recheck. Keep manual disclosure choices.
-    const keepFyiOpen = (container.querySelector('[data-fyi-open-items]')?.open ?? twinPlugin)
-      || fyiOpenItems.some(item => state.threadModal?.anchorKey === threadAnchorKey(`${item.kind}:${item.number}`, item.kind, item.number))
-    html += `
-      <details data-fyi-open-items class="compact-details" style="margin-top:8px;" ${keepFyiOpen ? 'open' : ''}>
-        <summary>仅知会 / 等待维护者处理（无需你操作，${esc(fyiOpenItems.length)}）</summary>
-        <div style="margin-top:6px;">
-          ${fyiOpenItems.map(item => renderWorkCard(item)).join('')}
-        </div>
-      </details>
-    `
   }
 
   if (closedItems.length > 0) {
@@ -3533,7 +3492,7 @@ async function executeMcpAndEchoChat(userPrompt, toolName, args, context = undef
       ? `已定位 PR #${esc(structured.prNumber)} 失败作业 <code>${esc(ci.jobName)}</code>（规则 <code>${esc(ci.gateRuleId)}</code>）：<br/>${esc(ci.summary)}<br/><strong>本地修复动作：</strong>${esc(ci.suggestedFix)}`
       : `PR #${esc(structured.prNumber)} 当前无门禁失败记录。`
   } else if (toolName === 'community_maintainer_inbox') {
-    summaryHtml += `配额聚合完成：<strong>${esc(structured.attentionQuota.attentionReductionRatio)}</strong>，含 ${esc(structured.cards.filter(c => c.category === 'held_draft').length)} 条待审 Draft 草稿（遵循 Hypothesis != Decision，请确认后再下发写指令）。`
+    summaryHtml += `待决事项已聚合：<strong>${esc(structured.attentionQuota.attentionReductionRatio)}</strong>，含 ${esc(structured.cards.filter(c => c.category === 'held_draft').length)} 条待审 Draft 草稿（遵循 Hypothesis != Decision，请确认后再下发写指令）。`
   } else if (toolName === 'community_precheck_submission') {
     summaryHtml += `${structured.readyToSubmit ? '预检通过' : `检出 ${structured.findings.filter(f => f.severity === 'blocking').length} 项阻塞问题`}；匹配在途相关事项 ${esc(structured.collisions.length)} 项。<br/>${esc(structured.codingAgentPromptHint)}`
   } else {
@@ -3757,7 +3716,7 @@ function bindGlobalChrome() {
             await executeMcpAndEchoChat('@community-collab 查询我名下在途 Issue / PR 进度与门禁状态', 'community_my_work_status', {})
           }
         } else if (kind === 'maintainer-inbox') {
-          await executeMcpAndEchoChat('@community-collab 拉取维护者注意力配额内的待决事项与 Draft 草稿', 'community_maintainer_inbox', {})
+          await executeMcpAndEchoChat('@community-collab 拉取维护者待决事项与 Draft 草稿', 'community_maintainer_inbox', {})
         }
       } catch (err) {
         appendChatMessage('agent', 'MCP 权限护栏拦截', `<span style="color:var(--ca-red);">${esc(err.message)}</span>`)
@@ -4070,10 +4029,22 @@ let decisionSeq = 0
 let selectedDecision = null
 let decisionTrigger = null
 let decisionRenderer = null
+function isContributorOnlyViewer() {
+  if (state.viewer) {
+    return !state.viewer.capabilities?.canViewMaintainerInbox && state.viewer.role === 'contributor'
+  }
+  return bootstrap.role === 'contributor'
+}
+function syncDecisionAvailability() {
+  const hidden = isContributorOnlyViewer()
+  document.getElementById('ideShell')?.classList.toggle('contributor-no-decision', hidden)
+  if (hidden && selectedDecision) clearDecisionView()
+}
 function validDecisionTarget(kind, number) {
   return ['issue', 'pr'].includes(kind) && Number.isSafeInteger(Number(number)) && Number(number) > 0
 }
 function decisionButton(kind, number, repository = '', label = '决策轨迹与依据', platform = '', focus = null) {
+  if (isContributorOnlyViewer()) return ''
   const num = Number(number)
   if (!validDecisionTarget(kind, num)) return ''
   const targetRepo = repoSelector({ repository: String(repository || '').trim(), platform })
@@ -4166,6 +4137,10 @@ function clearDecisionView() {
 }
 function closeDecisionView() { clearDecisionView(); decisionTrigger?.focus?.(); decisionTrigger = null }
 async function openDecisionView(kind, number, trigger, repoOverride = '', platformOverride = '', focus = null, opts = {}) {
+  if (isContributorOnlyViewer()) {
+    clearDecisionView()
+    return
+  }
   const num = Number(number)
   const targetRepo = String(repoOverride || (state.repo && state.repo !== ALL_REPOS_VALUE ? state.repo : '')).trim()
   if (!['issue', 'pr'].includes(kind) || !Number.isSafeInteger(num) || num < 1 || !targetRepo) return

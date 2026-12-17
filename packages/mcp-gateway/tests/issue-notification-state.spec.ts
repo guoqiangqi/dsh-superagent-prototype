@@ -502,3 +502,90 @@ test('auto-closed rate-limit Issue emits only a terminal FYI, and verified same-
   assert.equal(passed.totals.actionNeededContributorItems, 0)
   assert.equal(passed.totals.urgentNotifications, 0)
 })
+
+test('item_activity_digest explains rate-limited closure reason for maintainer and lifecycle_terminal explains it for contributor without repeating full title', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const repoKey = 'org/fixture'
+  const row = { kind: 'issue' as const, number: 7, title: 'Documentation issue', body: '', author, state: 'open' as const,
+    labels: [] as string[], assignees: [] as string[], changedPaths: [], stage: 'I0' as const, updatedAt: at(0) }
+  const stateStore = new InMemoryPolicyStateStore()
+  const engine = createCordisPolicyEngineService({ defaultRepoKey: repoKey, defaultBranch: 'master', sourceMode: 'hybrid', stateStore })
+  const forge = new InMemoryAtomGitForge(repoKey)
+  const labels: string[] = []
+  let liveState: 'open' | 'closed' = 'open'
+  let liveUpdatedAt = at(0)
+  forge.load = async () => ({ ...row, state: liveState, updatedAt: liveUpdatedAt, user: { login: author }, labels: labels.map(name => ({ name })), assignees: [] })
+  forge.comments = async () => []
+  const baseCompiled = engine.getCompiled(repoKey)
+  const compiledWithMaint = {
+    ...baseCompiled,
+    rbac: { ...baseCompiled.rbac, admins: [], maintainers: ['maint-a'] },
+    service: {
+      ...baseCompiled.service,
+      rbac: { ...baseCompiled.service.rbac, admins: [], maintainers: ['maint-a'] },
+    },
+  }
+  const host = createSaPolicyEngineBridgeGatewayHost({
+    getRepository: () => repoKey, getPrimarySource: () => 'gitcode', getForge: () => forge, listCorpusItems: () => [row],
+    policyEngine: {
+      stateStore, service: { core: engine.core }, getCompiled: () => compiledWithMaint,
+      effectiveView: () => ({ repoKey, effectiveYaml: '', repoPolicy: { found: false, branch: 'master', commitSha: 'base' } }),
+      listDrafts: () => [], isTicketTakenOver: () => false,
+      startTakeover: () => { throw Error('unexpected takeover') }, resumeTakeover: () => { throw Error('unexpected takeover') },
+    },
+  })
+  ;(host.hub as any).currentPolicy = () => compiledWithMaint
+  const auth = new GitcodeIdentityResolver({
+    repository: repoKey,
+    platform: 'gitcode',
+    verifyPatWithApi: async pat => ({ login: pat === 'pat-maint' ? 'maint-a' : author }),
+  })
+  const service = new CommunityMcpGatewayService({ host, auth })
+  await service.getRoleNotifications('pat-maint')
+  await service.getRoleNotifications('pat-author')
+
+  labels.push('rate-limited')
+  liveState = 'closed'
+  liveUpdatedAt = at(15)
+  t.mock.timers.tick(16_000)
+
+  const maintFeed = await service.getRoleNotifications('pat-maint')
+  const digest = maintFeed.items.find(n => n.category === 'item_activity_digest')
+  assert.ok(digest, 'maintainer should receive an activity digest for rate-limited closure')
+  assert.doesNotMatch(digest.title, /Documentation issue/, 'digest title should stay concise without repeating full issue title')
+  assert.match(digest.summary, /原因：触发准入提交频控红线/)
+  assert.match(digest.summary, /\+rate-limited/)
+
+  const authorFeed = await service.getRoleNotifications('pat-author')
+  const terminal = authorFeed.items.find(n => n.category === 'lifecycle_terminal')
+  assert.ok(terminal, 'contributor should receive lifecycle_terminal for rate-limited closure')
+  assert.equal(terminal.stage, 'I0', 'rate-limited auto-closed Issue must stay at admission stage I0')
+  assert.doesNotMatch(terminal.title, /Documentation issue/)
+  assert.match(terminal.summary, /原因：短时间内提交频率超出红线/)
+})
+
+test('pending issue_root_cause_dedup draft keeps stage at I0 and suppresses premature gate_unblocked_progress', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const f = issueFixture()
+  const pendingDrafts = [{
+    id: 'draft-dedup-7',
+    scenarioId: 'issue_root_cause_dedup',
+    payload: { targetNumber: 7, isPull: false },
+    status: 'pending',
+    actionSummary: '疑似与 #12 同根，待维护者决策',
+  }]
+  Object.defineProperty(f.host, 'gatedForge', {
+    configurable: true,
+    get: () => ({
+      draftQueue: pendingDrafts,
+    }),
+  })
+  f.labels.push('issue-check-passed')
+  Object.assign(f.row, { labels: [...f.labels], updatedAt: at(15) })
+  const feed = await f.read()
+  assert.equal(feed.items.some(n => n.category === 'gate_unblocked_progress'), false, 'must not emit gate_unblocked_progress while dedup draft is pending')
+  const dedupNotice = feed.items.find(n => n.notificationId === 'dedup-pending:issue:7')
+  assert.ok(dedupNotice, 'should emit concise I0 dedup-pending FYI notice')
+  assert.equal(dedupNotice.stage, 'I0')
+  assert.match(dedupNotice.title, /命中疑似同根，待维护者裁决/)
+})

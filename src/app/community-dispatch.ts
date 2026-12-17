@@ -205,6 +205,15 @@ export class CommunityDispatch {
       }
 
       const login = item.user.login
+      const gcConfig = this.settings().sources.gitcode
+      // Historical Twin Mirror warm-up background seeds carry `twin-provenance:v1`; never rate-limit
+      // replayed background seeds when a stage is re-warmed within 10 minutes.
+      if (source === 'gitcode' && gcConfig?.enabled && gcConfig.config.twinMode === true
+        && !pull && /<!--\s*twin-provenance:v1\b/i.test(item.body ?? '')) {
+        const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'twin-mirror-seed' }
+        this.corpus.setPluginCache(forge.source, forge.repository, 'intake-guard', kind, number, fingerprint, allow)
+        return allow
+      }
       const resolvedActor = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
       const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
         || Boolean(resolvedActor?.isMaintainer || resolvedActor?.isCommitter)

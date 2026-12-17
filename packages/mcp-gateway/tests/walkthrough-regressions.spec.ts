@@ -426,7 +426,7 @@ test('PR #3: a non-blocking inline review remains informational in the contribut
   const notice = feed.items.find(n => n.category === 'pr_review_feedback')!
   assert.equal(feed.items.filter(n => n.category === 'pr_review_feedback').length, 1)
   assert.equal(feed.items.some(n => n.category === 'item_activity_digest'), false)
-  assert.equal(feed.items.find(n => n.category === 'submission_received')?.summary, 'PR 已提交（当前阶段 P3）。')
+  assert.equal(feed.items.find(n => n.category === 'submission_received')?.summary, '结论：已进入 P3 · CI 编排，代码评审意见已生成。')
   assert.equal(notice.actionIntent, 'fyi')
   assert.equal(notice.severity, 'info')
   assert.equal(notice.deliveryLevel, 'unread_dot')
