@@ -1471,10 +1471,10 @@ export class PolicyEngineBridge {
   // P3 — Explicit Mandate Scope & Gate ③ Forge Decorator + Draft Approval
   // ==========================================================================
 
-  /** Runs an explicit human-command workflow action inside a Gate ③ explicit mandate scope. */
+  /** Runs an explicit human-command or policy-authorized auto workflow action inside a Gate ③ explicit mandate scope. */
   withExplicitMandate<T>(
     actorLogin: string,
-    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean },
+    opts: { readonly ticketId?: string; readonly targetNumber?: number; readonly isPull?: boolean; readonly changedPaths?: readonly string[]; readonly authorSelfService?: boolean; readonly scenarioId?: ScenarioId },
     fn: () => Promise<T>,
   ): Promise<T> {
     const compiled = this.getCompiled()
@@ -1495,6 +1495,7 @@ export class PolicyEngineBridge {
       mandate,
       ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
       ...(opts.changedPaths ? { changedPaths: opts.changedPaths } : {}),
+      ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
     }
     return this.scopeStorage.run({ scope, ...(opts.authorSelfService ? { authorSelfService: { number: opts.targetNumber, isPull: opts.isPull } } : {}) }, fn)
   }
@@ -2592,8 +2593,40 @@ export class PolicyEngineBridge {
       d.repoKey === repoKey && (d.payload.targetNumber ?? d.payload.number) === number
       && Boolean(d.payload.isPull ?? d.payload.pull) === (kind === 'pr')
       && (d.payload.source === undefined || d.payload.source === source))
-      .map(({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy, payload }) =>
-        ({ draftId, actionId, kind, actionKind: typeof payload.actionKind === 'string' ? payload.actionKind : payload.op === 'publishReview' ? 'publish_review' : kind, plugin: typeof payload.plugin === 'string' ? payload.plugin : undefined, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy }))
+      .map(({ draftId, actionId, kind, scenarioId, status, routedMaintainers, coReviewers, createdAt, resolvedAt, resolvedBy, payload }) => {
+        const rawBody = typeof payload.body === 'string' ? payload.body : typeof payload.proposedBody === 'string' ? payload.proposedBody : ''
+        const cleanBody = rawBody
+          .replace(/<!--[\s\S]*?-->/g, ' ')
+          .replace(/^This is by an automated agent[^\n]*\n*/i, '')
+          .replace(/^#{1,6}\s*/gm, '')
+          .replace(/^\|\s*---[\s|:-]*$/gm, '')
+          .replace(/\|/g, ' ')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/\s+/g, ' ')
+          .trim()
+        const parts: string[] = []
+        if (typeof payload.login === 'string' && payload.login.trim()) parts.push(`拟指派责任人：@${payload.login.trim()}`)
+        if (typeof payload.add === 'string' && payload.add.trim()) parts.push(`拟添加标签：${payload.add.trim()}`)
+        if (typeof payload.remove === 'string' && payload.remove.trim()) parts.push(`拟移除标签：${payload.remove.trim()}`)
+        if (payload.op === 'closeIssue' || payload.op === 'closePull') parts.push('拟执行关闭操作')
+        if (cleanBody) parts.push(cleanBody.length > 260 ? `${cleanBody.slice(0, 259)}…` : cleanBody)
+        const proposedSummary = parts.length > 0 ? parts.join(' ｜ ') : undefined
+        return {
+          draftId,
+          actionId,
+          kind,
+          actionKind: typeof payload.actionKind === 'string' ? payload.actionKind : payload.op === 'publishReview' ? 'publish_review' : kind,
+          plugin: typeof payload.plugin === 'string' ? payload.plugin : undefined,
+          scenarioId,
+          status,
+          routedMaintainers,
+          coReviewers,
+          createdAt,
+          resolvedAt,
+          resolvedBy,
+          ...(proposedSummary ? { proposedSummary } : {}),
+        }
+      })
     const decisions = this.stateStore.listDecisionsForTarget(source, repoKey, kind, number, ticketId)
       .map(({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }) =>
         ({ id, source, trigger, verdict, allowed, reasonCode, effectiveEgressMode, blockingGate, gateChain, summary, recordedAt, scenarioId, actionKind, draftId, plugin }))

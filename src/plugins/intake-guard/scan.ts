@@ -45,6 +45,7 @@ export function evaluateGuard(input: {
   pull: boolean
   isComment?: boolean
   isEdit?: boolean
+  autoCloseOnRateLimit?: boolean
   profile: DeveloperProfileRecord
   settings: GuardSettings
 }): GuardDecision {
@@ -109,17 +110,22 @@ export function evaluateGuard(input: {
     const effectiveBurst = Math.max(1, Math.floor(settings.burstLimitPerTenMin * mult))
     if (profile.burstCount > effectiveBurst || profile.windowCount > effectiveHourly) {
       const reason = `账号 @${profile.login}（画像等级：${profile.trustTier}，信用分：${profile.score}）短时间内提交频率超出限额（10 分钟内 ${profile.burstCount}/${effectiveBurst}，1 小时内 ${profile.windowCount}/${effectiveHourly}）。`
+      const willAutoClose = Boolean(input.autoCloseOnRateLimit)
       return {
         outcome: 'rate_limited',
         blocked: true,
         quarantine: false,
         reason,
         comment: formatGovernanceReport({
-          heading: '准入安全风控：提交频控暂缓',
+          heading: willAutoClose ? '准入安全风控：提交频控已拦截并自动关闭' : '准入安全风控：提交频控暂缓',
           checkName: '准入安全风控（intake-guard）',
-          result: '已暂缓（提交频率超限）',
-          summary: '检测到当前账号短时间内提交较为频繁，为保障社区评审与 CI 资源平稳运行，本单已暂缓进入自动化处理队列。',
-          nextStep: '请稍后编辑更新本单以触发自动重检，或等待仓库维护者添加 `guard-override` 标签放行。',
+          result: willAutoClose ? '已拦截并自动关闭（提交频率超限）' : '已暂缓（提交频率超限）',
+          summary: willAutoClose
+            ? `检测到当前账号短时间内提交频率超出红线（10 分钟内 ${profile.burstCount}/${effectiveBurst}，1 小时内 ${profile.windowCount}/${effectiveHourly}），为保障社区评审与 CI 资源平稳运行，系统已自动拦截并关闭本单。`
+            : '检测到当前账号短时间内提交较为频繁，为保障社区评审与 CI 资源平稳运行，本单已暂缓进入自动化处理队列。',
+          nextStep: willAutoClose
+            ? '如为正常有效反馈，可通过协同侧边栏提交复议申诉，或联系仓库维护者添加 `guard-override` 标签并重新打开本单以继续后续流程。'
+            : '请稍后编辑更新本单以触发自动重检，或等待仓库维护者添加 `guard-override` 标签放行。',
           marker: GUARD_MARKER,
         }),
       }

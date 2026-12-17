@@ -25,7 +25,7 @@ export class IntakeGuard extends Service {
   check(
     store: CorpusStore,
     profileCtx: ProfileContext,
-    input: { title: string; body: string; pull: boolean; isEdit?: boolean },
+    input: { title: string; body: string; pull: boolean; isEdit?: boolean; autoCloseOnRateLimit?: boolean },
     settings: GuardSettings,
   ): { decision: GuardDecision; score: number; trustTier: string } {
     const isEdit = Boolean(input.isEdit)
@@ -35,6 +35,7 @@ export class IntakeGuard extends Service {
       body: input.body,
       pull: input.pull,
       isEdit,
+      ...(input.autoCloseOnRateLimit !== undefined ? { autoCloseOnRateLimit: input.autoCloseOnRateLimit } : {}),
       profile,
       settings,
     })

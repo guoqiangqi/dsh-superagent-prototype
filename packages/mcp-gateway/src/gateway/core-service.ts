@@ -1034,7 +1034,6 @@ export class CommunityMcpGatewayService {
     let defaultOutcome = 'publish'
     let options: StructuredDraftReview['decisionForm']['options'] = [
       { value: 'publish', label: '认可并执行', shortLabel: '认可并执行', description: '按当前字段执行并同步平台', recommendedByAi: true },
-      { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖，继续流转', skipPublicWrite: true },
     ]
     const editableFields: StructuredDraftReview['decisionForm']['editableFields'][number][] = []
 
@@ -1095,14 +1094,12 @@ export class CommunityMcpGatewayService {
         options = [
           { value: 'confirm_block', label: '维持不通过·退回整改', shortLabel: '不通过·退回整改', description: '打 failed 标签并发布整改引导', recommendedByAi: true },
           { value: 'pass_and_continue', label: '改为通过·直接放行', shortLabel: '改为通过·放行', description: '打 passed 标签并立即续跑首响与分诊', unblocksFlow: true },
-          { value: 'skip_publish', label: '仅留痕跳过外发', shortLabel: '跳过外发', description: '不在原帖发帖', skipPublicWrite: true },
         ]
       } else {
         programVerdictLabel = parsedComment?.verdict || '规范检查通过'
         defaultOutcome = 'publish'
         options = [
           { value: 'publish', label: '确认通过', shortLabel: '确认通过', description: '同步通过标签并继续后续流程', recommendedByAi: true },
-          { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '静默通过不发帖', skipPublicWrite: true },
         ]
       }
       pushStructuredCommentFields(isFailed ? '未通过（需补充必填项）' : '通过')
@@ -1121,14 +1118,12 @@ export class CommunityMcpGatewayService {
           options = [
             { value: 'confirm_block', label: '维持未通过·暂缓评审', shortLabel: '未通过·暂缓', description: '打 pr-check-failed 并通知整改', recommendedByAi: true },
             { value: 'pass_and_continue', label: '改为通过·启动评审', shortLabel: '通过·启动评审', description: '放行 PR 并立即触发分诊与评审', unblocksFlow: true },
-            { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
           ]
         } else {
           programVerdictLabel = parsedComment?.verdict || 'PR 前置检查通过'
           defaultOutcome = 'publish'
           options = [
             { value: 'publish', label: '确认通过', shortLabel: '确认通过', description: '同步通过标签并继续后续评审', recommendedByAi: true },
-            { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
           ]
         }
         pushStructuredCommentFields(isFailed ? 'PR 前置检查未通过' : 'PR 前置检查通过')
@@ -1142,12 +1137,10 @@ export class CommunityMcpGatewayService {
           ? [
               { value: 'confirm_block', label: '确认暂缓', shortLabel: '确认暂缓', description: '发布提交频控暂缓说明，暂不进入后续检查', recommendedByAi: true },
               { value: 'allow_bypass', label: '核验放行', shortLabel: '核验放行', description: '打 guard-override 并立即续跑同根查重与规范检查', unblocksFlow: true },
-              { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
             ]
           : [
               { value: 'confirm_block', label: '维持隔离', shortLabel: '维持隔离', description: '打 needs-human-review 隔离复核', recommendedByAi: true },
               { value: 'allow_bypass', label: '误判放行', shortLabel: '误判放行', description: '打 guard-override 并立即续跑后续流程', unblocksFlow: true },
-              { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
             ]
       }
       if (!isPull) pushStructuredCommentFields('触发风控隔离')
@@ -1163,7 +1156,6 @@ export class CommunityMcpGatewayService {
       options = [
         { value: 'confirm_duplicate', label: '认可查重并执行', shortLabel: '认可查重', description: '按当前查重结论回写平台', recommendedByAi: true },
         { value: 'keep_independent', label: '判为独立单·放行', shortLabel: '独立单·放行', description: '打 dedup-override 并续跑后续流程', unblocksFlow: true },
-        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '不发帖不关单', skipPublicWrite: true },
       ]
       pushStructuredCommentFields(closeEntry ? '重复单' : '关联单')
       editableFields.push(
@@ -1177,7 +1169,6 @@ export class CommunityMcpGatewayService {
       defaultOutcome = 'publish'
       options = [
         { value: 'publish', label: '确认指派', shortLabel: '确认指派', description: '按当前指派对象执行', recommendedByAi: true },
-        { value: 'skip_publish', label: '暂不指派', shortLabel: '暂不指派', description: '仅留痕继续流转', skipPublicWrite: true },
       ]
       if (assigneeEntry) {
         editableFields.push({ key: 'assigneeLogin', label: '指派责任人', type: 'text', value: assigneeLogin, placeholder: '输入账号（不含 @）', group: 'primary' })
@@ -1190,7 +1181,6 @@ export class CommunityMcpGatewayService {
       defaultOutcome = 'publish'
       options = [
         { value: 'publish', label: '发布评审意见', shortLabel: '发布评审', description: '按当前评审级别与意见发布并通知作者', recommendedByAi: true },
-        { value: 'skip_publish', label: '跳过本次评审', shortLabel: '跳过评审', description: '不发布，保留人工评审', skipPublicWrite: true },
       ]
       if (reviewEntry) {
         editableFields.push({
@@ -1217,7 +1207,6 @@ export class CommunityMcpGatewayService {
       defaultOutcome = 'publish'
       options = [
         { value: 'publish', label: '认可并发布', shortLabel: '认可并发布', description: '回写当前结论/标签至原帖', recommendedByAi: true },
-        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '不发帖，继续后续分诊', skipPublicWrite: true },
       ]
       pushStructuredCommentFields('有效性验证')
       if (labelEntry) {
@@ -1233,7 +1222,6 @@ export class CommunityMcpGatewayService {
       defaultOutcome = 'publish'
       options = [
         { value: 'publish', label: '发布诊断建议', shortLabel: '发布诊断', description: '回写脱敏诊断与修复指引', recommendedByAi: true },
-        { value: 'skip_publish', label: '跳过外发', shortLabel: '跳过外发', description: '仅留痕不发帖', skipPublicWrite: true },
       ]
       pushStructuredCommentFields('CI 失败诊断')
     } else if (scenario === 'stale_lifecycle') {
@@ -1244,7 +1232,6 @@ export class CommunityMcpGatewayService {
       options = [
         { value: 'publish', label: '认可并执行', shortLabel: '认可执行', description: '按建议提醒或关闭', recommendedByAi: true },
         { value: 'keep_open', label: '保持活跃', shortLabel: '保持活跃', description: '移除 stale 标签不关闭', unblocksFlow: true },
-        { value: 'skip_publish', label: '暂不处理', shortLabel: '暂不处理', description: '保持原状', skipPublicWrite: true },
       ]
       pushStructuredCommentFields('陈旧治理')
     } else {
@@ -2052,17 +2039,24 @@ export class CommunityMcpGatewayService {
       const ts = rawItem?.updatedAt ?? nowIso
 
       if (st.state === 'closed' || st.state === 'merged') {
+        const lowerClosedLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
+        const isRateLimitAutoClosed = st.state === 'closed' && lowerClosedLabels.includes('rate-limited')
         pushNotice({
           notificationId: `terminal:${st.kind}:${st.number}:${st.state}`,
           category: 'lifecycle_terminal',
           severity: st.state === 'merged' ? 'success' : 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
           audienceReason: '你是作者',
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          title: `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}：${st.title}`,
-          summary: `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}。`,
-          recommendedAction: st.nextContributorAction,
+          title: isRateLimitAutoClosed
+            ? `${label} 触发提交频控红线，已自动拦截并关闭`
+            : `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}：${st.title}`,
+          summary: isRateLimitAutoClosed
+            ? `短时间内提交频率超出红线，系统已自动拦截并关闭本单（已贴 rate-limited 标签）。如为正常反馈，可联系维护者添加 guard-override 标签并重新打开。`
+            : `${label} ${st.state === 'merged' ? '已合入目标分支' : '已关闭'}。`,
           timestamp: ts,
           repository: repo,
         })
@@ -2482,6 +2476,23 @@ export class CommunityMcpGatewayService {
           const nonSelfComments = digest.recentComments.filter(c =>
             !matchesLogin(c.actor, viewer.login, strictCase) && !mentionedComments.has(activityCommentKey(c)))
           const hasLabelChanges = digest.addedLabels.length > 0 || digest.removedLabels.length > 0
+          const INTERNAL_GATE_LABELS = new Set([
+            'guard-override',
+            'dedup-override',
+            'issue-check-failed',
+            'issue-check-passed',
+            'pr-check-failed',
+            'pr-check-passed',
+            'rate-limited',
+            'needs-human-review',
+            'duplicate',
+            'stale',
+          ])
+          const onlyInternalGateLabels = hasLabelChanges
+            && [...digest.addedLabels, ...digest.removedLabels].every(l => INTERNAL_GATE_LABELS.has(l.trim().toLowerCase()))
+          const hasDedicatedTargetNotice = [...byId.values()].some(
+            n => n.targetKind === sig.kind && n.targetNumber === sig.number && n.category !== 'item_activity_digest',
+          )
           // Avoid duplicating terminal close/merge when the viewer already received `lifecycle_terminal` with no other updates
           const alreadyHasTerminalNotice = Boolean(
             digest.stateChange
@@ -2489,9 +2500,11 @@ export class CommunityMcpGatewayService {
             && (isTargetAuthor || Boolean(targetItem?.assignees.some(a => matchesLogin(a, viewer.login, strictCase)))),
           )
           const includeStateChange = Boolean(
-            digest.stateChange && (!alreadyHasTerminalNotice || nonSelfComments.length > 0 || hasLabelChanges),
+            digest.stateChange && (!alreadyHasTerminalNotice || nonSelfComments.length > 0 || (hasLabelChanges && !onlyInternalGateLabels)),
           )
-          if (nonSelfComments.length > 0 || hasLabelChanges || includeStateChange) {
+          // Suppress redundant SA-gate-label-only activity digests when a dedicated governance notice already exists for the same item.
+          const suppressInternalLabelNoise = nonSelfComments.length === 0 && !includeStateChange && onlyInternalGateLabels && hasDedicatedTargetNotice
+          if (!suppressInternalLabelNoise && (nonSelfComments.length > 0 || hasLabelChanges || includeStateChange)) {
             const titleParts: string[] = []
             const detailParts: string[] = []
             if (nonSelfComments.length > 0) {
@@ -2972,6 +2985,11 @@ export class CommunityMcpGatewayService {
       if (prev.targetKind === 'repo' || !prev.targetNumber) continue
       const tKey = `${prev.targetKind}:${prev.targetNumber}`
       if (!activeTargetKeys.has(tKey)) continue
+      // Once an item has reached a terminal closed/merged notice, do not keep resurfacing superseded open-phase cards.
+      const hasTerminalForTarget = [...byId.values()].some(
+        cur => cur.targetKind === prev.targetKind && cur.targetNumber === prev.targetNumber && cur.category === 'lifecycle_terminal',
+      )
+      if (hasTerminalForTarget) continue
       const hasNewerMilestoneForTarget = [...byId.values()].some(
         cur => cur.targetKind === prev.targetKind && cur.targetNumber === prev.targetNumber && cur.notificationId !== histId,
       )

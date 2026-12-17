@@ -5431,7 +5431,7 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
       const inbox = await f.service.getMaintainerInbox('demo-pat-east_yang')
       const review = inbox.cards.find(c => c.heldDraft?.actionId === entry.actionId)!.heldDraft!.structuredReview!
       assert.equal(review.decisionForm.defaultOutcome, expected)
-      assert.deepEqual(review.decisionForm.options.map(o => o.value), expected === 'publish' ? ['publish', 'skip_publish'] : ['confirm_block', 'pass_and_continue', 'skip_publish'])
+      assert.deepEqual(review.decisionForm.options.map(o => o.value), expected === 'publish' ? ['publish'] : ['confirm_block', 'pass_and_continue'])
       assert.equal(review.decisionForm.editableFields.find(f => f.key === 'verdictResult')?.value, expected === 'publish' ? 'PR 前置检查通过' : 'PR 前置检查未通过')
     }
   })

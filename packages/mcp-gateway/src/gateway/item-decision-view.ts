@@ -1,6 +1,6 @@
 import { resolveWorkflowPluginSlot, type WorkflowStage, type WorkflowPluginSlotId } from '../../../policy-engine/src/index.ts'
 import type { IndexedCommunityItem } from '../bridges/sa-runtime-host.ts'
-import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, CommunityRepoPlatform, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
+import type { AuthorProfileSummary, CannTrustAdvisorySummary, CannTriageAdvisorySummary, CommunityRepoPlatform, DecisionEvidenceDimension, DecisionSwimlane, DecisionSwimlaneCard, ItemDecisionView, TargetDecisionTrace } from '../types.ts'
 import { resolveReviewFeedback } from './review-verdict.ts'
 import { effectiveItemStage } from './workflow-presentation.ts'
 import { detectPublicDesensitizationViolation, redactDiagnosticText } from './desensitize.ts'
@@ -271,12 +271,34 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
     const resolvedDraft = full && outcome === 'held_draft' && (trace.drafts ?? []).some(d =>
       recordLane(item, d) === targetLane && d.status !== 'pending' && epoch(d.resolvedAt) >= epoch(event.createdAt))
     const meta = resolveCapabilityMeta({ plugin: event.plugin }, item.kind, targetLane)
+    const rawDetail = newerFeedback ? feedback.summary : event.detail
+    const fallbackDetail = !rawDetail?.trim()
+      ? (event.plugin === 'intake-dedup' && /^(accept|allow|pass|passed|ok)$/i.test(outcome)
+          ? '已检索历史语料库，未命中高置信度同根重复单，判定为独立新事项'
+          : event.plugin === 'intake-guard' && /^(allow|pass|passed|ok)$/i.test(outcome)
+            ? '提交频次、垃圾内容与安全注入检查均通过'
+            : event.plugin === 'issue-check' && /^(pass|passed|ok|success)$/i.test(outcome)
+              ? 'Issue 标题前缀与模板必填章节校验均已通过'
+              : event.plugin === 'pr-check' && /^(pass|passed|ok|success)$/i.test(outcome)
+                ? 'PR 分支、路径与规范模板校验均已通过'
+                : '')
+      : ''
+    const effectiveSummaryText = pendingForHead
+      ? '提交已更新，等待最新代码评审'
+      : resolvedDraft
+        ? '历史评审草稿已处理'
+        : full
+          ? outcomeSummary(outcome, rawDetail || fallbackDetail)
+          : publicText(outcomeSummary(outcome))
     registerCard(targetLane, meta?.key ?? event.plugin, { id: `event-${event.id}`, title: pluginTitles[event.plugin] ?? meta?.title ?? '检查记录', ...slot, level: 'plugin', authority: 'System',
       status: pendingForHead ? 'idle' : (newerFeedback ? outcome === 'changes_requested' : event.blocked) || /^(failed|partial_failed)$/.test(outcome) ? 'blocked' : outcome === 'held_draft' ? (item.state === 'open' && !resolvedDraft ? 'pending_approval' : 'skipped') : /skip/.test(outcome) ? 'skipped' : /running|pending/.test(outcome) ? 'running' : 'done',
-      summary: pendingForHead ? '提交已更新，等待最新代码评审' : resolvedDraft ? '历史评审草稿已处理' : full ? outcomeSummary(outcome, newerFeedback ? feedback.summary : event.detail) : publicText(outcomeSummary(outcome)),
+      summary: effectiveSummaryText,
       updatedAt: newerFeedback && feedbackTime > epoch(event.createdAt) ? new Date(feedbackTime).toISOString() : event.createdAt,
-      evidence: full ? [{ key: 'plugin', label: '执行插件', evidence: event.plugin }, { key: 'outcome', label: '执行结果', evidence: outcome },
-        ...events.filter(e => e.plugin === event.plugin && (e.id !== event.id || outcome !== event.outcome || pendingForHead)).map(e => ({ key: `event-${e.id}`, label: '历史执行记录', evidence: `${e.createdAt} · ${e.outcome} · ${redactDiagnosticText(e.detail, 1200)}` }))] : [] })
+      evidence: full ? [
+        { key: 'plugin', label: '执行插件与结论', evidence: `${event.plugin} · ${outcome}` },
+        ...(rawDetail?.trim() || fallbackDetail ? [{ key: 'detail', label: '核心判定依据', evidence: redactDiagnosticText(rawDetail?.trim() || fallbackDetail, 1200) }] : []),
+        ...events.filter(e => e.plugin === event.plugin && (e.id !== event.id || outcome !== event.outcome || pendingForHead)).map(e => ({ key: `event-${e.id}`, label: '历史执行记录', evidence: `${e.createdAt} · ${e.outcome}${e.detail?.trim() ? ` · ${redactDiagnosticText(e.detail, 1200)}` : ''}` })),
+      ] : [] })
   }
   const verification = trace.publishedIssueVerification
   if (!full && item.kind === 'issue' && verification) {
@@ -402,6 +424,7 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
         maintainerLabels: [badgeText],
         evidence: [
           { key: `draft-${d.draftId}`, label: `维护者审发 · ${actLabel}`, evidence: `${stateLabel}${maintainers ? ` · 责任人: ${maintainers}` : ''}` },
+          ...(d.proposedSummary ? [{ key: `draft-body-${d.draftId}`, label: '拟执行内容与依据', evidence: redactDiagnosticText(d.proposedSummary, 1200) }] : []),
         ],
       })
     }
@@ -466,7 +489,19 @@ function lanes(item: IndexedCommunityItem, trace: TargetDecisionTrace, full: boo
             evidence: [...card.evidence, { key: 'history-' + card.id, label: '历史状态', evidence: card.summary }] }
         : card)
     }
-    result[4]!.cards.push({ id: 'terminal', title: item.state === 'merged' ? '已合入' : '已关闭', level: 'repository', authority: 'System', status: 'done', summary: '来自事项当前状态', updatedAt: item.updatedAt, evidence: [] })
+    const terminalLabels = (item.labels ?? []).filter(Boolean)
+    const terminalSummary = item.state === 'merged'
+      ? '事项已合入目标分支，治理流程进入终态留档'
+      : terminalLabels.some(l => l.toLowerCase() === 'rate-limited')
+        ? '因触发提交频控红线，系统已自动拦截并关闭本事项'
+        : '事项当前已处于关闭状态，历史检查与决策轨迹已归档'
+    const terminalEvidence: DecisionEvidenceDimension[] = [
+      { key: 'terminal-state', label: '当前终态', evidence: `${item.state === 'merged' ? '已合入 (merged)' : '已关闭 (closed)'} · ${terminalSummary}` },
+      ...(terminalLabels.length > 0
+        ? [{ key: 'terminal-labels', label: '终态标签', evidence: terminalLabels.map(l => `#${l}`).join('、') }]
+        : []),
+    ]
+    result[4]!.cards.push({ id: 'terminal', title: item.state === 'merged' ? '已合入' : '已关闭', level: 'repository', authority: 'System', status: 'done', summary: terminalSummary, updatedAt: item.updatedAt, evidence: terminalEvidence })
   }
   return result
 }
@@ -519,7 +554,15 @@ export function buildPublicItemDecisionView(item: IndexedCommunityItem, reposito
       const review = plugins[i] === 'review'
       const verdict = review ? feedback?.verdict : undefined
       const passed = labelPassed || (review ? verdict === 'approved' : Boolean(event && !event.blocked && /^(pass|passed|success|valid|approved)$/.test(event.outcome)))
-      const evidence = passed ? '已记录明确通过的检查结果' : review && verdict === 'changes_requested' ? (item.state === 'open' ? '评审要求修改，尚未闭环' : '历史评审曾要求修改，事项已结束') : review && verdict === 'commented' ? '已观测到评审评论，尚无明确批准记录' : review && item.state === 'merged' ? '已合入，尚无明确批准记录' : '缺少可量化的公开验证结果'
+      const evidence = passed
+        ? '已记录明确通过的检查结果'
+        : review && verdict === 'changes_requested'
+          ? (item.state === 'open' ? '评审要求修改，尚未闭环' : '历史评审曾要求修改，事项已结束')
+          : review && verdict === 'commented'
+            ? '已观测到评审评论，尚无明确批准记录'
+            : review && item.state === 'merged'
+              ? '已合入，尚无明确批准记录'
+              : event ? `已执行检查（结果：${outcomeSummary(event.outcome)}），尚未形成通过结论` : '暂未触发该阶段公开检查'
       return { key: `process-${i}`, label, score: passed ? 100 : null, isNa: !passed, evidence }
     }) }],
     nextActions: item.state !== 'open' ? [] : [{ label: item.kind === 'pr' && reviewFeedback?.verdict === 'changes_requested' ? '交给 Coding Agent 修复评审意见' : reviewFeedback?.verdict === 'commented' ? '交给 Coding Agent 核对评审' : issueCheckPassed ? '交给 Coding Agent 核对公开说明' : '交给 Coding Agent 处理', prompt: publicText(contributorPrompt) }], truncated: Boolean(publicTrace.pipelineEvents.truncated) }
@@ -556,21 +599,29 @@ export function buildFullItemDecisionView(
     if (pluginId === 'assisted-fix' || pluginId === 'stale-lifecycle') return false
     return true
   }
-  const advisory = (id: string, pluginId: string, summary?: string): DecisionSwimlaneCard => {
+  const advisory = (
+    id: string,
+    pluginId: string,
+    summary?: string,
+    evidence: readonly DecisionEvidenceDimension[] = [],
+  ): DecisionSwimlaneCard => {
     const slot = slotMeta(pluginId, item.kind, item.stage)
     const enabled = isCapabilityEnabled(pluginId)
+    const effectiveSummary = summary ?? (enabled ? '尚无评估结果' : '当前策略已关闭该能力，本次未执行')
     return {
       id,
       title: pluginTitles[pluginId] ?? slot.slotDisplayName ?? pluginId,
       ...slot,
-      summary: summary ?? (enabled ? '尚无评估结果' : '当前策略已关闭该能力，本次未执行'),
+      summary: effectiveSummary,
       level: 'plugin',
       status: summary ? 'done' : (enabled ? 'unknown' : 'skipped'),
       enabled,
       executionState: summary ? 'executed' : (enabled ? 'not_run' : 'disabled'),
       authority: 'Hypothesis',
       egressMode: 'shadow',
-      evidence: [],
+      evidence: evidence.length > 0
+        ? evidence
+        : [{ key: `${id}-status`, label: '评估状态', evidence: effectiveSummary }],
     }
   }
   const placeAdvisory = (laneIdx: number, card: DecisionSwimlaneCard): void => {
@@ -582,9 +633,68 @@ export function buildFullItemDecisionView(
   const trustSummary = trust?.verdict
     ? ({ admit: '建议正常受理', defer: '建议降序暂缓', intercept: '建议拦截', review: '建议人工复核', deny: '建议拒绝', hold: '建议暂缓' } as Record<string, string>)[trust.verdict] ?? trust.verdict
     : undefined
-  placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trustSummary))
+  const trustEvidence: DecisionEvidenceDimension[] = []
+  if (trust) {
+    const scorePart = trust.trustScore != null ? `综合分 ${Math.round(trust.trustScore)}` : (trust.coldStartProtected ? '冷启动 N/A 保护' : '暂无综合分')
+    trustEvidence.push({
+      key: 'trust-verdict',
+      label: '可信画像裁决建议',
+      evidence: `${trustSummary ?? trust.verdict} · ${scorePart} · 队列策略：${trust.queuePriority} · 编译门禁：${trust.compileGateRecommendation}`,
+    })
+    if (trust.dimensionHighlights && trust.dimensionHighlights.length > 0) {
+      trustEvidence.push({
+        key: 'trust-dims',
+        label: '四维画像要点',
+        evidence: trust.dimensionHighlights.join(' ｜ '),
+      })
+    }
+    for (const sig of (trust.triggeredSignals ?? []).slice(0, 6)) {
+      trustEvidence.push({
+        key: `trust-sig-${sig.code}`,
+        label: `风控信号 [${sig.severity}] ${sig.code}`,
+        evidence: sig.evidence,
+      })
+    }
+  }
+  if (authorProfile) {
+    trustEvidence.push({
+      key: 'trust-l1-profile',
+      label: 'L1 仓库活跃画像',
+      evidence: `@${authorProfile.login}（${authorProfile.trustTier}）· 合入 ${authorProfile.prsMerged} PR · 提交 ${authorProfile.prsOpened} PR / ${authorProfile.issuesOpened} Issue · 历史风控命中 ${authorProfile.recentRiskHits.guardHits} / 重复 ${authorProfile.recentRiskHits.duplicates} / 检错 ${authorProfile.recentRiskHits.checkFailures}`,
+    })
+  }
+  placeAdvisory(trustLane, advisory('trust', 'dsh-contributor-trust-gate', trustSummary, trustEvidence))
+
   const triageLane = item.kind === 'issue' ? 2 : 4
-  placeAdvisory(triageLane, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary))
+  const triageEvidence: DecisionEvidenceDimension[] = []
+  if (triage) {
+    if (triage.executiveSummary) {
+      triageEvidence.push({ key: 'triage-summary', label: '分诊综合结论', evidence: triage.executiveSummary })
+    }
+    for (const cand of (triage.recommendedPrimary ?? []).slice(0, 4)) {
+      const mods = cand.matchedModules?.length ? ` · 模块：${cand.matchedModules.join('、')}` : ''
+      triageEvidence.push({
+        key: `triage-cand-${cand.handle}`,
+        label: `候选推荐 @${cand.handle}（${cand.tier}档 · ${cand.totalScore ?? '—'}分）`,
+        evidence: `${cand.rationale || '符合本仓角色与模块匹配条件'}${mods}`,
+      })
+    }
+    if (triage.coReviewers && triage.coReviewers.length > 0) {
+      triageEvidence.push({
+        key: 'triage-coreviewers',
+        label: '候补观察期陪审',
+        evidence: triage.coReviewers.map(c => `@${c.handle}（导师 @${c.mentor}）`).join('、'),
+      })
+    }
+    if (triage.avoidedOverloaded && triage.avoidedOverloaded.length > 0) {
+      triageEvidence.push({
+        key: 'triage-avoided',
+        label: '过载避让人员',
+        evidence: triage.avoidedOverloaded.map(h => `@${h}`).join('、'),
+      })
+    }
+  }
+  placeAdvisory(triageLane, advisory('triage', 'dsh-maintainer-triage', triage?.executiveSummary, triageEvidence))
 
   // Populate canonical workflow capabilities per lane so short-circuited, unexecuted,
   // or policy-disabled capabilities remain visible as muted placeholders with clear toggle & execution state.
@@ -685,7 +795,7 @@ export function buildFullItemDecisionView(
           enabled,
           executionState,
           summary,
-          evidence: [],
+          evidence: [{ key: `state-${pluginId}`, label: '执行说明', evidence: summary }],
         })
       }
     }

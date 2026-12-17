@@ -265,7 +265,7 @@ function inferScenarioFromLabel(addLabel: string): ScenarioId | undefined {
   if (!lower) return undefined
   if (lower.includes('duplicate')) return 'issue_root_cause_dedup'
   if (lower.includes('issue-check')) return 'issue_missing_info'
-  if (lower.includes('pr-check') || lower.includes('needs-human-review')) return 'intake_coarse_screening'
+  if (lower.includes('pr-check') || lower.includes('needs-human-review') || lower.includes('rate-limited') || lower.includes('guard-override')) return 'intake_coarse_screening'
   if (['confirmed', 'already-fixed', 'invalid', 'needs-confirmation', 'question'].includes(lower)) {
     return 'issue_auto_response'
   }

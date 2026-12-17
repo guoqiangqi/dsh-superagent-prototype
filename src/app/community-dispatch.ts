@@ -200,12 +200,28 @@ export class CommunityDispatch {
         trustedLogins: config.trustedLogins,
       }
       const isEdit = Boolean(cached)
+      const compiledPolicy = this.policyEngine?.getCompiled()
+      const guardEgressMode = compiledPolicy?.egress.scenarios.intake_coarse_screening
+      const willAutoCloseRateLimited = guardEgressMode === 'auto' && config.autoCloseOnRateLimit !== false
       const plugin = this.ctx.get('superagentGuard') as IntakeGuard | undefined
       const decision = plugin
-        ? plugin.check(this.corpus, profileCtx, { title: item.title, body: item.body ?? '', pull, isEdit }, config).decision
+        ? plugin.check(
+            this.corpus,
+            profileCtx,
+            { title: item.title, body: item.body ?? '', pull, isEdit, autoCloseOnRateLimit: willAutoCloseRateLimited },
+            config,
+          ).decision
         : (() => {
           const profile = touchDeveloperProfile(this.corpus, profileCtx, pull, Date.now(), !isEdit, !isEdit)
-          const res = evaluateGuard({ title: item.title, body: item.body ?? '', pull, isEdit, profile, settings: config })
+          const res = evaluateGuard({
+            title: item.title,
+            body: item.body ?? '',
+            pull,
+            isEdit,
+            autoCloseOnRateLimit: willAutoCloseRateLimited,
+            profile,
+            settings: config,
+          })
           if (res.outcome === 'spam') recordDeveloperSignal(this.corpus, profileCtx, { spamHits: 1 })
           if (res.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
           return res
@@ -256,9 +272,35 @@ export class CommunityDispatch {
         if (decision.quarantine) {
           await forge.setLabels(number, config.quarantineLabel, '', this.signal, pull).catch(() => {})
         }
+        if (decision.outcome === 'rate_limited' && willAutoCloseRateLimited) {
+          await forge.setLabels(number, 'rate-limited', '', this.signal, pull).catch(() => {})
+        }
         if (decision.comment) {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
           await this.publishOnce(forge, number, pull, comments, GUARD_MARKER, decision.comment)
+        }
+        if (decision.outcome === 'rate_limited' && willAutoCloseRateLimited) {
+          const policyActor = compiledPolicy?.service.rbac.admins[0]
+            ?? compiledPolicy?.service.rbac.maintainers[0]
+            ?? forge.login
+            ?? 'dsh-superagent'
+          const closeAction = async () => {
+            if (pull) await forge.closePull(number, this.signal)
+            else await forge.closeIssue(number, 'not_planned', this.signal)
+          }
+          await (this.policyEngine
+            ? this.policyEngine.withExplicitMandate(
+                policyActor,
+                { targetNumber: number, isPull: pull, scenarioId: 'intake_coarse_screening' },
+                closeAction,
+              )
+            : closeAction()).catch(err => {
+              this.log(`intake-guard auto-close ${source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`)
+            })
+          this.corpus.patchItemMeta(forge.source, forge.repository, pull, number, {
+            state: 'closed',
+            addLabels: ['rate-limited'],
+          })
         }
         this.notifyMain({
           source: forge.source, plugin: 'intake-guard', place: kind, number,

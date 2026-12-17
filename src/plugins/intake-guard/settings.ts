@@ -19,5 +19,7 @@ export const GuardSettingsSchema = z.object({
   trustRoster: z.enum(['none', 'maintainers', 'owners', 'either']).default('maintainers'),
   /** Label added when an item is quarantined by the security/anti-spam guard. */
   quarantineLabel: Label.default('needs-human-review'),
+  /** When `intake_coarse_screening` egress is `auto`, automatically close flood/rate-limited items after commenting (defaults to true). */
+  autoCloseOnRateLimit: z.boolean().optional(),
 }).strict()
 export type GuardSettings = z.infer<typeof GuardSettingsSchema>
