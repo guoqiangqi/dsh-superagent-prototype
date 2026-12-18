@@ -256,11 +256,25 @@ try {
     const { owner, repo } = remote(info.host, flags.repo)
     const head = flags.head || git(['rev-parse', '--abbrev-ref', 'HEAD'])
     const base = flags.base || git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\\//, '')
-    const body = readBody(flags)
+    const rawBody = readBody(flags) || ''
+    const inferredIssue = (() => {
+      if (flags.issue && /^#?\\d+$/.test(String(flags.issue).trim())) return String(flags.issue).trim().replace(/^#/, '')
+      const fromHead = /(?:^|[\\/_-])(?:code|assisted-(?:gitcode|github))[-_](\\d+)\\b/i.exec(head)
+      if (fromHead) return fromHead[1]
+      const fromName = /^code-(\\d+)$/i.exec(process.env.DSH_SUPERAGENT_NAME || '')
+      if (fromName) return fromName[1]
+      return ''
+    })()
+    const hasFixesRef = inferredIssue
+      ? new RegExp('(?:fixes|closes|resolves)\\\\s*:?\\\\s*(?:issue\\\\s*)?#' + inferredIssue + '\\\\b', 'i').test(rawBody)
+      : true
+    const body = inferredIssue && !hasFixesRef
+      ? (rawBody.trim() ? rawBody.trim() + '\\n\\nFixes #' + inferredIssue : 'Fixes #' + inferredIssue)
+      : rawBody
     const created = await request(info, owner, repo, 'POST', 'pulls', {
       title: flags.title || head, head, base,
       ...(body ? { body } : {}),
-      ...(flags.issue ? { issue: flags.issue } : {}),
+      ...(inferredIssue ? { issue: inferredIssue } : {}),
     })
     const number = created.number ?? created.iid
     console.log(created.html_url || \`https://\${info.host}/\${owner}/\${repo}/pull/\${number}\`)

@@ -1305,10 +1305,16 @@ export class CommunityMcpGatewayService {
           recommendedByAi: true,
         },
         {
+          value: 'merge_pr_directly',
+          label: '直接合入 PR',
+          shortLabel: '直接合入 PR',
+          description: '确认当前 PR 已满足合入条件，跳过 AI 代码更新并直接合入目标分支（合入后自动关闭关联 Issue）',
+        },
+        {
           value: 'skip_ai_code_update',
           label: '无需 AI 更新·人工处理',
           shortLabel: '暂不更新',
-          description: '关闭本次 AI 整改提议，由维护者直接人工处理或合入',
+          description: '关闭本次 AI 整改提议，由责任人直接人工处理或稍后合入',
         },
       ]
       editableFields.push({
@@ -3315,6 +3321,7 @@ export class CommunityMcpGatewayService {
         if (action === 'review_decision:start_ai_review') return '开启 AI 代码检视'
         if (action === 'review_decision:skip_ai_review') return '暂不开启 AI 代码检视'
         if (action === 'review_decision:start_ai_code_update') return '启动 AI 按检视意见更新代码'
+        if (action === 'review_decision:merge_pr_directly') return '直接合入 PR'
         if (action === 'review_decision:skip_ai_code_update') return '暂不启动 AI 更新代码'
         if (action === 'review_decision:skip_publish') return '记录评审结论（跳过外发）'
         if (action.startsWith('review_decision:')) return '提交步骤评审结论'

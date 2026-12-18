@@ -6377,3 +6377,130 @@ it('inherits parent Issue owner on auto-fix PR and routes review/update proposal
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('supports direct PR merge from startPrAiCodeUpdate and auto-closes linked Issue on PR merge', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pe-direct-merge-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const mergedPulls: number[] = []
+  const closedIssues: number[] = []
+  const issueComments: Array<{ number: number; body: string }> = []
+  let issueState: 'open' | 'closed' = 'open'
+  const gitcodeForge = makeFakeForge({
+    source: 'gitcode',
+    hostLabel: 'GitCode',
+    repository: 'cann/ops-nn',
+    login: 'sa-bot',
+    load: async (num: number, pull?: boolean) => pull
+      ? {
+          number: num,
+          title: 'docs(foreach_add_scalar): 补充 README 说明',
+          body: '## 描述\n\n修复文档 Issue #388：补充 scalar 参数类型说明。',
+          state: 'open',
+          user: { login: 'sa-bot' },
+          assignees: [{ login: 'issue-owner' }],
+          labels: [],
+          head: { sha: '8fe46f1e', ref: 'agent/code-388-a1206f2c9733' },
+        }
+      : {
+          number: num,
+          title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README',
+          body: 'README missing DOUBLE/INT64',
+          state: issueState,
+          user: { login: 'external-dev' },
+          assignees: [{ login: 'issue-owner' }],
+          labels: [],
+        },
+    merge: async (num: number) => {
+      mergedPulls.push(num)
+      return { merged: true, sha: '8fe46f1e' }
+    },
+    comment: async (num: number, body: string, pull?: boolean) => {
+      if (!pull) issueComments.push({ number: num, body })
+    },
+    closeIssue: async (num: number) => {
+      closedIssues.push(num)
+      issueState = 'closed'
+    },
+    readFile: async (path: string) => {
+      if (path === '.community-workflow/policy.yaml') {
+        return [
+          'version: 2',
+          'service:',
+          '  rbac:',
+          '    admins: [root-maintainer]',
+          '    maintainers: [root-maintainer, issue-owner]',
+          '  egress:',
+          '    scenarios:',
+          '      pr_incremental_review: draft',
+        ].join('\n')
+      }
+      return undefined
+    },
+  })
+  const forges = new ForgeRegistry({ gitcode: () => gitcodeForge })
+  store.saveSettings(SettingsSchema.parse({
+    executor: { defaultForge: 'gitcode' },
+    sources: { gitcode: { config: { repository: 'cann/ops-nn' } } },
+  }))
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+  })
+  try {
+    await bridge.refreshBaseline({ targetBranch: 'master', force: true })
+    const proposal = bridge.enqueuePrAiCodeUpdateDraft({
+      repoKey: 'cann/ops-nn',
+      source: 'gitcode',
+      number: 30,
+      headSha: '8fe46f1e',
+      assignees: ['issue-owner'],
+      title: 'docs(foreach_add_scalar): 补充 README 说明',
+      reviewSummary: '建议微调措辞',
+      findingCount: 1,
+    })
+    expect(proposal.created).toBe(true)
+
+    // Choose `merge_pr_directly`: merges PR #30 directly AND auto-closes linked Issue #388
+    const res = await bridge.resolveDraft({
+      draftId: proposal.draftId,
+      decision: 'approved',
+      operatorLogin: 'issue-owner',
+      override: { outcome: 'merge_pr_directly' },
+    })
+    expect(res.ok).toBe(true)
+    expect(mergedPulls).toEqual([30])
+    expect(closedIssues).toEqual([388])
+    expect(res.deliveryNote).toContain('已直接合入 PR #30')
+    expect(res.deliveryNote).toContain('#388')
+    expect(issueComments.some(c => c.number === 388 && c.body.includes('关联 PR #30'))).toBe(true)
+
+    // Idempotent external/P3 merge hook: reopen #388 and verify closeLinkedIssuesForMergedPull closes it once
+    issueState = 'open'
+    closedIssues.length = 0
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => 'tk-2', steer: () => {} },
+      () => 'sa-bot',
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+    const closedFirst = await workflow.closeLinkedIssuesForMergedPull({ source: 'gitcode', number: 31, actor: 'root-maintainer', headRef: 'agent/code-388-a1206f2c9733' })
+    expect(closedFirst).toEqual([388])
+    expect(closedIssues).toEqual([388])
+    const closedSecond = await workflow.closeLinkedIssuesForMergedPull({ source: 'gitcode', number: 31, actor: 'root-maintainer', headRef: 'agent/code-388-a1206f2c9733' })
+    expect(closedSecond).toEqual([])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

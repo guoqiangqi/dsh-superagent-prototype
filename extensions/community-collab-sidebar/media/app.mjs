@@ -616,6 +616,7 @@ function receiptDisplay(receipt) {
     'review_decision:start_ai_review': '开启 AI 代码检视',
     'review_decision:skip_ai_review': '跳过 AI 检视（转人工）',
     'review_decision:start_ai_code_update': '启动 AI 按检视更新代码',
+    'review_decision:merge_pr_directly': '直接合入 PR',
     'review_decision:skip_ai_code_update': '无需 AI 更新代码',
     'review_decision:close_current': '确认重复并关闭',
     'review_decision:keep_all_linked': '全部保留·关联跟进',

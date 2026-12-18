@@ -3961,15 +3961,68 @@ export class PolicyEngineBridge {
           } else if (op === 'startPrReview') {
             // Maintainer approved launching AI incremental code review; Runtime invokes ReviewDispatch immediately on resolution.
           } else if (op === 'startPrAiCodeUpdate') {
-            if (outcome !== 'skip_ai_code_update') {
+            if (outcome === 'merge_pr_directly') {
+              const prItem = await forge.load(targetNumber!, true).catch(() => undefined)
+              const expectedHeadSha = (typeof existing.payload.headSha === 'string' && existing.payload.headSha.trim())
+                ? existing.payload.headSha.trim()
+                : prItem?.head?.sha
+              const linkedText = `${prItem?.title ?? ''}\n${prItem?.body ?? ''}`
+              const linkedSet = new Set<number>([
+                ...[...linkedText.matchAll(/\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s*:?\s*(?:issue\s*)?#(\d+)/gi)].map(m => Number(m[1])),
+                ...[...linkedText.matchAll(/(?:修复|关闭|解决|关联)[^\n#]{0,16}#(\d+)/gi)].map(m => Number(m[1])),
+                ...[...linkedText.matchAll(/\/issues\/(\d+)\b/gi)].map(m => Number(m[1])),
+              ])
+              const headRefMatch = prItem?.head?.ref
+                ? /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)\b/i.exec(prItem.head.ref)
+                : null
+              if (headRefMatch) linkedSet.add(Number(headRefMatch[1]))
+              const linkedIssues = [...linkedSet].filter(n => Number.isInteger(n) && n > 0 && (forge.source === 'gitcode' || n !== targetNumber))
+              const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha, false, linkedIssues, isFrozen)
+              if (mergeRes.unreadable || mergeRes.merged !== true) {
+                return {
+                  ok: false,
+                  code: 'DRAFT_DELIVERY_FAILED',
+                  error: `直接合入 PR #${targetNumber} 失败（${mergeRes.message || 'host did not merge pull request'}）。当前评审项已保留，请处理后重新确认执行。`,
+                  details: { retryable: true },
+                }
+              }
+              deliveredOp = 'merge'
+              const closedIssues: number[] = []
+              for (const issueNum of linkedIssues) {
+                try {
+                  const issueItem = await forge.load(issueNum, false).catch(() => undefined)
+                  if (issueItem && issueItem.state && issueItem.state !== 'open') continue
+                  await forge.comment(
+                    issueNum,
+                    `<!-- dsh-superagent-merge:pr=${targetNumber} -->\n关联 PR #${targetNumber} 已由 @${input.operatorLogin} 直接合入，本 Issue 已自动关闭。`,
+                    false,
+                  ).catch(() => {})
+                  await forge.closeIssue(issueNum, 'completed')
+                  closedIssues.push(issueNum)
+                  this.reconcileClosedTarget({
+                    source: forge.source,
+                    repo: forge.repository || existing.repoKey,
+                    targetNumber: issueNum,
+                    isPull: false,
+                    state: 'closed',
+                    operatorLogin: input.operatorLogin,
+                  })
+                } catch (err) {
+                  this.log(`direct merge PR #${targetNumber}: auto-close linked Issue #${issueNum} failed: ${err instanceof Error ? err.message : String(err)}`)
+                }
+              }
+              deliveryNote = closedIssues.length > 0
+                ? `已直接合入 PR #${targetNumber}，并自动关闭关联 Issue ${closedIssues.map(n => `#${n}`).join('、')}。`
+                : `已直接合入 PR #${targetNumber}。`
+            } else if (outcome !== 'skip_ai_code_update') {
               const noteText = (input.override?.note ?? input.editedBody ?? '').trim()
               const confirmComment = formatGovernanceReport({
                 heading: 'AI 代码检视整改已启动',
                 checkName: 'PR 自动更新代码审批（ai-code-update）',
-                result: `维护者 @${input.operatorLogin} 已审批启动 AI 更新代码`,
+                result: `责任人 @${input.operatorLogin} 已审批启动 AI 更新代码`,
                 summary: noteText
-                  ? `维护者已批准按代码检视意见自动更新 PR #${targetNumber}。整改指引：${noteText}`
-                  : `维护者 @${input.operatorLogin} 已批准按最新代码检视意见自动更新 PR #${targetNumber}，正在唤醒修复 Worker 推送更新提交。`,
+                  ? `责任人已批准按代码检视意见自动更新 PR #${targetNumber}。整改指引：${noteText}`
+                  : `责任人 @${input.operatorLogin} 已批准按最新代码检视意见自动更新 PR #${targetNumber}，正在唤醒修复 Worker 推送更新提交。`,
                 nextStep: '新提交推送完成后将自动同步状态并触发后续门禁校验。',
                 marker: '<!-- dsh-superagent-pr-ai-update -->',
               })
@@ -4132,7 +4185,7 @@ export class PolicyEngineBridge {
             : undefined
           const instruction = (
             (deliveredOp === 'startAssistedFix' && outcome !== 'decline_assisted_fix')
-            || (deliveredOp === 'startPrAiCodeUpdate' && outcome !== 'skip_ai_code_update')
+            || (deliveredOp === 'startPrAiCodeUpdate' && outcome !== 'skip_ai_code_update' && outcome !== 'merge_pr_directly')
           ) && input.decision === 'approved' && !skipPublicWrite
             ? (input.override?.note?.trim() || input.editedBody?.trim() || (typeof existing.payload.instruction === 'string' ? existing.payload.instruction : '')).trim() || undefined
             : undefined

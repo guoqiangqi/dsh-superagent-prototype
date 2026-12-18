@@ -34,6 +34,7 @@ export class WorkflowDispatch {
   private readonly forges: ForgeRegistry
   private readonly handledMentions = new Set<string>()
   private readonly inflightMentions = new Set<string>()
+  private readonly closedLinkedIssuesByPr = new Set<string>()
   constructor(commands: () => Commands, private readonly store: Pick<Store, 'get' | 'set' | 'threads' | 'tickets'>,
     private readonly settings: () => Settings, private readonly engine: Pick<Engine, 'openTask' | 'steer'> & Partial<Pick<Engine, 'stopTicket'>>,
     private readonly agent: () => string, private readonly log: (message: string) => void,
@@ -87,7 +88,7 @@ export class WorkflowDispatch {
     const item = await forge.load(params.number, false)
     if (item.state !== 'open') return
     const text = params.instruction?.trim()
-      || `经维护者 @${params.operatorLogin} 审批，请为文档类 Issue #${params.number}（${item.title}）执行代码仓文档自动修复并提交关联 PR。`
+      || `经责任人 @${params.operatorLogin} 审批，请为文档类 Issue #${params.number}（${item.title}）执行代码仓文档自动修复并提交关联 PR（创建 PR 时请务必关联 Issue #${params.number} 并在正文包含 Fixes #${params.number}）。`
     const threadId = src === 'gitcode' ? gitcodeThreadId(params.number, false) : String(params.number)
     const itemUrl = src === 'gitcode'
       ? gitcodePage(forge.repository, params.number, false)
@@ -755,7 +756,7 @@ export class WorkflowDispatch {
       this.progress(number, 'merge_blocked_review', { actor, trigger, said }, forge.source)
       return
     }
-    const linkedIssues = this.linked(body)
+    const linkedIssues = this.linked(body, { title: item?.title, headRef: item?.head?.ref, prNumber: number, source: forge.source })
     let parsed
     try {
       parsed = await mergeWithGovernance(forge, this.policyEngine, number, actor, item?.head?.sha,
@@ -859,10 +860,83 @@ export class WorkflowDispatch {
     const relay = workflowRelay(number, event, fields, source)
     this.tell(relay.id, relay.text)
   }
-  private linked(body: string): number[] {
-    const found = [...body.matchAll(/\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#(\d+)/gi),
-      ...body.matchAll(/(?:修复|关闭|解决)\s*(?:了|掉)?\s*(?:issue|问题)?\s*#(\d+)/gi)]
-    return [...new Set(found.map(match => Number(match[1])))]
+  /** Closes any open Issue(s) linked to a merged PR (idempotent per repo+PR+Issue, works for P3/web/direct merges). */
+  async closeLinkedIssuesForMergedPull(params: {
+    readonly source: 'github' | 'gitcode'
+    readonly number: number
+    readonly actor: string
+    readonly body?: string
+    readonly title?: string
+    readonly headRef?: string
+  }): Promise<number[]> {
+    const forge = this.forges.get(params.source)
+    if (!forge) return []
+    let body = params.body ?? ''
+    let title = params.title ?? ''
+    let headRef = params.headRef ?? ''
+    if (!body && !headRef) {
+      const loaded = await forge.load(params.number, true).catch(() => undefined)
+      if (loaded) {
+        body = loaded.body ?? ''
+        title = loaded.title ?? ''
+        headRef = loaded.head?.ref ?? ''
+      }
+    }
+    const linkedIssues = this.linked(body, { title, headRef, prNumber: params.number, source: params.source })
+    if (!linkedIssues.length) return []
+    const closed: number[] = []
+    for (const issue of linkedIssues) {
+      const dedupKey = `${forge.source}:${forge.repository.toLowerCase()}:pr:${params.number}:issue:${issue}`
+      if (this.closedLinkedIssuesByPr.has(dedupKey)) continue
+      try {
+        const issueItem = await forge.load(issue, false).catch(() => undefined)
+        if (issueItem && issueItem.state && issueItem.state !== 'open') {
+          this.closedLinkedIssuesByPr.add(dedupKey)
+          continue
+        }
+        this.closedLinkedIssuesByPr.add(dedupKey)
+        const closeBody = `<!-- dsh-superagent-merge:pr=${params.number} -->\n关联 PR #${params.number} 已合入目标分支，本 Issue 已自动关闭。`
+        await forge.comment(issue, closeBody, false).catch(() => {})
+        await forge.closeIssue(issue, 'completed')
+        closed.push(issue)
+        this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', params.actor)
+      } catch (error) {
+        this.closedLinkedIssuesByPr.delete(dedupKey)
+        this.log(`auto-close linked issue #${issue} after PR #${params.number} merged failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return closed
+  }
+  private linked(
+    body: string,
+    extra?: { readonly title?: string; readonly headRef?: string; readonly prNumber?: number; readonly source?: string },
+  ): number[] {
+    const text = `${extra?.title ?? ''}\n${body ?? ''}`
+    const found = [
+      ...text.matchAll(/\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s*:?\s*(?:issue\s*)?#(\d+)/gi),
+      ...text.matchAll(/(?:修复|关闭|解决|关联)[^\n#]{0,16}#(\d+)/gi),
+      ...text.matchAll(/\/issues\/(\d+)\b/gi),
+    ]
+    const out = new Set<number>(found.map(match => Number(match[1])))
+    if (extra?.headRef) {
+      const refMatch = /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)\b/i.exec(extra.headRef)
+      if (refMatch) out.add(Number(refMatch[1]))
+    }
+    if (extra?.prNumber && extra?.source) {
+      const threadKeys = extra.source === 'gitcode'
+        ? [gitcodeThreadKey(extra.prNumber, true), `gitcode:${extra.prNumber}`]
+        : [`github:${extra.prNumber}`]
+      for (const ticket of this.store.tickets.open()) {
+        if (!ticket.follows?.some(f => threadKeys.includes(f.thread))) continue
+        for (const f of ticket.follows) {
+          const m = extra.source === 'gitcode'
+            ? /^gitcode:issue:(\d+)$/.exec(f.thread)
+            : /^github:(\d+)$/.exec(f.thread)
+          if (m && (extra.source === 'gitcode' || Number(m[1]) !== extra.prNumber)) out.add(Number(m[1]))
+        }
+      }
+    }
+    return [...out].filter(n => Number.isInteger(n) && n > 0 && (extra?.source === 'gitcode' || n !== extra?.prNumber))
   }
   private numbers(text: string): number[] {
     return [...text.matchAll(/#(\d+)/g)].map(match => Number(match[1]))

@@ -338,7 +338,7 @@ export class Runtime extends Service implements SourceHost {
             ).catch(err => log(`approved startPrReview #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
           }
           if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
-            && ev.op === 'startPrAiCodeUpdate' && ev.outcome !== 'skip_ai_code_update') {
+            && ev.op === 'startPrAiCodeUpdate' && ev.outcome !== 'skip_ai_code_update' && ev.outcome !== 'merge_pr_directly') {
             this.itemCache.delete(`${ev.source}:pull:${ev.targetNumber}`)
             void workflowRef?.startApprovedPrCodeUpdate({
               source: ev.source,
@@ -760,6 +760,16 @@ export class Runtime extends Service implements SourceHost {
             cascadedCount: Math.max(0, res.closedDraftIds.length - 1),
           })
           this.sessions?.relay(relay.id, relay.text)
+        }
+        if (isPull && state === 'merged') {
+          const cachedPr = corpus.getItem(source, repo, true, number)
+          void workflowRef?.closeLinkedIssuesForMergedPull({
+            source,
+            number,
+            actor: actor || 'system:pr-merged',
+            ...(cachedPr?.body ? { body: cachedPr.body } : {}),
+            ...(cachedPr?.title ? { title: cachedPr.title } : {}),
+          }).catch(err => log(`auto-close linked issues for merged PR #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
         }
         return res
       }

@@ -42,7 +42,7 @@ export interface ForgeItem {
   user: { login: string }
   labels: { name: string }[]
   assignees: { login: string }[]
-  head?: { sha: string }
+  head?: { sha: string; ref?: string }
   /** Target branch and its tip, distinct from the contributor's head commit. */
   baseRef?: string
   baseSha?: string

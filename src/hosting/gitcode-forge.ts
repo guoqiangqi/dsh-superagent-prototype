@@ -28,7 +28,7 @@ interface RawItem {
   labels?: { name?: string }[] | null
   assignee?: Person | null
   assignees?: Person[] | null
-  head?: { sha?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
+  head?: { sha?: string; ref?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
   base?: { ref?: string; sha?: string } | null
   maintainer_can_modify?: boolean
   pipeline_status?: string | null
@@ -89,7 +89,7 @@ function itemOf(raw: RawItem, number: number, pull: boolean, agentLogin?: string
     user: { login: prov.effectiveLogin || 'ghost' },
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
-    ...raw.head?.sha ? { head: { sha: raw.head.sha } } : {},
+    ...raw.head?.sha ? { head: { sha: raw.head.sha, ...(raw.head.ref ? { ref: raw.head.ref } : {}) } } : {},
     ...raw.base?.ref ? { baseRef: raw.base.ref } : {},
     ...raw.base?.sha ? { baseSha: raw.base.sha } : {},
     ...raw.merge_commit_sha ? { mergeCommitSha: raw.merge_commit_sha } : {},
