@@ -197,6 +197,8 @@ export interface TargetCollaborationSignals {
     readonly summary: string
     readonly updatedAt: string
   }
+  /** True when a PR was authored by the repo's SA bot (e.g., Issue auto-fix PR), so code review routes to Maintainers. */
+  readonly isAgentPr?: boolean
 }
 
 export interface ConfirmedDecisionRecord {

@@ -48,7 +48,18 @@ export class ReviewDispatch {
     private readonly stateDir?: () => string, forges?: ForgeRegistry,
     private readonly policyDecide?: (req: { trigger: 'pr.review'; actorLogin: string; scenarioId: 'pr_incremental_review' }, opts?: DecisionTargetBinding & { readonly repoKey?: string; readonly targetLabel?: string }) => { readonly allowed: boolean; readonly reasonCode: string },
     private readonly hasPendingReviewDraft?: (source: 'github' | 'gitcode', number: number, headSha: string) => boolean,
-    private readonly recordEvent?: (event: PipelineEventInput) => void) {
+    private readonly recordEvent?: (event: PipelineEventInput) => void,
+    private readonly onReviewCompleted?: (info: {
+      readonly source: 'github' | 'gitcode'
+      readonly repo: string
+      readonly number: number
+      readonly headSha: string
+      readonly authorLogin: string
+      readonly title: string
+      readonly outcome: 'approved' | 'changes_requested' | 'commented' | 'held_draft'
+      readonly summary: string
+      readonly comments: number
+    }) => void) {
     this.forges = forges ?? new ForgeRegistry({
       github: () => new GithubForge(commands),
       gitcode: () => {
@@ -65,9 +76,25 @@ export class ReviewDispatch {
   pull(number: number, when: ReviewWhen, source = 'github'): void {
     this.start(number, when, false, source)
   }
-  /** Starts a review because an allowed person @mentioned the account. Auto-review being off does not skip it. */
+  /** Starts a review because an allowed person @mentioned the account or approved startPrReview. Auto-review being off does not skip it. */
   request(number: number, source = 'github', replyContext?: ReviewRequestContext): void {
     this.start(number, 'requested', true, source, replyContext)
+  }
+  /** Runs an explicit review and returns the underlying promise so explicit mandate scopes propagate across async execution. */
+  requestNow(number: number, source = 'github', replyContext?: ReviewRequestContext): Promise<void> {
+    const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
+    if (!review) return Promise.resolve()
+    const saved = this.settings().review
+    const sourceRoster = resolveReviewRosterFiles(this.settings(), source)
+    const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
+    const asked = { ...plan, agents: plan.agents.map(agent => ({ ...agent, enabled: true })) }
+    return this.run(review, number, 'requested', asked, saved.maxRounds, source, replyContext).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      this.log(`review of ${source} #${number} failed: ${message}`)
+      this.note(number, '', 'failed', [{ id: '*', name: '*', status: 'failed', reason: message.slice(0, 240) }], source)
+      this.record(source, number, 'failed', message)
+      this.report(number, '', 'requested', [{ agentId: '*', status: 'failed', reason: message }], source)
+    })
   }
   private start(number: number, when: ReviewCause, force: boolean, source = 'github', replyContext?: ReviewRequestContext): void {
     const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
@@ -185,7 +212,24 @@ export class ReviewDispatch {
         ...outcomes.filter(o => o.status === 'failed').map(o => `${o.agentId}: ${o.reason ?? '评审执行失败'}`)].filter(Boolean).join('; '))
       else if (combined && reviewOutcome) this.record(source, number, reviewOutcome, combined.summary)
       if (!combined || failed) this.report(number, pull.head, when, outcomes, source)
-      if (combined) this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
+      if (combined) {
+        this.summarize(number, pull.head, when, combined.summary, combined.comments, source)
+        if (reviewOutcome && reviewOutcome !== 'held_draft') {
+          try {
+            this.onReviewCompleted?.({
+              source: forge.source,
+              repo: forge.repository,
+              number,
+              headSha: pull.head,
+              authorLogin: pull.author ?? '',
+              title: pull.title ?? '',
+              outcome: reviewOutcome,
+              summary: combined.summary,
+              comments: combined.comments,
+            })
+          } catch { /* best-effort post-review hook */ }
+        }
+      }
       if (when === 'requested' && !combined && !failed) {
         if (capped) {
           await this.replyRequestNotice(

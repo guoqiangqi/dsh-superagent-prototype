@@ -409,10 +409,13 @@ function findAlertTarget(alert) {
   }
   return null
 }
-function navigateToAlert(alert) {
+async function navigateToAlert(alert) {
   if (!alert) return
   clearDecisionView()
+  state.threadDrawer = null
+  renderThreadDrawer()
   state.threadModal = null
+  state.targetKindFilter = 'all'
   state.targetItemFilter = ''
   state.noticeFilter = 'all'
   state.allReposNoticeIntentFilter = 'all'
@@ -427,9 +430,9 @@ function navigateToAlert(alert) {
     }
     const isMaintainer = Boolean(state.viewer?.capabilities?.canViewMaintainerInbox)
     if (alert.targetTab === 'notices') return isMaintainer ? ['inbox', 'my-work'] : ['my-work']
-    if (alert.targetTab === 'inbox') return ['my-work', 'notices']
+    if (alert.targetTab === 'inbox') return ['notices', 'my-work']
     if (alert.targetTab === 'my-work') return ['notices']
-    return []
+    return isMaintainer ? ['inbox', 'notices', 'my-work'] : ['my-work', 'notices']
   })()
 
   const renderTabSync = (tab) => {
@@ -439,23 +442,45 @@ function navigateToAlert(alert) {
     renderActiveTab()
   }
 
-  renderTabSync(alert.targetTab)
-  let target = findAlertTarget(alert)
-  if (!target) {
+  const locateAcrossTabs = () => {
+    const primaryTab = alert.targetTab || (state.viewer?.capabilities?.canViewMaintainerInbox ? 'inbox' : 'my-work')
+    renderTabSync(primaryTab)
+    let found = findAlertTarget(alert)
+    if (found) return found
     for (const fallbackTab of fallbackTabs) {
+      if (fallbackTab === primaryTab) continue
       renderTabSync(fallbackTab)
-      target = findAlertTarget(alert)
-      if (target) break
+      found = findAlertTarget(alert)
+      if (found) return found
     }
-    if (!target) renderTabSync(alert.targetTab)
+    renderTabSync(primaryTab)
+    return null
   }
 
-  for (let ancestor = target?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+  let target = locateAcrossTabs()
+  if (!target && typeof refreshAll === 'function') {
+    try {
+      await refreshAll({ silent: true, skipAlertCheck: true })
+    } catch { /* ignore transient refresh error */ }
+    target = locateAcrossTabs()
+  }
+
+  if (!target) return
+  for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
     if (ancestor.tagName === 'DETAILS') ancestor.open = true
   }
-  target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-  target?.classList.add('alert-highlight')
-  setTimeout(() => target?.classList.remove('alert-highlight'), 2500)
+  const focusTarget = () => {
+    target.scrollIntoView?.({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+    target.classList.remove('alert-highlight')
+    target.classList.add('alert-highlight')
+  }
+  focusTarget()
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      target.scrollIntoView?.({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+    })
+  }
+  setTimeout(() => target.classList.remove('alert-highlight'), 2800)
 }
 const renderGate = createRenderGate(() => renderActiveTab(), pending => {
   const el = document.getElementById('pendingUpdates')
@@ -580,14 +605,40 @@ function formatTargetRefLabel(raw) {
 }
 
 function receiptDisplay(receipt) {
-  const actions = { discard_draft: '否决草稿', submit_contributor_appeal: '提交复议', resume_takeover: '恢复自动处理', initiate_takeover: '人工接管' }
-  const action = actions[receipt.action] ?? (receipt.action.startsWith('approve_draft') ? '确认并发布' : receipt.action.startsWith('review_decision:') ? '完成评审' : '完成协同操作')
-  const target = /(?:PR|Issue)\s*#\s*\d+/i.exec(receipt.targetRef)?.[0] ?? '仓库协同'
-  const note = String(receipt.platformNote ?? '')
+  const act = String(receipt.action || '')
+  const actions = {
+    discard_draft: '否决草稿',
+    submit_contributor_appeal: '提交复议',
+    resume_takeover: '恢复自动处理',
+    initiate_takeover: '人工接管',
+    'review_decision:start_assisted_fix': '启动文档自动修复',
+    'review_decision:decline_assisted_fix': '暂不启动自动修复',
+    'review_decision:start_ai_review': '开启 AI 代码检视',
+    'review_decision:skip_ai_review': '跳过 AI 检视（转人工）',
+    'review_decision:start_ai_code_update': '启动 AI 按检视更新代码',
+    'review_decision:skip_ai_code_update': '无需 AI 更新代码',
+    'review_decision:close_current': '确认重复并关闭',
+    'review_decision:keep_all_linked': '全部保留·关联跟进',
+    'review_decision:keep_independent': '全部保留·判为独立单',
+    'review_decision:allow_bypass': '放行风控拦截',
+    'review_decision:pass_and_continue': '改判规范通过',
+    'review_decision:reassign_owner': '指定责任人',
+    'approve_draft:assign_reviewer': '审批指派责任人',
+  }
+  const action = actions[act]
+    ?? (act.startsWith('approve_draft') ? '确认并执行' : act.startsWith('review_decision:') ? '完成评审决策' : (receipt.stepLabel || '完成协同操作'))
+  const target = /(?:PR|Issue)\s*#\s*\d+/i.exec(receipt.targetRef)?.[0]
+    ?? (validDecisionTarget(receipt.targetKind, receipt.targetNumber) ? `${receipt.targetKind === 'pr' ? 'PR' : 'Issue'} #${receipt.targetNumber}` : '仓库策略 / 协同')
+  const rawNote = String(receipt.platformNote ?? '')
     .replace(/已通过\s*PolicyEngineBridge\s*执行\s*[a-z_]+\s*草稿\s*\([^)]+\)\s*(?:并同步至\s*SA\s*策略状态库)?/gi, '已完成审批并同步至远端平台')
     .replace(/PolicyGatedForge\s*出口闸门\s*③/g, '审批')
-    .replace(/\s*\((?:draft_ev_|CARD-)[^)]+\)/gi, '')
-  return { action, target, note }
+    .replace(/\s*\((?:draft_ev_|draft_assisted_fix_|draft_pr_|CARD-|snap_|pathb:)[^)]+\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const note = rawNote.length > 140 ? `${rawNote.slice(0, 138)}…` : (rawNote || '已完成处理并记录审计回执')
+  const isError = isDegradedReceiptNote(rawNote) || act === 'discard_draft'
+  const tone = isError ? 'warn' : 'ok'
+  return { action, target, note, tone }
 }
 
 function isDegradedReceiptNote(note) {
@@ -2457,18 +2508,28 @@ function renderMaintainerInbox(container) {
 
 
   if (inbox.recentAuditReceipts.length > 0) {
+    const stateLabelMap = { open: '进行中', merged: '已合入', closed: '已关闭' }
     html += `
       <div class="collab-card">
-        <div class="card-title" style="font-size:12px;">最近处理记录</div>
-        ${inbox.recentAuditReceipts.map(r => `
-          <div class="receipt-item"${validDecisionTarget(r.targetKind, r.targetNumber) ? ' data-decision-row="single"' : ''}>
-            <div><strong>${esc(r.stepLabel || receiptDisplay(r).action)}</strong>${r.targetState ? ` <span class="tag">${({ open: '进行中', merged: '已合入', closed: '已关闭' })[r.targetState] || ''}</span>` : ''} · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
-            <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
-            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${validDecisionTarget(r.targetKind, r.targetNumber)
-              ? `<button class="btn compact decision-pill" type="button" data-open-thread-drawer="${esc(r.targetKind)}:${esc(r.targetNumber)}" data-thread-repo="${esc(r.repository || inbox.repository)}" data-thread-platform="${esc(r.platform || inbox.platform || '')}">查看原帖</button>`
-              : ''}</div>
-          </div>
-        `).join('')}
+        <div class="card-title" style="font-size:12px;margin-bottom:8px;">最近处理记录 <span class="tag">${esc(inbox.recentAuditReceipts.length)}</span></div>
+        ${inbox.recentAuditReceipts.map(r => {
+          const disp = receiptDisplay(r)
+          const stText = r.targetState ? (stateLabelMap[r.targetState] || '') : ''
+          const timeText = r.timestamp ? formatShortTime(r.timestamp) : ''
+          const titleText = r.stepLabel && r.stepLabel !== disp.action ? `${r.stepLabel} · ${disp.action}` : disp.action
+          return `
+            <div class="receipt-item tone-${esc(disp.tone)}"${validDecisionTarget(r.targetKind, r.targetNumber) ? ' data-decision-row="single"' : ''}>
+              <div class="receipt-head"><span class="receipt-title">${esc(titleText)}</span> <span class="receipt-target-pill">${esc(disp.target)}</span>${stText ? ` <span class="tag">${esc(stText)}</span>` : ''}${timeText ? ` <span class="receipt-time">${esc(timeText)}</span>` : ''}</div>
+              <div class="receipt-kv">
+                <div class="receipt-row"><span class="receipt-k">处理人</span><span class="receipt-v">@${esc(r.operatorLogin)}${!twinPlugin && r.repository ? ` · ${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}` : ''}</span></div>
+                <div class="receipt-row"><span class="receipt-k">结论</span><span class="receipt-v">${esc(disp.note)}</span></div>
+              </div>
+              <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${validDecisionTarget(r.targetKind, r.targetNumber)
+                ? `<button class="btn compact decision-pill" type="button" data-open-thread-drawer="${esc(r.targetKind)}:${esc(r.targetNumber)}" data-thread-repo="${esc(r.repository || inbox.repository)}" data-thread-platform="${esc(r.platform || inbox.platform || '')}">查看原帖</button>`
+                : ''}</div>
+            </div>
+          `
+        }).join('')}
       </div>
     `
   }

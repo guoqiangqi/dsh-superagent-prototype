@@ -113,6 +113,50 @@ export class WorkflowDispatch {
       await this.delegate(forge, trigger, 'code', item)
     }
   }
+  /** Starts an approved AI code-update worker task on an Issue auto-fix PR based on code review feedback. */
+  async startApprovedPrCodeUpdate(params: {
+    readonly source: string
+    readonly number: number
+    readonly operatorLogin: string
+    readonly instruction?: string
+  }): Promise<void> {
+    const src = params.source === 'gitcode' ? 'gitcode' : 'github'
+    const forge = this.forges.get(src)
+    if (!forge) return
+    const item = await forge.load(params.number, true)
+    if (item.state !== 'open') return
+    const text = params.instruction?.trim()
+      || `经维护者 @${params.operatorLogin} 审批，请根据 PR #${params.number}（${item.title}）最新代码检视意见修改代码并推送更新提交。`
+    const threadId = src === 'gitcode' ? gitcodeThreadId(params.number, true) : String(params.number)
+    const itemUrl = src === 'gitcode'
+      ? gitcodePage(forge.repository, params.number, true)
+      : githubPage(forge.repository, params.number, true)
+    const channel = src === 'gitcode'
+      ? gitcodeChannel(params.number, itemUrl, undefined, true)
+      : githubChannel(params.number, itemUrl)
+    const trigger: Trigger = {
+      id: `pr-ai-update:${src}:${params.number}:${Date.now()}`,
+      source: src,
+      threads: [{ source: src, id: threadId }],
+      actor: { source: src, id: params.operatorLogin },
+      human: true,
+      addressed: 'mention',
+      text: `@${this.account(forge)} 代码开发：${text}`,
+      at: new Date().toISOString(),
+      channel,
+      url: itemUrl,
+      meta: { number: params.number, isPr: true, approvedPrAiCodeUpdate: true },
+    }
+    if (this.policyEngine) {
+      await this.policyEngine.withExplicitMandate(
+        params.operatorLogin,
+        { repoKey: forge.repository, targetNumber: params.number, isPull: true },
+        () => this.delegate(forge, trigger, 'code', item),
+      )
+    } else {
+      await this.delegate(forge, trigger, 'code', item)
+    }
+  }
   /** After a manual/draft Issue assignee approval completes, propose doc assisted-fix if the Issue is a documentation Issue. */
   async maybeProposeDocAssistedFix(params: {
     readonly source: string
@@ -570,7 +614,26 @@ export class WorkflowDispatch {
     }
     const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, pull), `gitcode:${number}`] : [`github:${number}`]
     const followed = this.store.tickets.open().some(ticket => ticket.follows?.some(follow => threadKeys.includes(follow.thread)))
-    if (!followed && pull && sha && saved?.sha !== sha) this.reviewPull?.(number, saved?.sha ? 'head_advanced' : 'pr_bound', source)
+    if (pull && sha && saved?.sha !== sha) {
+      const compiled = this.policyEngine?.getCompiled(forge.repository)
+      const reviewMode = compiled?.service.egress.scenarios.pr_incremental_review
+      const reviewEnabled = compiled ? compiled.business.review.enabled : this.settings().review.agents.some(a => a.enabled)
+      const effectiveOwners = assigned.length > 0 ? assigned : (login ? [login] : [])
+      const isAgentPr = Boolean(account && sameName(item.user.login, account)) || followed
+      if (this.policyEngine && reviewEnabled && reviewMode === 'draft') {
+        this.policyEngine.enqueuePrReviewProposalDraft({
+          repoKey: forge.repository,
+          source: forge.source,
+          number,
+          headSha: sha,
+          assignees: effectiveOwners,
+          title: item.title,
+          isAgentPr,
+        })
+      } else if (!followed) {
+        this.reviewPull?.(number, saved?.sha ? 'head_advanced' : 'pr_bound', source)
+      }
+    }
     this.store.set(key, { login, ...sha ? { sha } : {} })
     return !saved?.login ? assigned : []
   }

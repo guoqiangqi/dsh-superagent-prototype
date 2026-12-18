@@ -176,6 +176,7 @@ export class Runtime extends Service implements SourceHost {
       let recheckTail = Promise.resolve()
       let resumeAfterDraftUnblock: ((ev: DraftResolutionEvent) => void) | undefined
       let workflowRef: WorkflowDispatch | undefined
+      let reviewsRef: ReviewDispatch | undefined
       const policyEngine = this.policyEngine = new PolicyEngineBridge({
         ctx,
         store,
@@ -253,9 +254,13 @@ export class Runtime extends Service implements SourceHost {
                   if (policyEngine.isTicketOrTargetTakenOver(undefined, number, pull, plan.repoKey, source)) return false
                   const guardRes = await community.guardItem(number, pull, source, item)
                   if (guardRes.blocked || guardRes.reason === 'twin-mirror-seed') return false
-                  if ((await dedup.run(number, pull, source, item)).blocked) return false
-                  if (pull) await community.checkPull(number, source, item, true)
-                  else await checks.run(number, false, source, true)
+                  if (pull) {
+                    if ((await community.checkPull(number, source, item, true)).blocked) return false
+                    if ((await dedup.run(number, true, source, item)).blocked) return false
+                  } else {
+                    if ((await dedup.run(number, false, source, item)).blocked) return false
+                    await checks.run(number, false, source, true)
+                  }
                   return true
                 })
                 policyEngine.saveAuditReceipt({
@@ -314,6 +319,31 @@ export class Runtime extends Service implements SourceHost {
               operatorLogin: ev.operatorLogin,
               ...(ev.instruction ? { instruction: ev.instruction } : {}),
             }).catch(err => log(`approved assisted-fix #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
+          }
+          if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
+            && ev.op === 'startPrReview' && ev.outcome !== 'skip_ai_review') {
+            this.itemCache.delete(`${ev.source}:pull:${ev.targetNumber}`)
+            void policyEngine.withExplicitMandate(
+              ev.operatorLogin,
+              {
+                repoKey: ev.repo,
+                targetNumber: ev.targetNumber,
+                isPull: true,
+                scenarioId: 'pr_incremental_review',
+                forceScenarioAuto: true,
+              },
+              async () => { await reviewsRef?.requestNow(ev.targetNumber!, ev.source) },
+            ).catch(err => log(`approved startPrReview #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
+          }
+          if (ev.targetNumber && ev.decision === 'approved' && !ev.skipPublicWrite
+            && ev.op === 'startPrAiCodeUpdate' && ev.outcome !== 'skip_ai_code_update') {
+            this.itemCache.delete(`${ev.source}:pull:${ev.targetNumber}`)
+            void workflowRef?.startApprovedPrCodeUpdate({
+              source: ev.source,
+              number: ev.targetNumber,
+              operatorLogin: ev.operatorLogin,
+              ...(ev.instruction ? { instruction: ev.instruction } : {}),
+            }).catch(err => log(`approved startPrAiCodeUpdate #${ev.targetNumber} failed: ${err instanceof Error ? err.message : String(err)}`))
           }
           if (!ev.targetNumber || !ev.unblocksGate) return
           const kind = ev.isPull ? 'pull' : 'issue'
@@ -1050,7 +1080,27 @@ export class Runtime extends Service implements SourceHost {
               })
             }
           } catch { /* best-effort L1 evidence ledger append */ }
+        },
+        info => {
+          const forge = forges.get(info.source)
+          const agentLogin = (forge?.login || '').trim().toLowerCase()
+          const threadKeys = info.source === 'gitcode' ? [gitcodeThreadKey(info.number, true), `gitcode:${info.number}`] : [`github:${info.number}`]
+          const hasBoundTicket = store.tickets.open().some(t => t.follows?.some(f => !f.closed && threadKeys.includes(f.thread)))
+          const isAgentPr = Boolean((agentLogin && info.authorLogin.trim().toLowerCase() === agentLogin) || hasBoundTicket)
+          if (!isAgentPr) return
+          const indexed = corpus.getItem(info.source, info.repo, true, info.number)
+          policyEngine.enqueuePrAiCodeUpdateDraft({
+            repoKey: info.repo,
+            source: info.source,
+            number: info.number,
+            headSha: info.headSha,
+            assignees: indexed?.assignees ?? [],
+            title: info.title,
+            reviewSummary: info.summary,
+            findingCount: info.comments,
+          })
         })
+      reviewsRef = reviews
       const dedup: DedupDispatch = this.dedup = new DedupDispatch(ctx, () => commands, store, () => store.settings(), this.lifetime, log, tell, forges, corpus,
         (forge, item) => { community.recordMergedPull(forge.source, item.number, item.author, forge.repository) },
         (forge, login) => community.isTrustedMaintainer(forge, login),
@@ -1143,8 +1193,13 @@ export class Runtime extends Service implements SourceHost {
       ) => runGate(number, host, pull, item, async () => {
         const guardRes = await community.guardItem(number, pull, host, item)
         if (guardRes.blocked || guardRes.reason === 'twin-mirror-seed') return false
-        if ((await dedup.run(number, pull, host, item)).blocked) return false
-        if (pull && (await community.checkPull(number, host, item)).blocked) return false
+        if (pull) {
+          // External PRs: guard -> pr-check -> dedup -> triage (agent-authored Issue auto-fix PRs skip pr-check & dedup).
+          if ((await community.checkPull(number, host, item)).blocked) return false
+          if ((await dedup.run(number, true, host, item)).blocked) return false
+        } else {
+          if ((await dedup.run(number, false, host, item)).blocked) return false
+        }
         if (this.lifetime.aborted || this.paused()) return false
         await next()
         return true
@@ -1152,6 +1207,10 @@ export class Runtime extends Service implements SourceHost {
       const gatedReviewPull = (number: number, when: 'pr_bound' | 'head_advanced', source?: string) => {
         if (this.paused()) return
         const host = source === 'gitcode' ? 'gitcode' : 'github'
+        const repo = forges.get(host)?.repository
+        if (policyEngine.getCompiled(repo).service.egress.scenarios.pr_incremental_review === 'draft') {
+          return
+        }
         track((async () => {
           const item = await loadCachedItem(number, true, host)
           await runItemGate(number, host, true, item, async () => { reviews.pull(number, when, source) })

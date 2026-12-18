@@ -883,6 +883,12 @@ export class CommunityMcpGatewayService {
       const files = Array.isArray(p.suspectFiles) ? p.suspectFiles.map(String).filter(Boolean) : []
       return `[文档类自动修复启动审批] ${files.length ? `目标文档：${files.join(', ')}` : '审批通过后启动文档自动修复并提交 PR'}`
     }
+    if (op === 'startPrReview') {
+      return `[AI 代码检视启动审批] ${String(p.reason ?? 'PR 已分配责任人，待维护者决策是否开启 AI 代码检视')}`
+    }
+    if (op === 'startPrAiCodeUpdate') {
+      return `[AI 按检视意见更新代码审批] ${String(p.reason ?? 'Issue 自动修复 PR 已完成代码检视，待维护者决策是否启动 AI 更新代码')}`
+    }
     if (op === 'addAssignee' || entry.kind === 'assign_reviewer') {
       const login = String(p.login ?? '').trim()
       return login ? `[指派责任人 assign_reviewer] @${login}` : '[指派责任人 assign_reviewer] 待手动指定负责人'
@@ -1247,6 +1253,66 @@ export class CommunityMcpGatewayService {
         placeholder: '可补充修复要求或限定需要修改的文档路径',
         group: 'primary',
       })
+    } else if (entry.payload.op === 'startPrReview') {
+      stepId = 'review'
+      stepLabel = 'AI 代码检视 · 启动审批'
+      const isAgentPr = Boolean(entry.payload.isAgentPr)
+      const owners = Array.isArray(entry.payload.assignees)
+        ? entry.payload.assignees.map(v => String(v ?? '').trim()).filter(Boolean)
+        : []
+      programVerdictLabel = isAgentPr
+        ? `Issue 自动修复 PR 已分配责任人${owners.length ? `（@${owners.join(', @')}）` : ''}，建议开启 AI 代码检视`
+        : `PR 已通过准入与规范检查并分配责任人${owners.length ? `（@${owners.join(', @')}）` : ''}，建议开启 AI 代码检视`
+      defaultOutcome = 'start_ai_review'
+      options = [
+        {
+          value: 'start_ai_review',
+          label: '开启 AI 代码检视',
+          shortLabel: '开启 AI 检视',
+          description: isAgentPr
+            ? '确认立即执行多专家 AI 增量代码检视，结果将知会维护者并支持决策是否启动 AI 更新代码'
+            : '确认立即执行多专家 AI 增量代码检视，结果将直接知会提交者并继续接入 CI 门禁',
+          recommendedByAi: true,
+        },
+        {
+          value: 'skip_ai_review',
+          label: '暂不开启·人工检视',
+          shortLabel: '跳过 AI 检视',
+          description: '跳过本次 AI 代码检视，转由责任人直接人工检视',
+        },
+      ]
+    } else if (entry.payload.op === 'startPrAiCodeUpdate') {
+      stepId = 'review'
+      stepLabel = '代码检视整改 · 启动 AI 更新代码'
+      const defaultInstruction = typeof entry.payload.instruction === 'string' ? entry.payload.instruction.trim() : ''
+      const findingCount = typeof entry.payload.findingCount === 'number' ? entry.payload.findingCount : 0
+      programVerdictLabel = findingCount > 0
+        ? `Issue 自动修复 PR 代码检视产出 ${findingCount} 条意见，建议审批启动 AI 更新代码`
+        : 'Issue 自动修复 PR 已完成代码检视，请决策是否启动 AI 按检视意见更新代码'
+      defaultOutcome = 'start_ai_code_update'
+      options = [
+        {
+          value: 'start_ai_code_update',
+          label: '审批通过·启动 AI 更新代码',
+          shortLabel: '启动 AI 更新',
+          description: '唤醒修复 Worker 根据本次代码检视意见自动修改代码并推送更新提交至本 PR 分支',
+          recommendedByAi: true,
+        },
+        {
+          value: 'skip_ai_code_update',
+          label: '无需 AI 更新·人工处理',
+          shortLabel: '暂不更新',
+          description: '关闭本次 AI 整改提议，由维护者直接人工处理或合入',
+        },
+      ]
+      editableFields.push({
+        key: 'note',
+        label: 'AI 更新代码指引',
+        type: 'textarea',
+        value: defaultInstruction,
+        placeholder: '可补充需要重点采纳或忽略的代码检视意见',
+        group: 'primary',
+      })
     } else if (scenario === 'reviewer_recommendation') {
       stepId = 'workflow-triage'
       const rawFailed = assigneeEntry?.payload.failedCandidates
@@ -1430,7 +1496,7 @@ export class CommunityMcpGatewayService {
   ): Promise<MaintainerInboxCard> {
     const num = entry.targetNumber ?? 0
     const isPull = Boolean(entry.isPull)
-    const isCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment'
+    const isCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment' && entry.payload.op !== 'startPrReview'
     const bodyText = isCommentDraft && typeof entry.payload.body === 'string'
       ? entry.payload.body
       : (typeof entry.payload.body === 'string' && entry.payload.op === 'updateComment'
@@ -1508,9 +1574,13 @@ export class CommunityMcpGatewayService {
       const d = projectedDraft(raw)
       const groupKey = d.payload?.op === 'startAssistedFix' && d.targetNumber !== undefined
         ? `issue:${d.targetNumber}:assisted_fix`
-        : (d.targetNumber !== undefined && d.scenarioId)
-          ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
-          : `single:${d.actionId}`
+        : d.payload?.op === 'startPrReview' && d.targetNumber !== undefined
+          ? `pr:${d.targetNumber}:start_pr_review`
+          : d.payload?.op === 'startPrAiCodeUpdate' && d.targetNumber !== undefined
+            ? `pr:${d.targetNumber}:start_pr_ai_update`
+            : (d.targetNumber !== undefined && d.scenarioId)
+              ? `${d.isPull ? 'pr' : 'issue'}:${d.targetNumber}:${d.scenarioId}`
+              : `single:${d.actionId}`
       const bucket = groupedDrafts.get(groupKey)
       if (bucket) bucket.push(d)
       else groupedDrafts.set(groupKey, [d])
@@ -2701,8 +2771,14 @@ export class CommunityMcpGatewayService {
           || low.includes('question')
         if (hasPreTriageLabel) return true
         if (sig.kind === 'issue') {
+          // Suppress non-decision Maintainer notifications (including label edits such as `issue-check-passed`)
+          // while sandbox/validity verification is enabled and has not yet confirmed `valid` + triaged.
           if (stg === 'I0') return true
           if (sig.issueVerification && sig.issueVerification.verdict !== 'valid') return true
+          const verifyActive = Boolean(this.host.getPrecheckRules?.().issueVerifyEnabled)
+          if ((verifyActive || low.includes(issueLabels.passed)) && (!sig.issueVerification || sig.issueVerification.verdict !== 'valid')) {
+            return true
+          }
           return false
         }
         return stg === 'P0'
@@ -2878,6 +2954,33 @@ export class CommunityMcpGatewayService {
           title: `${label} 检测到门禁报错（${ciDiag.gateRuleId}），已启动自动诊断与修复`,
           summary: `原因：门禁作业 ${ciDiag.jobName} 触发 ${ciDiag.gateRuleId}，ci-doctor 已自动诊断并回写原帖，正在推进自动修复与复跑（无需维护者手动触发）。`,
           timestamp: ciDiag.updatedAt || targetItem?.updatedAt || nowIso,
+          repository: repo,
+        })
+      }
+
+      // (a1) Issue auto-fix PR code review completed -> notify Maintainer / assigned Committer (external PRs notify submitter in Section 3)
+      if (
+        sig.kind === 'pr'
+        && sig.isAgentPr
+        && sig.prReviewFeedback
+        && (isAssignedToViewer || isPriorReviewer || viewer.capabilities.canViewMaintainerInbox)
+      ) {
+        const fb = sig.prReviewFeedback
+        const touchedFiles = [...new Set(fb.findings.map(f => f.path).filter(Boolean))].slice(0, 3)
+        pushNotice({
+          notificationId: `pr-review-maint:${sig.number}:${fb.revisionFingerprint || sig.headSha || fb.verdict}`,
+          category: 'pr_review_feedback',
+          severity: fb.verdict === 'approved' ? 'success' : 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          audienceReason: isAssignedToViewer ? '你是责任人（自动修复 PR）' : '自动修复 PR 检视知会',
+          targetKind: 'pr',
+          targetNumber: sig.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          stage: 'P3',
+          title: `${label}（Issue 自动修复）AI 代码检视完成 · ${fb.verdictLabel}`,
+          summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条检视意见${touchedFiles.length ? `｜涉事位置：${touchedFiles.join(', ')}` : ''}；可在「待决审批」决策是否启动 AI 更新代码。`,
+          timestamp: fb.findings[0]?.updatedAt ?? targetItem?.updatedAt ?? nowIso,
           repository: repo,
         })
       }
@@ -3586,7 +3689,9 @@ export class CommunityMcpGatewayService {
       const isSkipPublic = Boolean(
         override?.skipPublicWrite
         || override?.finalOutcome === 'skip_publish'
-        || (entry.payload.op === 'startAssistedFix' && override?.finalOutcome === 'decline_assisted_fix'),
+        || (entry.payload.op === 'startAssistedFix' && override?.finalOutcome === 'decline_assisted_fix')
+        || (entry.payload.op === 'startPrReview' && override?.finalOutcome === 'skip_ai_review')
+        || (entry.payload.op === 'startPrAiCodeUpdate' && override?.finalOutcome === 'skip_ai_code_update'),
       )
 
       if (params.decision === 'discard') {
@@ -3660,7 +3765,7 @@ export class CommunityMcpGatewayService {
         return { ok: true, decision: 'approve', receipt }
       }
 
-      const isStandardCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment'
+      const isStandardCommentDraft = entry.kind === 'post_comment' && entry.payload.op !== 'updateComment' && entry.payload.op !== 'startPrReview'
       if (!isStandardCommentDraft || isFlipUnblock) {
         if (frozenRef) {
           const frozenLabel = parseCommunityTargetRef(frozenRef)?.displayLabel ?? frozenRef

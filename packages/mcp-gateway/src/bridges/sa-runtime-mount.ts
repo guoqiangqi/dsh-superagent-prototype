@@ -2245,13 +2245,17 @@ export function createSaPolicyEngineBridgeGatewayHost(
     listCollaborationSignals: (): readonly TargetCollaborationSignals[] => {
       const repoPrefix = `${(options.getRepository() || 'default/repo').toLowerCase()}:`
       const byKey = new Map<string, TargetCollaborationSignals>()
-      const attachCiSignals = (base: TargetCollaborationSignals, headSha?: string): TargetCollaborationSignals => {
-        if (base.kind !== 'pr' || !options.getCiDiagnosis) return base
+      const attachCiSignals = (base: TargetCollaborationSignals, headSha?: string, authorLogin?: string): TargetCollaborationSignals => {
+        if (base.kind !== 'pr') return base
+        const botLogin = options.getForge()?.login?.trim().toLowerCase()
+        const isAgentPr = Boolean(botLogin && authorLogin && authorLogin.trim().toLowerCase() === botLogin)
+        const baseWithAgent: TargetCollaborationSignals = isAgentPr ? { ...base, isAgentPr: true } : base
+        if (!options.getCiDiagnosis) return baseWithAgent
         const diag = options.getCiDiagnosis(base.number)
-        if (!diag) return base
+        if (!diag) return baseWithAgent
         if (diag.resolved && diag.autoFixed) {
           return {
-            ...base,
+            ...baseWithAgent,
             ciAutoFixResolved: {
               gateRuleId: diag.previousGateRuleId || diag.gateRuleId || 'SA-CI-DOCTOR',
               jobName: diag.resolvedJobName || diag.jobName || 'ci-gate',
@@ -2265,7 +2269,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const effectiveSha = headSha || base.headSha
         if (diag.summary && !diag.resolved && (!diag.headSha || !effectiveSha || diag.headSha === effectiveSha)) {
           return {
-            ...base,
+            ...baseWithAgent,
             ciAutoFixInProgress: {
               gateRuleId: diag.gateRuleId || 'SA-CI-DOCTOR',
               jobName: diag.jobName || 'ci-gate',
@@ -2275,20 +2279,24 @@ export function createSaPolicyEngineBridgeGatewayHost(
             },
           }
         }
-        return base
+        return baseWithAgent
+      }
+      const corpusAuthorByKey = new Map<string, string>()
+      for (const item of options.listCorpusItems?.() ?? []) {
+        if (item.author) corpusAuthorByKey.set(`${item.kind}:${item.number}`, item.author)
       }
       for (const [key, entry] of liveItemMetaCache.entries()) {
         if (!key.startsWith(repoPrefix)) continue
         if (isTerminalState(entry.state) && !entry.activityDigest?.stateChange) continue
-        const sig = attachCiSignals(toCollaborationSignal(entry), entry.headSha)
+        const sig = attachCiSignals(toCollaborationSignal(entry), entry.headSha, corpusAuthorByKey.get(`${entry.kind}:${entry.number}`))
         byKey.set(`${sig.kind}:${sig.number}`, sig)
       }
       for (const item of options.listCorpusItems?.() ?? []) {
         if (item.kind !== 'pr' || isTerminalState(item.state)) continue
         const k = `pr:${item.number}`
         if (byKey.has(k)) continue
-        const enriched = attachCiSignals({ kind: 'pr', number: item.number, ...(item.headSha ? { headSha: item.headSha } : {}) }, item.headSha)
-        if (enriched.ciAutoFixResolved || enriched.ciAutoFixInProgress) {
+        const enriched = attachCiSignals({ kind: 'pr', number: item.number, ...(item.headSha ? { headSha: item.headSha } : {}) }, item.headSha, item.author)
+        if (enriched.ciAutoFixResolved || enriched.ciAutoFixInProgress || enriched.isAgentPr) {
           byKey.set(k, enriched)
         }
       }
@@ -2571,9 +2579,10 @@ export function createSaPolicyEngineBridgeGatewayHost(
         )
         const guardHoldSuffix = guardDraft ? '（待维护者复核）' : ''
         const draftDisplayName = (draft?: { readonly draftId?: string; readonly kind?: string; readonly scenarioId?: string }): string => {
-          if (draft?.draftId?.startsWith('draft_assisted_fix_') || draft?.kind === 'push_branch') {
-            return '文档类自动修复启动审批'
-          }
+          if (draft?.draftId?.startsWith('draft_assisted_fix_')) return '文档类自动修复启动审批'
+          if (draft?.draftId?.startsWith('draft_pr_review_')) return 'AI 代码检视启动审批'
+          if (draft?.draftId?.startsWith('draft_pr_ai_update_')) return 'AI 按检视意见更新代码审批'
+          if (draft?.kind === 'push_branch') return '自动修复启动审批'
           switch (draft?.scenarioId) {
             case 'intake_coarse_screening': return '入口安全风控与预检'
             case 'issue_root_cause_dedup': return '同根查重研判（判断是否合并）'
@@ -2806,9 +2815,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
         if (!isPull && extracted.numbers.length === 1 && !primaryCorpus?.labels.includes('duplicate')) {
           if (approvedAssistedFixIssues.has(primaryNum)) continue
         }
-        // A running worker ticket is not a reviewer-selection decision once the platform already has an assignee.
-        // Real competing-PR choices are synthesized later from overlapping open PRs.
+        // Issue auto-fix PRs (bound to an approved assisted-fix Issue or authored by the SA bot) go straight to
+        // auto-triage and Maintainer AI Review approval — never synthesize a transient keep-and-assign PR card.
+        // Likewise, an already-assigned PR is not a reviewer-selection decision.
         if (isPull && extracted.numbers.length === 1) {
+          const boundAssistedIssue = extracted.allBindings.some(b => b.kind === 'issue' && approvedAssistedFixIssues.has(b.number))
+          const botLogin = options.getForge()?.login?.trim().toLowerCase()
+          const isAgentAuthoredPr = Boolean(botLogin && primaryCorpus?.author && primaryCorpus.author.trim().toLowerCase() === botLogin)
+          if (boundAssistedIssue || isAgentAuthoredPr) continue
           const live = preferLocalCorpus
             ? undefined
             : await refreshLiveItemState('pr', primaryNum, {

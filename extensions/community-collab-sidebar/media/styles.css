@@ -844,10 +844,63 @@ textarea {
 
 .receipt-item {
   font-size: 11px;
-  padding: 6px 8px;
-  border-left: 2px solid var(--green);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--green);
+  border-radius: 6px;
   background: var(--ca-bg-raised);
+  margin-bottom: 6px;
+}
+.receipt-item.tone-warn {
+  border-left-color: var(--amber);
+}
+.receipt-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
   margin-bottom: 5px;
+}
+.receipt-title {
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--text);
+}
+.receipt-target-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(88, 166, 255, 0.14);
+  color: var(--blue);
+}
+.receipt-time {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.receipt-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+}
+.receipt-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+  line-height: 1.45;
+}
+.receipt-k {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.receipt-v {
+  color: var(--text);
+  word-break: break-word;
 }
 
 .review-panel {

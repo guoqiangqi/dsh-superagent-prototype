@@ -2847,6 +2847,158 @@ export class PolicyEngineBridge {
   }
 
   /**
+   * Enqueues a maintainer approval proposal asking whether to launch AI incremental code review
+   * right after a PR has been triaged and assigned a responsible owner (`op: 'startPrReview'`).
+   * Deduplicated per `(repoKey, source, number, headSha)`.
+   */
+  enqueuePrReviewProposalDraft(input: {
+    readonly repoKey?: string
+    readonly source: 'github' | 'gitcode'
+    readonly number: number
+    readonly headSha: string
+    readonly assignees: readonly string[]
+    readonly title?: string
+    readonly isAgentPr?: boolean
+  }): { readonly draftId: string; readonly created: boolean } {
+    const repoKey = input.repoKey?.trim() || this.currentRepoKey()
+    const headSha = input.headSha.trim()
+    const existingList = this.stateStore.listDrafts({ repoKey, limit: 200 })
+    const existing = existingList.find(d =>
+      (d.status === 'pending' || d.status === 'approved')
+      && d.payload?.op === 'startPrReview'
+      && Number(d.payload?.targetNumber ?? d.payload?.number) === input.number
+      && Boolean(d.payload?.isPull ?? d.payload?.pull)
+      && (!headSha || String(d.payload?.headSha ?? '').trim() === headSha)
+      && (!d.payload?.source || d.payload.source === input.source),
+    )
+    if (existing) return { draftId: existing.draftId, created: false }
+
+    const compiled = this.getCompiled(repoKey)
+    const routedMaintainers = [...new Set([
+      ...input.assignees,
+      ...(compiled.admission?.ownersMap?.get('') ?? []),
+      ...(compiled.admission?.sigRoster?.maintainers ?? []),
+      ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
+      ...(compiled.service?.rbac?.maintainers ?? []),
+      ...(compiled.service?.rbac?.admins ?? []),
+      ...(compiled.admission?.sigRoster?.committers ?? []),
+    ].map(x => x.trim()).filter(Boolean))]
+
+    const ownerText = input.assignees.length ? input.assignees.map(a => `@${a}`).join(' ') : '仓库维护者'
+    const originText = input.isAgentPr
+      ? '本 PR 由 Issue 自动修复任务创建并已自动分配责任人'
+      : '本 PR 已通过风控、规范检查与同根检查并已自动分配责任人'
+    const summary = `${originText}（${ownerText}），请决策是否立即开启多专家 AI 代码检视。`
+    const nowIso = new Date().toISOString()
+    const draftId = `draft_pr_review_${input.source}_pr_${input.number}_${(headSha || 'head').slice(0, 8)}_${Date.now().toString(36)}`
+    this.stateStore.enqueueDraft({
+      draftId,
+      repoKey,
+      actionId: draftId,
+      kind: 'post_comment',
+      scenarioId: 'pr_incremental_review',
+      routedMaintainers,
+      coReviewers: [],
+      payload: {
+        op: 'startPrReview',
+        source: input.source,
+        number: input.number,
+        targetNumber: input.number,
+        pull: true,
+        isPull: true,
+        headSha,
+        isAgentPr: Boolean(input.isAgentPr),
+        assignees: [...input.assignees],
+        ...(input.title ? { title: input.title } : {}),
+        reason: summary,
+        plugin: 'review',
+        actionKind: 'start_ai_review',
+      },
+      status: 'pending',
+      createdAt: nowIso,
+    })
+    return { draftId, created: true }
+  }
+
+  /**
+   * Enqueues a maintainer approval proposal after AI code review finishes on an Issue auto-fix PR,
+   * asking whether to launch the AI worker to update PR code according to the review findings (`op: 'startPrAiCodeUpdate'`).
+   */
+  enqueuePrAiCodeUpdateDraft(input: {
+    readonly repoKey?: string
+    readonly source: 'github' | 'gitcode'
+    readonly number: number
+    readonly headSha: string
+    readonly assignees: readonly string[]
+    readonly title?: string
+    readonly reviewSummary?: string
+    readonly findingCount?: number
+  }): { readonly draftId: string; readonly created: boolean } {
+    const repoKey = input.repoKey?.trim() || this.currentRepoKey()
+    const headSha = input.headSha.trim()
+    const existingList = this.stateStore.listDrafts({ repoKey, limit: 200 })
+    const existing = existingList.find(d =>
+      (d.status === 'pending' || d.status === 'approved')
+      && d.payload?.op === 'startPrAiCodeUpdate'
+      && Number(d.payload?.targetNumber ?? d.payload?.number) === input.number
+      && Boolean(d.payload?.isPull ?? d.payload?.pull)
+      && (!headSha || String(d.payload?.headSha ?? '').trim() === headSha)
+      && (!d.payload?.source || d.payload.source === input.source),
+    )
+    if (existing) return { draftId: existing.draftId, created: false }
+
+    const compiled = this.getCompiled(repoKey)
+    const routedMaintainers = [...new Set([
+      ...input.assignees,
+      ...(compiled.admission?.ownersMap?.get('') ?? []),
+      ...(compiled.admission?.sigRoster?.maintainers ?? []),
+      ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
+      ...(compiled.service?.rbac?.maintainers ?? []),
+      ...(compiled.service?.rbac?.admins ?? []),
+      ...(compiled.admission?.sigRoster?.committers ?? []),
+    ].map(x => x.trim()).filter(Boolean))]
+
+    const reviewExcerpt = (input.reviewSummary ?? '').replace(/\s+/g, ' ').trim().slice(0, 260)
+    const defaultInstruction = [
+      `请根据 PR #${input.number}${input.title ? `（${input.title}）` : ''} 最新一轮 AI 代码检视意见修正代码并推送更新提交至当前 PR 分支。`,
+      reviewExcerpt ? `检视摘要：${reviewExcerpt}` : '',
+    ].filter(Boolean).join(' ')
+    const summary = `Issue 自动修复 PR #${input.number} 已完成 AI 代码检视${typeof input.findingCount === 'number' && input.findingCount > 0 ? `（共 ${input.findingCount} 条检视意见）` : ''}，请决策是否启动 AI 按检视意见自动更新代码。`
+    const nowIso = new Date().toISOString()
+    const draftId = `draft_pr_ai_update_${input.source}_pr_${input.number}_${(headSha || 'head').slice(0, 8)}_${Date.now().toString(36)}`
+    this.stateStore.enqueueDraft({
+      draftId,
+      repoKey,
+      actionId: draftId,
+      kind: 'push_branch',
+      scenarioId: 'pr_incremental_review',
+      routedMaintainers,
+      coReviewers: [],
+      payload: {
+        op: 'startPrAiCodeUpdate',
+        source: input.source,
+        number: input.number,
+        targetNumber: input.number,
+        pull: true,
+        isPull: true,
+        headSha,
+        isAgentPr: true,
+        assignees: [...input.assignees],
+        ...(input.title ? { title: input.title } : {}),
+        ...(reviewExcerpt ? { reviewSummary: reviewExcerpt } : {}),
+        ...(typeof input.findingCount === 'number' ? { findingCount: input.findingCount } : {}),
+        instruction: defaultInstruction,
+        reason: summary,
+        plugin: 'review',
+        actionKind: 'start_ai_code_update',
+      },
+      status: 'pending',
+      createdAt: nowIso,
+    })
+    return { draftId, created: true }
+  }
+
+  /**
    * Returns the real Gate ③ delivery/review state for a governance relay when Gate ③ enforcement
    * (or an active circuit/takeover) is active, so main-session summaries truthfully report
    * `pending_review_draft` / `shadow_only` / `intercepted` vs `executed`.
@@ -3049,8 +3201,10 @@ export class PolicyEngineBridge {
       const outcome = input.override?.outcome?.trim() || undefined
       const UNBLOCK_OUTCOMES = new Set(['pass_and_continue', 'allow_bypass', 'keep_independent', 'keep_all_linked', 'keep_open'])
       const isFlipUnblock = Boolean(outcome && UNBLOCK_OUTCOMES.has(outcome))
-      const isDeclineAssistedFix = op === 'startAssistedFix' && outcome === 'decline_assisted_fix'
-      const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish' || isDeclineAssistedFix)
+      const isDeclineStartOp = (op === 'startAssistedFix' && outcome === 'decline_assisted_fix')
+        || (op === 'startPrReview' && outcome === 'skip_ai_review')
+        || (op === 'startPrAiCodeUpdate' && outcome === 'skip_ai_code_update')
+      const skipPublicWrite = Boolean(input.override?.skipPublicWrite || outcome === 'skip_publish' || isDeclineStartOp)
       const splitLabels = (raw: unknown): readonly string[] => typeof raw === 'string'
         ? raw.split(',').map(s => s.trim()).filter(Boolean)
         : []
@@ -3116,8 +3270,12 @@ export class PolicyEngineBridge {
       let deliveredAddLabels: readonly string[] | undefined
       let deliveredRemoveLabels: readonly string[] | undefined
       let deliveredOp = op ?? existing.kind
-      let deliveryNote: string | undefined = isDeclineAssistedFix
-        ? '已暂不启动文档自动修复，转交人工跟进。'
+      let deliveryNote: string | undefined = isDeclineStartOp
+        ? (op === 'startPrReview'
+          ? '已确认跳过本次 AI 代码检视，转交责任人人工检视。'
+          : op === 'startPrAiCodeUpdate'
+            ? '已确认暂不启动 AI 更新代码，转交维护者人工处理或合入。'
+            : '已暂不启动文档自动修复，转交人工跟进。')
         : undefined
 
       if (willPublish) {
@@ -3414,6 +3572,23 @@ export class PolicyEngineBridge {
               })
               await forge.comment(targetNumber!, confirmComment, false)
             }
+          } else if (op === 'startPrReview') {
+            // Maintainer approved launching AI incremental code review; Runtime invokes ReviewDispatch immediately on resolution.
+          } else if (op === 'startPrAiCodeUpdate') {
+            if (outcome !== 'skip_ai_code_update') {
+              const noteText = (input.override?.note ?? input.editedBody ?? '').trim()
+              const confirmComment = formatGovernanceReport({
+                heading: 'AI 代码检视整改已启动',
+                checkName: 'PR 自动更新代码审批（ai-code-update）',
+                result: `维护者 @${input.operatorLogin} 已审批启动 AI 更新代码`,
+                summary: noteText
+                  ? `维护者已批准按代码检视意见自动更新 PR #${targetNumber}。整改指引：${noteText}`
+                  : `维护者 @${input.operatorLogin} 已批准按最新代码检视意见自动更新 PR #${targetNumber}，正在唤醒修复 Worker 推送更新提交。`,
+                nextStep: '新提交推送完成后将自动同步状态并触发后续门禁校验。',
+                marker: '<!-- dsh-superagent-pr-ai-update -->',
+              })
+              await forge.comment(targetNumber!, confirmComment, true)
+            }
           } else if (op === 'merge') {
             const expectedHeadSha = typeof existing.payload.expectedHeadSha === 'string' ? existing.payload.expectedHeadSha : undefined
             const mergeRes = await mergeWithGovernance(forge, this, targetNumber!, input.operatorLogin, expectedHeadSha, false, undefined, isFrozen)
@@ -3540,6 +3715,16 @@ export class PolicyEngineBridge {
             ? `已确认暂不启动 ${targetLabel} 自动修复（转人工跟进）`
             : `已审批并启动 ${targetLabel} 文档类自动修复任务`
         }
+        if (deliveredOp === 'startPrReview') {
+          return outcome === 'skip_ai_review'
+            ? `已确认跳过 ${targetLabel} AI 代码检视（转人工检视）`
+            : `已审批开启 ${targetLabel} AI 代码检视`
+        }
+        if (deliveredOp === 'startPrAiCodeUpdate') {
+          return outcome === 'skip_ai_code_update'
+            ? `已确认暂不启动 ${targetLabel} AI 自动更新代码`
+            : `已审批并启动 ${targetLabel} AI 按检视意见更新代码`
+        }
         if (deliveredOp === 'merge') return `已合入 ${targetLabel}`
         const lblSuffix = (deliveredAddLabels?.length || deliveredRemoveLabels?.length)
           ? `并同步标签 (${[deliveredAddLabels?.length ? `+${deliveredAddLabels.join(',')}` : '', deliveredRemoveLabels?.length ? `-${deliveredRemoveLabels.join(',')}` : ''].filter(Boolean).join(' ')})`
@@ -3559,7 +3744,10 @@ export class PolicyEngineBridge {
           const assignedLogin = (deliveredOp === 'addAssignee' || existing.kind === 'assign_reviewer') && input.decision === 'approved' && !skipPublicWrite
             ? (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim() || undefined
             : undefined
-          const instruction = deliveredOp === 'startAssistedFix' && input.decision === 'approved' && !skipPublicWrite && outcome !== 'decline_assisted_fix'
+          const instruction = (
+            (deliveredOp === 'startAssistedFix' && outcome !== 'decline_assisted_fix')
+            || (deliveredOp === 'startPrAiCodeUpdate' && outcome !== 'skip_ai_code_update')
+          ) && input.decision === 'approved' && !skipPublicWrite
             ? (input.override?.note?.trim() || input.editedBody?.trim() || (typeof existing.payload.instruction === 'string' ? existing.payload.instruction : '')).trim() || undefined
             : undefined
           this.onDraftResolved({
