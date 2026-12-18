@@ -70,6 +70,10 @@ export class WorkflowDispatch {
     if (issueCheck.enabled && !result?.passed) return []
     return this.assign(number, false, source, false, verificationCtx)
   }
+  assignedOwner(number: number, pull: boolean, source = 'github'): string | undefined {
+    const login = this.store.get(this.ownerKey(number, pull, source))?.login?.trim()
+    return login || undefined
+  }
   /** Starts an approved documentation automated-fix worker task using the maintainer's explicit approval mandate. */
   async startApprovedAssistedFix(params: {
     readonly source: string
@@ -433,9 +437,14 @@ export class WorkflowDispatch {
         catch (error) { this.log(`module classification for #${number} failed: ${error instanceof Error ? error.message : String(error)}`) }
       }
     }
+    const inheritedIssue = pull && !existingResponsible.length
+      ? await this.resolveInheritedIssueOwners(forge, number, source, item, account)
+      : { owners: [] as string[] }
     const rawChosen = existingResponsible.length
       ? existingResponsible
-      : resolveOwners({ modules, labels, paths, fallback, agent: account, prByPath: pull && prByPath, semanticModules, rootMaintainers, fallbackToRoot })
+      : inheritedIssue.owners.length
+        ? inheritedIssue.owners
+        : resolveOwners({ modules, labels, paths, fallback, agent: account, prByPath: pull && prByPath, semanticModules, rootMaintainers, fallbackToRoot })
     // On a PR, prefer non-author reviewers so hosts like GitCode do not reject self-assignment (`author cannot operate their own merge request`).
     const nonAuthorChosen = pull && !existingResponsible.length
       ? rawChosen.filter(candidate => !sameName(candidate, item.user.login))
@@ -501,7 +510,9 @@ export class WorkflowDispatch {
         && chosen.every(candidate => sameName(candidate, item.user.login))
         && /author cannot operate|cannot assign.*author|self/i.test(lastAssignError)
       const summary = assigned.length
-        ? `已指定 ${mentions} 负责这条 ${placeLabel}。`
+        ? (pull && inheritedIssue.issueNumber
+          ? `已沿用关联 Issue #${inheritedIssue.issueNumber} 的责任人 ${mentions} 负责这条自动修复 PR。`
+          : `已指定 ${mentions} 负责这条 ${placeLabel}。`)
         : chosen.length
           ? (selfAssignRejected
             ? `唯一候选维护者 ${chosen.map(person => `@${person}`).join(' ')} 为当前 PR 作者，${forge.hostLabel} 禁止 PR 作者自指派为评审负责人。`
@@ -603,7 +614,9 @@ export class WorkflowDispatch {
         heading: '维护者分诊与指派',
         checkName: '分诊与负责人指派（workflow-triage）',
         result: `已指派负责人（${mentions}）`,
-        summary: `已指定 ${mentions} 负责这条 ${placeLabel}。`,
+        summary: pull && inheritedIssue.issueNumber
+          ? `已沿用关联 Issue #${inheritedIssue.issueNumber} 的责任人 ${mentions} 负责这条自动修复 PR。`
+          : `已指定 ${mentions} 负责这条 ${placeLabel}。`,
         nextStep: !pull
           ? (isDocIssue && assistedFixProposed
             ? '自动修复说明：本 Issue 属于文档类问题且有效性验证通过，已向维护者提交自动修复启动审批（当前仅文档类 Issue 支持自动修复），确认后将自动启动修复并提交 PR。'
@@ -947,6 +960,71 @@ export class WorkflowDispatch {
   private async reply(number: number, text: string, marker = '<!-- dsh-superagent-delegation -->', request = '', source = 'github', pull = false): Promise<void> {
     const body = `${withQuotedRequest(`${DISCLOSURE}\n\n${text}`, request)}\n\n${marker}`
     await this.forges.require(source).comment(number, body, pull)
+  }
+  private async resolveInheritedIssueOwners(
+    forge: Forge,
+    number: number,
+    source: string,
+    item: ForgeItem,
+    account: string,
+  ): Promise<{ readonly issueNumber?: number; readonly owners: string[] }> {
+    const threadKeys = source === 'gitcode' ? [gitcodeThreadKey(number, true), `gitcode:${number}`] : [`github:${number}`]
+    const tickets = this.store.tickets.open()
+    const boundTickets = tickets.filter(ticket => ticket.follows?.some(follow => threadKeys.includes(follow.thread)))
+    const isAgentAuthored = Boolean(account && sameName(item.user.login, account))
+    if (!isAgentAuthored && boundTickets.length === 0) return { owners: [] }
+
+    const linkedIssueNumbers: number[] = []
+    const addIssueNum = (n: number) => {
+      if (Number.isInteger(n) && n > 0 && !linkedIssueNumbers.includes(n)) linkedIssueNumbers.push(n)
+    }
+    for (const ticket of boundTickets) {
+      for (const follow of ticket.follows ?? []) {
+        const m = source === 'gitcode'
+          ? /^gitcode:issue:(\d+)$/.exec(follow.thread)
+          : /^github:(\d+)$/.exec(follow.thread)
+        if (m) {
+          const parsed = Number(m[1])
+          if (source === 'gitcode' || parsed !== number) addIssueNum(parsed)
+        }
+      }
+      const metaIssue = /(?:^|\b)(?:code|design|explain)-(\d+)(?:\b|$)|#(\d+)/.exec(ticket.title ?? '')
+      if (metaIssue) {
+        const parsed = Number(metaIssue[1] ?? metaIssue[2])
+        if (source === 'gitcode' || parsed !== number) addIssueNum(parsed)
+      }
+    }
+    const text = `${item.title ?? ''}\n${item.body ?? ''}`
+    for (const re of [
+      /(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|修复|关闭|关联\s*(?:issue)?)\s*#(\d+)/gi,
+      /\/issues\/(\d+)\b/gi,
+    ]) {
+      let match: RegExpExecArray | null
+      while ((match = re.exec(text)) !== null) {
+        const parsed = Number(match[1])
+        if (source === 'gitcode' || parsed !== number) addIssueNum(parsed)
+      }
+    }
+
+    for (const issueNum of linkedIssueNumbers) {
+      const owners: string[] = []
+      const pushOwner = (login: string | undefined) => {
+        const clean = login?.trim()
+        if (!clean) return
+        if (account && sameName(clean, account)) return
+        if (sameName(clean, item.user.login)) return
+        if (!owners.some(existing => sameName(existing, clean))) owners.push(clean)
+      }
+      const parent = await forge.load(issueNum, false).catch(() => undefined)
+      if (parent?.assignees?.length) {
+        for (const a of parent.assignees) pushOwner(a.login)
+      }
+      if (!owners.length) {
+        pushOwner(this.store.get(this.ownerKey(issueNum, false, source))?.login)
+      }
+      if (owners.length) return { issueNumber: issueNum, owners }
+    }
+    return { owners: [] }
   }
   private account(forge: Forge): string { return forge.login || this.agent() }
   private ownerKey(number: number, pull: boolean, source: string) {

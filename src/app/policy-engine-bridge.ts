@@ -3061,21 +3061,16 @@ export class PolicyEngineBridge {
     }
 
     const compiled = this.getCompiled(repoKey)
-    const rootOwners = compiled.admission?.ownersMap?.get('') ?? []
-    const sigMaintainers = compiled.admission?.sigRoster?.maintainers ?? []
-    const sigCommitters = compiled.admission?.sigRoster?.committers ?? []
-    const fallbackMaintainers = compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []
-    const rbacMaintainers = compiled.service?.rbac?.maintainers ?? []
-    const rbacAdmins = compiled.service?.rbac?.admins ?? []
-    const routedMaintainers = [...new Set([
-      ...input.assignees,
-      ...rootOwners,
-      ...sigMaintainers,
-      ...fallbackMaintainers,
-      ...rbacMaintainers,
-      ...rbacAdmins,
-      ...sigCommitters,
-    ].map(x => x.trim()).filter(Boolean))]
+    const cleanAssignees = [...new Set(input.assignees.map(x => x.trim()).filter(Boolean))]
+    const routedMaintainers = cleanAssignees.length > 0
+      ? cleanAssignees
+      : [...new Set([
+          ...(compiled.admission?.ownersMap?.get('') ?? []),
+          ...(compiled.admission?.sigRoster?.maintainers ?? []),
+          ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
+          ...(compiled.service?.rbac?.maintainers ?? []),
+          ...(compiled.service?.rbac?.admins ?? []),
+        ].map(x => x.trim()).filter(Boolean))]
 
     const files = (input.suspectFiles ?? []).filter(Boolean)
     const defaultInstruction = [
@@ -3144,17 +3139,18 @@ export class PolicyEngineBridge {
     if (existing) return { draftId: existing.draftId, created: false }
 
     const compiled = this.getCompiled(repoKey)
-    const routedMaintainers = [...new Set([
-      ...input.assignees,
-      ...(compiled.admission?.ownersMap?.get('') ?? []),
-      ...(compiled.admission?.sigRoster?.maintainers ?? []),
-      ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
-      ...(compiled.service?.rbac?.maintainers ?? []),
-      ...(compiled.service?.rbac?.admins ?? []),
-      ...(compiled.admission?.sigRoster?.committers ?? []),
-    ].map(x => x.trim()).filter(Boolean))]
+    const cleanAssignees = [...new Set(input.assignees.map(x => x.trim()).filter(Boolean))]
+    const routedMaintainers = cleanAssignees.length > 0
+      ? cleanAssignees
+      : [...new Set([
+          ...(compiled.admission?.ownersMap?.get('') ?? []),
+          ...(compiled.admission?.sigRoster?.maintainers ?? []),
+          ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
+          ...(compiled.service?.rbac?.maintainers ?? []),
+          ...(compiled.service?.rbac?.admins ?? []),
+        ].map(x => x.trim()).filter(Boolean))]
 
-    const ownerText = input.assignees.length ? input.assignees.map(a => `@${a}`).join(' ') : '仓库维护者'
+    const ownerText = cleanAssignees.length ? cleanAssignees.map(a => `@${a}`).join(' ') : '仓库维护者'
     const originText = input.isAgentPr
       ? '本 PR 由 Issue 自动修复任务创建并已自动分配责任人'
       : '本 PR 已通过风控、规范检查与同根检查并已自动分配责任人'
@@ -3218,22 +3214,24 @@ export class PolicyEngineBridge {
     if (existing) return { draftId: existing.draftId, created: false }
 
     const compiled = this.getCompiled(repoKey)
-    const routedMaintainers = [...new Set([
-      ...input.assignees,
-      ...(compiled.admission?.ownersMap?.get('') ?? []),
-      ...(compiled.admission?.sigRoster?.maintainers ?? []),
-      ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
-      ...(compiled.service?.rbac?.maintainers ?? []),
-      ...(compiled.service?.rbac?.admins ?? []),
-      ...(compiled.admission?.sigRoster?.committers ?? []),
-    ].map(x => x.trim()).filter(Boolean))]
+    const cleanAssignees = [...new Set(input.assignees.map(x => x.trim()).filter(Boolean))]
+    const routedMaintainers = cleanAssignees.length > 0
+      ? cleanAssignees
+      : [...new Set([
+          ...(compiled.admission?.ownersMap?.get('') ?? []),
+          ...(compiled.admission?.sigRoster?.maintainers ?? []),
+          ...(compiled.egress?.attention?.moduleFallbacks?.['*'] ?? []),
+          ...(compiled.service?.rbac?.maintainers ?? []),
+          ...(compiled.service?.rbac?.admins ?? []),
+        ].map(x => x.trim()).filter(Boolean))]
 
+    const ownerText = cleanAssignees.length ? cleanAssignees.map(a => `@${a}`).join(' ') : '责任人'
     const reviewExcerpt = (input.reviewSummary ?? '').replace(/\s+/g, ' ').trim().slice(0, 260)
     const defaultInstruction = [
       `请根据 PR #${input.number}${input.title ? `（${input.title}）` : ''} 最新一轮 AI 代码检视意见修正代码并推送更新提交至当前 PR 分支。`,
       reviewExcerpt ? `检视摘要：${reviewExcerpt}` : '',
     ].filter(Boolean).join(' ')
-    const summary = `Issue 自动修复 PR #${input.number} 已完成 AI 代码检视${typeof input.findingCount === 'number' && input.findingCount > 0 ? `（共 ${input.findingCount} 条检视意见）` : ''}，请决策是否启动 AI 按检视意见自动更新代码。`
+    const summary = `Issue 自动修复 PR #${input.number} 已完成 AI 代码检视${typeof input.findingCount === 'number' && input.findingCount > 0 ? `（共 ${input.findingCount} 条检视意见）` : ''}，请责任人（${ownerText}）决策是否启动 AI 按检视意见自动更新代码。`
     const nowIso = new Date().toISOString()
     const draftId = `draft_pr_ai_update_${input.source}_pr_${input.number}_${(headSha || 'head').slice(0, 8)}_${Date.now().toString(36)}`
     this.stateStore.enqueueDraft({
@@ -3438,8 +3436,13 @@ export class PolicyEngineBridge {
       )
       // Issues have no `changedPaths`, so path-scoped Committers routed to an Issue governance draft
       // (triage reassignment, doc assisted-fix, dedup, missing-info, auto-response, stale) must be allowed to resolve it.
-      const allowRoutedIssueApproval = !existingIsPull && routedToOperator && isKnownCommitter
-      if (!allowRoutedIssueApproval) {
+      // Likewise, when a Committer is the explicitly assigned responsible owner of a PR, allow them to resolve
+      // owner-targeted startPrReview / startPrAiCodeUpdate proposals on that PR.
+      const existingOp = typeof existing.payload?.op === 'string' ? existing.payload.op : undefined
+      const allowRoutedOwnerApproval = routedToOperator && isKnownCommitter && (
+        !existingIsPull || existingOp === 'startPrReview' || existingOp === 'startPrAiCodeUpdate'
+      )
+      if (!allowRoutedOwnerApproval) {
         return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
       }
     }

@@ -1089,12 +1089,17 @@ export class Runtime extends Service implements SourceHost {
           const isAgentPr = Boolean((agentLogin && info.authorLogin.trim().toLowerCase() === agentLogin) || hasBoundTicket)
           if (!isAgentPr) return
           const indexed = corpus.getItem(info.source, info.repo, true, info.number)
+          const savedOwner = workflowRef?.assignedOwner(info.number, true, info.source)
+          const effectiveAssignees = [...new Set([
+            ...(indexed?.assignees ?? []),
+            ...(savedOwner ? [savedOwner] : []),
+          ].map(x => x.trim()).filter(Boolean))]
           policyEngine.enqueuePrAiCodeUpdateDraft({
             repoKey: info.repo,
             source: info.source,
             number: info.number,
             headSha: info.headSha,
-            assignees: indexed?.assignees ?? [],
+            assignees: effectiveAssignees,
             title: info.title,
             reviewSummary: info.summary,
             findingCount: info.comments,

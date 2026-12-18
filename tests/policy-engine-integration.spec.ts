@@ -5857,3 +5857,171 @@ it('allows path-scoped committer to approve in-scope PR drafts via changedPaths 
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('inherits parent Issue owner on auto-fix PR and routes review/update proposals strictly to that owner', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pe-autofix-owner-'))
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const addedAssignees: Array<{ number: number; login: string; pull?: boolean }> = []
+  const postedComments: string[] = []
+  const gitcodeForge = makeFakeForge({
+    source: 'gitcode',
+    hostLabel: 'GitCode',
+    repository: 'cann/ops-nn',
+    login: 'sa-bot',
+    load: async (num: number, pull?: boolean) => pull
+      ? {
+          number: num,
+          title: 'docs: fix aclnnForeachAddScalarV2 README (Fixes #370)',
+          body: '自动修复关联 Issue #370',
+          state: 'open',
+          user: { login: 'sa-bot' },
+          assignees: [],
+          labels: [],
+          head: { sha: 'abc12345' },
+        }
+      : {
+          number: num,
+          title: '[Documentation|文档反馈]: aclnnForeachAddScalarV2 README',
+          body: 'README missing DOUBLE/INT64',
+          state: 'open',
+          user: { login: 'external-dev' },
+          assignees: [{ login: 'issue-owner' }],
+          labels: [],
+        },
+    changedPaths: async () => ['docs/README.md'],
+    maintainers: async () => 'root-maintainer\n\n## Modules\n- docs: @other-doc-owner (docs/)\n',
+    comment: async (_n: number, body: string) => { postedComments.push(body) },
+    addAssignee: async (number: number, login: string, pull?: boolean) => {
+      addedAssignees.push({ number, login, pull })
+    },
+    readFile: async (path: string) => {
+      if (path === '.community-workflow/policy.yaml') {
+        return [
+          'version: 2',
+          'service:',
+          '  rbac:',
+          '    admins: [root-maintainer]',
+          '    maintainers: [root-maintainer]',
+          '    community_roster:',
+          '      enabled: true',
+          '      repo: cann/community',
+          '      branch: master',
+          '      org_info_path: CANN/org-info.yaml',
+          '      sigs_dir: CANN/sigs',
+          '      sig_names: [sig-ops-nn]',
+          '  egress:',
+          '    scenarios:',
+          '      reviewer_recommendation: auto',
+          '      pr_incremental_review: draft',
+          'business:',
+          '  review:',
+          '    enabled: true',
+        ].join('\n')
+      }
+      if (path === 'cann/community:CANN/org-info.yaml@master') {
+        return 'maintainers:\n  - gitcode_id: root-maintainer\n'
+      }
+      if (path === 'cann/community:CANN/sigs/sig-ops-nn/sig-info.yaml@master') {
+        return [
+          'name: sig-ops-nn',
+          'maintainers:',
+          '  - gitcode_id: root-maintainer',
+          'repositories:',
+          '  - repo:',
+          '      - cann/ops-nn',
+          '    entry_configs:',
+          '      - path: ops/foreach/**',
+          '        committers:',
+          '          - gitcode_id: issue-owner',
+          '      - path: docs/**',
+          '        committers:',
+          '          - gitcode_id: other-doc-owner',
+        ].join('\n')
+      }
+      return undefined
+    },
+    listDirectory: async (path: string) => {
+      if (path === 'cann/community:CANN/sigs@master') {
+        return [{ name: 'sig-ops-nn', path: 'CANN/sigs/sig-ops-nn', type: 'dir' as const }]
+      }
+      return []
+    },
+  })
+  const forges = new ForgeRegistry({ gitcode: () => gitcodeForge })
+  store.saveSettings(SettingsSchema.parse({
+    executor: { defaultForge: 'gitcode' },
+    sources: { gitcode: { config: { repository: 'cann/ops-nn' } } },
+  }))
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => 'cann/ops-nn',
+    getForges: () => forges,
+    initialSourceMode: 'hybrid',
+  })
+  try {
+    await bridge.refreshBaseline({ targetBranch: 'master', force: true })
+
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => 'tk-1', steer: () => {} },
+      () => 'sa-bot',
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forges,
+      undefined,
+      undefined,
+      bridge,
+    )
+
+    // Auto-fix PR #28 created by sa-bot referencing Issue #370 must inherit #370's owner (`issue-owner`), NOT `other-doc-owner`
+    await workflow.triagePull(28, 'gitcode')
+    expect(addedAssignees).toEqual([{ number: 28, login: 'issue-owner', pull: true }])
+    expect(workflow.assignedOwner(28, true, 'gitcode')).toBe('issue-owner')
+    expect(postedComments.some(c => c.includes('沿用关联 Issue #370 的责任人 @issue-owner'))).toBe(true)
+
+    // startPrReview proposal must route strictly to `issue-owner` (not broadcast to `other-doc-owner` / `root-maintainer`)
+    const reviewDraft = bridge.listDrafts('pending', 50).find(d => d.payload?.op === 'startPrReview' && d.payload?.targetNumber === 28)
+    expect(reviewDraft).toBeDefined()
+    expect(reviewDraft!.routedMaintainers).toEqual(['issue-owner'])
+
+    // Even as a path-scoped committer whose subdirectory (`ops/foreach/**`) doesn't cover `docs/README.md`, `issue-owner` can approve startPrReview
+    const reviewApprove = await bridge.resolveDraft({
+      draftId: reviewDraft!.draftId,
+      decision: 'approved',
+      operatorLogin: 'issue-owner',
+      changedPaths: ['docs/README.md'],
+      override: { outcome: 'start_ai_review' },
+    })
+    expect(reviewApprove.ok).toBe(true)
+
+    // startPrAiCodeUpdate proposal after review also routes strictly to `issue-owner` and allows owner approval
+    const updateProposal = bridge.enqueuePrAiCodeUpdateDraft({
+      repoKey: 'cann/ops-nn',
+      source: 'gitcode',
+      number: 28,
+      headSha: 'abc12345',
+      assignees: ['issue-owner'],
+      title: 'docs: fix aclnnForeachAddScalarV2 README',
+      reviewSummary: '请补齐异常场景说明',
+      findingCount: 2,
+    })
+    expect(updateProposal.created).toBe(true)
+    const updateDraft = bridge.listDrafts('pending', 50).find(d => d.draftId === updateProposal.draftId)
+    expect(updateDraft?.routedMaintainers).toEqual(['issue-owner'])
+    const updateApprove = await bridge.resolveDraft({
+      draftId: updateProposal.draftId,
+      decision: 'approved',
+      operatorLogin: 'issue-owner',
+      changedPaths: ['docs/README.md'],
+      override: { outcome: 'start_ai_code_update' },
+    })
+    expect(updateApprove.ok).toBe(true)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

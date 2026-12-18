@@ -2248,7 +2248,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const attachCiSignals = (base: TargetCollaborationSignals, headSha?: string, authorLogin?: string): TargetCollaborationSignals => {
         if (base.kind !== 'pr') return base
         const botLogin = options.getForge()?.login?.trim().toLowerCase()
-        const isAgentPr = Boolean(botLogin && authorLogin && authorLogin.trim().toLowerCase() === botLogin)
+        const hasAgentPrDraft = options.policyEngine.listDrafts(undefined, 200).some(d =>
+          Boolean(d.payload?.isAgentPr)
+          && Boolean(d.payload?.isPull ?? d.payload?.pull)
+          && Number(d.payload?.targetNumber ?? d.payload?.number) === base.number,
+        )
+        const isAgentPr = Boolean((botLogin && authorLogin && authorLogin.trim().toLowerCase() === botLogin) || hasAgentPrDraft)
         const baseWithAgent: TargetCollaborationSignals = isAgentPr ? { ...base, isAgentPr: true } : base
         if (!options.getCiDiagnosis) return baseWithAgent
         const diag = options.getCiDiagnosis(base.number)

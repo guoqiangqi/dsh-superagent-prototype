@@ -6209,4 +6209,42 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.match(closeCardRes.receipt.platformNote, /关闭当前单/)
   })
 
+  it('T55: Issue auto-fix PR AI review feedback notifies its assigned responsible owner and avoids spamming unrelated maintainers', async () => {
+    const f = await uxFixture()
+    f.add(88, {
+      kind: 'pr',
+      author: 'sa-bot',
+      assignees: ['Nice_try'],
+      title: 'docs: auto-fix aclnnForeachAddScalarV2 README (Fixes #370)',
+    })
+    f.signals.push({
+      kind: 'pr',
+      number: 88,
+      isAgentPr: true,
+      headSha: 'feedface1234',
+      prReviewFeedback: {
+        verdict: 'changes_requested',
+        verdictLabel: '需按评审意见修改',
+        reviewers: ['Correctness', 'Maintainability'],
+        findingCount: 2,
+        revisionFingerprint: 'rev-88-feedface',
+        summary: '补齐 DOUBLE/INT64 类型表格说明',
+        findings: [
+          { reviewer: 'Correctness', path: 'docs/README.md', excerpt: '补齐 DOUBLE/INT64 类型表格说明', updatedAt: '2026-12-18T16:45:00Z' },
+        ],
+        localCodingAgentCommand: '',
+      },
+    })
+    // Assigned owner (`Nice_try`) receives the AI review feedback notice
+    const ownerFeed = await f.service.getRoleNotifications('demo-pat-Nice_try')
+    const ownerNotice = ownerFeed.items.find(n => n.notificationId === 'pr-review-maint:88:rev-88-feedface')
+    assert.ok(ownerNotice, 'assigned PR owner must receive Issue auto-fix PR review feedback')
+    assert.equal(ownerNotice?.audienceReason, '你是责任人（自动修复 PR）')
+
+    // Unrelated maintainer (`east_yang`) must NOT be spammed when an explicit responsible owner is assigned
+    const otherMaintainerFeed = await f.service.getRoleNotifications('demo-pat-east_yang')
+    const leaked = otherMaintainerFeed.items.find(n => n.notificationId === 'pr-review-maint:88:rev-88-feedface')
+    assert.equal(leaked, undefined, 'unrelated maintainer should not receive review feedback when PR already has an assigned owner')
+  })
+
 })

@@ -1659,8 +1659,12 @@ export class CommunityMcpGatewayService {
         const isRoutedIssueTriageOrFix = !isPull
           && Boolean(card.heldDraft)
           && card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase))
+        const isRoutedPrOwnerProposal = isPull
+          && Boolean(card.heldDraft)
+          && (card.heldDraft?.actionId.startsWith('draft_pr_review_') || card.heldDraft?.actionId.startsWith('draft_pr_ai_update_'))
+          && (card.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCase)) || isAssignedToViewer('pr', card.targetNumbers))
         const targetCtx = await this.resolveTargetContext(card.targetNumbers, isPull ? true : undefined)
-        const inOwnedScope = isRoutedIssueTriageOrFix || (ownedDirs.length > 0
+        const inOwnedScope = isRoutedIssueTriageOrFix || isRoutedPrOwnerProposal || (ownedDirs.length > 0
           && targetCtx.changedPaths.length > 0
           && targetCtx.changedPaths.every(filePath => {
             const nearest = resolveOwnersForFile(filePath, compiled.admission.ownersMap)
@@ -2958,12 +2962,14 @@ export class CommunityMcpGatewayService {
         })
       }
 
-      // (a1) Issue auto-fix PR code review completed -> notify Maintainer / assigned Committer (external PRs notify submitter in Section 3)
+      // (a1) Issue auto-fix PR code review completed -> notify the PR's responsible owner (and prior reviewers;
+      // fallback to Maintainer inbox only when the PR has no assigned owner yet). External PRs notify submitter in Section 3.
+      const hasExplicitPrOwner = Boolean(targetItem?.assignees.length || (sig.reviewers && sig.reviewers.length > 0))
       if (
         sig.kind === 'pr'
         && sig.isAgentPr
         && sig.prReviewFeedback
-        && (isAssignedToViewer || isPriorReviewer || viewer.capabilities.canViewMaintainerInbox)
+        && (isAssignedToViewer || isPriorReviewer || (!hasExplicitPrOwner && viewer.capabilities.canViewMaintainerInbox))
       ) {
         const fb = sig.prReviewFeedback
         const touchedFiles = [...new Set(fb.findings.map(f => f.path).filter(Boolean))].slice(0, 3)
