@@ -643,8 +643,14 @@ export class CommunityMcpGatewayService {
   }> {
     const viewer = await this.authenticate(token)
     const all = await this.host.getContributorStatuses(viewer.login)
+    const agentPrNumbers = new Set(
+      (this.host.listCollaborationSignals?.() ?? [])
+        .filter(s => s.kind === 'pr' && s.isAgentPr)
+        .map(s => s.number),
+    )
     const filtered = all.filter(i => (filterNumber === undefined || i.number === filterNumber)
-      && (filterKind === undefined || i.kind === filterKind))
+      && (filterKind === undefined || i.kind === filterKind)
+      && !(i.kind === 'pr' && agentPrNumbers.has(i.number) && viewer.capabilities.canViewMaintainerInbox))
     // Enforce contributor-facing CI diagnostic redaction across all host implementations
     const items = [...filtered].sort(compareWorkItems).map(item => (
       item.ciDiagnosis
@@ -2277,6 +2283,12 @@ export class CommunityMcpGatewayService {
       }
 
       const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
+      if (st.kind === 'pr' && collabForSelf?.isAgentPr) {
+        // Issue auto-fix PRs are opened by the SA bot account (which may share a maintainer PAT).
+        // They are governed by the PR's assigned responsible owner via maintainer/committer notices,
+        // not as human contributor submissions to the bot account.
+        continue
+      }
       const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
       const hasBlockingLabel = lowerLabels.includes(issueLabels.failed)
         || lowerLabels.includes('pr-check-failed')
@@ -2793,12 +2805,16 @@ export class CommunityMcpGatewayService {
         const digest = sig.activityDigest
         const isMaintViewer = viewer.capabilities.canViewMaintainerInbox
         const maintainerAllowedForPreTriage = !isPreTriageForMaintainer
-        const eligibleViewer = isTargetAuthor || isAssignedToViewer || isPriorReviewer || (isMaintViewer && maintainerAllowedForPreTriage)
+        const hasExplicitTargetOwner = Boolean(targetItem?.assignees.length || (sig.reviewers && sig.reviewers.length > 0))
+        const eligibleViewer = isTargetAuthor
+          || isAssignedToViewer
+          || isPriorReviewer
+          || (isMaintViewer && maintainerAllowedForPreTriage && !hasExplicitTargetOwner)
         if (eligibleViewer) {
           const nonSelfComments = digest.recentComments.filter(c =>
             !matchesLogin(c.actor, viewer.login, strictCase) && !mentionedComments.has(activityCommentKey(c)))
           const hasLabelChanges = digest.addedLabels.length > 0 || digest.removedLabels.length > 0
-          const INTERNAL_GATE_LABELS = new Set([
+          const AUTO_PIPELINE_LABELS = new Set([
             'guard-override',
             'dedup-override',
             'issue-check-failed',
@@ -2807,14 +2823,30 @@ export class CommunityMcpGatewayService {
             'pr-check-passed',
             'rate-limited',
             'needs-human-review',
+            'needs-confirm',
+            'needs-confirmation',
+            'needs-more-info',
             'duplicate',
             'stale',
+            'good-first-issue',
+            'invalid',
+            'already-fixed',
+            'out-of-scope',
+            'question',
           ])
-          const onlyInternalGateLabels = hasLabelChanges
-            && [...digest.addedLabels, ...digest.removedLabels].every(l => INTERNAL_GATE_LABELS.has(l.trim().toLowerCase()))
-          const hasDedicatedTargetNotice = [...byId.values()].some(
-            n => n.targetKind === sig.kind && n.targetNumber === sig.number && n.category !== 'item_activity_digest',
-          )
+          const isAutoPipelineLabel = (raw: string): boolean => {
+            const low = raw.trim().toLowerCase()
+            return AUTO_PIPELINE_LABELS.has(low)
+              || low.startsWith('area/')
+              || low.startsWith('kind/')
+              || low.startsWith('sig/')
+              || low.startsWith('priority/')
+              || low.startsWith('component/')
+              || low.startsWith('module/')
+              || low.startsWith('triage/')
+          }
+          const onlyAutoPipelineLabels = hasLabelChanges
+            && [...digest.addedLabels, ...digest.removedLabels].every(isAutoPipelineLabel)
           // Avoid duplicating terminal close/merge when the viewer already received `lifecycle_terminal` with no other updates
           const alreadyHasTerminalNotice = Boolean(
             digest.stateChange
@@ -2822,10 +2854,10 @@ export class CommunityMcpGatewayService {
             && (isTargetAuthor || Boolean(targetItem?.assignees.some(a => matchesLogin(a, viewer.login, strictCase)))),
           )
           const includeStateChange = Boolean(
-            digest.stateChange && (!alreadyHasTerminalNotice || nonSelfComments.length > 0 || (hasLabelChanges && !onlyInternalGateLabels)),
+            digest.stateChange && (!alreadyHasTerminalNotice || nonSelfComments.length > 0 || (hasLabelChanges && !onlyAutoPipelineLabels)),
           )
-          // Suppress redundant SA-gate-label-only activity digests when a dedicated governance notice already exists for the same item.
-          const suppressInternalLabelNoise = nonSelfComments.length === 0 && !includeStateChange && onlyInternalGateLabels && hasDedicatedTargetNotice
+          // Suppress redundant SA automated label-only digests (norm-check/triage/verify labels are already surfaced by dedicated events).
+          const suppressInternalLabelNoise = nonSelfComments.length === 0 && !includeStateChange && onlyAutoPipelineLabels
           if (!suppressInternalLabelNoise && (nonSelfComments.length > 0 || hasLabelChanges || includeStateChange)) {
             const titleParts: string[] = []
             const detailParts: string[] = []

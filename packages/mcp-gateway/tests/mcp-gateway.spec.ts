@@ -6247,4 +6247,95 @@ describe('@community-workflows/mcp-gateway end-to-end suite', () => {
     assert.equal(leaked, undefined, 'unrelated maintainer should not receive review feedback when PR already has an assigned owner')
   })
 
+  it('T56: suppresses pure SA auto-pipeline label digests, stops broadcasting assigned item digests to unrelated maintainers, and suppresses contributor author notices on bot-authored auto-fix PRs', async () => {
+    const f = await uxFixture()
+    // 1. Issue #379 with pure SA auto-pipeline label edits (+area/foreach, +good-first-issue, +issue-check-passed, +kind/docs)
+    f.add(379, {
+      kind: 'issue',
+      author: 'zhangyujia77',
+      assignees: ['Nice_try'],
+      labels: ['area/foreach', 'good-first-issue', 'issue-check-passed', 'kind/docs'],
+      stage: 'I2',
+    })
+    f.signals.push({
+      kind: 'issue',
+      number: 379,
+      activityDigest: {
+        updatedAt: '2026-12-18T17:54:27Z',
+        recentComments: [],
+        addedLabels: ['area/foreach', 'good-first-issue', 'issue-check-passed', 'kind/docs'],
+        removedLabels: [],
+      },
+    })
+    // 2. Issue #380 assigned to Nice_try with a human comment -> author & assignee see it, unrelated maintainer east_yang does NOT
+    f.add(380, {
+      kind: 'issue',
+      author: 'zhangyujia77',
+      assignees: ['Nice_try'],
+      labels: ['issue-check-passed'],
+      stage: 'I1',
+    })
+    f.signals.push({
+      kind: 'issue',
+      number: 380,
+      activityDigest: {
+        updatedAt: '2026-12-18T17:55:00Z',
+        recentComments: [{ actor: 'reviewer_x', excerpt: '请补充日志片段', at: '2026-12-18T17:55:00Z' }],
+        addedLabels: [],
+        removedLabels: [],
+      },
+    })
+    // 3. Auto-fix PR #29 whose GitCode author happens to share maintainer PAT (`east_yang`)
+    f.add(29, {
+      kind: 'pr',
+      author: 'east_yang',
+      assignees: ['Nice_try'],
+      stage: 'P1',
+      prReviewFeedback: {
+        verdict: 'changes_requested',
+        verdictLabel: '需按评审意见修改',
+        reviewers: ['Correctness'],
+        findingCount: 1,
+        revisionFingerprint: 'rev-29-bot',
+        summary: '修正表格格式',
+        findings: [{ reviewer: 'Correctness', path: 'docs/README.md', excerpt: '修正表格格式', updatedAt: '2026-12-18T17:56:00Z' }],
+        localCodingAgentCommand: '',
+      },
+    })
+    f.signals.push({
+      kind: 'pr',
+      number: 29,
+      isAgentPr: true,
+      headSha: 'abc123',
+      prReviewFeedback: {
+        verdict: 'changes_requested',
+        verdictLabel: '需按评审意见修改',
+        reviewers: ['Correctness'],
+        findingCount: 1,
+        revisionFingerprint: 'rev-29-bot',
+        summary: '修正表格格式',
+        findings: [{ reviewer: 'Correctness', path: 'docs/README.md', excerpt: '修正表格格式', updatedAt: '2026-12-18T17:56:00Z' }],
+        localCodingAgentCommand: '',
+      },
+    })
+
+    const contribFeed = await f.service.getRoleNotifications('demo-pat-zhangyujia77')
+    const assigneeFeed = await f.service.getRoleNotifications('demo-pat-Nice_try')
+    const otherMaintFeed = await f.service.getRoleNotifications('demo-pat-east_yang')
+
+    // #379 pure auto-pipeline label digest must be suppressed for ALL three roles
+    assert.equal(contribFeed.items.some(n => n.targetNumber === 379 && n.category === 'item_activity_digest'), false)
+    assert.equal(assigneeFeed.items.some(n => n.targetNumber === 379 && n.category === 'item_activity_digest'), false)
+    assert.equal(otherMaintFeed.items.some(n => n.targetNumber === 379 && n.category === 'item_activity_digest'), false)
+
+    // #380 assigned issue comment digest reaches author & assignee, NOT unrelated maintainer east_yang
+    assert.equal(contribFeed.items.some(n => n.targetNumber === 380 && n.category === 'item_activity_digest'), true)
+    assert.equal(assigneeFeed.items.some(n => n.targetNumber === 380 && n.category === 'item_activity_digest'), true)
+    assert.equal(otherMaintFeed.items.some(n => n.targetNumber === 380 && n.category === 'item_activity_digest'), false)
+
+    // PR #29 (isAgentPr) must NOT emit contributor "你是作者" notices to east_yang, while assignee Nice_try gets pr-review-maint
+    assert.equal(otherMaintFeed.items.some(n => n.targetNumber === 29 && (n.category === 'submission_received' || n.category === 'triage_assigned_author' || n.category === 'pr_review_feedback')), false)
+    assert.equal(assigneeFeed.items.some(n => n.notificationId === 'pr-review-maint:29:rev-29-bot'), true)
+  })
+
 })

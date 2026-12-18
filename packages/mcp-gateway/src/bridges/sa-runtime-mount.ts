@@ -2640,7 +2640,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
                               : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突`
                                 : isResolvedCiDiag ? 'CI 门禁已自动修复通过（等待维护者合入）'
                                   : pendingTargetDrafts.length > 0 ? `等待维护者确认（${draftDisplayName(pendingTargetDrafts[0])}）`
-                                    : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
+                                    : item.kind === 'issue' && effectiveStage === 'I2'
+                                      ? (effectiveAssignees.length > 0 ? `已指派责任人（@${effectiveAssignees[0]}），自动修复推进中` : '自动修复推进中')
+                                      : effectiveAssignees.length > 0
+                                        ? (item.kind === 'pr' ? `已分诊指派责任人（@${effectiveAssignees[0]}），等待评审` : `已分诊指派责任人（@${effectiveAssignees[0]}）`)
+                                        : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
           waitingReason: isQuarantined
             ? (remediationSummary
                 ? `触发自动准入保护阈值，已转交维护者核验：${remediationSummary}`
