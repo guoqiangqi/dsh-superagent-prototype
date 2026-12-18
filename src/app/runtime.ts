@@ -1182,16 +1182,22 @@ export class Runtime extends Service implements SourceHost {
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
         receive: trigger => {
           const res = passes.receive(trigger)
-          if (res === 'stored' && !this.paused() && trigger.meta?.ci && typeof trigger.meta.number === 'number' && /(?:fail|error|timed_out)/i.test(trigger.text)) {
+          if (res === 'stored' && !this.paused() && trigger.meta?.ci && typeof trigger.meta.number === 'number') {
             const host = trigger.source === 'gitcode' ? 'gitcode' : 'github'
             const jobName = typeof trigger.meta.jobName === 'string' ? trigger.meta.jobName : undefined
             const prNum = trigger.meta.number
-            const threadKeys = host === 'gitcode' ? [gitcodeThreadKey(prNum, true), `gitcode:${prNum}`] : [`github:${prNum}`]
-            const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
-            const hasOpenWorker = store.tickets.open().some(t =>
-              subIds.has(t.id) || Boolean(t.follows?.some(f => !f.closed && threadKeys.includes(f.thread))),
-            )
-            track(community.diagnoseCi(prNum, trigger.text, host, hasOpenWorker, jobName))
+            const ciConclusion = typeof trigger.meta.ciConclusion === 'string' ? trigger.meta.ciConclusion : undefined
+            if (ciConclusion === 'success') {
+              const headSha = typeof trigger.meta.headSha === 'string' ? trigger.meta.headSha : undefined
+              track(community.recordCiSuccess(prNum, headSha, host, jobName, trigger.text))
+            } else if (ciConclusion === 'failure' || /(?:fail|error|timed_out)/i.test(trigger.text)) {
+              const threadKeys = host === 'gitcode' ? [gitcodeThreadKey(prNum, true), `gitcode:${prNum}`] : [`github:${prNum}`]
+              const subIds = new Set(threadKeys.flatMap(k => store.threads.get(k)?.subscriptions ?? []))
+              const hasOpenWorker = store.tickets.open().some(t =>
+                subIds.has(t.id) || Boolean(t.follows?.some(f => !f.closed && threadKeys.includes(f.thread))),
+              )
+              track(community.diagnoseCi(prNum, trigger.text, host, hasOpenWorker, jobName))
+            }
           }
           return res
         },
@@ -1247,6 +1253,9 @@ export class Runtime extends Service implements SourceHost {
         triagePull: async (number, source) => {
           if (this.paused()) return
           const host = source === 'gitcode' ? 'gitcode' : 'github'
+          // Always invalidate short-TTL cache before triaging/re-checking an updated PR so freshly edited
+          // descriptions (e.g. adding Fixes #N) or newly pushed fix commits are immediately visible.
+          this.itemCache.delete(`${host}:pull:${number}`)
           const item = await loadCachedItem(number, true, host)
           await runItemGate(number, host, true, item, () => workflow.triagePull(number, host))
         },

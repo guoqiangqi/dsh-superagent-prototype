@@ -213,16 +213,20 @@ export function gitcodePullTrigger(pull: GitcodeOpened, agent: string): Trigger 
 
 const TWIN_CI_RECEIPT_REGEX = /<!--\s*twin-ci-receipt:v1\s+(\{[\s\S]*?\})\s*-->/
 
-function detectCiBotCommentFailure(pr: boolean, effectiveLogin: string, body: string): { ci: true; jobName?: string } | undefined {
+function detectCiBotCommentStatus(pr: boolean, effectiveLogin: string, body: string): { ci: true; ciConclusion: 'failure' | 'success'; jobName?: string; headSha?: string } | undefined {
   if (!pr || effectiveLogin.trim().toLowerCase() !== 'cann-robot') return undefined
   const receiptMatch = TWIN_CI_RECEIPT_REGEX.exec(body)
   if (receiptMatch?.[1]) {
     try {
-      const parsed = JSON.parse(receiptMatch[1]) as { conclusion?: string; checkName?: string }
+      const parsed = JSON.parse(receiptMatch[1]) as { conclusion?: string; checkName?: string; headSha?: string }
       const conclusion = String(parsed.conclusion ?? '').toLowerCase()
+      const jobName = typeof parsed.checkName === 'string' && parsed.checkName.trim() ? parsed.checkName.trim() : undefined
+      const headSha = typeof parsed.headSha === 'string' && parsed.headSha.trim() ? parsed.headSha.trim() : undefined
       if (conclusion === 'failure' || conclusion === 'error' || conclusion === 'timed_out') {
-        const jobName = typeof parsed.checkName === 'string' && parsed.checkName.trim() ? parsed.checkName.trim() : undefined
-        return { ci: true, ...(jobName ? { jobName } : {}) }
+        return { ci: true, ciConclusion: 'failure', ...(jobName ? { jobName } : {}), ...(headSha ? { headSha } : {}) }
+      }
+      if (conclusion === 'success' || conclusion === 'passed') {
+        return { ci: true, ciConclusion: 'success', ...(jobName ? { jobName } : {}), ...(headSha ? { headSha } : {}) }
       }
       return undefined
     } catch { /* fall through to text heuristic */ }
@@ -230,7 +234,7 @@ function detectCiBotCommentFailure(pr: boolean, effectiveLogin: string, body: st
   if (/(?:FAILURE|FAILED|compile_failed|pipeline.*fail|编译失败|门禁失败|GATE-[A-Z]+-\d+)/i.test(body)) {
     const jobMatch = /(?:check|job|任务|检查项)[:：\s`|]+([A-Za-z0-9_./() -]{2,80})/i.exec(body)
     const jobName = jobMatch?.[1]?.trim() || undefined
-    return { ci: true, ...(jobName ? { jobName } : {}) }
+    return { ci: true, ciConclusion: 'failure', ...(jobName ? { jobName } : {}) }
   }
   return undefined
 }
@@ -243,7 +247,7 @@ export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boo
   const effectiveUserType = note.provenance?.unwrapped ? note.provenance.effectiveUserType : note.userType
   // TWIN-SEC-02: Mirrored comments from `twin-sync-bot` never trigger `@mention` explicit write delegation.
   const addressed = !note.provenance?.unwrapped && mentions(note.body, agent) ? { addressed: 'mention' as const } : {}
-  const ciBotFailure = detectCiBotCommentFailure(pr, effectiveLogin, note.body)
+  const ciBotStatus = detectCiBotCommentStatus(pr, effectiveLogin, note.body)
   return {
     id: key('gitcode-comment', pr ? 'pull' : 'issue', String(number), String(note.id), note.at),
     source: SOURCE,
@@ -260,7 +264,7 @@ export function gitcodeCommentTrigger(note: GitcodeNote, number: number, pr: boo
       isPr: pr,
       commentId: note.id,
       kind,
-      ...(ciBotFailure ?? {}),
+      ...(ciBotStatus ?? {}),
       ...(author ? { prAuthor: author } : {}),
       ...(note.path ? { path: note.path, line: note.line ?? null } : {}),
       ...(note.inReplyTo !== undefined ? { inReplyTo: note.inReplyTo } : {}),

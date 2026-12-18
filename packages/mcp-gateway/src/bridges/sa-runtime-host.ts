@@ -180,6 +180,23 @@ export interface TargetCollaborationSignals {
   readonly latestCommentAtByActor?: Readonly<Record<string, string>>
   /** Aggregated repository activity digest (new comments, label changes, state transitions) to notify submitters & maintainers without spam. */
   readonly activityDigest?: TargetActivityDigest
+  /** Structured CI auto-fix resolution signal when a previously failing PR gate was healed and re-passed on a newer commit. */
+  readonly ciAutoFixResolved?: {
+    readonly gateRuleId: string
+    readonly jobName: string
+    readonly failedHeadSha?: string
+    readonly fixedHeadSha: string
+    readonly summary: string
+    readonly resolvedAt: string
+  }
+  /** Active `ci-doctor` diagnosis signal (auto mode) so maintainers receive a quiet FYI while auto-fix runs. */
+  readonly ciAutoFixInProgress?: {
+    readonly gateRuleId: string
+    readonly jobName: string
+    readonly headSha: string
+    readonly summary: string
+    readonly updatedAt: string
+  }
 }
 
 export interface ConfirmedDecisionRecord {

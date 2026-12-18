@@ -2830,6 +2830,8 @@ function noticeCategoryLabel(catOrNotice) {
   const nid = String(notice?.notificationId || '')
   if (nid.startsWith('guard-fyi:')) return '准入风控知会'
   if (nid.startsWith('guard-released:')) return '准入风控放行'
+  if (nid.startsWith('ci-autofix:')) return 'CI 自动修复'
+  if (nid.startsWith('ci-diag-fyi:')) return 'CI 门禁诊断'
   if (cat === 'governance_decision_sync' && nid.startsWith('remediate:')) return '规范检查留痕'
   if (nid.startsWith('unblocked:') && cat === 'gate_unblocked_progress') return '规范检查通过'
   switch (cat) {
@@ -2992,7 +2994,9 @@ function renderNotificationsTab(container) {
   const noticeFocusFor = (n) => {
     const text = `${n.title || ''} ${n.summary || ''}`
     if (n.category === 'pr_review_feedback') return { stepId: 'review', stepLabel: 'AI 代码检视' }
-    if (n.category === 'ci_failure_alert') return { stepId: 'ci-doctor', stepLabel: 'CI 失败诊断' }
+    if (n.category === 'ci_failure_alert' || String(n.notificationId || '').startsWith('ci-autofix:') || String(n.notificationId || '').startsWith('ci-diag-fyi:')) {
+      return { stepId: 'ci-doctor', stepLabel: 'CI 失败诊断与自动修复' }
+    }
     if (n.category === 'assigned_to_me') return { stepId: 'workflow-triage', stepLabel: '维护者分诊推荐' }
     if (/频控|安全风控|准入风控/.test(text)) return { stepId: 'intake-guard', stepLabel: '准入风控检查' }
     if (/同根|重复/.test(text)) return { stepId: 'intake-dedup', stepLabel: '同根查重与归并' }

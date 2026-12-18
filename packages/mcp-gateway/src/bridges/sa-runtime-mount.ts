@@ -168,6 +168,13 @@ export interface PersistedCiDiagnosisLike {
   readonly suggestedFix?: string
   readonly errorSignals?: readonly string[]
   readonly updatedAt?: string
+  readonly resolved?: boolean
+  readonly autoFixed?: boolean
+  readonly resolvedHeadSha?: string
+  readonly previousFailedHeadSha?: string
+  readonly previousGateRuleId?: string
+  readonly resolvedJobName?: string
+  readonly resolvedAt?: string
 }
 
 export interface SaDeveloperProfileLike {
@@ -2237,13 +2244,55 @@ export function createSaPolicyEngineBridgeGatewayHost(
     refreshIssueCheck,
     listCollaborationSignals: (): readonly TargetCollaborationSignals[] => {
       const repoPrefix = `${(options.getRepository() || 'default/repo').toLowerCase()}:`
-      const out: TargetCollaborationSignals[] = []
+      const byKey = new Map<string, TargetCollaborationSignals>()
+      const attachCiSignals = (base: TargetCollaborationSignals, headSha?: string): TargetCollaborationSignals => {
+        if (base.kind !== 'pr' || !options.getCiDiagnosis) return base
+        const diag = options.getCiDiagnosis(base.number)
+        if (!diag) return base
+        if (diag.resolved && diag.autoFixed) {
+          return {
+            ...base,
+            ciAutoFixResolved: {
+              gateRuleId: diag.previousGateRuleId || diag.gateRuleId || 'SA-CI-DOCTOR',
+              jobName: diag.resolvedJobName || diag.jobName || 'ci-gate',
+              ...(diag.previousFailedHeadSha ? { failedHeadSha: diag.previousFailedHeadSha } : {}),
+              fixedHeadSha: diag.resolvedHeadSha || diag.headSha || headSha || '',
+              summary: diag.summary || 'CI 门禁故障已自动修复并复跑通过',
+              resolvedAt: diag.resolvedAt || diag.updatedAt || new Date().toISOString(),
+            },
+          }
+        }
+        const effectiveSha = headSha || base.headSha
+        if (diag.summary && !diag.resolved && (!diag.headSha || !effectiveSha || diag.headSha === effectiveSha)) {
+          return {
+            ...base,
+            ciAutoFixInProgress: {
+              gateRuleId: diag.gateRuleId || 'SA-CI-DOCTOR',
+              jobName: diag.jobName || 'ci-gate',
+              headSha: diag.headSha || effectiveSha || '',
+              summary: diag.summary,
+              updatedAt: diag.updatedAt || new Date().toISOString(),
+            },
+          }
+        }
+        return base
+      }
       for (const [key, entry] of liveItemMetaCache.entries()) {
         if (!key.startsWith(repoPrefix)) continue
         if (isTerminalState(entry.state) && !entry.activityDigest?.stateChange) continue
-        out.push(toCollaborationSignal(entry))
+        const sig = attachCiSignals(toCollaborationSignal(entry), entry.headSha)
+        byKey.set(`${sig.kind}:${sig.number}`, sig)
       }
-      return out
+      for (const item of options.listCorpusItems?.() ?? []) {
+        if (item.kind !== 'pr' || isTerminalState(item.state)) continue
+        const k = `pr:${item.number}`
+        if (byKey.has(k)) continue
+        const enriched = attachCiSignals({ kind: 'pr', number: item.number, ...(item.headSha ? { headSha: item.headSha } : {}) }, item.headSha)
+        if (enriched.ciAutoFixResolved || enriched.ciAutoFixInProgress) {
+          byKey.set(k, enriched)
+        }
+      }
+      return [...byKey.values()]
     },
     getCollaborationSignals: (kind: 'issue' | 'pr', number: number): TargetCollaborationSignals | undefined => {
       const hit = liveItemMetaCache.get(makeLiveCacheKey(kind, number))
@@ -2461,7 +2510,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
           ? await forge.checkStatus(item.number).catch(() => undefined)
           : undefined
         const cachedSaDiag = item.kind === 'pr' ? options.getCiDiagnosis?.(item.number) : undefined
-        const hasFreshSaDiag = Boolean(cachedSaDiag?.summary && (checkStatus?.state === 'failure' || !checkStatus))
+        const isResolvedCiDiag = Boolean(cachedSaDiag?.resolved)
+        const isStaleCiDiagSha = Boolean(cachedSaDiag?.headSha && item.headSha && cachedSaDiag.headSha !== item.headSha)
+        const hasFreshSaDiag = Boolean(
+          cachedSaDiag?.summary
+          && !isResolvedCiDiag
+          && !isStaleCiDiagSha
+          && (checkStatus?.state === 'failure' || !checkStatus),
+        )
         const failedLog = !preferLocalCorpus && item.kind === 'pr' && !hasFreshSaDiag && checkStatus?.state === 'failure' && forge?.failedCheckLogs
           ? await forge.failedCheckLogs(item.number).catch(() => undefined)
           : undefined
@@ -2568,8 +2624,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
                             ? 'PR 代码评审已通过（知会）'
                             : prReviewFeedback ? '收到 PR 评审意见（已评论·知会）'
                               : hasMergeConflict ? `PR 与目标分支 ${conflictTargetBranch} 存在合并冲突`
-                                : pendingTargetDrafts.length > 0 ? `等待维护者确认（${draftDisplayName(pendingTargetDrafts[0])}）`
-                                  : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
+                                : isResolvedCiDiag ? 'CI 门禁已自动修复通过（等待维护者合入）'
+                                  : pendingTargetDrafts.length > 0 ? `等待维护者确认（${draftDisplayName(pendingTargetDrafts[0])}）`
+                                    : item.kind === 'pr' ? 'PR 已提交' : 'Issue 已提交',
           waitingReason: isQuarantined
             ? (remediationSummary
                 ? `触发自动准入保护阈值，已转交维护者核验：${remediationSummary}`
@@ -2600,7 +2657,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
                                 ? `当前分支与目标分支 ${conflictTargetBranch} 存在冲突，无法自动合并。`
                                 : redactedLogSummary
                                   ? `CI 门禁执行失败，等待开发者根据门禁诊断修复并重推分支。`
-                                  : pendingDraftWaitingReason
+                                  : isResolvedCiDiag
+                                    ? `CI 门禁故障（${cachedSaDiag?.previousGateRuleId || cachedSaDiag?.gateRuleId || 'GATE'}）已自动修复并复跑通过，等待维护者最终合入。`
+                                    : pendingDraftWaitingReason
                                     ? pendingDraftWaitingReason
                                     : checkStatus?.state === 'pending'
                                       ? '平台 CI 门禁检查仍在进行中，等待最新回执返回。'
@@ -2608,7 +2667,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
           pendingApproverRoles: effectiveAssignees.length > 0
             ? [`模块责任人 (@${effectiveAssignees.join(', @')})`]
             : ['SIG 模块 Committer / Maintainer'],
-          missingVerificationReceipts: item.kind === 'pr' && checkStatus?.state !== 'success'
+          missingVerificationReceipts: item.kind === 'pr' && checkStatus?.state !== 'success' && !isResolvedCiDiag
             && !isDocumentOnlyExempt(item.changedPaths, options.policyEngine.getCompiled(options.getRepository().trim() || undefined), options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch)
             ? ['目标分支最新 SHA 门禁回执']
             : [],

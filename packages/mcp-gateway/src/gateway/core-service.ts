@@ -2830,6 +2830,58 @@ export class CommunityMcpGatewayService {
 
       if (!isOpenItem) continue
 
+      // (a0) Automated CI diagnosis & self-heal notifications (FYI to Maintainer/Committer & PR author, no blocking approval needed)
+      if (sig.kind === 'pr' && sig.ciAutoFixResolved) {
+        const ciFix = sig.ciAutoFixResolved
+        const canSeeCiFix = isTargetAuthor
+          || isAssignedToViewer
+          || isPriorReviewer
+          || viewer.capabilities.canViewMaintainerInbox
+        if (canSeeCiFix) {
+          const shaShort = ciFix.fixedHeadSha ? ciFix.fixedHeadSha.slice(0, 10) : '最新提交'
+          pushNotice({
+            notificationId: `ci-autofix:${sig.number}:${ciFix.fixedHeadSha || 'pass'}`,
+            category: 'gate_unblocked_progress',
+            severity: 'success',
+            deliveryLevel: 'unread_dot',
+            actionIntent: 'fyi',
+            audienceReason: isTargetAuthor ? '你是作者' : (isAssignedToViewer ? '你是责任人' : 'CI 自动修复知会'),
+            targetKind: 'pr',
+            targetNumber: sig.number,
+            ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+            stage: 'P4',
+            title: `${label} CI 门禁故障已自动修复并复跑通过（${ciFix.gateRuleId} → PASS）`,
+            summary: `原因：ci-doctor 已自动定位 ${ciFix.gateRuleId} 并推送修复提交（${shaShort}），复跑门禁 ${ciFix.jobName} 已通过；当前 PR 可评审合入。`,
+            timestamp: ciFix.resolvedAt || targetItem?.updatedAt || nowIso,
+            repository: repo,
+          })
+        }
+      } else if (
+        sig.kind === 'pr'
+        && sig.ciAutoFixInProgress
+        && !hasMaintainerDecisionCardForTarget
+        && !isTargetAuthor
+        && (isAssignedToViewer || isPriorReviewer || viewer.capabilities.canViewMaintainerInbox)
+      ) {
+        const ciDiag = sig.ciAutoFixInProgress
+        pushNotice({
+          notificationId: `ci-diag-fyi:${sig.number}:${ciDiag.headSha || 'fail'}`,
+          category: 'governance_decision_sync',
+          severity: 'info',
+          deliveryLevel: 'unread_dot',
+          actionIntent: 'fyi',
+          audienceReason: isAssignedToViewer ? '你是责任人' : 'CI 门禁诊断知会',
+          targetKind: 'pr',
+          targetNumber: sig.number,
+          ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
+          stage: 'P4',
+          title: `${label} 检测到门禁报错（${ciDiag.gateRuleId}），已启动自动诊断与修复`,
+          summary: `原因：门禁作业 ${ciDiag.jobName} 触发 ${ciDiag.gateRuleId}，ci-doctor 已自动诊断并回写原帖，正在推进自动修复与复跑（无需维护者手动触发）。`,
+          timestamp: ciDiag.updatedAt || targetItem?.updatedAt || nowIso,
+          repository: repo,
+        })
+      }
+
       // (a) `author_updated_ready_for_rereview`
       const authorRespondedAfterReview = Boolean(
         sig.authorPushedNewCommit

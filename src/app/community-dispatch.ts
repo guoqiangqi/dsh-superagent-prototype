@@ -1146,12 +1146,24 @@ export class CommunityDispatch {
         const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
         if (triggered) nextReruns = priorReruns + 1
       }
+      const extractedGateRuleId = (() => {
+        if (diagnosis.gateHit) return `${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}`
+        const receiptJson = /<!--\s*twin-ci-receipt:v1\s+(\{[\s\S]*?\})\s*-->/.exec(effectiveSummary)
+        if (receiptJson?.[1]) {
+          try {
+            const parsed = JSON.parse(receiptJson[1]) as { gateRuleId?: string }
+            if (typeof parsed.gateRuleId === 'string' && parsed.gateRuleId.trim()) return parsed.gateRuleId.trim()
+          } catch { /* ignore */ }
+        }
+        const tokenMatch = /\b((?:GATE|NPU-POOL|INFRA)-[A-Z0-9-]+)\b/.exec(effectiveSummary)
+        return tokenMatch?.[1] || 'SA-CI-DOCTOR'
+      })()
       this.corpus.setPluginCache(forge.source, forge.repository, 'ci-doctor', 'pull', number, fingerprint, {
         headSha,
         reruns: nextReruns,
         kind: diagnosis.kind,
         jobName: effectiveJobName ?? 'ci-gate',
-        gateRuleId: diagnosis.gateHit ? `${diagnosis.gateHit.category}:${diagnosis.gateHit.subcategory}` : 'SA-CI-DOCTOR',
+        gateRuleId: extractedGateRuleId,
         summary: diagnosis.summary,
         errorSignals: diagnosis.errorSignals.slice(0, 8),
         suggestedFix: llmAdvice || diagnosis.gateHit?.description || diagnosis.summary,
@@ -1231,6 +1243,93 @@ export class CommunityDispatch {
       } catch { /* best-effort L1 evidence ledger append */ }
     } catch (error) {
       this.log(`ci-doctor ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Records a subsequent CI PASS receipt for a PR so prior `ci-doctor` failure caches transition cleanly
+   * to `resolved: true` / `autoFixed: true`, clearing stale failure alerts and notifying maintainers.
+   */
+  async recordCiSuccess(number: number, headSha: string | undefined, source: ForgeSource = 'gitcode', jobName?: string, summaryText?: string): Promise<void> {
+    if (this.signal.aborted || this.paused?.()) return
+    const forge = this.forges.get(source)
+    if (!forge) return
+    try {
+      const pr = await forge.load(number, true, this.signal).catch(() => undefined)
+      const resolvedHeadSha = headSha || pr?.head?.sha || ''
+      const cached = this.corpus.getPluginCache<{
+        headSha?: string
+        reruns?: number
+        kind?: string
+        jobName?: string
+        gateRuleId?: string
+        summary?: string
+        errorSignals?: string[]
+        suggestedFix?: string
+        resolved?: boolean
+        autoFixed?: boolean
+        resolvedHeadSha?: string
+      }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
+      if (!cached || (cached.result.resolved && cached.result.resolvedHeadSha === resolvedHeadSha)) return
+      const priorGateRule = cached.result.gateRuleId || 'SA-CI-DOCTOR'
+      const priorFailedSha = cached.result.headSha || ''
+      const resolvedJob = jobName || cached.result.jobName || 'ci-gate'
+      const nowIso = new Date().toISOString()
+      const detail = `PR #${number} 门禁故障（${priorGateRule}）已自动修复并在 ${resolvedHeadSha ? resolvedHeadSha.slice(0, 10) : '最新提交'} 复跑通过（${resolvedJob} · PASS）`
+      this.corpus.setPluginCache(
+        forge.source,
+        forge.repository,
+        'ci-doctor',
+        'pull',
+        number,
+        `resolved:${resolvedHeadSha || 'head'}:${resolvedJob}`,
+        {
+          ...cached.result,
+          headSha: resolvedHeadSha || cached.result.headSha,
+          resolved: true,
+          autoFixed: true,
+          resolvedHeadSha,
+          previousFailedHeadSha: priorFailedSha,
+          previousGateRuleId: priorGateRule,
+          resolvedJobName: resolvedJob,
+          resolvedAt: nowIso,
+          summary: summaryText ? `${detail}：${summaryText.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 160)}` : detail,
+          updatedAt: nowIso,
+        },
+      )
+      this.corpus.recordEvent({
+        source: forge.source,
+        repo: forge.repository,
+        plugin: 'ci-doctor',
+        kind: 'pull',
+        number,
+        outcome: 'auto_fixed',
+        blocked: false,
+        savedWork: true,
+        detail,
+      })
+      try {
+        this.policyEngine?.appendVerificationEvidence({
+          repoKey: forge.repository,
+          subStoreId: 'evidence.ci_build_log',
+          slotId: 'pr.ci-orchestrator',
+          targetKind: 'pr',
+          targetNumber: number,
+          ...(resolvedHeadSha ? { commitSha: resolvedHeadSha } : {}),
+          pluginId: 'ci-doctor',
+          summary: detail,
+          payload: {
+            source: forge.source,
+            outcome: 'auto_fixed',
+            previousGateRuleId: priorGateRule,
+            previousFailedHeadSha: priorFailedSha,
+            resolvedHeadSha,
+            jobName: resolvedJob,
+          },
+        })
+      } catch { /* best-effort L1 evidence append */ }
+    } catch (error) {
+      this.log(`ci-doctor recordCiSuccess ${source} #${number} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
