@@ -67,7 +67,7 @@ export function resolveWorkflowStage(input: {
     return isPull ? 'P8' : 'I3'
   }
   if (input.hasPendingAdmissionDraft
-    || input.labels?.some(l => /^(needs-human-review|rate-limited|duplicate|issue-check-failed|pr-check-failed)$/i.test(l))) {
+    || input.labels?.some(l => /^(needs-human-review|rate-limited|duplicate|issue-check-failed|pr-check-failed|needs-confirm|needs-confirmation|needs-more-info)$/i.test(l))) {
     return isPull ? 'P0' : 'I0'
   }
   if (isPull && input.reviewVerdict === 'changes_requested') return 'P6'

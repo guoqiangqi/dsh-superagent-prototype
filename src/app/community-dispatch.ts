@@ -705,18 +705,18 @@ export class CommunityDispatch {
       this.corpus.setPluginCache(forge.source, forge.repository, 'issue-verify', 'issue', current.number, fingerprint, { done: true, draft })
     }
 
-    // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
-    // Always clear stale negative verdict labels (e.g. `needs-confirmation`) once a re-verified Issue reaches `valid`.
+    // Hypothesis != Decision guardrail: apply `needs-confirm` whenever verification requests more info, and other verdict labels on high confidence.
+    // Always clear stale negative verdict labels (e.g. `needs-confirm` / `needs-confirmation`) once a re-verified Issue reaches `valid`.
     const currentLabelSet = new Set(current.labels.map(l => l.toLowerCase()))
-    const allVerdictLabels = ['confirmed', 'verified', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
-    if (draft.confidence === 'high') {
+    const allVerdictLabels = ['confirmed', 'verified', 'needs-confirm', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
+    if (draft.confidence === 'high' || draft.verdict === 'needs_more_info') {
       const addLabel = verdictLabel(draft.verdict)
       const staleToRemove = allVerdictLabels
         .filter(l => l !== addLabel.toLowerCase() && currentLabelSet.has(l))
         .join(',')
       await forge.setLabels(current.number, addLabel, staleToRemove, this.signal).catch(() => {})
     } else if (draft.verdict === 'valid') {
-      const staleNegative = ['needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
+      const staleNegative = ['needs-confirm', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
         .filter(l => currentLabelSet.has(l))
         .join(',')
       if (staleNegative) {

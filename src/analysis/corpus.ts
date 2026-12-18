@@ -123,6 +123,7 @@ interface StoredRow {
   title: string
   body: string
   author: string
+  original_author?: string | null
   labels_json: string
   assignees_json?: string | null
   paths_json: string
@@ -135,7 +136,30 @@ interface StoredRow {
 }
 
 const RRF_K = 60
-const CORPUS_SCHEMA_VERSION = 5
+const CORPUS_SCHEMA_VERSION = 6
+
+/** Extracts display-only original author from Twin Studio provenance markers (`twin-provenance:v1`) before `cleanSummary` strips HTML comments. */
+function extractProvenanceOriginalAuthor(body: string | null | undefined): string | undefined {
+  if (!body) return undefined
+  const m = /<!--\s*twin-provenance(?::v\d+)?\s+([\s\S]*?)-->/i.exec(body)
+  if (m?.[1]) {
+    const block = m[1].trim()
+    try {
+      const parsed = JSON.parse(block) as { originalAuthor?: unknown; original_author?: unknown }
+      const raw = typeof parsed?.originalAuthor === 'string'
+        ? parsed.originalAuthor
+        : (typeof parsed?.original_author === 'string' ? parsed.original_author : '')
+      const cleaned = raw.trim().replace(/^@/, '')
+      if (cleaned) return cleaned
+    } catch {
+      const attr = /\boriginal_author=([^\s;"'<>]+)/i.exec(block) ?? /\boriginalAuthor["']?\s*[:=]\s*["']?([^\s",;'<>}]+)/i.exec(block)
+      const cleaned = attr?.[1]?.trim().replace(/^@/, '')
+      if (cleaned) return cleaned
+    }
+  }
+  const banner = /Original Author:\s*`?@([A-Za-z0-9][A-Za-z0-9._-]{0,63})`?/i.exec(body)
+  return banner?.[1]?.trim() || undefined
+}
 
 /** Normalizes any valid ISO timestamp (including +08:00 local offsets from GitCode) to canonical UTC ISO-8601. */
 export function toUtcIso(value: string | null | undefined): string | null {
@@ -172,6 +196,7 @@ function rowToItem(row: Omit<StoredRow, 'rowid'>): CorpusItem {
     body: row.body,
     state: row.state,
     author: row.author,
+    ...(row.original_author ? { originalAuthor: row.original_author } : {}),
     labels,
     assignees,
     ...(paths.length ? { changedPaths: paths } : {}),
@@ -214,6 +239,7 @@ export class CorpusStore {
         title TEXT NOT NULL,
         body TEXT NOT NULL,
         author TEXT NOT NULL,
+        original_author TEXT,
         labels_json TEXT NOT NULL,
         assignees_json TEXT NOT NULL DEFAULT '[]',
         paths_json TEXT NOT NULL,
@@ -339,6 +365,7 @@ export class CorpusStore {
     const addCol = (name: string, ddl: string) => {
       if (!existingCols.has(name)) this.db.exec(`ALTER TABLE corpus_item ADD COLUMN ${name} ${ddl}`)
     }
+    addCol('original_author', 'TEXT')
     addCol('assignees_json', "TEXT NOT NULL DEFAULT '[]'")
     addCol('created_at', 'TEXT')
     addCol('head_ref', 'TEXT')
@@ -400,13 +427,14 @@ export class CorpusStore {
       'SELECT rowid, paths_json, assignees_json FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
     )
     const upsertItem = this.db.prepare(`
-      INSERT INTO corpus_item (source, repo, kind, number, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url, indexed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO corpus_item (source, repo, kind, number, state, title, body, author, original_author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url, indexed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source, repo, kind, number) DO UPDATE SET
         state = excluded.state,
         title = excluded.title,
         body = excluded.body,
         author = excluded.author,
+        original_author = COALESCE(excluded.original_author, corpus_item.original_author),
         labels_json = excluded.labels_json,
         assignees_json = excluded.assignees_json,
         paths_json = excluded.paths_json,
@@ -445,12 +473,13 @@ export class CorpusStore {
         } else {
           assignees = []
         }
+        const originalAuthor = item.originalAuthor?.trim() || extractProvenanceOriginalAuthor(item.body) || null
         const cleanedBody = cleanSummary(item.body, 4000)
         const createdUtc = toUtcIso(item.createdAt)
         const updatedUtc = toUtcIso(item.updatedAt)
         const result = upsertItem.run(
           source, repo, kind, item.number, item.state, item.title, cleanedBody,
-          item.author, JSON.stringify(item.labels ?? []), JSON.stringify(assignees), JSON.stringify(paths),
+          item.author, originalAuthor, JSON.stringify(item.labels ?? []), JSON.stringify(assignees), JSON.stringify(paths),
           createdUtc, updatedUtc, item.headRef ?? null, item.baseRef ?? null, item.headSha ?? null, item.url ?? null, now,
         )
         const rowid = existing ? existing.rowid : Number(result.lastInsertRowid)
@@ -789,7 +818,7 @@ export class CorpusStore {
   /** Lists all currently open Issues and/or PRs in a repository for lifecycle sweeps and conflict detection. */
   listOpen(source: string, repo: string, kind?: 'issue' | 'pull', limit = 500): CorpusItem[] {
     if (this.closed) return []
-    const cols = 'number, kind, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
+    const cols = 'number, kind, state, title, body, author, original_author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
     const rows = kind
       ? this.db.prepare(
         `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?`,
@@ -804,7 +833,7 @@ export class CorpusStore {
   listRecent(source: string, repo: string, limit = 60, includeClosed = true): CorpusItem[] {
     if (this.closed) return []
     const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(300, Math.floor(limit))) : 60
-    const cols = 'number, kind, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
+    const cols = 'number, kind, state, title, body, author, original_author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
     const sql = includeClosed
       ? `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? ORDER BY COALESCE(updated_at, '') DESC, number DESC LIMIT ?`
       : `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') DESC, number DESC LIMIT ?`

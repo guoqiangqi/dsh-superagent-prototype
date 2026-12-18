@@ -254,7 +254,7 @@ function buildPlatformItemUrl(repo, platform, kind, number) {
   const resolvedPlat = String(resolveRepoPlatform(cleanRepo, platform || state.viewer?.platform) || 'gitcode').toLowerCase()
   const isPull = kind === 'pr' || kind === 'pull'
   if (resolvedPlat === 'github') return `https://github.com/${cleanRepo}/${isPull ? 'pull' : 'issues'}/${num}`
-  return `https://gitcode.com/${cleanRepo}/${isPull ? 'pulls' : 'issues'}/${num}`
+  return `https://gitcode.com/${cleanRepo}/${isPull ? 'pull' : 'issues'}/${num}`
 }
 function safeRandomId() {
   try {
@@ -659,52 +659,24 @@ function threadAnchorKey(id, kind, number) {
 function closeThreadModal() {
   ++state.threadRequestSeq
   state.threadModal = null
-  renderActiveTab()
+  renderThreadDrawer()
 }
 
-async function loadThreadModal(kind, number, id = `${kind}:${number}`) {
-  const repo = state.repo
-  const token = state.token
-  const activeTab = state.activeTab
-  const anchorKey = threadAnchorKey(id, kind, number)
-  if (state.threadModal?.anchorKey === anchorKey) { closeThreadModal(); return }
-  const requestSeq = ++state.threadRequestSeq
-  state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), loading: true, thread: null, comments: [] }
-  renderActiveTab()
-  const isCurrent = () => requestSeq === state.threadRequestSeq && state.repo === repo && state.token === token
-    && state.activeTab === activeTab && state.threadModal?.anchorKey === anchorKey
-  try {
-    const response = await apiFetch(`/gateway/api/threads/${kind}/${number}/comments`, { tokenOverride: token, repoOverride: repo })
-    if (!isCurrent()) return
-    state.threadModal = {
-      anchorKey,
-      repo,
-      activeTab,
-      kind,
-      number: Number(number),
-      thread: response.thread ?? null,
-      comments: response.comments ?? [],
-    }
-    renderActiveTab()
-  } catch (err) {
-    if (!isCurrent()) return
-    state.threadModal = { anchorKey, repo, activeTab, kind, number: Number(number), thread: null, comments: [], error: err.message }
-    renderActiveTab()
-  }
-}
-
-function cleanThreadBody(raw) {
-  return String(raw || '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/\[Twin Mirror[^\]]*\]\s*\n?/g, '')
-    .trim()
-}
-
-function renderThreadPanel(id, kind, number) {
+function renderThreadDrawer() {
+  const drawer = document.getElementById('threadDrawer')
+  if (!drawer) return
   const modal = state.threadModal
-  if (!modal || modal.anchorKey !== threadAnchorKey(id, kind, number)) return ''
+  if (!modal) {
+    drawer.hidden = true
+    drawer.innerHTML = ''
+    return
+  }
+  const kind = modal.kind === 'pr' ? 'pr' : 'issue'
+  const number = modal.number
   const t = modal.thread
-  const threadUrl = /^https?:\/\//i.test(t?.url || '') ? t.url : ''
+  const fallbackUrl = buildPlatformItemUrl(modal.repo || state.repo, modal.platform || state.viewer?.platform, kind, number)
+  const rawUrl = /^https?:\/\//i.test(t?.url || '') ? t.url : fallbackUrl
+  const threadUrl = kind === 'pr' ? rawUrl.replace(/(\/[^/]+\/[^/]+)\/pulls\/(\d+)(?=$|[?#])/, '$1/pull/$2') : rawUrl
   const stateLabel = t?.state === 'merged' ? '已合入' : t?.state === 'closed' ? '已关闭' : t?.state === 'open' ? '开启中' : ''
   const threadDetailHtml = t ? `
     <div class="sub-evidence">
@@ -713,7 +685,6 @@ function renderThreadPanel(id, kind, number) {
         <span class="meta-line">
           ${stateLabel ? `<span class="badge ${t.state === 'merged' ? 'ok' : t.state === 'open' ? 'warn' : ''}">${esc(stateLabel)}</span>` : ''}
           ${t.author ? `<span>@${esc(t.author)}</span>` : ''}
-          ${threadUrl ? `<a href="${esc(threadUrl)}" target="_blank" rel="noopener">打开原帖 ↗</a>` : ''}
         </span>
       </div>
       ${(t.labels?.length || t.assignees?.length) ? `<div class="meta-line" style="margin:4px 0">
@@ -728,12 +699,81 @@ function renderThreadPanel(id, kind, number) {
     ? '<div class="meta-line">当前原帖尚无公开评论。</div>'
     : `<div class="sub-evidence-title" style="margin-top:6px">公开评论与回执（共 ${modal.comments.length} 条）</div>`
       + modal.comments.map(c => `<div class="sub-evidence"><div class="sub-evidence-title">@${esc(c.actor)} · Comment #${esc(c.id)}${c.at ? ` · ${esc(c.at)}` : ''}</div><pre>${esc(cleanThreadBody(c.text) || '（无公开正文）')}</pre></div>`).join('')
+  const bodyHtml = modal.loading
+    ? '<div class="meta-line">正在加载原帖内容与评论...</div>'
+    : modal.error
+      ? `<div class="notice-box amber">${esc(modal.error)}</div>`
+      : `${threadDetailHtml}${commentsSectionHtml}`
 
-  return `<section class="thread-panel" data-thread-anchor="${esc(modal.anchorKey)}">
-    <div class="card-meta-row"><strong>原帖内容与回执 (${esc(kind.toUpperCase())} #${esc(number)})</strong>
-      <button class="btn compact" type="button" data-close-thread>关闭</button></div>
-    ${modal.loading ? '<div>正在加载原帖内容与评论...</div>' : modal.error ? `<div>${esc(modal.error)}</div>` : `${threadDetailHtml}${commentsSectionHtml}`}
-  </section>`
+  drawer.hidden = false
+  drawer.innerHTML = `
+    <div class="thread-drawer-header">
+      <div class="thread-drawer-title">原帖详情 · ${kind === 'pr' ? 'PR' : 'Issue'} #${esc(number)}</div>
+      <div class="thread-drawer-actions">
+        ${threadUrl ? `<a class="btn ghost compact" href="${esc(threadUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开原仓页面">原仓 ↗</a>` : ''}
+        <button class="btn compact" type="button" data-close-thread-drawer>关闭</button>
+      </div>
+    </div>
+    <div class="thread-drawer-body">${bodyHtml}</div>
+  `
+  drawer.querySelector('[data-close-thread-drawer]')?.addEventListener('click', () => {
+    state.threadModal = null
+    renderThreadDrawer()
+  })
+}
+
+async function openThreadDrawer(kind, number, opts = {}) {
+  const normKind = kind === 'pr' || kind === 'pull' ? 'pr' : 'issue'
+  const num = Number(number)
+  if (!Number.isSafeInteger(num) || num <= 0) return
+  const repo = opts.repo || state.repo
+  const platform = opts.platform || state.viewer?.platform
+  const token = state.token
+  const anchorKey = `${stripRepoPlatformPrefix(repo).toLowerCase()}::${normKind}:${num}`
+  if (state.threadModal?.anchorKey === anchorKey && !opts.forceReload) {
+    state.threadModal = null
+    renderThreadDrawer()
+    return
+  }
+  const requestSeq = ++state.threadRequestSeq
+  state.threadModal = { anchorKey, repo, platform, activeTab: state.activeTab, kind: normKind, number: num, loading: true, thread: null, comments: [] }
+  renderThreadDrawer()
+  const isCurrent = () => requestSeq === state.threadRequestSeq && state.token === token && state.threadModal?.anchorKey === anchorKey
+  try {
+    const response = await apiFetch(`/gateway/api/threads/${normKind}/${num}/comments`, { tokenOverride: token, repoOverride: repo })
+    if (!isCurrent()) return
+    state.threadModal = {
+      anchorKey,
+      repo,
+      platform,
+      activeTab: state.activeTab,
+      kind: normKind,
+      number: num,
+      thread: response.thread ?? null,
+      comments: response.comments ?? [],
+    }
+    renderThreadDrawer()
+  } catch (err) {
+    if (!isCurrent()) return
+    state.threadModal = { anchorKey, repo, platform, activeTab: state.activeTab, kind: normKind, number: num, thread: null, comments: [], error: err.message }
+    renderThreadDrawer()
+  }
+}
+
+async function loadThreadModal(kind, number, id = `${kind}:${number}`) {
+  await openThreadDrawer(kind, number, { repo: state.repo, platform: state.viewer?.platform })
+}
+
+function cleanThreadBody(raw) {
+  return String(raw || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\[Twin Mirror[^\]]*\]\s*\n?/g, '')
+    .trim()
+}
+
+function renderThreadPanel() {
+  // Original post & comments now render exclusively in the dedicated right-side `#threadDrawer` panel.
+  return ''
 }
 
 function bindThreadClose(container) {
@@ -2352,27 +2392,24 @@ function renderMaintainerInbox(container) {
       )
       if (card.targetNumbers[0]) {
         const kind = inferCardTargetKind(card)
-        const originUrl = buildPlatformItemUrl(state.maintainerInbox?.repository || state.repo, state.maintainerInbox?.platform || state.viewer?.platform, kind, card.targetNumbers[0])
-        cardHtml += originUrl
-          ? `<a class="btn" href="${esc(originUrl)}" target="_blank" rel="noopener noreferrer" data-open-origin="${esc(kind)}:${esc(card.targetNumbers[0])}">查看原帖</a>`
-          : `<button class="btn" type="button" data-thread-id="${esc(card.cardId)}" data-view-thread="${kind}:${esc(card.targetNumbers[0])}">查看原帖</button>`
+        const repoForDrawer = state.maintainerInbox?.repository || state.repo
+        const platForDrawer = state.maintainerInbox?.platform || state.viewer?.platform || ''
+        cardHtml += `<button class="btn" type="button" data-open-thread-drawer="${esc(kind)}:${esc(card.targetNumbers[0])}" data-thread-repo="${esc(repoForDrawer)}" data-thread-platform="${esc(platForDrawer)}">查看原帖</button>`
       }
       cardHtml += `</div>`
     } else if (card.targetNumbers[0]) {
       const kind = card.heldDraft
         ? (card.heldDraft.isPull ? 'pr' : 'issue')
         : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage || '').startsWith('P') ? 'pr' : 'issue')
-      const originUrl = buildPlatformItemUrl(state.maintainerInbox?.repository || state.repo, state.maintainerInbox?.platform || state.viewer?.platform, kind, card.targetNumbers[0])
+      const repoForDrawer = state.maintainerInbox?.repository || state.repo
+      const platForDrawer = state.maintainerInbox?.platform || state.viewer?.platform || ''
       cardHtml += `
         <div class="btn-row">
-          ${originUrl
-            ? `<a class="btn" href="${esc(originUrl)}" target="_blank" rel="noopener noreferrer" data-open-origin="${esc(kind)}:${esc(card.targetNumbers[0])}">查看原帖</a>`
-            : `<button class="btn" type="button" data-thread-id="${esc(card.cardId)}" data-view-thread="${kind}:${esc(card.targetNumbers[0])}">查看原帖</button>`}
+          <button class="btn" type="button" data-open-thread-drawer="${esc(kind)}:${esc(card.targetNumbers[0])}" data-thread-repo="${esc(repoForDrawer)}" data-thread-platform="${esc(platForDrawer)}">查看原帖</button>
         </div>
       `
     }
 
-    cardHtml += renderThreadPanel(card.cardId, card.heldDraft ? (card.heldDraft.isPull ? 'pr' : 'issue') : (card.category === 'competing_pr_selection' || card.category === 'ci_infra_escalation' || String(card.stage || '').startsWith('P') ? 'pr' : 'issue'), card.targetNumbers[0])
     cardHtml += `</article>`
     return cardHtml
   }
@@ -2427,12 +2464,9 @@ function renderMaintainerInbox(container) {
           <div class="receipt-item"${validDecisionTarget(r.targetKind, r.targetNumber) ? ' data-decision-row="single"' : ''}>
             <div><strong>${esc(r.stepLabel || receiptDisplay(r).action)}</strong>${r.targetState ? ` <span class="tag">${({ open: '进行中', merged: '已合入', closed: '已关闭' })[r.targetState] || ''}</span>` : ''} · ${esc(receiptDisplay(r).target)} · @${esc(r.operatorLogin)} ${r.repository ? `<span class="tag">${esc(formatRepoWithPlatformText(r.repository, r.platform || inbox.platform))}</span>` : ''}</div>
             <div style="color:var(--text-muted);margin-top:2px;">${esc(receiptDisplay(r).note)}</div>
-            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${(() => {
-              const url = /^https:\/\//i.test(r.targetUrl || '')
-                ? r.targetUrl
-                : buildPlatformItemUrl(r.repository || inbox.repository, r.platform || inbox.platform, r.targetKind, r.targetNumber)
-              return url ? `<a class="btn compact decision-pill" href="${esc(url)}" target="_blank" rel="noopener noreferrer">查看原帖</a>` : ''
-            })()}</div>
+            <div class="receipt-actions">${decisionButton(r.targetKind, r.targetNumber, r.repository || inbox.repository, '决策轨迹与依据', r.platform || inbox.platform)}${validDecisionTarget(r.targetKind, r.targetNumber)
+              ? `<button class="btn compact decision-pill" type="button" data-open-thread-drawer="${esc(r.targetKind)}:${esc(r.targetNumber)}" data-thread-repo="${esc(r.repository || inbox.repository)}" data-thread-platform="${esc(r.platform || inbox.platform || '')}">查看原帖</button>`
+              : ''}</div>
           </div>
         `).join('')}
       </div>
@@ -2987,14 +3021,9 @@ function renderNotificationsTab(container) {
       ? `<details class="review-more" style="margin-top:4px;"><summary>已聚合 ${esc(history.length + 1)} 条同事项进展（展开历史）</summary><ul class="signal-list" style="margin-top:4px;">${history.map(h => `<li><strong>${esc(formatShortTime(h.timestamp))}</strong> · ${esc(noticeCategoryLabel(h))} · ${esc(h.title)}${h.summary ? ` — ${esc(h.summary)}` : ''}</li>`).join('')}</ul></details>`
       : ''
     const detailHtml = `${renderNoticeNextStepHtml(n)}${aggregatedHistoryHtml}`
-    const noticeOriginUrl = targetRef
-      ? buildPlatformItemUrl(noticeRepo, noticePlatform, n.targetKind, n.targetNumber)
-      : ''
     const actions = `
       ${decisionButton(n.targetKind, n.targetNumber, noticeRepo, undefined, noticePlatform, noticeFocusFor(n))}
-      ${noticeOriginUrl
-        ? `<a class="btn ${tone === 'urgent' ? 'primary' : ''} compact" href="${esc(noticeOriginUrl)}" target="_blank" rel="noopener noreferrer" data-notice-open-origin="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</a>`
-        : targetRef ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-thread-id="${esc(n.notificationId)}" data-notice-view-thread="${esc(n.targetKind)}:${esc(n.targetNumber)}">查看原帖</button>` : ''}
+      ${targetRef ? `<button class="btn ${tone === 'urgent' ? 'primary' : ''} compact" type="button" data-open-thread-drawer="${esc(n.targetKind)}:${esc(n.targetNumber)}" data-thread-repo="${esc(noticeRepo)}" data-thread-platform="${esc(noticePlatform || '')}">查看原帖</button>` : ''}
       ${!isRead ? `<button class="btn ghost compact" type="button" data-mark-notice-read="${esc(bundledIds.join('||'))}">${ICONS.check}已知晓</button>` : ''}
     `
     const singleNoticeTargetKey = n.targetKind && n.targetKind !== 'repo' && n.targetNumber ? `${String(n.targetKind).toLowerCase()}:${n.targetNumber}` : ''
@@ -3430,7 +3459,7 @@ function renderContributorWorkTab(container) {
 
         <div class="btn-row">
           ${showConfirmIdeButton ? `
-            <button class="btn primary" type="button" data-contrib-confirm-ide="${esc(item.kind)}:${esc(item.number)}" data-contrib-confirm-prompt="${esc(buildContributorIdeFollowupPrompt(item))}" title="确认并交由 IDE / 本地 Agent 执行下一步动作，同时清除未读状态">
+            <button class="btn primary" type="button" data-contrib-confirm-ide="${esc(item.kind)}:${esc(item.number)}" data-contrib-confirm-prompt="${esc(buildContributorIdeFollowupPrompt(item))}" title="确认已知晓该待办事项并清除未读状态">
               确定
             </button>
           ` : ''}
@@ -3444,9 +3473,7 @@ function renderContributorWorkTab(container) {
               恢复未读
             </button>
           ` : ''}
-          ${buildPlatformItemUrl(ov.repository || state.repo, item.platform || state.viewer?.platform, item.kind, item.number)
-            ? `<a class="btn" href="${esc(buildPlatformItemUrl(ov.repository || state.repo, item.platform || state.viewer?.platform, item.kind, item.number))}" target="_blank" rel="noopener noreferrer" data-contrib-open-origin="${esc(item.kind)}:${esc(item.number)}">查看原帖</a>`
-            : `<button class="btn" type="button" data-thread-id="${esc(`${item.kind}:${item.number}`)}" data-contrib-view-thread="${esc(item.kind)}:${esc(item.number)}">查看原帖</button>`}
+          <button class="btn" type="button" data-open-thread-drawer="${esc(item.kind)}:${esc(item.number)}" data-thread-repo="${esc(ov.repository || state.repo)}" data-thread-platform="${esc(item.platform || state.viewer?.platform || '')}">查看原帖</button>
         </div>
 
         ${!isClosed && item.appealEntry?.available ? `
@@ -3625,31 +3652,15 @@ function renderContributorWorkTab(container) {
   })
 
   container.querySelectorAll('[data-contrib-confirm-ide]').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const [kind, numStr] = (btn.dataset.contribConfirmIde || '').split(':')
       const num = Number(numStr)
       const label = kind === 'pr' ? `PR #${num}` : `Issue #${num}`
       const item = findContributorItem(kind, num)
-      if (twinPlugin && sameRepoSlug(state.repo, bootstrap.primaryRepo) && Number.isSafeInteger(num) && num > 0) {
-        sendTwinAction(btn, 'prepare_ide_followup', kind, num, () => {
-          if (item) confirmContributorTodoItem(item)
-        })
-        return
-      }
-      const prompt = btn.dataset.contribConfirmPrompt
-      if (!prompt?.trim()) {
-        showToast('未生成 IDE 下一步指令，请刷新待办后重试。', true)
-        return
-      }
-      if (vscodeApi) {
-        vscodeApi.postMessage({ type: 'sendToCodingAgent', prompt })
-        if (item) confirmContributorTodoItem(item)
-        showToast(`已确认并清除未读，已交由 IDE 处理 ${label}。`)
-        return
-      }
-      const copied = await copyTextToClipboard(prompt)
-      if (item) confirmContributorTodoItem(item)
-      showToast(copied ? `已确认并清除未读，${label} 的 IDE 处理指令已复制，请在本地 IDE / Agent 中执行。` : '已确认，但剪贴板复制失败，请允许访问剪贴板后重试。', !copied)
+      if (!item) return
+      // 「确定」只确认并清除待办未读状态，与左侧 CLI 会话解耦（区别于「交给 Agent 修复 / 处理」按钮）。
+      confirmContributorTodoItem(item)
+      showToast(`已确认 ${label} 待办并清除未读。`)
     })
   })
 
@@ -4625,7 +4636,21 @@ function initDecisionWorkbench() {
       const copied = await copyTextToClipboard(prompt, '协同指令已复制，可粘贴到真实 Coding Agent。')
       showToast(copied ? '协同指令已复制，可粘贴到真实 Coding Agent。' : '复制协同指令失败，请检查剪贴板权限。', !copied)
     } })
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && state.threadModal) {
+      closeThreadModal()
+    }
+  })
   document.addEventListener('click', event => {
+    const threadTrigger = event.target.closest?.('[data-open-thread-drawer]')
+    if (threadTrigger) {
+      const [kind, numStr] = String(threadTrigger.dataset.openThreadDrawer || '').split(':')
+      void openThreadDrawer(kind, numStr, {
+        repo: threadTrigger.dataset.threadRepo || state.repo,
+        platform: threadTrigger.dataset.threadPlatform || state.viewer?.platform,
+      })
+      return
+    }
     const dispatch = event.target.closest?.('[data-twin-action]')
     if (dispatch) {
       sendTwinAction(dispatch, dispatch.dataset.twinAction, dispatch.dataset.kind, Number(dispatch.dataset.number))

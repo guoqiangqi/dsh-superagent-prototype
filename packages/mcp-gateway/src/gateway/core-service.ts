@@ -2448,6 +2448,9 @@ export class CommunityMcpGatewayService {
           repository: repo,
         })
       } else if (willEmitUnblocked) {
+        const issueAwaitingVerify = st.kind === 'issue'
+          && (!st.issueVerification || st.issueVerification.verdict !== 'valid')
+          && (st.stage === 'I0' || st.stage === 'I1')
         pushNotice({
           notificationId: `unblocked:${st.kind}:${st.number}`,
           category: 'gate_unblocked_progress',
@@ -2456,9 +2459,13 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: effectiveNoticeStage,
-          title: `${label} 规范检查通过 · ${stageLabel}`,
-          summary: `结论：前置规范检查已通过并放行，已进入 ${stageLabel} 自动推进。`,
+          stage: issueAwaitingVerify ? 'I0' : effectiveNoticeStage,
+          title: issueAwaitingVerify
+            ? `${label} 规范检查通过 · 进入有效性验证`
+            : `${label} 规范检查通过 · ${stageLabel}`,
+          summary: issueAwaitingVerify
+            ? '结论：前置规范检查已通过并放行，将进入有效性验证（沙箱复现 / 依据核验），验证通过后再进入分诊与派单。'
+            : `结论：前置规范检查已通过并放行，已进入 ${stageLabel} 自动推进。`,
           timestamp: ts,
           repository: repo,
         })
@@ -2685,6 +2692,7 @@ export class CommunityMcpGatewayService {
           || low.includes('issue-check-failed')
           || low.includes('pr-check-failed')
           || low.includes('needs-human-review')
+          || low.includes('needs-confirm')
           || low.includes('needs-confirmation')
           || low.includes('needs-more-info')
           || low.includes('invalid')
@@ -3146,7 +3154,7 @@ export class CommunityMcpGatewayService {
           const reconcileLowLabels = (targetItemForReconcile?.labels ?? []).map(l => l.toLowerCase())
           const reconcilePreTriageBlocked = reconcileLowLabels.some(l =>
             l === 'rate-limited' || l === 'duplicate' || l === 'issue-check-failed' || l === 'pr-check-failed'
-            || l === 'needs-human-review' || l === 'invalid' || l === 'needs-confirmation' || l === 'needs-more-info',
+            || l === 'needs-human-review' || l === 'invalid' || l === 'needs-confirm' || l === 'needs-confirmation' || l === 'needs-more-info',
           )
           const suppressPreTriageReconcile = viewer.capabilities.canViewMaintainerInbox
             && targetItemForReconcile
@@ -4519,7 +4527,7 @@ export class CommunityMcpGatewayService {
         || ('repository' in item && item.repository.toLowerCase() !== repository.toLowerCase())))) throw mismatch()
     const url = platform === 'github'
       ? `https://github.com/${repository}/${isPull ? 'pull' : 'issues'}/${number}`
-      : `https://gitcode.com/${repository}/${isPull ? 'pulls' : 'issues'}/${number}`
+      : `https://gitcode.com/${repository}/${isPull ? 'pull' : 'issues'}/${number}`
     // Explicit projection: no private host properties, arbitrary links, local file names or draft comments.
     const thread = item ? {
       kind, number, repository, url,

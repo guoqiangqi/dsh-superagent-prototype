@@ -2503,7 +2503,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || (latestGuardEvent?.blocked === true && latestGuardEvent.outcome === 'rate_limited')
           || (Boolean(guardDraft) && /提交频控|频率超限|提交频率/.test(guardDraftBody))
         )
-        const effectiveStage = (hasPendingAdmissionDraft || isGuardRateLimited || isQuarantined || checkFailed || isDuplicate)
+        const isVerifyPendingStage = item.kind === 'issue'
+          && (isVerifyInvalid || isOutOfScope || lowerLabels.includes('needs-confirm') || lowerLabels.includes('needs-confirmation') || lowerLabels.includes('needs-more-info'))
+        const effectiveStage = (hasPendingAdmissionDraft || isGuardRateLimited || isQuarantined || checkFailed || isDuplicate || isVerifyPendingStage)
           ? (item.kind === 'pr' ? 'P0' : 'I0')
           : effectiveItemStage({ ...item, state: effectiveState, labels: effectiveLabels }, prReviewFeedback?.verdict, prReviewFeedback?.currentHeadReviewed)
         const isGuardBlocked = !hasGuardOverride && (
@@ -3028,7 +3030,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const targetHost = effectivePlatform === 'github' ? 'https://github.com' : 'https://gitcode.com'
         const resolvedKind = item?.kind ?? targetKind
         const resolvedNumber = item?.number ?? targetNumber
-        const targetSeg = resolvedKind === 'pr' ? (effectivePlatform === 'github' ? 'pull' : 'pulls') : 'issues'
+        const targetSeg = resolvedKind === 'pr' ? 'pull' : 'issues'
         const targetUrl = repository && resolvedKind && resolvedNumber
           ? `${targetHost}/${repository}/${targetSeg}/${resolvedNumber}`
           : receipt.targetUrl

@@ -418,14 +418,19 @@ export class DedupDispatch {
     }
     await runWithHighConfidenceMandate(number, pull, async () => {
       if (decision.closeCurrent) {
-        // Pre-mark local corpus as closed before mutating remote labels/comments so concurrent sidebar/mirror
-        // polls never observe a transient `open + duplicate` window that briefly flashes Maintainer/Contributor cards.
+        // Pre-mark local corpus as closed before mutating remote platform so local SA readers (sidebar/mirror)
+        // never observe a transient `open + duplicate` window.
         const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
           ? [...current.labels, config.duplicateLabel]
           : current.labels
         this.sync.upsertItem(forge, { ...current, state: 'closed', labels: nextLabels })
-        // Close on the platform first (in parallel with adding `duplicate` label) before posting comments,
-        // eliminating multi-second remote `open + duplicate` intermediate states.
+        // Post the duplicate explanation comment BEFORE closing on the platform so Gate ③'s
+        // `requireThreadFreshnessReread` (which suppresses comments on already-closed items) never drops it,
+        // then close + apply `duplicate` label together in one concurrent step.
+        if (decision.comment && !sameRelatedHint) {
+          const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+          await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
+        }
         await Promise.all([
           pull
             ? withTransientRetry('closePull', () => forge.closePull(number, this.signal))
@@ -435,10 +440,6 @@ export class DedupDispatch {
               this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
             : Promise.resolve(),
         ])
-        if (decision.comment && !sameRelatedHint) {
-          const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
-          await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
-        }
         // If Gate ③ intercepted the close into a pending draft, restore local corpus state to `open`.
         if (hasPendingDedupDraftNow()) {
           this.sync.upsertItem(forge, { ...current, state: 'open' })

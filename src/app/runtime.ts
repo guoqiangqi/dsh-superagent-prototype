@@ -794,6 +794,9 @@ export class Runtime extends Service implements SourceHost {
             || lowerLabels.includes('duplicate')
             || lowerLabels.includes('issue-check-failed')
             || lowerLabels.includes('pr-check-failed')
+            || lowerLabels.includes('needs-confirm')
+            || lowerLabels.includes('needs-confirmation')
+            || lowerLabels.includes('needs-more-info')
             || hasPendingAdmission
           const passedIntake = kind === 'pr'
             ? lowerLabels.includes(prCheckPassedLabel)
@@ -901,6 +904,9 @@ export class Runtime extends Service implements SourceHost {
               || lowerLabels.includes('duplicate')
               || lowerLabels.includes('issue-check-failed')
               || lowerLabels.includes('pr-check-failed')
+              || lowerLabels.includes('needs-confirm')
+              || lowerLabels.includes('needs-confirmation')
+              || lowerLabels.includes('needs-more-info')
               || pendingAdmissionKeys.has(`${kind}:${item.number}`)
             const passedIntake = item.pull
               ? lowerLabels.includes(prCheckPassedLabel)

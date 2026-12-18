@@ -86,7 +86,7 @@ function checkTable(result: string): string {
 }
 
 const NEXT_STEP_FAIL = '**下一步建议**：请直接编辑当前 Issue 标题或正文补充上述缺失内容，保存后系统将自动重新检查并继续后续处理。'
-const NEXT_STEP_PASS = '**下一步建议**：当前 Issue 已符合仓库提交规范，将自动继续进入后续分析、打标与分诊流程。'
+const NEXT_STEP_PASS = '**下一步建议**：当前 Issue 已符合仓库提交规范，将进入有效性验证（沙箱复现 / 依据核验），验证通过后再进入分诊与派单流程。'
 
 /** Pass notice. */
 export function passedComment(model: boolean): string {

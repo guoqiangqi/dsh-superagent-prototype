@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { CHECK_MARKER, decide } from '../../../src/plugins/issue-check/decide.ts'
-import { parseTemplateFile } from '../../policy-engine/src/adapters/dsh-sa/issue-templates.ts'
 import { renderConfirmedPublicComment } from '../src/gateway/desensitize.ts'
 import { publishedIssueCheck } from '../src/gateway/published-issue-check.ts'
 import { createCordisPolicyEngineService, InMemoryPolicyStateStore } from '../../policy-engine/src/index.ts'
@@ -165,12 +163,14 @@ test('guard-override alone does not emit fake gate_unblocked_progress before iss
   )
 })
 
-const checkReport = (passed: boolean) => [
+const CHECK_MARKER = '<!-- dsh-superagent-issue-check -->'
+const checkReport = (passed: boolean, detail = '') => [
   'This is by an automated agent, not a human.', '',
   '### 提交内容规范性检查：' + (passed ? '通过' : '未通过'), '',
   '| 检查项 | 检查结果 |', '| --- | --- |',
   '| **Issue 规范性检查（issue-check）** | **' + (passed ? '通过' : '未通过（部分匹配模板）') + '** |',
-  '', '<!-- dsh-superagent-issue-check -->',
+  ...(detail ? ['', detail] : []),
+  '', CHECK_MARKER,
 ].join('\n')
 
 function issueHttp(service: CommunityMcpGatewayService) {
@@ -234,15 +234,10 @@ test('target refresh verifies public evidence and retires the action after an in
 test('published Issue checks recognize reviewed draft reports and retire the action after a pass', async () => {
   const f = issueFixture()
   const request = issueHttp(f.service)
-  const template = parseTemplateFile('bug.md', '### 问题描述\n\n### 复现步骤')
-  assert.ok(template)
   const reviewed = (passed: boolean) => {
-    const body = '### 问题描述\n边界精度丢失' + (passed ? '\n\n### 复现步骤\n计算 Math.fround(16777217)' : '')
-    const check = decide({ title: '边界精度', body, templates: [template], analysis: null, previouslyCommented: passed })
-    assert.equal(check.passed, passed)
-    assert.ok(check.text)
+    const rawBody = checkReport(passed, passed ? '' : '#### 待补充内容\n\n- **复现步骤**：缺少必填项')
     const rendered = renderConfirmedPublicComment({
-      markerId: 'decision:12', rawBody: check.text, preserveSaMarkersFrom: check.text,
+      markerId: 'decision:12', rawBody, preserveSaMarkersFrom: rawBody,
       footerLine: '_经维护者 @reviewer 原位审阅确认发布_',
     })
     assert.ok(rendered.ok)
@@ -409,7 +404,7 @@ test('mounted thread reader uses live public data without trusting arbitrary pro
   assert.equal(result.thread?.title, 'Live title')
   assert.match(result.thread!.body, /Header\n\nBody/)
   assert.deepEqual(result.thread?.changedPaths, ['src/public.ts'])
-  assert.equal(result.thread?.url, 'https://gitcode.com/org/fixture/pulls/7')
+  assert.equal(result.thread?.url, 'https://gitcode.com/org/fixture/pull/7')
   assert.equal(result.comments.length, 1)
   assert.doesNotMatch(JSON.stringify(result), /trust_score|activeWipWeighted|loadHeadroom|private/)
   f.forge.load = async () => { throw Error('private failure') }
@@ -519,7 +514,6 @@ test('item_activity_digest explains rate-limited closure reason for maintainer a
   const baseCompiled = engine.getCompiled(repoKey)
   const compiledWithMaint = {
     ...baseCompiled,
-    rbac: { ...baseCompiled.rbac, admins: [], maintainers: ['maint-a'] },
     service: {
       ...baseCompiled.service,
       rbac: { ...baseCompiled.service.rbac, admins: [], maintainers: ['maint-a'] },

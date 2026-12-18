@@ -61,7 +61,7 @@ export function verdictLabel(verdict: ValidityVerdict): string {
     case 'already_fixed': return 'already-fixed'
     case 'expected_behavior': return 'question'
     case 'out_of_scope': return 'invalid'
-    case 'needs_more_info': return 'needs-confirmation'
+    case 'needs_more_info': return 'needs-confirm'
   }
 }
 
