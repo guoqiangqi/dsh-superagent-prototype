@@ -383,7 +383,11 @@ export class DedupDispatch {
       && !this.policyEngine.hasEgressCeiling?.()
       && (dedupEgressMode === 'auto' || dedupEgressMode === 'draft'),
     )
-    const policyActor = compiledPolicy?.service.rbac.admins[0] ?? compiledPolicy?.service.rbac.maintainers[0] ?? 'system-policy'
+    const policyActor = this.policyEngine?.resolveAutomatedPolicyActor(forge.repository, forge.login)
+      ?? compiledPolicy?.service.rbac.admins[0]
+      ?? compiledPolicy?.service.rbac.maintainers[0]
+      ?? forge.login
+      ?? 'system-policy'
     const runWithHighConfidenceMandate = async <T>(
       targetNum: number,
       targetPull: boolean,

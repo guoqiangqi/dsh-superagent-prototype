@@ -358,7 +358,7 @@ export class CommunityDispatch {
             .catch(() => this.log(`intake-guard ${source} #${number} feedback failed`))
         }
         if (autoCloseComment && this.policyEngine && compiledPolicy && item.number === number) {
-          const actor = compiledPolicy.service.rbac.admins[0] ?? compiledPolicy.service.rbac.maintainers[0] ?? forge.login
+          const actor = this.policyEngine.resolveAutomatedPolicyActor(forge.repository, forge.login)
           const closed = await this.closeRateLimited(forge, item, pull, actor, this.policyEngine).catch(() => false)
           if (closed) {
             // Gate ③ only creates comments on open threads. Update our own original receipt after readback.

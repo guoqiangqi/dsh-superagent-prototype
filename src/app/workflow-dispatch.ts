@@ -896,8 +896,20 @@ export class WorkflowDispatch {
         }
         this.closedLinkedIssuesByPr.add(dedupKey)
         const closeBody = `<!-- dsh-superagent-merge:pr=${params.number} -->\n关联 PR #${params.number} 已合入目标分支，本 Issue 已自动关闭。`
-        await forge.comment(issue, closeBody, false).catch(() => {})
-        await forge.closeIssue(issue, 'completed')
+        const runClose = async () => {
+          await forge.comment(issue, closeBody, false).catch(() => {})
+          await forge.closeIssue(issue, 'completed')
+        }
+        if (this.policyEngine) {
+          const closeActor = this.policyEngine.resolveAutomatedPolicyActor(forge.repository, params.actor || forge.login)
+          await this.policyEngine.withExplicitMandate(
+            closeActor,
+            { repoKey: forge.repository, targetNumber: issue, isPull: false },
+            runClose,
+          )
+        } else {
+          await runClose()
+        }
         closed.push(issue)
         this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', params.actor)
       } catch (error) {

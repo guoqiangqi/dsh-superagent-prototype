@@ -6504,3 +6504,111 @@ it('supports direct PR merge from startPrAiCodeUpdate and auto-closes linked Iss
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('resolves automated policy actor from OWNERS when rbac.admins/maintainers are empty and avoids ACTOR_PERMISSION_REVOKED on gated auto-closes', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const closedIssues: number[] = []
+  let issue394State: 'open' | 'closed' = 'open'
+  let issue388State: 'open' | 'closed' = 'open'
+  const rawForge = makeFakeForge({
+    source: 'gitcode',
+    repository: 'oss-compass-cann-demo/ops-nn',
+    login: 'sunmao666',
+    readFile: async (p: string) => (p === 'OWNERS' ? 'approvers:\n  - eyehwan\n' : undefined),
+    load: async (num, isPull) => {
+      if (isPull) {
+        return {
+          number: num,
+          title: 'docs: fix #388',
+          body: '修复文档 Issue #388',
+          state: 'closed',
+          merged: true,
+          user: { login: 'eyehwan' },
+          labels: [],
+          assignees: [],
+          head: { sha: 'deadbeef', ref: 'agent/code-388-deadbeef' },
+          pullRequest: true,
+        }
+      }
+      return {
+        number: num,
+        title: `Issue #${num}`,
+        body: '',
+        state: num === 394 ? issue394State : issue388State,
+        user: { login: 'contributor-a' },
+        labels: [],
+        assignees: [],
+      }
+    },
+    closeIssue: async (num) => {
+      closedIssues.push(num)
+      if (num === 394) issue394State = 'closed'
+      if (num === 388) issue388State = 'closed'
+    },
+  })
+  let gatedForge: Forge = rawForge
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => rawForge.repository,
+    initialGate3Enforced: true,
+    getForges: () => new ForgeRegistry({ gitcode: () => gatedForge }),
+  })
+  gatedForge = bridge.wrapForge(rawForge)
+  try {
+    // v2 policy with empty static rbac.admins / rbac.maintainers — maintainers live in OWNERS
+    const v2Yaml = [
+      'version: 2',
+      'service:',
+      '  rbac:',
+      '    admins: []',
+      '    maintainers: []',
+      '  egress:',
+      '    scenarios:',
+      '      issue_root_cause_dedup: draft',
+    ].join('\n')
+    expect(bridge.importRepoYaml(v2Yaml, 'eyehwan').ok).toBe(true)
+    await bridge.refreshBaseline({ repoKey: rawForge.repository, force: true })
+
+    const actor = bridge.resolveAutomatedPolicyActor(rawForge.repository, rawForge.login)
+    expect(actor).toBe('eyehwan')
+
+    // High-confidence dedup auto-close through Gate ③ must succeed (never ACTOR_PERMISSION_REVOKED)
+    await bridge.withExplicitMandate(
+      actor,
+      { repoKey: rawForge.repository, targetNumber: 394, isPull: false, scenarioId: 'issue_root_cause_dedup', forceScenarioAuto: true },
+      () => gatedForge.closeIssue(394, 'not_planned'),
+    )
+    expect(closedIssues).toEqual([394])
+    expect(bridge.auditView().intercepts.some(i => i.reason === 'ACTOR_PERMISSION_REVOKED')).toBe(false)
+
+    // External/P3 PR merge linked-issue auto-close through Gate ③ must also succeed
+    const workflow = new WorkflowDispatch(
+      () => ({} as Commands),
+      store,
+      () => store.settings(),
+      { openTask: () => 'tk-3', steer: () => {} },
+      () => 'sunmao666',
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new ForgeRegistry({ gitcode: () => gatedForge }),
+      undefined,
+      undefined,
+      bridge,
+    )
+    const closedLinked = await workflow.closeLinkedIssuesForMergedPull({
+      source: 'gitcode',
+      number: 30,
+      actor: 'sunmao666',
+      body: '修复文档 Issue #388',
+      headRef: 'agent/code-388-deadbeef',
+    })
+    expect(closedLinked).toEqual([388])
+    expect(closedIssues).toEqual([394, 388])
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -1530,6 +1530,39 @@ export class PolicyEngineBridge {
   // P3 — Explicit Mandate Scope & Gate ③ Forge Decorator + Draft Approval
   // ==========================================================================
 
+  /**
+   * Resolves an authorized actor login for policy-governed automated high-risk writes
+   * (e.g. high-confidence dedup auto-close, flood auto-close, PR-merge linked-issue auto-close).
+   * Supports v2 policies where static `rbac.admins`/`rbac.maintainers` are empty and roles come
+   * from `OWNERS` or `community_roster` (`sigRoster`).
+   */
+  resolveAutomatedPolicyActor(repoKey?: string, fallbackLogin?: string): string {
+    const key = repoKey?.trim() || this.currentRepoKey()
+    const compiled = this.getCompiled(key)
+    const candidates: string[] = [
+      ...compiled.service.rbac.admins,
+      ...compiled.service.rbac.maintainers,
+      ...(fallbackLogin ? [fallbackLogin] : []),
+      ...(compiled.admission.sigRoster?.maintainers ?? []),
+      ...(compiled.admission.ownersMap.get('') ?? []),
+      ...(compiled.admission.sigRoster?.committers ?? []),
+    ]
+    for (const owners of compiled.admission.ownersMap.values()) {
+      for (const owner of owners) candidates.push(owner)
+    }
+    const seen = new Set<string>()
+    for (const raw of candidates) {
+      const login = raw?.trim()
+      if (!login || seen.has(login)) continue
+      seen.add(login)
+      const { role } = this.resolveActorRole({ login, isHuman: true }, key)
+      if (role === 'admin' || role === 'maintainer' || role === 'committer') {
+        return login
+      }
+    }
+    return fallbackLogin?.trim() || compiled.service.rbac.admins[0] || compiled.service.rbac.maintainers[0] || 'system-policy'
+  }
+
   /** Runs an explicit human-command or policy-authorized auto workflow action inside a Gate ③ explicit mandate scope. */
   withExplicitMandate<T>(
     actorLogin: string,
@@ -1863,7 +1896,7 @@ export class PolicyEngineBridge {
           ...eventContext,
           effectiveEgressMode: mappedVerdict === 'record_shadow' ? 'shadow' : mappedVerdict === 'hold_draft' ? 'draft' : mappedVerdict === 'allow_auto' ? 'auto' : 'off',
           trigger: `egress:${kind}`,
-          actorLogin: forge.login || 'agent',
+          actorLogin: this.scopeStorage.getStore()?.scope.mandate?.actorLogin || forge.login || 'agent',
           verdict: mappedVerdict,
           allowed: mappedVerdict === 'allow_auto',
           reasonCode,
