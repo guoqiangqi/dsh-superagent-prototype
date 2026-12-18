@@ -1829,9 +1829,10 @@ function renderAllReposWorkspaceTab(container) {
   if (items.length === 0) {
     html += '<div class="empty-state"><strong>全部处理完毕</strong>当前筛选范围内没有待处理事项</div>'
   } else {
-    html += `<div class="inbox-list">${items.map(it => {
+    const renderWorkspaceItem = (it) => {
       const targetTab = it.kind === 'decision_card' ? 'inbox' : 'my-work'
-      const isUrgent = it.priority === 'P0' || it.kind === 'decision_card' || Boolean(it.needsContributorAction)
+      const isDelegatedPool = it.kind === 'decision_card' && it.routingBucket === 'repo_pool' && Array.isArray(it.routedMaintainers) && it.routedMaintainers.length > 0
+      const isUrgent = !isDelegatedPool && (it.priority === 'P0' || it.kind === 'decision_card' || Boolean(it.needsContributorAction))
       const firstTargetNum = Array.isArray(it.targetNumbers) ? it.targetNumbers[0] : undefined
       const targetBadge = it.targetKind && firstTargetNum
         ? `<span class="tag">${esc(it.targetKind === 'pr' ? 'PR' : 'Issue')} #${esc(firstTargetNum)}</span>`
@@ -1873,7 +1874,7 @@ function renderAllReposWorkspaceTab(container) {
           esc(it.priority || ''),
           it.routingBucket === 'assigned_to_me'
             ? '<span class="flag-mine">指派给我</span>'
-            : (it.routingBucket === 'repo_pool' && Array.isArray(it.routedMaintainers) && it.routedMaintainers.length > 0
+            : (isDelegatedPool
               ? `<span class="step-pill">责任人 ${esc(it.routedMaintainers.slice(0, 2).map(m => `@${m}`).join('、'))} · 可兜底</span>`
               : ''),
         ],
@@ -1885,7 +1886,26 @@ function renderAllReposWorkspaceTab(container) {
           <button class="btn ${isUrgent ? 'primary' : ''} compact" type="button" data-enter-repo="${esc(repoSelector(it))}" data-enter-tab="${esc(targetTab)}">打开处理</button>
         `,
       })
-    }).join('')}</div>`
+    }
+    const delegatedPoolItems = items.filter(it => it.kind === 'decision_card' && it.routingBucket === 'repo_pool' && Array.isArray(it.routedMaintainers) && it.routedMaintainers.length > 0)
+    const primaryItems = items.filter(it => !delegatedPoolItems.includes(it))
+    if (primaryItems.length > 0) {
+      html += `<div class="inbox-list">${primaryItems.map(renderWorkspaceItem).join('')}</div>`
+    } else if (delegatedPoolItems.length > 0) {
+      html += `<div class="delegated-pool-note">当前无直接指派给你的待处理事项，以下事项已路由给对应责任人（可展开兜底代批）</div>`
+    }
+    if (delegatedPoolItems.length > 0) {
+      const ownerHandles = [...new Set(delegatedPoolItems.flatMap(c => c.routedMaintainers ?? []).map(m => `@${m}`))]
+      const ownerHint = ownerHandles.length > 0
+        ? `已路由给 ${ownerHandles.slice(0, 3).join('、')}${ownerHandles.length > 3 ? ` 等 ${ownerHandles.length} 人` : ''} · `
+        : ''
+      html += `
+        <details class="compact-details delegated-pool-details">
+          <summary><span class="delegated-pool-summary-text">同仓公共待决池（${esc(ownerHint)}可兜底代批）</span><span class="tag">${esc(delegatedPoolItems.length)}</span></summary>
+          <div class="inbox-list" style="margin-top:6px;">${delegatedPoolItems.map(renderWorkspaceItem).join('')}</div>
+        </details>
+      `
+    }
   }
 
   container.innerHTML = html
@@ -2506,9 +2526,12 @@ function renderMaintainerInbox(container) {
     const ownerHint = ownerHandles.length > 0
       ? `已路由给 ${ownerHandles.slice(0, 3).join('、')}${ownerHandles.length > 3 ? ` 等 ${ownerHandles.length} 人` : ''} · `
       : ''
+    if (assignedCards.length === 0 && unassignedPoolCards.length === 0) {
+      html += `<div class="delegated-pool-note">当前无直接指派给你的待决事项，下方事项已路由至对应责任人（可展开兜底代批）</div>`
+    }
     html += `
-      <details class="compact-details" style="margin-top:6px;">
-        <summary>同仓公共待决池（${esc(ownerHint)}可兜底代批，${esc(delegatedPoolCards.length)}）</summary>
+      <details class="compact-details delegated-pool-details">
+        <summary><span class="delegated-pool-summary-text">同仓公共待决池（${esc(ownerHint)}可兜底代批）</span><span class="tag">${esc(delegatedPoolCards.length)}</span></summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
           ${delegatedPoolCards.map(renderDecisionCard).join('')}
         </div>

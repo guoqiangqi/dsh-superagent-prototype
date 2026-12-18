@@ -1289,6 +1289,56 @@ textarea {
   color: var(--text-main);
 }
 
+.delegated-pool-details {
+  margin: 8px 0;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: 8px;
+  background: var(--bg-card-subtle, rgba(127, 127, 127, 0.06));
+  padding: 6px 10px;
+}
+
+.delegated-pool-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+  padding: 2px 0;
+  list-style: none;
+}
+
+.delegated-pool-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.delegated-pool-details > summary::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 4px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.delegated-pool-details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.delegated-pool-summary-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delegated-pool-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 4px 2px 2px;
+}
+
 .repo-row-card {
   display: flex;
   align-items: center;

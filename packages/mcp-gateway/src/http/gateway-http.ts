@@ -1493,7 +1493,18 @@ export function createGatewayRequestHandler(
           sendJson(res, 404, { error: 'Static asset not found' })
           return
         }
-        const fileContent = readFileSync(safePath)
+        let fileContent: Buffer | string = readFileSync(safePath)
+        if (relFile === 'index.html') {
+          let ver = 0
+          for (const asset of ['app.mjs', 'alert-engine.mjs', 'styles.css']) {
+            try { ver = Math.max(ver, Math.floor(statSync(resolve(resolvedMediaRoot, asset)).mtimeMs)) } catch { /* ignore */ }
+          }
+          if (ver > 0) {
+            fileContent = fileContent.toString('utf8')
+              .replace(/href="\.\/styles\.css"/g, `href="./styles.css?v=${ver}"`)
+              .replace(/src="\.\/app\.mjs"/g, `src="./app.mjs?v=${ver}"`)
+          }
+        }
         const mime = MIME_BY_EXT[extname(safePath)] ?? 'application/octet-stream'
         res.writeHead(200, {
           'content-type': mime,
