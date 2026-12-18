@@ -68,6 +68,7 @@ export interface HttpHost {
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
+  listRecentCorpusItems?(opts?: { limit?: number; includeClosed?: boolean; source?: 'gitcode' | 'github' }): ApiResponse<'GET corpus/items'>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -876,6 +877,18 @@ function routes(runtime: HttpHost): Routes {
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
     'GET models': () => runtime.models(),
     'GET dedup/corpus': () => ({ items: runtime.dedup?.corpusStatus() ?? [] }),
+    'GET corpus/items': ({ query }) => {
+      const rawLimit = query.limit ? Number(query.limit) : 40
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 40
+      const includeClosed = query.includeClosed !== '0' && query.includeClosed !== 'false'
+      const source = query.source === 'gitcode' || query.source === 'github' ? query.source : undefined
+      return runtime.listRecentCorpusItems?.({ limit, includeClosed, ...(source ? { source } : {}) }) ?? {
+        repository: '',
+        source: source ?? 'gitcode',
+        fetchedAt: new Date().toISOString(),
+        items: [],
+      }
+    },
     'POST dedup/corpus/sync': async () => ({ items: await (runtime.dedup?.syncNow() ?? Promise.resolve([])) }),
     'POST dedup/corpus/reindex': async () => ({ items: await (runtime.dedup?.reindex() ?? Promise.resolve([])) }),
     'GET community/insights': ({ query }) => {

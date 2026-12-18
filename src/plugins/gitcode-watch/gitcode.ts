@@ -6,7 +6,7 @@ import { ForgeError } from '../../hosting/forge.ts'
 import { GitcodeError, gitcodeHost } from '../../hosting/gitcode-api.ts'
 import { sameName } from '../../infra/text.ts'
 import { KV } from '../../kv.ts'
-import { health, sourceContext, type SourceContext } from '../../sources/host.ts'
+import { health, sourceContext, type ObservedSourceItem, type SourceContext } from '../../sources/host.ts'
 import { OptionalRosterPathSchema } from '../../hosting/roster.ts'
 import type { Localized, SourceKind } from '../../sources/kind.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads } from '../../sources/poll.ts'
@@ -71,10 +71,14 @@ interface RawIssue {
   body?: string | null
   state?: string
   user?: RawUser | null
+  labels?: Array<string | { name?: string }>
+  assignees?: RawUser[]
+  assignee?: RawUser | null
   html_url?: string
   created_at?: string
   updated_at?: string
   head?: { sha?: string; ref?: string; repo?: { full_name?: string; path_with_namespace?: string } | null }
+  base?: { ref?: string }
   pipeline_status?: string
   auto_merge?: unknown
 }
@@ -336,11 +340,12 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
       round.failures.push(`${label}: ${String(error)}`)
     }
   }
+  let observedPullsThisRound: RawIssue[] | undefined
   if (config.observeIssues) await runStep('issues', () => readIssues(ctx, config, round))
 
-  if (config.observePulls) await runStep('pulls', () => readPulls(ctx, config, round))
+  if (config.observePulls) await runStep('pulls', async () => { observedPullsThisRound = await readPulls(ctx, config, round) })
 
-  await runStep('known-pulls', () => syncKnownPulls(ctx, config, round))
+  await runStep('known-pulls', () => syncKnownPulls(ctx, config, round, observedPullsThisRound))
 
   if (config.observeCi) await runStep('default-ci', () => readDefaultPipeline(ctx, config, round))
   else {
@@ -348,7 +353,7 @@ export async function pollRound(ctx: SourceContext, config: GitcodeConfig, signa
     if (previous) ctx.state.set(KV.gitcode.ci('default'), { fingerprint: '', revision: previous.revision })
   }
 
-  await runStep('comments', () => readComments(ctx, config, since, round, seen))
+  await runStep('comments', () => readComments(ctx, config, since, round, seen, observedPullsThisRound))
 
   if (rateLimitedError) throw rateLimitedError
 
@@ -397,13 +402,103 @@ function streamSince(ctx: SourceContext, id: string, started: string): { since: 
   return { since, startedAt }
 }
 
+function normalizedItemState(raw: string | undefined, pull: boolean): 'open' | 'closed' | 'merged' {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (pull && lower === 'merged') return 'merged'
+  if (lower === 'closed' || lower === 'close' || lower === 'rejected' || lower === 'merged') return 'closed'
+  return 'open'
+}
+
+function toObservedItem(config: GitcodeConfig, raw: RawIssue, pull: boolean): ObservedSourceItem | undefined {
+  const number = Number(raw.number ?? 0)
+  if (!Number.isFinite(number) || number <= 0) return undefined
+  const prov = resolveProvenance(config, raw.user?.login, raw.user?.type, raw.body)
+  const labels = (raw.labels ?? []).flatMap(l => typeof l === 'string' ? [l] : l?.name ? [l.name] : [])
+  const hasAssigneeField = Array.isArray(raw.assignees) || raw.assignee !== undefined
+  const assignees = hasAssigneeField
+    ? [...new Set([
+        ...(raw.assignees ?? []).map(a => a?.login ?? ''),
+        ...(raw.assignee?.login ? [raw.assignee.login] : []),
+      ].map(s => s.trim()).filter(Boolean))]
+    : undefined
+  return {
+    number,
+    pull,
+    state: normalizedItemState(raw.state, pull),
+    title: raw.title ?? '',
+    body: raw.body ?? '',
+    author: prov.unwrapped ? prov.effectiveLogin : (raw.user?.login ?? ''),
+    labels,
+    ...(assignees !== undefined ? { assignees } : {}),
+    ...(raw.created_at ? { createdAt: raw.created_at } : {}),
+    ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
+    ...(raw.head?.ref ? { headRef: raw.head.ref } : {}),
+    ...(raw.base?.ref ? { baseRef: raw.base.ref } : {}),
+    ...(raw.head?.sha ? { headSha: raw.head.sha } : {}),
+    ...(raw.html_url ? { url: raw.html_url } : {}),
+  }
+}
+
+/**
+ * Fetches recently updated Issues or PRs (`state=all`, newest-first) stopping as soon as rows fall older than `since`.
+ * Bounds pagination to 3 pages (`per_page=50`) so GitCode ignoring `since` never triggers a 20-page full history scan.
+ */
+async function listUpdatedSince(
+  client: NonNullable<ReturnType<typeof clientOf>>,
+  path: 'issues' | 'pulls',
+  since: string,
+  signal: AbortSignal,
+): Promise<RawIssue[]> {
+  const sinceMs = Date.parse(since)
+  const rows: RawIssue[] = []
+  const perPage = 50
+  for (let page = 1; page <= 3; page++) {
+    signal.throwIfAborted()
+    const params = new URLSearchParams({
+      state: 'all',
+      sort: 'updated',
+      direction: 'desc',
+      since,
+      page: String(page),
+      per_page: String(perPage),
+    })
+    const listed = await client.get<unknown>(`${path}?${params}`, signal)
+    if (!Array.isArray(listed) || !listed.length) break
+    let allWithinSince = true
+    for (const entry of listed as RawIssue[]) {
+      const ts = entry.updated_at ?? entry.created_at
+      const tsMs = ts ? Date.parse(ts) : Number.NaN
+      if (Number.isFinite(sinceMs) && Number.isFinite(tsMs) && tsMs < sinceMs) {
+        allWithinSince = false
+        continue
+      }
+      rows.push(entry)
+    }
+    if (listed.length < perPage || !allWithinSince) break
+  }
+  if (rows.length > 1) {
+    const firstMs = Date.parse(rows[0]?.updated_at ?? rows[0]?.created_at ?? '')
+    const lastMs = Date.parse(rows[rows.length - 1]?.updated_at ?? rows[rows.length - 1]?.created_at ?? '')
+    if (Number.isFinite(firstMs) && Number.isFinite(lastMs) && firstMs > lastMs) {
+      rows.reverse()
+    }
+  }
+  return rows
+}
+
 async function readIssues(ctx: SourceContext, config: GitcodeConfig, round: Round): Promise<void> {
   const client = clientOf(config)
   if (!client || round.signal.aborted) return
   const { since, startedAt } = streamSince(ctx, 'issues', round.started)
-  const issues = await client.list('issues', { state: 'open', sort: 'updated', direction: 'asc', since }, round.signal) as RawIssue[]
+  const issues = await listUpdatedSince(client, 'issues', since, round.signal)
+  const observed = issues.flatMap(issue => {
+    const item = toObservedItem(config, issue, false)
+    return item ? [item] : []
+  })
+  if (observed.length) ctx.observeItems?.(observed, SOURCE)
   for (const issue of issues) {
     if (round.signal.aborted) return
+    if (normalizedItemState(issue.state, false) !== 'open') continue
     const number = Number(issue.number ?? 0)
     if (!Number.isFinite(number) || number <= 0 || !issue.created_at || Date.parse(issue.created_at) < Date.parse(startedAt)) continue
     if (sameName(issue.user?.login ?? '', config.login)) continue
@@ -422,13 +517,19 @@ async function readIssues(ctx: SourceContext, config: GitcodeConfig, round: Roun
   }
 }
 
-async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round): Promise<void> {
+async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round): Promise<RawIssue[]> {
   const client = clientOf(config)
-  if (!client || round.signal.aborted) return
+  if (!client || round.signal.aborted) return []
   const { since, startedAt } = streamSince(ctx, 'pulls', round.started)
-  const pulls = await client.list('pulls', { state: 'open', sort: 'updated', direction: 'asc', since }, round.signal) as RawIssue[]
+  const pulls = await listUpdatedSince(client, 'pulls', since, round.signal)
+  const observed = pulls.flatMap(pull => {
+    const item = toObservedItem(config, pull, true)
+    return item ? [item] : []
+  })
+  if (observed.length) ctx.observeItems?.(observed, SOURCE)
   for (const pull of pulls) {
-    if (round.signal.aborted) return
+    if (round.signal.aborted) return pulls
+    if (normalizedItemState(pull.state, true) !== 'open') continue
     if (!pull.number) continue
     const pullNum = Number(pull.number ?? 0)
     if (!Number.isFinite(pullNum) || pullNum <= 0) continue
@@ -450,13 +551,19 @@ async function readPulls(ctx: SourceContext, config: GitcodeConfig, round: Round
   if (ctx.state.get(KV.gitcode.stream('pulls'))?.started.pulls === startedAt) {
     ctx.state.set(KV.gitcode.stream('pulls'), { since: cursorAt(round.started), started: { pulls: startedAt } })
   }
+  return pulls
 }
 
 /** Pull requests a ticket follows, and ones triage already recorded, even when this page did not list them. */
-async function syncKnownPulls(ctx: SourceContext, config: GitcodeConfig, round: Round): Promise<void> {
+async function syncKnownPulls(ctx: SourceContext, config: GitcodeConfig, round: Round, observedPulls?: readonly RawIssue[]): Promise<void> {
   const client = clientOf(config)
   if (!client || round.signal.aborted) return
   await settleMergedGitcodeIssues(ctx, client, config.login, round.signal)
+  const observedByNumber = new Map<number, RawIssue>()
+  for (const p of observedPulls ?? []) {
+    const n = Number(p.number ?? 0)
+    if (Number.isFinite(n) && n > 0) observedByNumber.set(n, p)
+  }
   const numbers = new Set<number>()
   const followed = new Set<number>()
   for (const ticket of ctx.tickets.open()) {
@@ -474,23 +581,40 @@ async function syncKnownPulls(ctx: SourceContext, config: GitcodeConfig, round: 
     if (round.signal.aborted) return
     if (!number) continue
     try {
-      const pull = await client.get<RawIssue>(`pulls/${number}`, round.signal)
+      const pull = observedByNumber.get(number) ?? await client.get<RawIssue>(`pulls/${number}`, round.signal)
+      const observed = toObservedItem(config, { ...pull, number }, true)
+      if (observed) ctx.observeItems?.([observed], SOURCE)
+      const state = (pull.state ?? '').toLowerCase()
+      const isTerminal = state === 'closed' || state === 'close' || state === 'merged'
+      if (isTerminal && !followed.has(number)) {
+        // Retire terminal PR owner keys once no open ticket tracks them so historical closed/merged PRs
+        // are not re-polled every minute forever.
+        ctx.state.set(KV.gitcode.owner(`pull:${number}`), undefined)
+        ctx.state.set(KV.gitcode.owner(String(number)), undefined)
+        ctx.threads.patch(gitcodeThreadKey(number, true), { pollError: undefined })
+        continue
+      }
       const provenance = resolveProvenance(config, pull.user?.login, pull.user?.type, pull.body)
       const effectivePullAuthor = provenance.unwrapped ? provenance.effectiveLogin : pull.user?.login
       await adoptGitcodePull(ctx, client, { ...pull, number }, config.login, config.repository, config.host)
       await ctx.triagePull?.(number, SOURCE)
       await syncPipeline(ctx, { ...pull, number, ...(effectivePullAuthor ? { user: { ...pull.user, login: effectivePullAuthor } } : {}) })
       ctx.threads.patch(gitcodeThreadKey(number, true), { pollError: undefined })
-      if (!followed.has(number)) continue
-      const state = (pull.state ?? '').toLowerCase()
-      if (state === 'closed' || state === 'close' || state === 'merged') continue
+      if (!followed.has(number) || isTerminal) continue
       ctx.reviewPull?.(number, 'head_advanced', SOURCE)
       await ctx.askMerge?.(number, SOURCE)
     } catch (error) {
       if (round.signal.aborted) return
       const thread = gitcodeThreadKey(number, true)
-      if (deleted(error)) round.dropped.push(thread)
-      else round.failures.push(`PR #${number}: ${String(error)}`)
+      if (deleted(error)) {
+        round.dropped.push(thread)
+        if (!followed.has(number)) {
+          ctx.state.set(KV.gitcode.owner(`pull:${number}`), undefined)
+          ctx.state.set(KV.gitcode.owner(String(number)), undefined)
+        }
+      } else {
+        round.failures.push(`PR #${number}: ${String(error)}`)
+      }
       ctx.threads.patch(thread, { pollError: String(error) })
     }
   }
@@ -536,7 +660,14 @@ async function readDefaultPipeline(ctx: SourceContext, config: GitcodeConfig, ro
   ctx.state.set(key, { fingerprint, revision })
 }
 
-async function readComments(ctx: SourceContext, config: GitcodeConfig, since: string, round: Round, seen: Set<string>): Promise<void> {
+async function readComments(
+  ctx: SourceContext,
+  config: GitcodeConfig,
+  since: string,
+  round: Round,
+  seen: Set<string>,
+  observedPulls?: readonly RawIssue[],
+): Promise<void> {
   const client = clientOf(config)
   if (!client || round.signal.aborted) return
   const comments = await client.list('issues/comments', { since, sort: 'updated', direction: 'asc' }, round.signal) as RawComment[]
@@ -546,7 +677,8 @@ async function readComments(ctx: SourceContext, config: GitcodeConfig, since: st
     if (!number) continue
     await walkComment(ctx, config, comment, number, false, since, undefined, seen, false)
   }
-  const pulls = await client.list('pulls', { state: 'all', sort: 'updated', direction: 'asc', since }, round.signal) as RawIssue[]
+  // Reuse the PR list already fetched in `readPulls` this round instead of issuing a duplicate `GET /pulls?state=all`.
+  const pulls = observedPulls ?? await listUpdatedSince(client, 'pulls', since, round.signal)
   for (const pull of pulls) {
     if (round.signal.aborted) return
     if (!pull.number) continue

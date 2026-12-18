@@ -25,6 +25,24 @@ export interface SourceHost {
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
+/** Normalized Issue/PR snapshot observed during a Source poll pass for write-through into SA's local corpus. */
+export interface ObservedSourceItem {
+  readonly number: number
+  readonly pull: boolean
+  readonly state: 'open' | 'closed' | 'merged'
+  readonly title: string
+  readonly body: string
+  readonly author: string
+  readonly labels: readonly string[]
+  readonly assignees?: readonly string[]
+  readonly createdAt?: string
+  readonly updatedAt?: string
+  readonly headRef?: string
+  readonly baseRef?: string
+  readonly headSha?: string
+  readonly url?: string
+}
+
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
 export interface ThreadDescription { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }
 /** Application capabilities exposed to a Source kind for reading state, ingesting triggers, managing threads/tickets, and reporting health. */
@@ -88,6 +106,8 @@ export interface SourceContext {
   noteMerge?(number: number, actor: string, text: string, at: string, source?: string): Promise<void> | void
   /** Asks a maintainer to confirm a merge, once the ticket has reported ready. Absent when no gate is installed. `source` defaults to GitHub. */
   askMerge?(number: number, source?: string): Promise<void> | void
+  /** Writes observed Issue/PR snapshots from a Source poll pass straight into SA's local corpus & closed-target reconciliation. */
+  observeItems?(items: readonly ObservedSourceItem[], source?: string): void
   /** Subscribes a polling watch loop to debounced immediate wakeup signals (`poke` / verified webhook). */
   onPoke?(listener: () => void): () => void
 }

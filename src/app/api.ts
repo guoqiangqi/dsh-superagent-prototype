@@ -17,6 +17,7 @@ import type {
   WorkflowPluginSlotId,
   TakeoverSessionRecord,
 } from '@community-workflows/policy-engine'
+import type { CorpusItem } from '../analysis/retrieve.ts'
 import type { CommunityInsightsReport, CorpusStatusEntry } from '../analysis/corpus.ts'
 import type { StaleSweepSummary } from './community-dispatch.ts'
 import type { CommunityOverview, CommunityProjectStatus, CreateProjectInput, UpdateProjectInput } from './community-manager.ts'
@@ -134,6 +135,10 @@ export interface Api {
   'POST setup/check': { response: { restarting: true } }
   'GET models': { response: ModelCatalog }
   'GET dedup/corpus': { response: { items: CorpusStatusEntry[] } }
+  'GET corpus/items': {
+    query?: { limit?: number; includeClosed?: string; source?: string }
+    response: { repository: string; source: 'gitcode' | 'github'; fetchedAt: string; items: CorpusItem[] }
+  }
   'POST dedup/corpus/sync': { response: { items: CorpusStatusEntry[] } }
   'POST dedup/corpus/reindex': { response: { items: CorpusStatusEntry[] } }
   'GET community/insights': { query?: { days?: number }; response: CommunityInsightsReport }

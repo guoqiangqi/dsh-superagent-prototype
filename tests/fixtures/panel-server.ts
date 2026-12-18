@@ -562,6 +562,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     groups: [{ id: 'worker-provider', name: 'Worker provider', models: [{ id: 'worker-model', name: 'Worker model',
       reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] }] }) },
   'GET dedup/corpus': { answer: () => ({ items: [] }) },
+  'GET corpus/items': { query: ['limit', 'includeClosed', 'source'], answer: () => ({ repository: 'acme/demo', source: 'gitcode', fetchedAt: '2026-12-06T00:00:00.000Z', items: [] }) },
   'POST dedup/corpus/sync': { answer: () => ({ items: [] }) },
   'POST dedup/corpus/reindex': { answer: () => ({ items: [] }) },
   'GET community/insights': { query: ['days'], answer: () => ({

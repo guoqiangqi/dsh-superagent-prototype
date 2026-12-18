@@ -360,7 +360,13 @@ export class GitcodeForge implements Forge {
       ...(options.since ? { since: options.since } : {}),
     })
     const query = params.toString()
-    type ExtendedRaw = RawItem & { updated_at?: string; html_url?: string }
+    type ExtendedRaw = Omit<RawItem, 'head'> & {
+      created_at?: string
+      updated_at?: string
+      html_url?: string
+      head?: { sha?: string; ref?: string; repo?: { full_name?: string; path_with_namespace?: string } | null } | null
+      base?: { ref?: string } | null
+    }
     // Do not swallow transient API/rate-limit errors so CorpusSync preserves its cursor and retries cleanly.
     const [issuesRaw, pullsRaw] = await Promise.all([
       this.client.get<ExtendedRaw[]>(`issues?${query}`, signal),
@@ -387,7 +393,11 @@ export class GitcodeForge implements Forge {
         author: prov.effectiveLogin,
         labels: (raw.labels ?? []).flatMap(label => typeof label === 'string' ? [label] : label.name ? [label.name] : []),
         ...(Array.isArray(raw.assignees) || raw.assignee !== undefined ? { assignees: assigneeLogins } : {}),
+        ...(raw.created_at ? { createdAt: raw.created_at } : {}),
         ...(raw.updated_at ? { updatedAt: raw.updated_at } : {}),
+        ...(raw.head?.ref ? { headRef: raw.head.ref } : {}),
+        ...(raw.base?.ref ? { baseRef: raw.base.ref } : {}),
+        ...(raw.head?.sha ? { headSha: raw.head.sha } : {}),
         ...(raw.html_url ? { url: raw.html_url } : {}),
       }
     }

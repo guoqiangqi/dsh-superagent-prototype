@@ -12,7 +12,11 @@ export interface CorpusItem {
   labels: string[]
   assignees?: string[]
   changedPaths?: string[]
+  createdAt?: string
   updatedAt?: string
+  headRef?: string
+  baseRef?: string
+  headSha?: string
   url?: string
 }
 

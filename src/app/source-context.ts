@@ -3,7 +3,7 @@ import type { EngineForSources, ReceiveResult, Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { SetupProblem } from '../setup.ts'
-import type { SourceContext } from '../sources/host.ts'
+import type { ObservedSourceItem, SourceContext } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Outbox } from './outbox.ts'
 import type { Store } from './store.ts'
@@ -37,6 +37,8 @@ export interface SourceContextDeps {
   noteMerge?(number: number, actor: string, text: string, at: string, source?: string): Promise<void> | void
   /** Asks a maintainer to confirm merging a pull request whose ticket has reported ready. */
   askMerge?(number: number, source?: string): Promise<void> | void
+  /** Writes observed Issue/PR snapshots from a Source poll pass straight into SA's local corpus. */
+  observeItems?(items: readonly ObservedSourceItem[], source?: string): void
 }
 
 /**
@@ -88,6 +90,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     ...deps.delegate ? { delegate: (trigger: Trigger) => deps.delegate!(trigger) } : {},
     noteMerge: (number, actor, text, at, source) => deps.noteMerge?.(number, actor, text, at, source),
     askMerge: (number, source) => deps.askMerge?.(number, source),
+    ...(deps.observeItems ? { observeItems: (items: readonly ObservedSourceItem[], source?: string) => deps.observeItems!(items, source) } : {}),
     ...(typeof deps.sources.onPoke === 'function' ? { onPoke: (listener: () => void) => deps.sources.onPoke(kind.kind, listener) } : {}),
   }
 }

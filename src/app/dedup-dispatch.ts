@@ -417,22 +417,41 @@ export class DedupDispatch {
       throw lastErr
     }
     await runWithHighConfidenceMandate(number, pull, async () => {
-      if (decision.addDuplicateLabel) {
-        await withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)).catch(err =>
-          this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
-      }
-      if (decision.comment && !sameRelatedHint) {
-        const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
-        await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
-      }
       if (decision.closeCurrent) {
-        if (pull) await withTransientRetry('closePull', () => forge.closePull(number, this.signal))
-        else await withTransientRetry('closeIssue', () => forge.closeIssue(number, 'not_planned', this.signal))
-        // Update local corpus state & duplicate label immediately so subsequent items see this one is already closed as duplicate.
+        // Pre-mark local corpus as closed before mutating remote labels/comments so concurrent sidebar/mirror
+        // polls never observe a transient `open + duplicate` window that briefly flashes Maintainer/Contributor cards.
         const nextLabels = decision.addDuplicateLabel && !current.labels.some(l => l.toLowerCase() === config.duplicateLabel.toLowerCase())
           ? [...current.labels, config.duplicateLabel]
           : current.labels
         this.sync.upsertItem(forge, { ...current, state: 'closed', labels: nextLabels })
+        // Close on the platform first (in parallel with adding `duplicate` label) before posting comments,
+        // eliminating multi-second remote `open + duplicate` intermediate states.
+        await Promise.all([
+          pull
+            ? withTransientRetry('closePull', () => forge.closePull(number, this.signal))
+            : withTransientRetry('closeIssue', () => forge.closeIssue(number, 'not_planned', this.signal)),
+          decision.addDuplicateLabel
+            ? withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)).catch(err =>
+              this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+            : Promise.resolve(),
+        ])
+        if (decision.comment && !sameRelatedHint) {
+          const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+          await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
+        }
+        // If Gate ③ intercepted the close into a pending draft, restore local corpus state to `open`.
+        if (hasPendingDedupDraftNow()) {
+          this.sync.upsertItem(forge, { ...current, state: 'open' })
+        }
+      } else {
+        if (decision.addDuplicateLabel) {
+          await withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)).catch(err =>
+            this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+        }
+        if (decision.comment && !sameRelatedHint) {
+          const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
+          await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
+        }
       }
     })
     if (decision.targetComment && decision.target) {

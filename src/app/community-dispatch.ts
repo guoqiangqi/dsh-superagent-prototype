@@ -390,7 +390,20 @@ export class CommunityDispatch {
       () => pull ? forge.closePull(number, this.signal) : forge.closeIssue(number, 'not_planned', this.signal),
     )
     const closed = await forge.load(number, pull, this.signal)
-    return matches(closed) && closed.state === 'closed'
+    const ok = matches(closed) && closed.state === 'closed'
+    if (ok) {
+      this.corpus.upsert(forge.source, forge.repository, [{
+        number,
+        pull,
+        title: closed.title,
+        body: closed.body ?? '',
+        state: 'closed',
+        author: closed.user.login,
+        labels: closed.labels.map(l => l.name),
+        updatedAt: new Date().toISOString(),
+      }])
+    }
+    return ok
   }
 
   /**

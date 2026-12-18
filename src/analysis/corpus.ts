@@ -124,13 +124,18 @@ interface StoredRow {
   body: string
   author: string
   labels_json: string
+  assignees_json?: string | null
   paths_json: string
+  created_at?: string | null
   updated_at: string | null
+  head_ref?: string | null
+  base_ref?: string | null
+  head_sha?: string | null
   url: string | null
 }
 
 const RRF_K = 60
-const CORPUS_SCHEMA_VERSION = 4
+const CORPUS_SCHEMA_VERSION = 5
 
 /** Normalizes any valid ISO timestamp (including +08:00 local offsets from GitCode) to canonical UTC ISO-8601. */
 export function toUtcIso(value: string | null | undefined): string | null {
@@ -155,8 +160,10 @@ function buildFtsQuery(tokens: readonly string[], limit = 24): string {
 
 function rowToItem(row: Omit<StoredRow, 'rowid'>): CorpusItem {
   let labels: string[] = []
+  let assignees: string[] = []
   let paths: string[] = []
   try { labels = JSON.parse(row.labels_json) } catch { labels = [] }
+  try { assignees = row.assignees_json ? JSON.parse(row.assignees_json) : [] } catch { assignees = [] }
   try { paths = JSON.parse(row.paths_json) } catch { paths = [] }
   return {
     number: row.number,
@@ -166,8 +173,13 @@ function rowToItem(row: Omit<StoredRow, 'rowid'>): CorpusItem {
     state: row.state,
     author: row.author,
     labels,
+    assignees,
     ...(paths.length ? { changedPaths: paths } : {}),
+    ...(row.created_at ? { createdAt: row.created_at } : {}),
     ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
+    ...(row.head_ref ? { headRef: row.head_ref } : {}),
+    ...(row.base_ref ? { baseRef: row.base_ref } : {}),
+    ...(row.head_sha ? { headSha: row.head_sha } : {}),
     ...(row.url ? { url: row.url } : {}),
   }
 }
@@ -203,8 +215,13 @@ export class CorpusStore {
         body TEXT NOT NULL,
         author TEXT NOT NULL,
         labels_json TEXT NOT NULL,
+        assignees_json TEXT NOT NULL DEFAULT '[]',
         paths_json TEXT NOT NULL,
+        created_at TEXT,
         updated_at TEXT,
+        head_ref TEXT,
+        base_ref TEXT,
+        head_sha TEXT,
         url TEXT,
         indexed_at TEXT NOT NULL,
         PRIMARY KEY (source, repo, kind, number)
@@ -316,6 +333,18 @@ export class CorpusStore {
       );
     `)
 
+    const existingCols = new Set(
+      (this.db.prepare('PRAGMA table_info(corpus_item)').all() as { name: string }[]).map(c => c.name),
+    )
+    const addCol = (name: string, ddl: string) => {
+      if (!existingCols.has(name)) this.db.exec(`ALTER TABLE corpus_item ADD COLUMN ${name} ${ddl}`)
+    }
+    addCol('assignees_json', "TEXT NOT NULL DEFAULT '[]'")
+    addCol('created_at', 'TEXT')
+    addCol('head_ref', 'TEXT')
+    addCol('base_ref', 'TEXT')
+    addCol('head_sha', 'TEXT')
+
     const currentVersion = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
     if (currentVersion < 2) {
       this.migrateToV2()
@@ -368,19 +397,24 @@ export class CorpusStore {
     if (this.closed || !items.length) return 0
     const now = new Date().toISOString()
     const selectExisting = this.db.prepare(
-      'SELECT rowid, paths_json FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
+      'SELECT rowid, paths_json, assignees_json FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
     )
     const upsertItem = this.db.prepare(`
-      INSERT INTO corpus_item (source, repo, kind, number, state, title, body, author, labels_json, paths_json, updated_at, url, indexed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO corpus_item (source, repo, kind, number, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url, indexed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source, repo, kind, number) DO UPDATE SET
         state = excluded.state,
         title = excluded.title,
         body = excluded.body,
         author = excluded.author,
         labels_json = excluded.labels_json,
+        assignees_json = excluded.assignees_json,
         paths_json = excluded.paths_json,
+        created_at = COALESCE(excluded.created_at, corpus_item.created_at),
         updated_at = COALESCE(excluded.updated_at, corpus_item.updated_at),
+        head_ref = COALESCE(excluded.head_ref, corpus_item.head_ref),
+        base_ref = COALESCE(excluded.base_ref, corpus_item.base_ref),
+        head_sha = COALESCE(excluded.head_sha, corpus_item.head_sha),
         url = COALESCE(excluded.url, corpus_item.url),
         indexed_at = excluded.indexed_at
     `)
@@ -398,17 +432,26 @@ export class CorpusStore {
       for (const item of items) {
         if (!item.number || item.number <= 0) continue
         const kind = item.pull ? 'pull' : 'issue'
-        const existing = selectExisting.get(source, repo, kind, item.number) as { rowid: number; paths_json: string } | undefined
+        const existing = selectExisting.get(source, repo, kind, item.number) as { rowid: number; paths_json: string; assignees_json?: string | null } | undefined
         let paths = item.changedPaths ?? []
         if (!paths.length && existing?.paths_json) {
           try { paths = JSON.parse(existing.paths_json) } catch { paths = [] }
         }
+        let assignees: string[]
+        if (item.assignees !== undefined) {
+          assignees = [...new Set(item.assignees.map(a => a.trim()).filter(Boolean))]
+        } else if (existing?.assignees_json) {
+          try { assignees = JSON.parse(existing.assignees_json) } catch { assignees = [] }
+        } else {
+          assignees = []
+        }
         const cleanedBody = cleanSummary(item.body, 4000)
+        const createdUtc = toUtcIso(item.createdAt)
         const updatedUtc = toUtcIso(item.updatedAt)
         const result = upsertItem.run(
           source, repo, kind, item.number, item.state, item.title, cleanedBody,
-          item.author, JSON.stringify(item.labels ?? []), JSON.stringify(paths),
-          updatedUtc, item.url ?? null, now,
+          item.author, JSON.stringify(item.labels ?? []), JSON.stringify(assignees), JSON.stringify(paths),
+          createdUtc, updatedUtc, item.headRef ?? null, item.baseRef ?? null, item.headSha ?? null, item.url ?? null, now,
         )
         const rowid = existing ? existing.rowid : Number(result.lastInsertRowid)
 
@@ -489,6 +532,8 @@ export class CorpusStore {
       readonly addLabels?: readonly string[]
       readonly removeLabels?: readonly string[]
       readonly replaceLabels?: readonly string[]
+      readonly addAssignees?: readonly string[]
+      readonly replaceAssignees?: readonly string[]
       readonly title?: string
       readonly state?: 'open' | 'closed' | 'merged'
     },
@@ -496,7 +541,7 @@ export class CorpusStore {
     if (this.closed || !number || number <= 0) return false
     const kind = pull ? 'pull' : 'issue'
     const row = this.db.prepare(
-      'SELECT rowid, number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
+      'SELECT rowid, number, kind, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND number = ?',
     ).get(source, repo, kind, number) as StoredRow | undefined
     if (!row) return false
     const item = rowToItem(row)
@@ -515,16 +560,33 @@ export class CorpusStore {
         }
       }
     }
+    const prevAssignees = item.assignees ?? []
+    let nextAssignees = prevAssignees
+    if (patch.replaceAssignees !== undefined) {
+      nextAssignees = [...new Set(patch.replaceAssignees.map(a => a.trim()).filter(Boolean))]
+    } else if (patch.addAssignees?.length) {
+      const seen = new Set(prevAssignees.map(a => a.toLowerCase()))
+      nextAssignees = [...prevAssignees]
+      for (const rawAdd of patch.addAssignees) {
+        const clean = rawAdd.trim()
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase())
+          nextAssignees.push(clean)
+        }
+      }
+    }
     const nextTitle = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : item.title
     const nextState = patch.state ?? item.state
     const sameLabels = nextLabels.length === item.labels.length && nextLabels.every((l, idx) => l === item.labels[idx])
-    if (nextState === item.state && nextTitle === item.title && sameLabels) {
+    const sameAssignees = nextAssignees.length === prevAssignees.length && nextAssignees.every((a, idx) => a === prevAssignees[idx])
+    if (nextState === item.state && nextTitle === item.title && sameLabels && sameAssignees) {
       return false
     }
     this.upsert(source, repo, [{
       ...item,
       title: nextTitle,
       labels: nextLabels,
+      assignees: nextAssignees,
       state: nextState,
       updatedAt: new Date().toISOString(),
     }])
@@ -727,13 +789,26 @@ export class CorpusStore {
   /** Lists all currently open Issues and/or PRs in a repository for lifecycle sweeps and conflict detection. */
   listOpen(source: string, repo: string, kind?: 'issue' | 'pull', limit = 500): CorpusItem[] {
     if (this.closed) return []
+    const cols = 'number, kind, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
     const rows = kind
       ? this.db.prepare(
-        "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?",
+        `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? AND kind = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?`,
       ).all(source, repo, kind, limit) as Omit<StoredRow, 'rowid'>[]
       : this.db.prepare(
-        "SELECT number, kind, state, title, body, author, labels_json, paths_json, updated_at, url FROM corpus_item WHERE source = ? AND repo = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?",
+        `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') ASC, number ASC LIMIT ?`,
       ).all(source, repo, limit) as Omit<StoredRow, 'rowid'>[]
+    return rows.map(rowToItem)
+  }
+
+  /** Lists the most recently updated Issues & PRs (open + closed/merged) directly from local SQLite without remote API calls. */
+  listRecent(source: string, repo: string, limit = 60, includeClosed = true): CorpusItem[] {
+    if (this.closed) return []
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(300, Math.floor(limit))) : 60
+    const cols = 'number, kind, state, title, body, author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'
+    const sql = includeClosed
+      ? `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? ORDER BY COALESCE(updated_at, '') DESC, number DESC LIMIT ?`
+      : `SELECT ${cols} FROM corpus_item WHERE source = ? AND repo = ? AND state = 'open' ORDER BY COALESCE(updated_at, '') DESC, number DESC LIMIT ?`
+    const rows = this.db.prepare(sql).all(source, repo, bounded) as Omit<StoredRow, 'rowid'>[]
     return rows.map(rowToItem)
   }
 

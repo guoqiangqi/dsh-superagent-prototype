@@ -36,7 +36,7 @@ import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { draftReviewRelay, enrichRelayWithRepository, eventNotice, followupNotice, takeoverRelay, type RepositoryIdentity } from './notices.ts'
-import { ForgeRegistry, type ForgeItem } from '../hosting/forge.ts'
+import { ForgeRegistry, type Forge, type ForgeItem } from '../hosting/forge.ts'
 import { GithubForge } from '../hosting/github-forge.ts'
 import { GitcodeForge } from '../hosting/gitcode-forge.ts'
 import { gitcodeApiBase } from '../hosting/gitcode-api.ts'
@@ -417,8 +417,49 @@ export class Runtime extends Service implements SourceHost {
         const model = await evalOrDefaultModel()
         return model ? judgeIntent(ctx.llm, model, action, text, this.lifetime) : false
       }
+      const splitCsv = (raw: string): string[] => raw.split(',').map(s => s.trim()).filter(Boolean)
+      const withCorpusWriteThrough = (inner: Forge): Forge => new Proxy(inner, {
+        get(target, prop, receiver) {
+          if (prop === 'setLabels') {
+            return async (number: number, add: string, remove: string, signal?: AbortSignal, pull = false) => {
+              await target.setLabels(number, add, remove, signal, pull)
+              corpus.patchItemMeta(target.source, target.repository, pull, number, {
+                ...(add ? { addLabels: splitCsv(add) } : {}),
+                ...(remove ? { removeLabels: splitCsv(remove) } : {}),
+              })
+            }
+          }
+          if (prop === 'addAssignee') {
+            return async (number: number, login: string, pull = false, signal?: AbortSignal) => {
+              await target.addAssignee(number, login, pull, signal)
+              if (login) corpus.patchItemMeta(target.source, target.repository, pull, number, { addAssignees: [login] })
+            }
+          }
+          if (prop === 'closeIssue') {
+            return async (number: number, reason?: 'completed' | 'not_planned', signal?: AbortSignal) => {
+              await target.closeIssue(number, reason, signal)
+              corpus.patchItemMeta(target.source, target.repository, false, number, { state: 'closed' })
+            }
+          }
+          if (prop === 'closePull') {
+            return async (number: number, signal?: AbortSignal) => {
+              await target.closePull(number, signal)
+              corpus.patchItemMeta(target.source, target.repository, true, number, { state: 'closed' })
+            }
+          }
+          if (prop === 'merge') {
+            return async (number: number, expectedHeadSha?: string, signal?: AbortSignal) => {
+              const res = await target.merge(number, expectedHeadSha, signal)
+              if (res?.merged) corpus.patchItemMeta(target.source, target.repository, true, number, { state: 'merged' })
+              return res
+            }
+          }
+          const value = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
       const forges = forgesRef = new ForgeRegistry({
-        github: () => setup.configured() && setup.deployment.github ? policyEngine.wrapForge(new GithubForge(() => commands, rosterCache)) : undefined,
+        github: () => setup.configured() && setup.deployment.github ? policyEngine.wrapForge(withCorpusWriteThrough(new GithubForge(() => commands, rosterCache))) : undefined,
         gitcode: () => {
           const saved = store.settings().sources.gitcode?.config
           const client = clientOf(saved)
@@ -428,11 +469,11 @@ export class Runtime extends Service implements SourceHost {
           const trustedMirrorBots = Array.isArray(saved?.trustedMirrorBots)
             ? saved.trustedMirrorBots.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
             : undefined
-          return client ? policyEngine.wrapForge(new GitcodeForge(client, login, {
+          return client ? policyEngine.wrapForge(withCorpusWriteThrough(new GitcodeForge(client, login, {
             repository,
             ...(token ? { token } : {}),
             ...(trustedMirrorBots?.length ? { trustedMirrorBots } : {}),
-          }, rosterCache)) : undefined
+          }, rosterCache))) : undefined
         },
       })
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges,
@@ -760,7 +801,7 @@ export class Runtime extends Service implements SourceHost {
           const stage = item.state !== 'open'
             ? (closedAtIntake ? (kind === 'pr' ? 'P0' : 'I0') : (kind === 'pr' ? 'P8' : 'I3'))
             : (bound?.stage ?? (blockedAtIntake || !passedIntake ? (kind === 'pr' ? 'P0' : 'I0') : (kind === 'pr' ? 'P1' : 'I1')))
-          return { ...item, kind, assignees: [], changedPaths: item.changedPaths ?? [],
+          return { ...item, kind, assignees: item.assignees ?? [], changedPaths: item.changedPaths ?? [],
             stage,
             goalTicketId: bound?.ticketId, updatedAt: item.updatedAt ?? '' }
         },
@@ -785,6 +826,7 @@ export class Runtime extends Service implements SourceHost {
           readonly state?: 'open' | 'closed' | 'merged'
           readonly title?: string
           readonly labels?: readonly string[]
+          readonly assignees?: readonly string[]
           readonly author?: string
           readonly body?: string
           readonly changedPaths?: readonly string[]
@@ -797,6 +839,7 @@ export class Runtime extends Service implements SourceHost {
             ...(item.state ? { state: item.state } : {}),
             ...(item.title ? { title: item.title } : {}),
             ...(item.labels ? { replaceLabels: item.labels } : {}),
+            ...(item.assignees ? { replaceAssignees: item.assignees } : {}),
           })
           if (!patched && item.title && item.state === 'open') {
             corpus.upsert(primarySource, repo, [{
@@ -807,6 +850,7 @@ export class Runtime extends Service implements SourceHost {
               state: item.state,
               author: item.author ?? '',
               labels: [...(item.labels ?? [])],
+              ...(item.assignees ? { assignees: [...item.assignees] } : {}),
               ...(item.changedPaths?.length ? { changedPaths: [...item.changedPaths] } : {}),
               updatedAt: item.updatedAt ?? new Date().toISOString(),
             }])
@@ -816,13 +860,24 @@ export class Runtime extends Service implements SourceHost {
           }
           return { closedDraftIds: [], releasedTakeoverKeys: [] }
         },
+        preferLocalCorpus: true,
         listCorpusItems: () => {
           const repo = getActiveRepo(sourceOverride)
           const primarySource = getActiveSource(sourceOverride)
-          const raw = corpus.listOpen(primarySource, repo, undefined, 200)
-          const fallbackRaw = raw.length > 0 || sourceOverride
-            ? raw
-            : corpus.listOpen(primarySource === 'gitcode' ? 'github' : 'gitcode', repo, undefined, 200)
+          const openRaw = corpus.listOpen(primarySource, repo, undefined, 200)
+          const recentRaw = corpus.listRecent(primarySource, repo, 40, true)
+          const effectiveSource = openRaw.length > 0 || recentRaw.length > 0 || sourceOverride
+            ? primarySource
+            : (primarySource === 'gitcode' ? 'github' : 'gitcode')
+          const combined = new Map<string, (typeof openRaw)[number]>()
+          for (const item of (effectiveSource === primarySource ? openRaw : corpus.listOpen(effectiveSource, repo, undefined, 200))) {
+            combined.set(`${item.pull ? 'pr' : 'issue'}:${item.number}`, item)
+          }
+          for (const item of (effectiveSource === primarySource ? recentRaw : corpus.listRecent(effectiveSource, repo, 40, true))) {
+            const key = `${item.pull ? 'pr' : 'issue'}:${item.number}`
+            if (!combined.has(key)) combined.set(key, item)
+          }
+          const fallbackRaw = [...combined.values()]
           const bindings = openTicketBindingMap(sourceOverride)
           const pendingAdmissionKeys = new Set(
             policyEngine.listDrafts('pending', 200)
@@ -839,6 +894,8 @@ export class Runtime extends Service implements SourceHost {
             const kind = (item.pull ? 'pr' : 'issue') as 'pr' | 'issue'
             const bound = bindings.get(`${kind}:${item.number}`)
             const lowerLabels = item.labels.map(l => l.toLowerCase())
+            const closedAtIntake = item.state !== 'open'
+              && (lowerLabels.includes('rate-limited') || lowerLabels.includes('duplicate'))
             const blockedAtIntake = lowerLabels.includes('needs-human-review')
               || lowerLabels.includes('rate-limited')
               || lowerLabels.includes('duplicate')
@@ -848,11 +905,13 @@ export class Runtime extends Service implements SourceHost {
             const passedIntake = item.pull
               ? lowerLabels.includes(prCheckPassedLabel)
               : lowerLabels.includes(issueCheckPassedLabel)
-            const stage = bound?.stage ?? (
-              blockedAtIntake || !passedIntake
-                ? (item.pull ? 'P0' : 'I0')
-                : (item.pull ? 'P1' : 'I1')
-            )
+            const stage = item.state !== 'open'
+              ? (closedAtIntake ? (item.pull ? 'P0' : 'I0') : (item.pull ? 'P8' : 'I3'))
+              : (bound?.stage ?? (
+                blockedAtIntake || !passedIntake
+                  ? (item.pull ? 'P0' : 'I0')
+                  : (item.pull ? 'P1' : 'I1')
+              ))
             return {
               kind,
               number: item.number,
@@ -861,7 +920,7 @@ export class Runtime extends Service implements SourceHost {
               state: item.state,
               author: item.author,
               labels: item.labels,
-              assignees: [] as readonly string[],
+              assignees: (item.assignees ?? []) as readonly string[],
               changedPaths: item.changedPaths ?? [],
               stage,
               ...(bound ? { goalTicketId: bound.ticketId } : {}),
@@ -1204,7 +1263,33 @@ export class Runtime extends Service implements SourceHost {
           await workflow.mention(trigger)
         },
         noteMerge: (number, actor, text, at, source) => confirmation.noteMerge(number, actor, text, at, source),
-        askMerge: (number, source) => confirmation.askMerge(number, source) }
+        askMerge: (number, source) => confirmation.askMerge(number, source),
+        observeItems: (items, source) => {
+          const src: 'gitcode' | 'github' = source === 'github' ? 'github' : 'gitcode'
+          const repo = getActiveRepo(src)
+          if (!repo || !items.length) return
+          corpus.upsert(src, repo, items.map(it => ({
+            number: it.number,
+            pull: it.pull,
+            state: it.state,
+            title: it.title,
+            body: it.body,
+            author: it.author,
+            labels: [...it.labels],
+            ...(it.assignees ? { assignees: [...it.assignees] } : {}),
+            ...(it.createdAt ? { createdAt: it.createdAt } : {}),
+            ...(it.updatedAt ? { updatedAt: it.updatedAt } : {}),
+            ...(it.headRef ? { headRef: it.headRef } : {}),
+            ...(it.baseRef ? { baseRef: it.baseRef } : {}),
+            ...(it.headSha ? { headSha: it.headSha } : {}),
+            ...(it.url ? { url: it.url } : {}),
+          })))
+          for (const it of items) {
+            if (it.state === 'closed' || it.state === 'merged') {
+              reconcileTargetClosed(src, repo, it.number, it.pull, it.state)
+            }
+          }
+        } }
       resumeAfterDraftUnblock = (ev) => {
         if (this.paused() || !ev.targetNumber) return
         const num = ev.targetNumber
@@ -1283,6 +1368,27 @@ export class Runtime extends Service implements SourceHost {
     const { setup: { deployment }, sources } = this
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
+  listRecentCorpusItems(opts: { limit?: number; includeClosed?: boolean; source?: 'gitcode' | 'github' } = {}) {
+    const s = this.store.settings()
+    const defaultSource: 'gitcode' | 'github' = opts.source
+      ?? (s.sources.gitcode?.enabled !== false && s.sources.gitcode?.config?.repository ? 'gitcode'
+        : (this.setup.configured() && this.setup.deployment.gitcode?.repository ? 'gitcode' : 'github'))
+    const repoFromSettings = (src: 'gitcode' | 'github'): string => {
+      if (src === 'gitcode') {
+        const cfgRepo = s.sources.gitcode?.config?.repository
+        if (typeof cfgRepo === 'string' && cfgRepo.trim()) return cfgRepo.trim()
+        return this.setup.configured() ? (this.setup.deployment.gitcode?.repository ?? '') : ''
+      }
+      const cfgRepo = s.sources.github?.config?.repository
+      if (typeof cfgRepo === 'string' && cfgRepo.trim()) return cfgRepo.trim()
+      return this.setup.configured() ? (this.setup.deployment.githubRepository ?? this.setup.deployment.repository ?? '') : ''
+    }
+    const repository = repoFromSettings(defaultSource)
+    const items = repository
+      ? this.corpus.listRecent(defaultSource, repository, opts.limit ?? 40, opts.includeClosed !== false)
+      : []
+    return { repository, source: defaultSource, fetchedAt: new Date().toISOString(), items }
+  }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
@@ -1359,7 +1465,8 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get gitcodeProblem() { return setup.gitcodeProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog(),
+      listRecentCorpusItems: opts => runtime.listRecentCorpusItems(opts) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

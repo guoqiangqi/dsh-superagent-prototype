@@ -206,6 +206,8 @@ export interface CreateSaPolicyEngineBridgeHostOptions {
   readonly getIndexedItem?: McpGatewayHost['getIndexedItem']
   readonly getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']
   readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
+  /** When true (SA-mounted runtime), background sidebar refreshes read exclusively from SA local SQLite/corpus state instead of polling GitCode directly. */
+  readonly preferLocalCorpus?: boolean
   readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
   /** Optional reader for SA `ci-doctor` structured SQLite diagnosis cache (`plugin_cache`). */
   readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
@@ -839,9 +841,48 @@ export function createSaPolicyEngineBridgeGatewayHost(
   // Only published platform states and standalone review markers bypass discussion filtering.
   const publishedReviewStates = new Set(['approved', 'approve', 'changes_requested', 'commented', 'comment', 'request_changes', 'dismissed'])
   const aiReviewRx = /<!--\s*dsh-superagent-review(?::[^>]*|\s*)-->|^\s*\*\*(?:Correctness|Security|Maintainability|Performance|Architecture|Style|正确性|安全性|可维护性|性能|架构|规范)\*\*\s*$|^\s*###\s+(?:PR\s*)?(?:增量)?代码评审[^\n]*$|^\s*(?:#{1,6}\s+)?(?:\*\*)?REVIEW\s+SUMMARY(?:\*\*)?\s*[:：]?\s*$/im
-  const publicVerification = (number: number) => {
+  const preferLocalCorpus = Boolean(options.preferLocalCorpus)
+  const localVerificationFromTrace = (
+    number: number,
+    trace?: TargetDecisionTrace,
+  ): ContributorWorkItemStatus['issueVerification'] => {
+    const events = trace?.pipelineEvents?.events ?? []
+    const latestVerify = [...events]
+      .filter(e => e.plugin === 'issue-verify')
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0]
+    if (!latestVerify) return undefined
+    // Respect Gate ③: if an `issue_auto_response` draft is still pending for this Issue, do not leak an unpublished verdict.
+    const hasPendingAutoReplyDraft = options.policyEngine.listDrafts('pending', 100).some(d =>
+      !d.draftId.startsWith('draft_assisted_fix_')
+      && d.scenarioId === 'issue_auto_response'
+      && Number(d.payload?.targetNumber) === number
+      && !Boolean(d.payload?.isPull)
+      && matchesActiveSource(d.payload?.source, d.repoKey),
+    )
+    if (hasPendingAutoReplyDraft) return undefined
+    const rawOutcome = (latestVerify.outcome ?? '').trim().toLowerCase()
+    const mappedVerdict = rawOutcome === 'needs_more_info' || rawOutcome === 'needs_info'
+      ? 'needs_info'
+      : rawOutcome === 'out_of_scope'
+        ? 'out_of_scope'
+        : rawOutcome === 'invalid' || rawOutcome === 'expected_behavior'
+          ? 'invalid'
+          : rawOutcome === 'valid'
+            ? 'valid'
+            : undefined
+    if (!mappedVerdict) return undefined
+    const summary = latestVerify.detail?.trim() || undefined
+    return { verdict: mappedVerdict, ...(summary ? { summary } : {}) }
+  }
+  const publicVerification = (number: number, trace?: TargetDecisionTrace) => {
     const hit = liveItemMetaCache.get(makeLiveCacheKey('issue', number))
-    return hit && hit.expiresAt > Date.now() && hit.commentsLoaded && hit.state === 'open' ? hit.issueVerification : undefined
+    if (hit && hit.expiresAt > Date.now() && hit.commentsLoaded && hit.state === 'open' && hit.issueVerification) {
+      return hit.issueVerification
+    }
+    if (preferLocalCorpus) {
+      return localVerificationFromTrace(number, trace)
+    }
+    return undefined
   }
   const stripCommentExamples = (text: string): string => text
     .replace(/^\s*>[^\n]*(?:\n|$)/gm, '')
@@ -1544,8 +1585,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
     return [...byKey.values()].map(applyLiveOverlay)
   }
 
+  let recentItemsInFlight: Promise<readonly RecentItem[] | undefined> | undefined
   const loadCorpusItemsAsync = async (): Promise<readonly IndexedCommunityItem[]> => {
     const explicit = options.listCorpusItems?.() ?? []
+    if (preferLocalCorpus && options.listCorpusItems) {
+      return mergeCorpusAndRecentItems(explicit, undefined)
+    }
     const forge = options.getForge()
     const listRecentFn = forge && 'listRecent' in forge && typeof (forge as SaForgeLike).listRecent === 'function'
       ? (forge as SaForgeLike).listRecent!.bind(forge)
@@ -1556,18 +1601,26 @@ export function createSaPolicyEngineBridgeGatewayHost(
     const now = Date.now()
     if (!cachedRecentItems || cachedRecentItems.expiresAt <= now) {
       const revision = refreshRevision
-      const rawList = await listRecentFn(40).catch(() => undefined)
-      if (!rawList) {
+      if (!recentItemsInFlight) {
+        recentItemsInFlight = listRecentFn(40)
+          .then(rawList => {
+            if (!rawList) return undefined
+            return rawList.flatMap((raw): RecentItem[] => {
+              const item = coerceForgeCorpusItem(raw)
+              if (!item) return []
+              return [Array.isArray(raw.assignees) ? item : { ...item, assignees: undefined }]
+            })
+          })
+          .catch(() => undefined)
+          .finally(() => { recentItemsInFlight = undefined })
+      }
+      const normalized = await recentItemsInFlight
+      if (!normalized) {
         // Never overwrite cache with an empty list on transient API failure/rate-limit; keep prior snapshot.
         return mergeCorpusAndRecentItems(explicit, cachedRecentItems?.items)
       }
       if (revision !== refreshRevision) return mergeCorpusAndRecentItems(options.listCorpusItems?.(), cachedRecentItems?.items)
-      const normalized = rawList.flatMap((raw): RecentItem[] => {
-        const item = coerceForgeCorpusItem(raw)
-        if (!item) return []
-        return [Array.isArray(raw.assignees) ? item : { ...item, assignees: undefined }]
-      })
-      cachedRecentItems = { expiresAt: now + 15_000, items: normalized }
+      cachedRecentItems = { expiresAt: Date.now() + 15_000, items: normalized }
       // Write back newly discovered closed/merged, reopened, or updated items into SA corpus & policyEngine
       const explicitMap = new Map(explicit.map(i => [`${i.kind}:${i.number}`, i]))
       for (const item of normalized) {
@@ -1716,6 +1769,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
   }
 
   const syncLiveStates = async (): Promise<void> => {
+    // When backed by SA's own single-source polling & write-through corpus, background sidebar refreshes must NOT
+    // fan out 15+ remote GitCode API calls every 15s (which causes 429 rate limits under multi-pane sidebars).
+    if (preferLocalCorpus) return
     const mergedCorpus = await loadCorpusItemsAsync()
     const targets = new Map<string, { readonly kind: 'issue' | 'pr'; readonly number: number }>()
     const addTarget = (kind: 'issue' | 'pr', number: number | undefined): void => {
@@ -2070,7 +2126,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const indexed = fromOption ?? mergeCorpusAndRecentItems(options.listCorpusItems?.(), cachedRecentItems?.items)
         .find(i => i.kind === kind && i.number === number)
       if (indexed) {
-        await refreshLiveItemState(kind, number, { authorLogin: indexed.author, includeComments: true })
+        if (!preferLocalCorpus) {
+          await refreshLiveItemState(kind, number, { authorLogin: indexed.author, includeComments: true })
+        }
         return applyLiveOverlay(indexed)
       }
       const forge = options.getForge()
@@ -2146,14 +2204,14 @@ export function createSaPolicyEngineBridgeGatewayHost(
     async getTargetDecisionTrace(kind, number, visibility = 'full') {
       const trace = await options.getTargetDecisionTrace?.(kind, number, visibility) ?? { pipelineEvents: { events: [], truncated: false }, pluginCaches: [], drafts: [], decisions: [] }
       const item = listIndexedItemsSync().find(i => i.kind === kind && i.number === number)
-      if (kind === 'pr' || visibility === 'public') {
+      if (!preferLocalCorpus && (kind === 'pr' || visibility === 'public')) {
         await refreshLiveItemState(kind, number, { authorLogin: item?.author ?? '', includeComments: true })
       }
       const feedback = kind === 'pr' ? await resolveLiveReview(number, trace) : undefined
       const reviewPendingForHead = kind === 'pr' && liveItemMetaCache.get(makeLiveCacheKey(kind, number))?.authorPushedNewCommit
       if (visibility === 'public') return {
         pipelineEvents: { ...trace.pipelineEvents, events: trace.pipelineEvents.events.filter(e => e.plugin !== 'issue-verify') },
-        ...(kind === 'issue' ? { publishedIssueVerification: publicVerification(number) } : {}),
+        ...(kind === 'issue' ? { publishedIssueVerification: publicVerification(number, trace) } : {}),
         prReviewFeedback: feedback, reviewPendingForHead,
         pluginCaches: [], drafts: [], decisions: [],
       }
@@ -2272,7 +2330,7 @@ export function createSaPolicyEngineBridgeGatewayHost(
         let remediationSummary: string | undefined
         let prReviewFeedback: ContributorWorkItemStatus['prReviewFeedback'] | undefined
 
-        if (item.state === 'open' && forge && liveRefreshes < 10) {
+        if (!preferLocalCorpus && item.state === 'open' && forge && liveRefreshes < 10) {
           liveRefreshes += 1
           const refreshed = await refreshLiveItemState(item.kind, item.number, {
             authorLogin: item.author,
@@ -2323,23 +2381,88 @@ export function createSaPolicyEngineBridgeGatewayHost(
           continue
         }
 
+        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'public')).catch(() => undefined)
+        const pendingTargetDrafts = options.policyEngine.listDrafts('pending', 100).filter(d => {
+          const dNum = Number(d.payload?.targetNumber)
+          const dIsPull = Boolean(d.payload?.isPull)
+          return dNum === item.number && dIsPull === (item.kind === 'pr') && matchesDraftScope(d.payload?.source, d.repoKey)
+        })
         const lowerLabels = effectiveLabels.map(l => l.toLowerCase())
         const isQuarantined = lowerLabels.includes('needs-human-review')
         const checkFailed = lowerLabels.includes(item.kind === 'issue' ? check.failed : 'pr-check-failed')
-        const published = item.kind === 'issue' && checkFailed ? getIssueCheck(item.number, login) : undefined
+        const checkPassed = lowerLabels.includes(item.kind === 'issue' ? check.passed : 'pr-check-passed')
         const isDuplicate = lowerLabels.includes('duplicate')
-        const issueVerifyRaw = item.kind === 'issue' ? publicVerification(item.number) : undefined
+        const latestDedupEvent = [...(targetTrace?.pipelineEvents?.events ?? [])]
+          .filter(e => e.plugin === 'intake-dedup')
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0]
+        const hasPendingDedupDraft = pendingTargetDrafts.some(d => d.scenarioId === 'issue_root_cause_dedup')
+        // Suppress transient intermediate todo state when high-confidence duplicate auto-close is mid-flight
+        // (labeled `duplicate` / blocked event recorded, no pending Maintainer draft, remote close finishing).
+        if (
+          isDuplicate
+          && !hasPendingDedupDraft
+          && latestDedupEvent?.blocked === true
+          && (latestDedupEvent.outcome === 'duplicate' || latestDedupEvent.outcome === 'consolidate')
+        ) {
+          results.push({
+            number: item.number,
+            kind: item.kind,
+            state: 'closed',
+            updatedAt: liveItemMetaCache.get(makeLiveCacheKey(item.kind, item.number))?.updatedAt ?? item.updatedAt,
+            title: effectiveTitle,
+            author: item.author,
+            stage: item.kind === 'pr' ? 'P0' : 'I0',
+            statusSummary: `${item.kind === 'pr' ? 'PR' : 'Issue'} 已关闭 (closed)`,
+            waitingReason: '原因：同根查重判定本单与历史单重复（已贴 duplicate），已自动归并关闭。',
+            pendingApproverRoles: [],
+            missingVerificationReceipts: [],
+            nextContributorAction: '当前无需进一步操作；如需继续推进可在平台重新打开或提交新工单。',
+            appealEntry: { available: false, instruction: '' },
+            linkedGoalTicketId: publicRef,
+          })
+          continue
+        }
+        let published = item.kind === 'issue' && checkFailed ? getIssueCheck(item.number, login) : undefined
+        if (
+          preferLocalCorpus
+          && item.kind === 'issue'
+          && checkFailed
+          && !checkPassed
+          && (!published || published.status !== 'failed')
+          && resolveHostPlatform() === 'gitcode'
+          && login
+          && item.author.toLowerCase() === login.toLowerCase()
+          && options.getPrecheckRules?.().issueCheckEnabled !== false
+          && !isDuplicate
+          && !isQuarantined
+          && !isAnyBoundTicketTakenOver(undefined, item.number, false)
+        ) {
+          const latestCheckEvent = [...(targetTrace?.pipelineEvents?.events ?? [])]
+            .filter(e => e.plugin === 'issue-check')
+            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0]
+          const hasPendingCheckDraft = pendingTargetDrafts.some(d => d.scenarioId === 'issue_missing_info')
+          if (!hasPendingCheckDraft && (!latestCheckEvent || latestCheckEvent.outcome === 'blocked')) {
+            published = {
+              status: 'failed',
+              action: { action: 'fix_issue_template', platform: 'gitcode', repository: options.getRepository(), kind: 'issue', number: item.number },
+            }
+            if (!remediationSummary && latestCheckEvent?.detail) {
+              remediationSummary = latestCheckEvent.detail.trim().slice(0, 280)
+            }
+          }
+        }
+        const issueVerifyRaw = item.kind === 'issue' ? publicVerification(item.number, targetTrace) : undefined
         const issueVerifyVerdict = issueVerifyRaw?.verdict
         const isOutOfScope = issueVerifyVerdict === 'out_of_scope'
         const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
         const documentationIssue = (isVerifyInvalid || isOutOfScope) && isDocumentationIssue({ title: effectiveTitle, labels: effectiveLabels, body: item.body })
-        if (item.kind === 'pr') prReviewFeedback = await resolveLiveReview(item.number)
-        const checkStatus = item.kind === 'pr' && forge?.checkStatus
+        if (item.kind === 'pr') prReviewFeedback = await resolveLiveReview(item.number, targetTrace)
+        const checkStatus = !preferLocalCorpus && item.kind === 'pr' && forge?.checkStatus
           ? await forge.checkStatus(item.number).catch(() => undefined)
           : undefined
         const cachedSaDiag = item.kind === 'pr' ? options.getCiDiagnosis?.(item.number) : undefined
         const hasFreshSaDiag = Boolean(cachedSaDiag?.summary && (checkStatus?.state === 'failure' || !checkStatus))
-        const failedLog = item.kind === 'pr' && !hasFreshSaDiag && checkStatus?.state === 'failure' && forge?.failedCheckLogs
+        const failedLog = !preferLocalCorpus && item.kind === 'pr' && !hasFreshSaDiag && checkStatus?.state === 'failure' && forge?.failedCheckLogs
           ? await forge.failedCheckLogs(item.number).catch(() => undefined)
           : undefined
         const redactedLogSummary = hasFreshSaDiag
@@ -2361,12 +2484,6 @@ export function createSaPolicyEngineBridgeGatewayHost(
           || lowerLabels.includes('conflict')
         )
         const conflictTargetBranch = options.policyEngine.getCompiled(options.getRepository().trim() || undefined).snapshot.targetBranch || fallbackTargetBranch
-        const targetTrace = await Promise.resolve(options.getTargetDecisionTrace?.(item.kind, item.number, 'public')).catch(() => undefined)
-        const pendingTargetDrafts = options.policyEngine.listDrafts('pending', 100).filter(d => {
-          const dNum = Number(d.payload?.targetNumber)
-          const dIsPull = Boolean(d.payload?.isPull)
-          return dNum === item.number && dIsPull === (item.kind === 'pr') && matchesDraftScope(d.payload?.source, d.repoKey)
-        })
         const hasPendingAdmissionDraft = pendingTargetDrafts.some(d =>
           d.scenarioId === 'intake_coarse_screening'
           || d.scenarioId === 'issue_root_cause_dedup'
@@ -2626,14 +2743,16 @@ export function createSaPolicyEngineBridgeGatewayHost(
         // A running single-Issue assisted-fix worker ticket (launched after Maintainer approved `draft_assisted_fix_*`)
         // is already executing a Maintainer-approved fix; never synthesize a redundant `root_cause_dedup` card for it.
         if (!isPull && extracted.numbers.length === 1 && !primaryCorpus?.labels.includes('duplicate')) {
-          if (approvedAssistedFixIssues.has(primaryNum) || /^code\s+#\d+\b/i.test(t.title ?? '')) continue
+          if (approvedAssistedFixIssues.has(primaryNum)) continue
         }
         // A running worker ticket is not a reviewer-selection decision once the platform already has an assignee.
         // Real competing-PR choices are synthesized later from overlapping open PRs.
         if (isPull && extracted.numbers.length === 1) {
-          const live = await refreshLiveItemState('pr', primaryNum, {
-            ...(primaryCorpus?.author ? { authorLogin: primaryCorpus.author } : {}),
-          })
+          const live = preferLocalCorpus
+            ? undefined
+            : await refreshLiveItemState('pr', primaryNum, {
+                ...(primaryCorpus?.author ? { authorLogin: primaryCorpus.author } : {}),
+              })
           const assignees = live?.assignees ?? primaryCorpus?.assignees ?? []
           if (assignees.length > 0) continue
         }
@@ -2719,10 +2838,26 @@ export function createSaPolicyEngineBridgeGatewayHost(
       }
 
       // 2. Duplicate candidates (`duplicate` label from SA `intake-dedup`)
+      // Never synthesize a transient Maintainer card for an auto-closed duplicate whose remote close is mid-flight
+      // (i.e. `intake-dedup` already recorded blocked `duplicate`/`consolidate` with no pending `issue_root_cause_dedup` draft).
+      const pendingDedupDraftNums = new Set(
+        options.policyEngine.listDrafts('pending', 100)
+          .filter(d => d.scenarioId === 'issue_root_cause_dedup' && !Boolean(d.payload?.isPull) && matchesActiveSource(d.payload?.source, d.repoKey))
+          .map(d => Number(d.payload?.targetNumber)),
+      )
       const dupItems = corpusItems.filter(
         ci => ci.state === 'open' && ci.kind === 'issue' && ci.labels.includes('duplicate') && !coveredTargets.has(`issue:${ci.number}`),
       )
       for (const dup of dupItems.slice(0, 5)) {
+        if (!pendingDedupDraftNums.has(dup.number)) {
+          const trace = await Promise.resolve(options.getTargetDecisionTrace?.('issue', dup.number, 'public')).catch(() => undefined)
+          const latestDedup = [...(trace?.pipelineEvents?.events ?? [])]
+            .filter(e => e.plugin === 'intake-dedup')
+            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0]
+          if (latestDedup?.blocked === true && (latestDedup.outcome === 'duplicate' || latestDedup.outcome === 'consolidate')) {
+            continue
+          }
+        }
         const cardId = `CARD-DEDUP-${dup.number}`
         const targetRef = formatCommunityTargetRef('issue', dup.number)
         const frozen = isAnyBoundTicketTakenOver(targetRef, dup.number, false)
@@ -3211,6 +3346,8 @@ export interface SaMcpProjectMountTarget {
   readonly getIndexedItem?: McpGatewayHost['getIndexedItem']
   readonly getTargetDecisionTrace?: McpGatewayHost['getTargetDecisionTrace']
   readonly listCorpusItems?: () => readonly IndexedCommunityItem[]
+  /** When true (SA-mounted runtime), background sidebar refreshes read exclusively from SA local SQLite/corpus state instead of polling GitCode directly. */
+  readonly preferLocalCorpus?: boolean
   readonly listMaintainerCards?: () => Promise<readonly MaintainerInboxCard[]> | readonly MaintainerInboxCard[]
   readonly getCiDiagnosis?: (prNumber: number) => PersistedCiDiagnosisLike | undefined
   readonly getIssueVerification?: (issueNumber: number) => { readonly verdict?: string; readonly summary?: string } | undefined
@@ -3268,6 +3405,7 @@ export function mountSaRuntimeMcpGateway(options: MountSaRuntimeMcpGatewayOption
       getIndexedItem: target.getIndexedItem,
       getTargetDecisionTrace: target.getTargetDecisionTrace,
       ...(target.listCorpusItems ? { listCorpusItems: target.listCorpusItems } : {}),
+      ...(target.preferLocalCorpus !== undefined ? { preferLocalCorpus: target.preferLocalCorpus } : {}),
       ...(target.listMaintainerCards ? { listMaintainerCards: target.listMaintainerCards } : {}),
       ...(target.getCiDiagnosis ? { getCiDiagnosis: target.getCiDiagnosis } : {}),
       ...(target.getPrecheckRules ? { getPrecheckRules: target.getPrecheckRules } : {}),
