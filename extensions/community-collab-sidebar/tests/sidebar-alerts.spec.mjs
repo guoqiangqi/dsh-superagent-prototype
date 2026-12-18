@@ -2435,3 +2435,39 @@ test('contributor todo items without an explicit action button provide a 确定 
     })
   } finally { hTwin.window.close() }
 })
+
+test('delegated repo_pool backup cards do not trigger urgent popups for non-owners while assigned_to_me and unassigned repo_pool cards still alert', () => {
+  const base = evaluateAlerts({}, snapshot())
+  // Card routed to another owner (`compass-committer-test`) appearing in non-owner Maintainer's `repo_pool`
+  const delegatedPool = {
+    ...card(),
+    cardId: 'card-delegated',
+    routingBucket: 'repo_pool',
+    routedMaintainers: ['compass-committer-test'],
+  }
+  const quiet = evaluateAlerts(base, snapshot([], [delegatedPool]))
+  assert.equal(quiet.pendingUrgentAlert, null, 'delegated repo_pool backup card must not trigger an urgent popup')
+  assert.equal(quiet.urgentCount, 0)
+
+  // Unassigned `repo_pool` card (`routedMaintainers: []`) still alerts maintainers
+  const unassignedPool = {
+    ...card(),
+    cardId: 'card-unassigned',
+    routingBucket: 'repo_pool',
+    routedMaintainers: [],
+  }
+  const alerted = evaluateAlerts(quiet, snapshot([], [delegatedPool, unassignedPool]))
+  assert.equal(alerted.pendingUrgentAlert?.targetId, 'card-unassigned')
+  assert.equal(alerted.urgentCount, 1)
+
+  // Card routed directly to viewer (`assigned_to_me`) always alerts
+  const mine = {
+    ...card(),
+    cardId: 'card-mine',
+    routingBucket: 'assigned_to_me',
+    routedMaintainers: ['alice'],
+  }
+  const mineAlerted = evaluateAlerts(base, snapshot([], [mine]))
+  assert.equal(mineAlerted.pendingUrgentAlert?.targetId, 'card-mine')
+  assert.equal(mineAlerted.urgentCount, 1)
+})

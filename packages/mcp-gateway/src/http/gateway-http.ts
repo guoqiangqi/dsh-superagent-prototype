@@ -508,6 +508,7 @@ export function createGatewayRequestHandler(
               targetNumbers: c.targetNumbers,
               ...(targetTitle ? { targetTitle } : {}),
               ...(c.routingBucket ? { routingBucket: c.routingBucket } : {}),
+              ...(c.routedMaintainers.length > 0 ? { routedMaintainers: c.routedMaintainers } : {}),
               ...(c.scopeAccess ? { scopeAccess: c.scopeAccess } : {}),
               stage: c.stage,
               ...(sr?.analysis.stepLabel ? { approvalStepLabel: sr.analysis.stepLabel } : {}),

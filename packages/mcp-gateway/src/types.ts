@@ -613,6 +613,7 @@ export interface CrossRepoPendingItemSummary {
   readonly targetNumbers: readonly number[]
   readonly targetTitle?: string
   readonly routingBucket?: 'assigned_to_me' | 'repo_pool' | 'out_of_scope'
+  readonly routedMaintainers?: readonly string[]
   readonly scopeAccess?: 'authorized' | 'out_of_scope_readonly'
   readonly stage?: WorkflowStage
   readonly approvalStepLabel?: string

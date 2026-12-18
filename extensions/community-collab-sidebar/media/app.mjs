@@ -1871,7 +1871,11 @@ function renderAllReposWorkspaceTab(container) {
           stageText ? `<span class="stage-pill">${esc(stageText)}</span>` : '',
           it.approvalStepLabel ? `<span class="step-pill">${esc(it.approvalStepLabel)}${it.approvalVerdictLabel ? ` · ${esc(it.approvalVerdictLabel)}` : ''}</span>` : `<span class="${isUrgent ? 'flag-urgent' : ''}">${esc(it.kind === 'decision_card' ? '待决审批' : '我的投稿')}</span>`,
           esc(it.priority || ''),
-          it.routingBucket === 'assigned_to_me' ? '<span class="flag-mine">指派给我</span>' : '',
+          it.routingBucket === 'assigned_to_me'
+            ? '<span class="flag-mine">指派给我</span>'
+            : (it.routingBucket === 'repo_pool' && Array.isArray(it.routedMaintainers) && it.routedMaintainers.length > 0
+              ? `<span class="step-pill">责任人 ${esc(it.routedMaintainers.slice(0, 2).map(m => `@${m}`).join('、'))} · 可兜底</span>`
+              : ''),
         ],
         summary: detailLines.length > 0 ? '' : it.summary,
         detailHtml,
@@ -2475,24 +2479,41 @@ function renderMaintainerInbox(container) {
   const filteredCards = inbox.cards.filter(matchesCardTargetFilter)
   const assignedCards = filteredCards.filter(c => c.routingBucket === 'assigned_to_me')
   const poolCards = filteredCards.filter(c => c.routingBucket === 'repo_pool' || !c.routingBucket)
+  const unassignedPoolCards = poolCards.filter(c => !(Array.isArray(c.routedMaintainers) && c.routedMaintainers.length > 0))
+  const delegatedPoolCards = poolCards.filter(c => Array.isArray(c.routedMaintainers) && c.routedMaintainers.length > 0)
   const outOfScopeCards = filteredCards.filter(c => c.routingBucket === 'out_of_scope')
-  const showBucketHeaders = (assignedCards.length > 0 ? 1 : 0) + (poolCards.length > 0 ? 1 : 0) > 1
+  const showBucketHeaders = (assignedCards.length > 0 ? 1 : 0) + (unassignedPoolCards.length > 0 ? 1 : 0) > 1
   if (inbox.cards.length > 0 && filteredCards.length === 0) {
     html += '<div class="empty-state"><strong>当前筛选条件下无待决事项</strong>可切换上方 Issue / PR 筛选查看其他事项</div>'
   }
 
   if (assignedCards.length > 0) {
-    if (showBucketHeaders) {
+    if (showBucketHeaders || delegatedPoolCards.length > 0) {
       html += `<div style="font-size:11.5px;font-weight:600;color:var(--ca-blue);padding:2px 2px 0;">路由给我 / 我负责的待决（${esc(assignedCards.length)}）</div>`
     }
     html += assignedCards.map(renderDecisionCard).join('')
   }
 
-  if (poolCards.length > 0) {
-    if (showBucketHeaders) {
-      html += `<div style="font-size:11.5px;font-weight:600;color:var(--text-muted);padding:4px 2px 0;">同仓公共待决池（${esc(poolCards.length)}）</div>`
+  if (unassignedPoolCards.length > 0) {
+    if (showBucketHeaders || delegatedPoolCards.length > 0) {
+      html += `<div style="font-size:11.5px;font-weight:600;color:var(--text-muted);padding:4px 2px 0;">待认领 / 同仓公共待决（${esc(unassignedPoolCards.length)}）</div>`
     }
-    html += poolCards.map(renderDecisionCard).join('')
+    html += unassignedPoolCards.map(renderDecisionCard).join('')
+  }
+
+  if (delegatedPoolCards.length > 0) {
+    const ownerHandles = [...new Set(delegatedPoolCards.flatMap(c => c.routedMaintainers ?? []).map(m => `@${m}`))]
+    const ownerHint = ownerHandles.length > 0
+      ? `已路由给 ${ownerHandles.slice(0, 3).join('、')}${ownerHandles.length > 3 ? ` 等 ${ownerHandles.length} 人` : ''} · `
+      : ''
+    html += `
+      <details class="compact-details" style="margin-top:6px;">
+        <summary>同仓公共待决池（${esc(ownerHint)}可兜底代批，${esc(delegatedPoolCards.length)}）</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+          ${delegatedPoolCards.map(renderDecisionCard).join('')}
+        </div>
+      </details>
+    `
   }
 
   if (outOfScopeCards.length > 0) {

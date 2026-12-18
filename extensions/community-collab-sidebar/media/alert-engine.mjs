@@ -62,6 +62,8 @@ export function buildWorkspaceAlertSnapshot(summary = {}) {
       ...(it.platform ? { platform: it.platform } : {}),
       authorityStatus: 'Hypothesis_Pending_Human_Decision',
       scopeAccess: it.scopeAccess ?? 'authorized',
+      ...(it.routingBucket ? { routingBucket: it.routingBucket } : {}),
+      ...(Array.isArray(it.routedMaintainers) ? { routedMaintainers: it.routedMaintainers } : {}),
       availableActions: ['open'],
       targetKind: it.targetKind,
       targetNumbers: it.targetNumbers,
@@ -100,6 +102,12 @@ export function evaluateAlerts(previous = {}, { repository = '', platform = '', 
   for (const card of cards) {
     if (card.authorityStatus !== 'Hypothesis_Pending_Human_Decision'
       || card.scopeAccess === 'out_of_scope_readonly' || !(card.availableActions?.length > 0)) continue
+    // Backup `repo_pool` cards that are already explicitly routed to another responsible owner
+    // remain accessible for maintainer fallback approval, but must not interrupt non-owners with urgent popups.
+    const isDelegatedBackupPool = card.routingBucket === 'repo_pool'
+      && Array.isArray(card.routedMaintainers)
+      && card.routedMaintainers.length > 0
+    if (isDelegatedBackupPool) continue
     activeCardIds.push(card.cardId)
     if (!(previous.activeCardIds ?? []).includes(card.cardId)) cardEpochs[card.cardId] = (cardEpochs[card.cardId] ?? 0) + 1
     const targetRef = /^(PR|Issue)\s*#\s*(\d+)$/i.exec(card.goalTicketId ?? '')

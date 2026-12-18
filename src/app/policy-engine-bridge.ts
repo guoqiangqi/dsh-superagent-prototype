@@ -3190,7 +3190,8 @@ export class PolicyEngineBridge {
       files.length ? `优先核对并更新文档路径：${files.join(', ')}。` : '',
       input.verificationSummary ? `核验依据：${input.verificationSummary}` : '',
     ].filter(Boolean).join(' ')
-    const summary = `本 Issue 属于文档类问题且有效性验证通过，已分配负责人${input.assignees.length ? ` ${input.assignees.map(a => `@${a}`).join(' ')}` : ''}，请审批是否启动自动修复（当前仅文档类 Issue 支持自动修复）。`
+    const ownerText = cleanAssignees.length ? ` ${cleanAssignees.map(a => `@${a}`).join(' ')}` : ''
+    const summary = `本 Issue 属于文档类问题且有效性验证通过，已分配责任人${ownerText}，请责任人${ownerText}审批是否启动自动修复（当前仅文档类 Issue 支持自动修复）。`
     const nowIso = new Date().toISOString()
     const draftId = `draft_assisted_fix_${input.source}_issue_${input.number}_${Date.now().toString(36)}`
     this.stateStore.enqueueDraft({
@@ -3266,7 +3267,7 @@ export class PolicyEngineBridge {
     const originText = input.isAgentPr
       ? '本 PR 由 Issue 自动修复任务创建并已自动分配责任人'
       : '本 PR 已通过风控、规范检查与同根检查并已自动分配责任人'
-    const summary = `${originText}（${ownerText}），请决策是否立即开启多专家 AI 代码检视。`
+    const summary = `${originText}（${ownerText}），请责任人（${ownerText}）决策是否立即开启多专家 AI 代码检视。`
     const nowIso = new Date().toISOString()
     const draftId = `draft_pr_review_${input.source}_pr_${input.number}_${(headSha || 'head').slice(0, 8)}_${Date.now().toString(36)}`
     this.stateStore.enqueueDraft({
