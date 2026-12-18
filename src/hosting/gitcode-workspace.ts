@@ -259,7 +259,7 @@ try {
     const rawBody = readBody(flags) || ''
     const inferredIssue = (() => {
       if (flags.issue && /^#?\\d+$/.test(String(flags.issue).trim())) return String(flags.issue).trim().replace(/^#/, '')
-      const fromHead = /(?:^|[\\/_-])(?:code|assisted-(?:gitcode|github))[-_](\\d+)\\b/i.exec(head)
+      const fromHead = /(?:^|[\\/_-])(?:code|assisted-(?:gitcode|github))[-_](\\d+)(?=$|[^0-9])/i.exec(head)
       if (fromHead) return fromHead[1]
       const fromName = /^code-(\\d+)$/i.exec(process.env.DSH_SUPERAGENT_NAME || '')
       if (fromName) return fromName[1]

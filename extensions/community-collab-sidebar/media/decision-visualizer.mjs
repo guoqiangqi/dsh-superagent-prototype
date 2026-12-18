@@ -118,16 +118,22 @@ function focusCapabilityTitlesFor(focus) {
     return { titles: ['维护者分诊推荐', '自动分类打标'], advisories: ['triage'], defaultEval: 'triage' }
   }
   if (stepId === 'review' || scenarioId === 'pr_incremental_review' || scenarioId === 'pr_competing_selection') {
-    return { titles: ['AI 代码检视'], advisories: ['triage'], defaultEval: 'process' }
+    return { titles: ['AI 代码评审', 'AI 代码检视'], advisories: ['triage'], defaultEval: 'process' }
+  }
+  if (stepId === 'issue-verify') {
+    return { titles: ['有效性核验', '有效性验证'], advisories: [], defaultEval: 'process' }
+  }
+  if (stepId === 'assisted-fix' || stepId === 'assisted_fix') {
+    return { titles: ['辅助修复', '文档类自动修复'], advisories: [], defaultEval: 'process' }
   }
   if (stepId === 'auto-responder' || scenarioId === 'issue_auto_response') {
-    return { titles: ['首响自动回复', '有效性核验'], advisories: [], defaultEval: 'process' }
+    return { titles: ['首响自动回复', '有效性核验', '辅助修复'], advisories: [], defaultEval: 'process' }
   }
   if (stepId === 'issue-triage-label') {
     return { titles: ['自动分类打标'], advisories: [], defaultEval: 'process' }
   }
   if (stepId === 'ci-doctor' || scenarioId === 'pr_ci_diagnosis') {
-    return { titles: ['CI 失败诊断'], advisories: [], defaultEval: 'process' }
+    return { titles: ['CI 故障诊断', 'CI 失败诊断'], advisories: [], defaultEval: 'process' }
   }
   if (stepId === 'stale-lifecycle' || scenarioId === 'stale_lifecycle') {
     return { titles: ['生命周期追踪'], advisories: [], defaultEval: 'process' }

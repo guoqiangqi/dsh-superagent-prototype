@@ -255,7 +255,7 @@ export class WorkflowDispatch {
         return
       }
       if (this.policyEngine) {
-        await this.policyEngine.withExplicitMandate(actor, { targetNumber: number, isPull: true }, async () => {
+        await this.policyEngine.withExplicitMandate(actor, { repoKey: forge.repository, targetNumber: number, isPull: true }, async () => {
           this.onReviewRequest!(number, source, { actor, said })
         })
       } else {
@@ -353,6 +353,7 @@ export class WorkflowDispatch {
     const runScoped = async (fn: () => Promise<void>) => {
       if (this.policyEngine) {
         await this.policyEngine.withExplicitMandate(actor, {
+          repoKey: forge.repository,
           targetNumber: number,
           isPull: pull,
           authorSelfService: isAuthor && authorSelfServiceActions.has(policyAction),
@@ -721,8 +722,8 @@ export class WorkflowDispatch {
     }
   }
   private async closeIssue(forge: Forge, number: number, place: 'issue' | 'pull', body: string, said: string, actor: string, trigger: string): Promise<void> {
-    const named = place === 'pull' ? [...new Set(this.numbers(said))].filter(item => item !== number) : []
-    const targets = place === 'issue' ? [number] : named.length ? named : this.linked(body).filter(item => item !== number)
+    const named = place === 'pull' ? [...new Set(this.numbers(said))].filter(item => forge.source === 'gitcode' || item !== number) : []
+    const targets = place === 'issue' ? [number] : named.length ? named : this.linked(body, { prNumber: number, source: forge.source }).filter(item => forge.source === 'gitcode' || item !== number)
     if (!targets.length) {
       await this.reply(number, '这条评论没有指出要关闭的 issue。关闭 PR 本身请说拒绝，或说关闭这条 PR。', undefined, said, forge.source, place === 'pull')
       this.progress(number, 'refused', { reason: 'missing', actor, trigger, said }, forge.source)
@@ -897,18 +898,22 @@ export class WorkflowDispatch {
         this.closedLinkedIssuesByPr.add(dedupKey)
         const closeBody = `<!-- dsh-superagent-merge:pr=${params.number} -->\n关联 PR #${params.number} 已合入目标分支，本 Issue 已自动关闭。`
         const runClose = async () => {
-          await forge.comment(issue, closeBody, false).catch(() => {})
           await forge.closeIssue(issue, 'completed')
+          const egressState = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: 'issue', number: issue })?.deliveryState
+          if (egressState && egressState !== 'executed') return false
+          await forge.comment(issue, closeBody, false).catch(() => {})
+          return true
         }
-        if (this.policyEngine) {
-          const closeActor = this.policyEngine.resolveAutomatedPolicyActor(forge.repository, params.actor || forge.login)
-          await this.policyEngine.withExplicitMandate(
-            closeActor,
-            { repoKey: forge.repository, targetNumber: issue, isPull: false },
-            runClose,
-          )
-        } else {
-          await runClose()
+        const closeOk = this.policyEngine
+          ? await this.policyEngine.withExplicitMandate(
+              this.policyEngine.resolveAutomatedPolicyActor(forge.repository, params.actor || forge.login),
+              { repoKey: forge.repository, targetNumber: issue, isPull: false },
+              runClose,
+            )
+          : await runClose()
+        if (!closeOk) {
+          this.closedLinkedIssuesByPr.delete(dedupKey)
+          continue
         }
         closed.push(issue)
         this.onTargetClosed?.(forge.source, forge.repository, issue, false, 'closed', params.actor)
@@ -931,7 +936,7 @@ export class WorkflowDispatch {
     ]
     const out = new Set<number>(found.map(match => Number(match[1])))
     if (extra?.headRef) {
-      const refMatch = /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)\b/i.exec(extra.headRef)
+      const refMatch = /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)(?=$|[^0-9])/i.exec(extra.headRef)
       if (refMatch) out.add(Number(refMatch[1]))
     }
     if (extra?.prNumber && extra?.source) {

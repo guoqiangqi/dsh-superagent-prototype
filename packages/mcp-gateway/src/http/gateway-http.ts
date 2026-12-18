@@ -1496,7 +1496,7 @@ export function createGatewayRequestHandler(
         let fileContent: Buffer | string = readFileSync(safePath)
         if (relFile === 'index.html') {
           let ver = 0
-          for (const asset of ['app.mjs', 'alert-engine.mjs', 'styles.css']) {
+          for (const asset of ['app.mjs', 'alert-engine.mjs', 'decision-visualizer.mjs', 'styles.css']) {
             try { ver = Math.max(ver, Math.floor(statSync(resolve(resolvedMediaRoot, asset)).mtimeMs)) } catch { /* ignore */ }
           }
           if (ver > 0) {

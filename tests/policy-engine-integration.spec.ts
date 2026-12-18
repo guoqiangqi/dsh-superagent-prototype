@@ -6612,3 +6612,118 @@ it('resolves automated policy actor from OWNERS when rbac.admins/maintainers are
     bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('exempts doc-only PRs from require_ci_for_merge on merge_pr_directly, enforces L-Sys self-merge guard, and avoids spurious committer deny logs', async () => {
+  const dir = createTempDir()
+  const store = new Store(join(dir, 'orchestrator.sqlite'))
+  const mergedPulls: number[] = []
+  const closedIssues: number[] = []
+  let pr31Paths = ['foreach/foreach_add_scalar/README.md', 'foreach/foreach_add_scalar/README_en.md']
+  let pr31Author = 'eyehwan'
+  let pr31HeadRef = 'agent/code-395-deadbeef'
+  const rawForge = makeFakeForge({
+    source: 'gitcode',
+    repository: 'oss-compass-cann-demo/ops-nn',
+    login: 'eyehwan',
+    readFile: async (p: string) => (p === 'OWNERS' ? 'approvers:\n  - eyehwan\n' : undefined),
+    changedPaths: async () => pr31Paths,
+    checkStatus: async () => ({ state: 'unknown', detail: 'no ci configured' }),
+    load: async (num, isPull) => {
+      if (isPull) {
+        return {
+          number: num,
+          title: '[Docs] fix README for #395',
+          body: 'Fixes #395',
+          state: 'open',
+          user: { login: pr31Author },
+          labels: [],
+          assignees: [{ login: 'compass-committer-test' }],
+          head: { sha: '17dda378', ref: pr31HeadRef },
+          pullRequest: true,
+        }
+      }
+      return {
+        number: num,
+        title: `Issue #${num}`,
+        body: '',
+        state: closedIssues.includes(num) ? 'closed' : 'open',
+        user: { login: 'contributor-a' },
+        labels: [],
+        assignees: [{ login: 'compass-committer-test' }],
+      }
+    },
+    merge: async (num) => { mergedPulls.push(num); return { merged: true, sha: 'merged31' } },
+    closeIssue: async (num) => { closedIssues.push(num) },
+  })
+  const bridge = new PolicyEngineBridge({
+    store,
+    getRepository: () => rawForge.repository,
+    initialGate3Enforced: true,
+    getForges: () => new ForgeRegistry({ gitcode: () => rawForge }),
+  })
+  try {
+    const yaml = [
+      'version: 2',
+      'service:',
+      '  rbac:',
+      '    admins: [eyehwan]',
+      '    maintainers: [eyehwan]',
+      '  egress:',
+      '    attention:',
+      '      module_fallbacks:',
+      '        "*": [eyehwan, compass-committer-test]',
+      'business:',
+      '  workflow:',
+      '    require_ci_for_merge: true',
+    ].join('\n')
+    expect(bridge.importRepoYaml(yaml, 'eyehwan').ok).toBe(true)
+
+    // 1. Human non-admin author attempting merge_pr_directly on own PR is blocked by L-Sys self-merge guard
+    pr31Author = 'compass-committer-test'
+    pr31HeadRef = 'feature/human-change'
+    const selfDraft = bridge.enqueuePrAiCodeUpdateDraft({
+      repoKey: rawForge.repository,
+      source: 'gitcode',
+      number: 31,
+      headSha: '17dda378',
+      assignees: ['compass-committer-test'],
+      title: 'human PR',
+    })
+    const selfRes = await bridge.resolveDraft({
+      draftId: selfDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'compass-committer-test',
+      override: { outcome: 'merge_pr_directly' },
+    })
+    expect(selfRes.ok).toBe(false)
+    expect(selfRes.code).toBe('L_SYS_SELF_MERGE_FORBIDDEN')
+
+    // 2. Non-doc code PR with no CI is still blocked by require_ci_for_merge
+    pr31Author = 'eyehwan'
+    pr31HeadRef = 'agent/code-395-deadbeef'
+    pr31Paths = ['ops/foreach/foreach_add.cpp']
+    const codeRes = await bridge.resolveDraft({
+      draftId: selfDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'compass-committer-test',
+      override: { outcome: 'merge_pr_directly' },
+    })
+    expect(codeRes.ok).toBe(false)
+    expect(codeRes.code).toBe('DRAFT_DELIVERY_FAILED')
+
+    // 3. Doc-only auto-fix PR with no CI is exempted via doc_only_exempt_globs -> merges & closes #395 with zero spurious committer deny logs
+    pr31Paths = ['foreach/foreach_add_scalar/README.md', 'foreach/foreach_add_scalar/README_en.md']
+    const docRes = await bridge.resolveDraft({
+      draftId: selfDraft.draftId,
+      decision: 'approved',
+      operatorLogin: 'compass-committer-test',
+      override: { outcome: 'merge_pr_directly' },
+    })
+    expect(docRes.ok).toBe(true)
+    expect(mergedPulls).toEqual([31])
+    expect(closedIssues).toEqual([395])
+    expect(bridge.stateStore.listDecisions(rawForge.repository, 50).some(d => d.reasonCode === 'COMMITTER_OUT_OF_PATH_SCOPE')).toBe(false)
+  } finally {
+    bridge.dispose(); store.close(); rmSync(dir, { recursive: true, force: true })
+  }
+})

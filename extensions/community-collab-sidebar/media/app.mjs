@@ -412,9 +412,9 @@ function findAlertTarget(alert) {
 async function navigateToAlert(alert) {
   if (!alert) return
   clearDecisionView()
-  state.threadDrawer = null
-  renderThreadDrawer()
+  state.threadRequestSeq += 1
   state.threadModal = null
+  renderThreadDrawer()
   state.targetKindFilter = 'all'
   state.targetItemFilter = ''
   state.noticeFilter = 'all'
@@ -624,7 +624,22 @@ function receiptDisplay(receipt) {
     'review_decision:allow_bypass': '放行风控拦截',
     'review_decision:pass_and_continue': '改判规范通过',
     'review_decision:reassign_owner': '指定责任人',
+    'review_decision:confirm_block': '确认拦截并发布',
+    'review_decision:confirm_duplicate': '确认重复并处理',
+    'review_decision:publish': '确认并外发结论',
+    'review_decision:keep_open': '确认保留工单',
+    'review_decision:skip_publish': '记录结论（跳过外发）',
     'approve_draft:assign_reviewer': '审批指派责任人',
+    'approve_draft:set_labels': '审批同步标签',
+    'approve_draft:publish_review': '审批发布代码评审',
+    target_state_reconcile: '工单终态自动同步',
+    confirm_dedup_decision: '确认保留并关联跟进',
+    close_current_duplicate_decision: '确认重复并关闭当前单',
+    keep_independent_decision: '判为独立单并放行',
+    confirm_pr_selection: '确认 PR 选稿与主审',
+    assign_with_co_reviewer: '确认主审与陪审结对',
+    batch_quarantine_confirm: '确认维持风控隔离',
+    grant_guard_override: '授予风控豁免放行',
   }
   const action = actions[act]
     ?? (act.startsWith('approve_draft') ? '确认并执行' : act.startsWith('review_decision:') ? '完成评审决策' : (receipt.stepLabel || '完成协同操作'))
@@ -1458,12 +1473,18 @@ function renderTabs() {
       && !isNotificationDuplicatedByActiveTodo(n, activeTodoKeys),
   )
 
+  const directPendingCardCount = (state.maintainerInbox?.cards ?? []).filter(c =>
+    c.authorityStatus === 'Hypothesis_Pending_Human_Decision'
+    && c.routingBucket !== 'out_of_scope'
+    && !(c.routingBucket === 'repo_pool' && Array.isArray(c.routedMaintainers) && c.routedMaintainers.length > 0),
+  ).length
+
   const tabs = isMaint
     ? [
         {
           id: 'inbox',
           label: '待决审批',
-          count: state.maintainerInbox?.attentionQuota?.condensedActionableCards ?? 0,
+          count: directPendingCardCount,
         },
         {
           id: 'notices',
@@ -1900,8 +1921,9 @@ function renderAllReposWorkspaceTab(container) {
       const ownerHint = ownerHandles.length > 0
         ? `已路由给 ${ownerHandles.slice(0, 3).join('、')}${ownerHandles.length > 3 ? ` 等 ${ownerHandles.length} 人` : ''} · `
         : ''
+      const wasAllDelegatedOpen = container.querySelector('.delegated-pool-details')?.open === true
       html += `
-        <details class="compact-details delegated-pool-details">
+        <details class="compact-details delegated-pool-details"${wasAllDelegatedOpen ? ' open' : ''}>
           <summary><span class="delegated-pool-summary-text">同仓公共待决池（${esc(ownerHint)}可兜底代批）</span><span class="tag">${esc(delegatedPoolItems.length)}</span></summary>
           <div class="inbox-list" style="margin-top:6px;">${delegatedPoolItems.map(renderWorkspaceItem).join('')}</div>
         </details>
@@ -2522,6 +2544,8 @@ function renderMaintainerInbox(container) {
     html += unassignedPoolCards.map(renderDecisionCard).join('')
   }
 
+  const wasDelegatedOpen = container.querySelector('.delegated-pool-details')?.open === true
+  const wasOutOfScopeOpen = container.querySelector('.out-of-scope-details')?.open === true
   if (delegatedPoolCards.length > 0) {
     const ownerHandles = [...new Set(delegatedPoolCards.flatMap(c => c.routedMaintainers ?? []).map(m => `@${m}`))]
     const ownerHint = ownerHandles.length > 0
@@ -2531,7 +2555,7 @@ function renderMaintainerInbox(container) {
       html += `<div class="delegated-pool-note">当前无直接指派给你的待决事项，下方事项已路由至对应责任人（可展开兜底代批）</div>`
     }
     html += `
-      <details class="compact-details delegated-pool-details">
+      <details class="compact-details delegated-pool-details"${wasDelegatedOpen ? ' open' : ''}>
         <summary><span class="delegated-pool-summary-text">同仓公共待决池（${esc(ownerHint)}可兜底代批）</span><span class="tag">${esc(delegatedPoolCards.length)}</span></summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
           ${delegatedPoolCards.map(renderDecisionCard).join('')}
@@ -2542,7 +2566,7 @@ function renderMaintainerInbox(container) {
 
   if (outOfScopeCards.length > 0) {
     html += `
-      <details class="compact-details" style="margin-top:6px;">
+      <details class="compact-details out-of-scope-details" style="margin-top:6px;"${wasOutOfScopeOpen ? ' open' : ''}>
         <summary>非本人负责目录（只读参考，${esc(outOfScopeCards.length)}）</summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
           ${outOfScopeCards.map(renderDecisionCard).join('')}
@@ -4242,8 +4266,9 @@ function bindGlobalChrome() {
           if (state.personas.length > 0 && state.viewer?.login !== 'zhangyujia77') {
             await refreshAll({ tokenOverride: 'demo-pat-zhangyujia77' })
           }
-          const myFailedPr = (state.items || []).find(i => i.kind === 'pr' && i.ciDiagnosis)
-            ?? (state.items || []).find(i => i.kind === 'pr')
+          const contribItems = state.contributorOverview?.items || []
+          const myFailedPr = contribItems.find(i => i.kind === 'pr' && i.ciDiagnosis)
+            ?? contribItems.find(i => i.kind === 'pr')
           if (myFailedPr) {
             await executeMcpAndEchoChat(
               `@community-collab 拉取我名下 PR #${myFailedPr.number} 的门禁失败归因与修复建议`,
@@ -4271,7 +4296,7 @@ function bindGlobalChrome() {
     try {
       if (/ci|门禁|报错/i.test(text)) {
         const prMatch = /#(\d+)/.exec(text)
-        const fallbackPr = (state.items || []).find(i => i.kind === 'pr' && i.ciDiagnosis) ?? (state.items || []).find(i => i.kind === 'pr')
+        const fallbackPr = (state.contributorOverview?.items || []).find(i => i.kind === 'pr' && i.ciDiagnosis) ?? (state.contributorOverview?.items || []).find(i => i.kind === 'pr')
         const prNumber = prMatch ? Number(prMatch[1]) : fallbackPr?.number
         if (prNumber) {
           await executeMcpAndEchoChat(text, 'community_diagnose_my_pr_ci', { prNumber })

@@ -511,7 +511,11 @@ export class Runtime extends Service implements SourceHost {
         },
       })
       const confirmation = new IssueConfirmation(store, () => commands, message => { ctx.logger.warn('dsh-superagent: %s', message) }, tell, judge, undefined, forges,
-        () => [...policyEngine.serviceRules().rbac.admins, ...policyEngine.serviceRules().rbac.maintainers])
+        () => [...new Set([
+          ...policyEngine.serviceRules().rbac.admins,
+          ...policyEngine.serviceRules().rbac.maintainers,
+          ...(policyEngine.getCompiled().admission?.sigRoster?.maintainers ?? []),
+        ])])
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(),
         isTakenOver: ticketId => policyEngine.isTicketTakenOver(ticketId),
@@ -1411,7 +1415,7 @@ export class Runtime extends Service implements SourceHost {
         reviewRequest: (number, source, replyContext) => { reviews.request(number, source, replyContext) },
         mergePull: (number, actor, source) => policyEngine.withExplicitMandate(
           actor,
-          { targetNumber: number, isPull: true },
+          { ...(source ? { repoKey: forges.get(source)?.repository } : {}), targetNumber: number, isPull: true },
           () => confirmation.mergePull(number, actor, source, policyEngine),
         ),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),

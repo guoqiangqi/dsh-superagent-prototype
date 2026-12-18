@@ -950,7 +950,41 @@ function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string
       }
     },
     'POST dedup/corpus/sync': async () => ({ items: await (runtime.dedup?.syncNow() ?? Promise.resolve([])) }),
-    'POST dedup/corpus/reindex': async () => ({ items: await (runtime.dedup?.reindex() ?? Promise.resolve([])) }),
+    'POST dedup/corpus/reindex': async () => {
+      const items = await (runtime.dedup?.reindex() ?? Promise.resolve([]))
+      // Prune stale pending drafts whose target Issue/PR no longer exists as open in the freshly reindexed corpus
+      // (e.g. after demo stage reset deletes/closes previous issues & PRs).
+      const engine = runtime.policyEngine
+      const corpusSnapshot = runtime.listRecentCorpusItems?.({ limit: 200, includeClosed: true })
+      if (engine && corpusSnapshot) {
+        const openKeys = new Set(
+          corpusSnapshot.items
+            .filter(it => it.state === 'open')
+            .map(it => `${it.pull ? 'pr' : 'issue'}:${it.number}`),
+        )
+        const pendingDrafts = engine.listDrafts('pending', 500)
+        for (const d of pendingDrafts) {
+          const rawNum = d.payload?.targetNumber ?? d.payload?.number
+          const num = typeof rawNum === 'number' ? rawNum : Number(rawNum)
+          if (!Number.isInteger(num) || num <= 0) continue
+          const isPull = Boolean(d.payload?.isPull ?? d.payload?.pull)
+          const key = `${isPull ? 'pr' : 'issue'}:${num}`
+          if (!openKeys.has(key)) {
+            engine.reconcileClosedTarget({
+              ...(typeof d.payload?.source === 'string' && (d.payload.source === 'gitcode' || d.payload.source === 'github')
+                ? { source: d.payload.source }
+                : {}),
+              repo: d.repoKey,
+              targetNumber: num,
+              isPull,
+              state: 'closed',
+              operatorLogin: 'system:corpus-reindex',
+            })
+          }
+        }
+      }
+      return { items }
+    },
     'GET community/insights': ({ query }) => {
       const days = query.days ? Number(query.days) : 7
       return runtime.community?.insights(Number.isFinite(days) ? days : 7) ?? {

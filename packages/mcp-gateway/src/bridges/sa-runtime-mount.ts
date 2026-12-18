@@ -872,11 +872,15 @@ export function createSaPolicyEngineBridgeGatewayHost(
       ? 'needs_info'
       : rawOutcome === 'out_of_scope'
         ? 'out_of_scope'
-        : rawOutcome === 'invalid' || rawOutcome === 'expected_behavior'
-          ? 'invalid'
-          : rawOutcome === 'valid'
-            ? 'valid'
-            : undefined
+        : rawOutcome === 'already_fixed'
+          ? 'already_fixed'
+          : rawOutcome === 'expected_behavior'
+            ? 'expected_behavior'
+            : rawOutcome === 'invalid'
+              ? 'invalid'
+              : rawOutcome === 'valid'
+                ? 'valid'
+                : undefined
     if (!mappedVerdict) return undefined
     const summary = latestVerify.detail?.trim() || undefined
     return { verdict: mappedVerdict, ...(summary ? { summary } : {}) }
@@ -2297,11 +2301,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
         byKey.set(`${sig.kind}:${sig.number}`, sig)
       }
       for (const item of options.listCorpusItems?.() ?? []) {
-        if (item.kind !== 'pr' || isTerminalState(item.state)) continue
+        if (item.kind !== 'pr') continue
         const k = `pr:${item.number}`
         if (byKey.has(k)) continue
         const enriched = attachCiSignals({ kind: 'pr', number: item.number, ...(item.headSha ? { headSha: item.headSha } : {}) }, item.headSha, item.author)
-        if (enriched.ciAutoFixResolved || enriched.ciAutoFixInProgress || enriched.isAgentPr) {
+        if (enriched.isAgentPr || (!isTerminalState(item.state) && (enriched.ciAutoFixResolved || enriched.ciAutoFixInProgress))) {
           byKey.set(k, enriched)
         }
       }
@@ -2376,7 +2380,19 @@ export function createSaPolicyEngineBridgeGatewayHost(
       const forge = options.getForge()
       const allItems = await loadCorpusItemsAsync()
       const check = issueCheckLabels(options.getPrecheckRules?.())
-      const authored = allItems.filter(item => item.author.toLowerCase() === login.toLowerCase())
+      const agentPrNumbers = new Set(
+        options.policyEngine.listDrafts(undefined, 200)
+          .filter(d => Boolean(d.payload?.isAgentPr) && Boolean(d.payload?.isPull ?? d.payload?.pull))
+          .map(d => Number(d.payload?.targetNumber ?? d.payload?.number))
+          .filter(n => Number.isInteger(n) && n > 0),
+      )
+      const authored = allItems.filter(item => {
+        if (item.author.toLowerCase() !== login.toLowerCase()) return false
+        // Exclude bot/agent-created auto-fix PRs from contributor work statuses so the bot PAT account
+        // never sees automated PRs as personal human submissions.
+        if (item.kind === 'pr' && agentPrNumbers.has(item.number)) return false
+        return true
+      })
       // Prioritize open items first, then at most 5 recently closed/merged items so terminal state sync is visible without flooding.
       const openAuthored = authored.filter(i => i.state === 'open').sort(compareWorkItems)
       const closedAuthored = authored.filter(i => isTerminalState(i.state)).sort((a, b) => b.number - a.number).slice(0, 5)
@@ -2516,7 +2532,9 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const issueVerifyRaw = item.kind === 'issue' ? publicVerification(item.number, targetTrace) : undefined
         const issueVerifyVerdict = issueVerifyRaw?.verdict
         const isOutOfScope = issueVerifyVerdict === 'out_of_scope'
-        const isVerifyInvalid = issueVerifyVerdict === 'invalid' || issueVerifyVerdict === 'needs_info'
+        const isAlreadyFixed = issueVerifyVerdict === 'already_fixed'
+        const isExpectedBehavior = issueVerifyVerdict === 'expected_behavior' || issueVerifyVerdict === 'invalid'
+        const isVerifyInvalid = isExpectedBehavior || isAlreadyFixed || issueVerifyVerdict === 'needs_info'
         const documentationIssue = (isVerifyInvalid || isOutOfScope) && isDocumentationIssue({ title: effectiveTitle, labels: effectiveLabels, body: item.body })
         if (item.kind === 'pr') prReviewFeedback = await resolveLiveReview(item.number, targetTrace)
         const checkStatus = !preferLocalCorpus && item.kind === 'pr' && forge?.checkStatus
@@ -2630,8 +2648,12 @@ export function createSaPolicyEngineBridgeGatewayHost(
                     ? '疑似重复单（待确认归并或复议）'
                     : isOutOfScope
                       ? '有效性验证：可能超出本仓范围（待核对归属）'
-                      : isVerifyInvalid
-                        ? (documentationIssue ? '有效性验证：待补充文档依据' : '有效性验证：待补充有效复现依据')
+                      : isAlreadyFixed
+                        ? '有效性验证：主干可能已修复（待核对）'
+                        : isExpectedBehavior
+                          ? '有效性验证：与当前预期行为一致（待确认）'
+                          : isVerifyInvalid
+                            ? (documentationIssue ? '有效性验证：待补充文档依据' : '有效性验证：待补充有效复现依据')
                         : hasPrReviewAction
                           ? '收到 PR 代码评审意见（待你修改处理）'
                           : hasPrReviewApproved

@@ -76,8 +76,16 @@ export async function mergeWithGovernance(
   if (requireCi) {
     const ci = await forge.checkStatus?.(number).catch(() => undefined)
     if (ci?.state !== 'success') {
-      const status = ci?.state === 'failure' ? 'CI 检查未通过' : ci?.state === 'pending' ? 'CI 检查仍在运行中' : '尚未取得有效的 CI 通过结果'
-      return { merged: false, message: `${status}${ci?.detail ? `（${ci.detail}）` : ''}，暂不合入。请在检查通过后重试。` }
+      const docGlobs = compiled?.verification.docOnlyExemptGlobs ?? []
+      let docOnlyExempt = false
+      if (ci?.state !== 'failure' && docGlobs.length > 0) {
+        const changed = await forge.changedPaths(number).catch(() => [] as string[])
+        docOnlyExempt = changed.length > 0 && changed.every(p => matchesAnyGlob(docGlobs, p))
+      }
+      if (!docOnlyExempt) {
+        const status = ci?.state === 'failure' ? 'CI 检查未通过' : ci?.state === 'pending' ? 'CI 检查仍在运行中' : '尚未取得有效的 CI 通过结果'
+        return { merged: false, message: `${status}${ci?.detail ? `（${ci.detail}）` : ''}，暂不合入。请在检查通过后重试。` }
+      }
     }
   }
   if (!policy || !compiled) return forge.merge(number, expectedHeadSha)

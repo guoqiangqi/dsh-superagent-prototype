@@ -219,7 +219,9 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
       comment: async (n, body) => { posted.push({ number: n, body }) },
       updateComment: async () => {},
       addAssignee: async () => {},
-      setLabels: async (n, add) => { if (add) labelsAdded.push({ number: n, add }) },
+      setLabels: async (n, add) => {
+        for (const label of add.split(',').map(s => s.trim()).filter(Boolean)) labelsAdded.push({ number: n, add: label })
+      },
       closeIssue: async () => {},
       closePull: async () => {},
       merge: async () => ({ merged: true }),

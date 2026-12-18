@@ -1690,6 +1690,8 @@ export class PolicyEngineBridge {
         for (const login of [
           ...compiled.service.rbac.admins,
           ...compiled.service.rbac.maintainers,
+          ...(compiled.admission.sigRoster?.maintainers ?? []),
+          ...(compiled.admission.sigRoster?.committers ?? []),
           ...[...compiled.admission.ownersMap.values()].flat(),
         ]) {
           if (login) {
@@ -1878,6 +1880,25 @@ export class PolicyEngineBridge {
             actionKind: kind,
             ...(decision.interceptReason ? { reason: decision.interceptReason } : {}),
           }, last?.targetNumber, last?.isPull)
+        } else if (decision.verdict === 'send_auto' || decision.verdict === 'drop_off') {
+          const binding = this.decisionBinding()
+          const targetNum = binding.targetNumber
+          const isPullFlag = binding.targetKind === 'pr'
+          const scenarioFromTrace = decision.trace.ruleOrScenarioId as ScenarioId | undefined
+          if (decision.verdict === 'send_auto') {
+            recordRecentEgress({
+              deliveryState: 'executed',
+              ...(scenarioFromTrace ? { scenarioId: scenarioFromTrace } : {}),
+              actionKind: kind,
+            }, targetNum, isPullFlag)
+          } else {
+            recordRecentEgress({
+              deliveryState: 'intercepted',
+              reason: 'SCENARIO_OFF',
+              ...(scenarioFromTrace ? { scenarioId: scenarioFromTrace } : {}),
+              actionKind: kind,
+            }, targetNum, isPullFlag)
+          }
         }
         const mappedVerdict = decision.verdict === 'send_auto'
           ? 'allow_auto'
@@ -3283,6 +3304,19 @@ export class PolicyEngineBridge {
       && (!d.payload?.source || d.payload.source === input.source),
     )
     if (existing) return { draftId: existing.draftId, created: false }
+    // Supersede any older pending startPrReview drafts for a previous headSha on the same PR.
+    for (const old of existingList) {
+      if (
+        old.status === 'pending'
+        && old.payload?.op === 'startPrReview'
+        && Number(old.payload?.targetNumber ?? old.payload?.number) === input.number
+        && Boolean(old.payload?.isPull ?? old.payload?.pull)
+        && (!old.payload?.source || old.payload.source === input.source)
+      ) {
+        this.stateStore.updateDraftStatus(old.draftId, 'rejected', 'system:superseded')
+        this.pruneResolvedDraftFromCaches(old.draftId)
+      }
+    }
 
     const compiled = this.getCompiled(repoKey)
     const cleanAssignees = [...new Set(input.assignees.map(x => x.trim()).filter(Boolean))]
@@ -3358,6 +3392,19 @@ export class PolicyEngineBridge {
       && (!d.payload?.source || d.payload.source === input.source),
     )
     if (existing) return { draftId: existing.draftId, created: false }
+    // Supersede any older pending startPrAiCodeUpdate drafts for a previous headSha on the same PR.
+    for (const old of existingList) {
+      if (
+        old.status === 'pending'
+        && old.payload?.op === 'startPrAiCodeUpdate'
+        && Number(old.payload?.targetNumber ?? old.payload?.number) === input.number
+        && Boolean(old.payload?.isPull ?? old.payload?.pull)
+        && (!old.payload?.source || old.payload.source === input.source)
+      ) {
+        this.stateStore.updateDraftStatus(old.draftId, 'rejected', 'system:superseded')
+        this.pruneResolvedDraftFromCaches(old.draftId)
+      }
+    }
 
     const compiled = this.getCompiled(repoKey)
     const cleanAssignees = [...new Set(input.assignees.map(x => x.trim()).filter(Boolean))]
@@ -3436,6 +3483,14 @@ export class PolicyEngineBridge {
       void _at
       return rest
     }
+    const fallbackHit = this.recentEgress.get(`${input.source}:${input.place}:${input.number}`)
+    // When scenarioId is omitted (e.g. explicit `@agent 关闭/拒绝`), a fresh `executed` hit must not be
+    // masked by an unrelated pending draft (such as startAssistedFix or startPrReview) on the same target.
+    if (!input.scenarioId && fallbackHit && nowMs - fallbackHit.at < 15_000 && fallbackHit.deliveryState === 'executed') {
+      const { at: _at, ...rest } = fallbackHit
+      void _at
+      return rest
+    }
     // Fallback to durable SQLite pending drafts for this exact target & scenario
     const pending = this.listDrafts('pending', 100).find(d => {
       const rawTarget = d.payload.targetNumber ?? d.payload.number
@@ -3456,7 +3511,6 @@ export class PolicyEngineBridge {
         routedMaintainers: pending.routedMaintainers,
       }
     }
-    const fallbackHit = this.recentEgress.get(`${input.source}:${input.place}:${input.number}`)
     if (fallbackHit && nowMs - fallbackHit.at < 15_000 && (!input.scenarioId || !fallbackHit.scenarioId || fallbackHit.scenarioId === input.scenarioId)) {
       const { at: _at, ...rest } = fallbackHit
       void _at
@@ -3553,42 +3607,42 @@ export class PolicyEngineBridge {
     const existingSource = existing.payload?.source === 'gitcode' || existing.payload?.source === 'github'
       ? (existing.payload.source as ForgeSource)
       : undefined
-    let auth = this.authorizeAction({
-      actor: { login: input.operatorLogin, isHuman: true },
-      action: 'governance.draft_approve',
-      ...(input.changedPaths?.length ? { changedPaths: input.changedPaths } : {}),
-    }, { repoKey: existing.repoKey })
-    if (!auth.allowed && auth.reasonCode === 'COMMITTER_OUT_OF_PATH_SCOPE' && existingIsPull && existingTargetNum && !input.changedPaths?.length) {
-      const prForge = this.resolveDraftForge(existing.repoKey, existingSource)
-      const fetchedPaths = prForge ? await prForge.changedPaths(existingTargetNum).catch(() => [] as string[]) : []
-      if (fetchedPaths.length > 0) {
-        auth = this.authorizeAction({
-          actor: { login: input.operatorLogin, isHuman: true },
-          action: 'governance.draft_approve',
-          changedPaths: fetchedPaths,
-        }, { repoKey: existing.repoKey })
+    const operatorLower = input.operatorLogin.trim().toLowerCase()
+    const routedToOperator = existing.routedMaintainers.some(m => m.trim().toLowerCase() === operatorLower)
+    const compiledForAuth = this.getCompiled(existing.repoKey)
+    const actorRoleForAuth = this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey)
+    const isKnownCommitter = Boolean(
+      compiledForAuth.admission?.sigRoster?.committers?.some(c => c.trim().toLowerCase() === operatorLower)
+      || actorRoleForAuth.isCommitter
+      || actorRoleForAuth.isMaintainer
+      || (compiledForAuth.egress?.attention?.moduleFallbacks?.['*'] ?? []).some(m => m.trim().toLowerCase() === operatorLower),
+    )
+    const existingOp = typeof existing.payload?.op === 'string' ? existing.payload.op : undefined
+    // Issues have no `changedPaths`, so path-scoped Committers routed to an Issue governance draft
+    // (triage reassignment, doc assisted-fix, dedup, missing-info, auto-response, stale) are authorized.
+    // Likewise, when a Committer is the explicitly assigned responsible owner of a PR, allow them to resolve
+    // owner-targeted startPrReview / startPrAiCodeUpdate proposals without emitting a spurious DENY audit log.
+    const allowRoutedOwnerApproval = routedToOperator && isKnownCommitter && (
+      !existingIsPull || existingOp === 'startPrReview' || existingOp === 'startPrAiCodeUpdate'
+    )
+    if (!allowRoutedOwnerApproval) {
+      let auth = this.authorizeAction({
+        actor: { login: input.operatorLogin, isHuman: true },
+        action: 'governance.draft_approve',
+        ...(input.changedPaths?.length ? { changedPaths: input.changedPaths } : {}),
+      }, { repoKey: existing.repoKey })
+      if (!auth.allowed && auth.reasonCode === 'COMMITTER_OUT_OF_PATH_SCOPE' && existingIsPull && existingTargetNum && !input.changedPaths?.length) {
+        const prForge = this.resolveDraftForge(existing.repoKey, existingSource)
+        const fetchedPaths = prForge ? await prForge.changedPaths(existingTargetNum).catch(() => [] as string[]) : []
+        if (fetchedPaths.length > 0) {
+          auth = this.authorizeAction({
+            actor: { login: input.operatorLogin, isHuman: true },
+            action: 'governance.draft_approve',
+            changedPaths: fetchedPaths,
+          }, { repoKey: existing.repoKey })
+        }
       }
-    }
-    if (!auth.allowed) {
-      const operatorLower = input.operatorLogin.trim().toLowerCase()
-      const routedToOperator = existing.routedMaintainers.some(m => m.trim().toLowerCase() === operatorLower)
-      const compiledForAuth = this.getCompiled(existing.repoKey)
-      const actorRoleForAuth = this.resolveActorRole({ login: input.operatorLogin, isHuman: true }, existing.repoKey)
-      const isKnownCommitter = Boolean(
-        compiledForAuth.admission?.sigRoster?.committers?.some(c => c.trim().toLowerCase() === operatorLower)
-        || actorRoleForAuth.isCommitter
-        || actorRoleForAuth.isMaintainer
-        || (compiledForAuth.egress?.attention?.moduleFallbacks?.['*'] ?? []).some(m => m.trim().toLowerCase() === operatorLower),
-      )
-      // Issues have no `changedPaths`, so path-scoped Committers routed to an Issue governance draft
-      // (triage reassignment, doc assisted-fix, dedup, missing-info, auto-response, stale) must be allowed to resolve it.
-      // Likewise, when a Committer is the explicitly assigned responsible owner of a PR, allow them to resolve
-      // owner-targeted startPrReview / startPrAiCodeUpdate proposals on that PR.
-      const existingOp = typeof existing.payload?.op === 'string' ? existing.payload.op : undefined
-      const allowRoutedOwnerApproval = routedToOperator && isKnownCommitter && (
-        !existingIsPull || existingOp === 'startPrReview' || existingOp === 'startPrAiCodeUpdate'
-      )
-      if (!allowRoutedOwnerApproval) {
+      if (!auth.allowed) {
         return { ok: false, error: `Unauthorized (${auth.reasonCode}): maintainer or admin role required` }
       }
     }
@@ -3602,10 +3656,13 @@ export class PolicyEngineBridge {
     })
     const busy = inFlightDraftResolutions.get(lockKey)
     if (busy) return handled(busy.operator, busy.startedAt, 'processing')
-    if (existing.status !== 'pending') return handled(existing.resolvedBy, existing.resolvedAt, existing.status)
     const claims = [lockKey]
     inFlightDraftResolutions.set(lockKey, { operator: input.operatorLogin, startedAt: new Date().toISOString() })
     try {
+      // Re-read draft status after acquiring lock (closes TOCTOU window across async `changedPaths`).
+      const freshExisting = this.stateStore.listDrafts({ repoKey: existing.repoKey, limit: -1 }).find(d => d.draftId === input.draftId)
+      if (!freshExisting) return { ok: false, error: 'Draft not found' }
+      if (freshExisting.status !== 'pending') return handled(freshExisting.resolvedBy, freshExisting.resolvedAt, freshExisting.status)
 
       const explicitSource = existing.payload.source === 'gitcode' || existing.payload.source === 'github'
         ? (existing.payload.source as ForgeSource)
@@ -3944,7 +4001,7 @@ export class PolicyEngineBridge {
             }
             if (await closeCurrentIfRequested()) return interrupted()
           } else if (op === 'addAssignee' || (!op && existing.kind === 'assign_reviewer')) {
-            const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim()
+            const targetLogin = (input.override?.assigneeLogin ?? (typeof existing.payload.login === 'string' ? existing.payload.login : '')).trim().replace(/^@+/, '')
             if (!targetLogin) {
               return {
                 ok: false,
@@ -3996,6 +4053,18 @@ export class PolicyEngineBridge {
           } else if (op === 'startPrAiCodeUpdate') {
             if (outcome === 'merge_pr_directly') {
               const prItem = await forge.load(targetNumber!, true).catch(() => undefined)
+              const prAuthor = prItem?.user?.login?.trim() ?? ''
+              const isAgentPr = Boolean(
+                (prItem?.head?.ref && /^agent\//i.test(prItem.head.ref))
+                || (prAuthor && forge.login && prAuthor.toLowerCase() === forge.login.toLowerCase()),
+              )
+              if (!isAgentPr && !actorRoleForAuth.isAdmin && prAuthor && prAuthor.toLowerCase() === operatorLower) {
+                return {
+                  ok: false,
+                  code: 'L_SYS_SELF_MERGE_FORBIDDEN',
+                  error: 'L-Sys 红线：禁止非管理员直接合入自己提交的 PR，请由其他责任人或维护者审批合入。',
+                }
+              }
               const expectedHeadSha = (typeof existing.payload.headSha === 'string' && existing.payload.headSha.trim())
                 ? existing.payload.headSha.trim()
                 : prItem?.head?.sha
@@ -4006,7 +4075,7 @@ export class PolicyEngineBridge {
                 ...[...linkedText.matchAll(/\/issues\/(\d+)\b/gi)].map(m => Number(m[1])),
               ])
               const headRefMatch = prItem?.head?.ref
-                ? /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)\b/i.exec(prItem.head.ref)
+                ? /(?:^|[\/_-])(?:code|assisted-(?:gitcode|github))[-_](\d+)(?=$|[^0-9])/i.exec(prItem.head.ref)
                 : null
               if (headRefMatch) linkedSet.add(Number(headRefMatch[1]))
               const linkedIssues = [...linkedSet].filter(n => Number.isInteger(n) && n > 0 && (forge.source === 'gitcode' || n !== targetNumber))
@@ -4021,27 +4090,29 @@ export class PolicyEngineBridge {
               }
               deliveredOp = 'merge'
               const closedIssues: number[] = []
-              for (const issueNum of linkedIssues) {
-                try {
-                  const issueItem = await forge.load(issueNum, false).catch(() => undefined)
-                  if (issueItem && issueItem.state && issueItem.state !== 'open') continue
-                  await forge.comment(
-                    issueNum,
-                    `<!-- dsh-superagent-merge:pr=${targetNumber} -->\n关联 PR #${targetNumber} 已由 @${input.operatorLogin} 直接合入，本 Issue 已自动关闭。`,
-                    false,
-                  ).catch(() => {})
-                  await forge.closeIssue(issueNum, 'completed')
-                  closedIssues.push(issueNum)
-                  this.reconcileClosedTarget({
-                    source: forge.source,
-                    repo: forge.repository || existing.repoKey,
-                    targetNumber: issueNum,
-                    isPull: false,
-                    state: 'closed',
-                    operatorLogin: input.operatorLogin,
-                  })
-                } catch (err) {
-                  this.log(`direct merge PR #${targetNumber}: auto-close linked Issue #${issueNum} failed: ${err instanceof Error ? err.message : String(err)}`)
+              if (!mergeRes.deliveryUnverified) {
+                for (const issueNum of linkedIssues) {
+                  try {
+                    const issueItem = await forge.load(issueNum, false).catch(() => undefined)
+                    if (issueItem && issueItem.state && issueItem.state !== 'open') continue
+                    await forge.closeIssue(issueNum, 'completed')
+                    await forge.comment(
+                      issueNum,
+                      `<!-- dsh-superagent-merge:pr=${targetNumber} -->\n关联 PR #${targetNumber} 已由 @${input.operatorLogin} 直接合入，本 Issue 已自动关闭。`,
+                      false,
+                    ).catch(() => {})
+                    closedIssues.push(issueNum)
+                    this.reconcileClosedTarget({
+                      source: forge.source,
+                      repo: forge.repository || existing.repoKey,
+                      targetNumber: issueNum,
+                      isPull: false,
+                      state: 'closed',
+                      operatorLogin: input.operatorLogin,
+                    })
+                  } catch (err) {
+                    this.log(`direct merge PR #${targetNumber}: auto-close linked Issue #${issueNum} failed: ${err instanceof Error ? err.message : String(err)}`)
+                  }
                 }
               }
               deliveryNote = closedIssues.length > 0
@@ -4143,8 +4214,15 @@ export class PolicyEngineBridge {
         && outcome === 'publish' && isPull && existing.scenarioId === 'intake_coarse_screening'
         && Boolean(deliveredAddLabels?.includes('pr-check-passed'))
         && !deliveredAddLabels?.includes('pr-check-failed')
+      const publishedIssuePass = input.decision === 'approved' && !skipPublicWrite
+        && outcome === 'publish' && !isPull && existing.scenarioId === 'issue_missing_info'
+        && Boolean(deliveredAddLabels?.includes('issue-check-passed'))
+        && !deliveredAddLabels?.includes('issue-check-failed')
+      const publishedAutoResponse = input.decision === 'approved' && !skipPublicWrite
+        && outcome === 'publish' && !isPull && existing.scenarioId === 'issue_auto_response'
+        && op !== 'startAssistedFix'
       // A write already accepted by the host is settled once. Do not dispatch a stale continuation.
-      const shouldUnblock = isFlipUnblock || isRejectedBlockingDraft || publishedPrPass
+      const shouldUnblock = isFlipUnblock || isRejectedBlockingDraft || publishedPrPass || publishedIssuePass || publishedAutoResponse
       const unblocksGate = shouldUnblock && !isFrozen()
       if (shouldUnblock && !unblocksGate) deliveryNote = '平台已确认本次写入，因人工接管未自动续跑后续流程。'
       const formatExecutedAction = (): string => {

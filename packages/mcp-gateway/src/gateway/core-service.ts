@@ -1540,11 +1540,18 @@ export class CommunityMcpGatewayService {
     )
     const structuredReview = this.buildStructuredDraftReview(entry, siblings, compiled, indexedItem)
 
+    const draftOpForStage = typeof entry.payload?.op === 'string' ? entry.payload.op : undefined
+    const effectiveCardStage = (draftOpForStage === 'startPrReview' || draftOpForStage === 'startPrAiCodeUpdate')
+      ? 'P5'
+      : draftOpForStage === 'startAssistedFix'
+        ? 'I2'
+        : (indexedItem ? effectiveItemStage(indexedItem) : isPull ? 'P0' : 'I0')
+
     return {
       cardId: `DRAFT-${entry.actionId}`,
       category: 'held_draft',
       priority: entry.scenarioId === 'pr_ci_diagnosis' ? 'P1' : 'P2',
-      stage: indexedItem ? effectiveItemStage(indexedItem) : isPull ? 'P0' : 'I0',
+      stage: effectiveCardStage,
       title: `${structuredReview.analysis.stepLabel} → ${isPull ? 'PR' : 'Issue'} #${num}${indexedItem?.title ? `：${indexedItem.title}` : ''}`,
       rawEventsCondensed: 1 + siblings.length,
       savedDownstreamRuns: 1 + siblings.length,
@@ -2171,6 +2178,12 @@ export class CommunityMcpGatewayService {
     for (const item of indexed) {
       if (item.state !== 'open' || !item.assignees.some(a => matchesLogin(a, viewer.login, strictCase))) continue
       const label = `${item.kind === 'pr' ? 'PR' : 'Issue'} #${item.number}`
+      const assignedCollab = collabSignalMap.get(`${item.kind}:${item.number}`)
+      const assignedStage = effectiveItemStage(item)
+      const assignedStageLabel = formatWorkflowStageLabel(assignedStage)
+      const sourceText = item.kind === 'pr' && assignedCollab?.isAgentPr
+        ? '来源：Issue 自动修复 PR（AI Bot）'
+        : `来源：平台指派。${item.author ? `提交人 @${item.author}` : '社区投稿'}`
       pushNotice({
         notificationId: `assigned:${item.kind}:${item.number}:${viewer.login.toLowerCase()}`,
         category: 'assigned_to_me',
@@ -2179,8 +2192,9 @@ export class CommunityMcpGatewayService {
         targetKind: item.kind,
         targetNumber: item.number,
         targetTitle: item.title,
+        stage: assignedStage,
         title: `${label} 已指派给你跟进${item.title ? `：${item.title}` : ''}`,
-        summary: `来源：平台指派。${item.author ? `提交人 @${item.author}` : '社区投稿'}，当前阶段 ${item.stage}。`,
+        summary: `${sourceText}，当前阶段 ${assignedStageLabel}。`,
         recommendedAction: item.kind === 'pr'
           ? '请跟进代码评审、门禁检查与合入结论。'
           : '请跟进问题定界、方案确认或关联修复 PR。',
@@ -2253,6 +2267,13 @@ export class CommunityMcpGatewayService {
       const rawItem = indexedMap.get(`${st.kind}:${st.number}`)
       const ts = rawItem?.updatedAt ?? nowIso
 
+      const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
+      if (st.kind === 'pr' && collabForSelf?.isAgentPr) {
+        // Issue auto-fix PRs are opened by the SA bot account (which may share a maintainer PAT).
+        // Never emit fake "你是作者" open or terminal notices to the bot/maintainer account.
+        continue
+      }
+
       if (st.state === 'closed' || st.state === 'merged') {
         const lowerClosedLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
         const isRateLimitAutoClosed = st.state === 'closed' && lowerClosedLabels.includes('rate-limited')
@@ -2288,20 +2309,13 @@ export class CommunityMcpGatewayService {
         continue
       }
 
-      const collabForSelf = collabSignalMap.get(`${st.kind}:${st.number}`)
-      if (st.kind === 'pr' && collabForSelf?.isAgentPr) {
-        // Issue auto-fix PRs are opened by the SA bot account (which may share a maintainer PAT).
-        // They are governed by the PR's assigned responsible owner via maintainer/committer notices,
-        // not as human contributor submissions to the bot account.
-        continue
-      }
       const lowerLabels = (rawItem?.labels ?? []).map(l => l.toLowerCase())
       const hasBlockingLabel = lowerLabels.includes(issueLabels.failed)
         || lowerLabels.includes('pr-check-failed')
         || lowerLabels.includes('needs-human-review')
         || lowerLabels.includes('duplicate')
       const verifyVerdict = st.issueVerification?.verdict?.trim().toLowerCase()
-      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'needs_info' || verifyVerdict === 'needs_more_info'
+      const verifyNeedsAttention = verifyVerdict === 'out_of_scope' || verifyVerdict === 'invalid' || verifyVerdict === 'already_fixed' || verifyVerdict === 'expected_behavior' || verifyVerdict === 'needs_info' || verifyVerdict === 'needs_more_info'
       const auditSource = ctx.recentAuditReceipts.length > 0 ? ctx.recentAuditReceipts : this.host.listAuditReceipts()
       const targetReceipts = auditSource
         .filter(r => r.targetKind === st.kind && r.targetNumber === st.number && (!r.repository || r.repository.toLowerCase() === repo.toLowerCase()))
@@ -2517,7 +2531,7 @@ export class CommunityMcpGatewayService {
         const blockedTitle = lowerLabels.includes('duplicate')
           ? `${label} 命中重复事项`
           : verificationOnly
-            ? `${label} 核验结论：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : '需补充信息'}`
+            ? `${label} 核验结论：${verifyVerdict === 'out_of_scope' ? '可能超出本仓范围' : verifyVerdict === 'already_fixed' ? '主干可能已修复' : (verifyVerdict === 'expected_behavior' || verifyVerdict === 'invalid') ? '与当前设计/预期行为一致' : '需补充信息'}`
             : `${label} 规范检查未通过，需补充`
         pushNotice({
           notificationId: `remediate:${st.kind}:${st.number}:${shortFingerprint([lowerLabels.filter(l => [issueLabels.failed, 'pr-check-failed', 'needs-human-review', 'duplicate'].includes(l)).sort(), verifyVerdict ?? '', hasActiveConfirmBlockReceipt ? latestReviewReceipt!.action : '', hasBlockingLabel || verifyNeedsAttention ? '' : effectiveNoticeStage])}`,
@@ -2540,9 +2554,7 @@ export class CommunityMcpGatewayService {
           repository: repo,
         })
       } else if (willEmitUnblocked) {
-        const issueAwaitingVerify = st.kind === 'issue'
-          && (!st.issueVerification || st.issueVerification.verdict !== 'valid')
-          && (st.stage === 'I0' || st.stage === 'I1')
+        const isIssueUnblock = st.kind === 'issue'
         pushNotice({
           notificationId: `unblocked:${st.kind}:${st.number}`,
           category: 'gate_unblocked_progress',
@@ -2551,13 +2563,13 @@ export class CommunityMcpGatewayService {
           targetKind: st.kind,
           targetNumber: st.number,
           targetTitle: st.title,
-          stage: issueAwaitingVerify ? 'I0' : effectiveNoticeStage,
-          title: issueAwaitingVerify
-            ? `${label} 规范检查通过 · 进入有效性验证`
-            : `${label} 规范检查通过 · ${stageLabel}`,
-          summary: issueAwaitingVerify
-            ? '结论：前置规范检查已通过并放行，将进入有效性验证（沙箱复现 / 依据核验），验证通过后再进入分诊与派单。'
-            : `结论：前置规范检查已通过并放行，已进入 ${stageLabel} 自动推进。`,
+          stage: isIssueUnblock ? 'I0' : 'P0',
+          title: isIssueUnblock
+            ? `${label} 规范检查通过 · 进入有效性核验`
+            : `${label} 前置规范检查通过`,
+          summary: isIssueUnblock
+            ? '结论：前置规范检查已通过并放行，将进入有效性核验（沙箱复现 / 依据核验），核验通过后再进入分诊与派单。'
+            : '结论：PR 前置规范检查已通过并放行，已进入后续同根查重、分诊与代码评审流程。',
           timestamp: ts,
           repository: repo,
         })
@@ -2914,6 +2926,16 @@ export class CommunityMcpGatewayService {
               reasonNotes.push('前置规范检查未通过，待作者补齐必填要素后自动复检')
             } else if (addedLower.has('issue-check-passed') || addedLower.has('pr-check-passed')) {
               reasonNotes.push('前置规范检查已通过，已解锁下游分诊/评审流程')
+            } else if (addedLower.has('needs-confirm') || addedLower.has('needs-confirmation') || addedLower.has('needs-more-info')) {
+              reasonNotes.push('有效性核验待补充复现依据，待作者补充后自动复核')
+            } else if (addedLower.has('confirmed')) {
+              reasonNotes.push('有效性核验通过，已进入分诊派单流程')
+            } else if (addedLower.has('already-fixed')) {
+              reasonNotes.push('核验判定主干可能已修复该问题')
+            } else if (addedLower.has('out-of-scope')) {
+              reasonNotes.push('核验判定该事项可能超出本仓维护范围')
+            } else if (addedLower.has('invalid')) {
+              reasonNotes.push('核验判定与当前预期行为一致或非有效缺陷')
             } else if (addedLower.has('good-first-issue')) {
               reasonNotes.push('已识别为适合新手参与的入门友好任务（GFI）')
             } else if (digest.stateChange?.to === 'merged') {
@@ -3021,7 +3043,7 @@ export class CommunityMcpGatewayService {
           targetKind: 'pr',
           targetNumber: sig.number,
           ...(targetItem?.title ? { targetTitle: targetItem.title } : {}),
-          stage: 'P3',
+          stage: 'P5',
           title: `${label}（Issue 自动修复）AI 代码检视完成 · ${fb.verdictLabel}`,
           summary: `结论：${fb.verdictLabel}｜评审方：${fb.reviewers.join('、')}｜要点：共 ${fb.findingCount} 条检视意见${touchedFiles.length ? `｜涉事位置：${touchedFiles.join(', ')}` : ''}；可在「待决审批」决策是否启动 AI 更新代码。`,
           timestamp: fb.findings[0]?.updatedAt ?? targetItem?.updatedAt ?? nowIso,
@@ -3399,16 +3421,22 @@ export class CommunityMcpGatewayService {
           || rcpt.action === 'resume_takeover'
         ) {
           const isSelf = matchesLogin(rcpt.operatorLogin, viewer.login, strictCase)
+          const actionSummaryLabel = formatGovernanceActionChinese(rcpt.action)
+          const cleanedNote = cleanUserFacingNote(rcpt.platformNote)
+          const cleanDecisionSummary = cleanedNote
+            ? `结论：${actionSummaryLabel}｜${cleanedNote}`
+            : `结论：${actionSummaryLabel}。`
           pushNotice({
             notificationId: `gov-sync:${rcpt.receiptId}`,
             category: 'governance_decision_sync',
             severity: 'info',
             deliveryLevel: isSelf ? 'silent' : 'unread_dot',
+            actionIntent: 'fyi',
             audienceReason: isSelf ? '我的操作留痕' : '同仓维护协同',
             targetKind,
             ...(targetNumber ? { targetNumber } : {}),
-            title: `@${rcpt.operatorLogin} 已完成「${rcpt.stepLabel ?? formatGovernanceActionChinese(rcpt.action)}」（${cleanTargetRef}）`,
-            summary: cleanUserFacingNote(rcpt.platformNote),
+            title: `@${rcpt.operatorLogin} 已完成「${rcpt.stepLabel ?? actionSummaryLabel}」（${cleanTargetRef}）`,
+            summary: cleanDecisionSummary,
             timestamp: rcpt.timestamp,
             repository: repo,
           })
@@ -3548,17 +3576,23 @@ export class CommunityMcpGatewayService {
 
     const compiledPolicyForDraft = this.host.hub.currentPolicy()
     const strictCaseForDraft = compiledPolicyForDraft.admission.sigRoster?.strictCaseGitcodeId ?? true
-    const isRoutedCommitterIssueDraft = !isPull
-      && viewer.role === 'committer'
-      && entry.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCaseForDraft))
-    if (!isRoutedCommitterIssueDraft) {
+    const draftOpName = typeof entry.payload?.op === 'string' ? entry.payload.op : undefined
+    const targetIndexedItem = this.host.listIndexedItems().find(i => i.number === targetNum && (i.kind === 'pr') === isPull)
+    const isAssignedOwner = Boolean(
+      entry.routedMaintainers.some(m => matchesLogin(m, viewer.login, strictCaseForDraft))
+      || targetIndexedItem?.assignees.some(a => matchesLogin(a, viewer.login, strictCaseForDraft)),
+    )
+    const isRoutedCommitterOwnerDraft = viewer.role === 'committer'
+      && isAssignedOwner
+      && (!isPull || draftOpName === 'startPrReview' || draftOpName === 'startPrAiCodeUpdate')
+    if (!isRoutedCommitterOwnerDraft) {
       this.assertAuthorizedForTargetScope(
         viewer,
         targetCtx.changedPaths,
         `审发 ${isPull ? 'PR' : 'Issue'} #${targetNum} 待审草稿`,
       )
     }
-    const mandate = !isRoutedCommitterIssueDraft && targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
+    const mandate = !isRoutedCommitterOwnerDraft && targetCtx.changedPaths.length > 0 && viewer.role !== 'maintainer'
       ? this.assertCanMutateMaintainerDecision(viewer, `审发待审草稿 ${params.actionId}`, targetCtx.changedPaths)
       : preAuthMandate
 
@@ -3736,7 +3770,16 @@ export class CommunityMcpGatewayService {
                             nextStep: params.nextStep,
                           })
                         : undefined))))
-      const noteSuffix = params.note?.trim() ? `（维护者备注：${params.note.trim()}）` : ''
+      // Never leak pre-filled AI execution prompts (`请针对文档类 Issue #...` / `请根据 PR #...`) into user-facing audit notes
+      // or into unrelated outcomes such as `merge_pr_directly`, `skip_ai_code_update`, `decline_assisted_fix`, `skip_ai_review`.
+      const isInstructionPromptNote = (entry.payload.op === 'startAssistedFix' || entry.payload.op === 'startPrAiCodeUpdate')
+        && Boolean(params.note?.trim())
+      const suppressesNoteInReceipt = isInstructionPromptNote
+        || override?.finalOutcome === 'merge_pr_directly'
+        || override?.finalOutcome === 'skip_ai_code_update'
+        || override?.finalOutcome === 'decline_assisted_fix'
+        || override?.finalOutcome === 'skip_ai_review'
+      const noteSuffix = (!suppressesNoteInReceipt && params.note?.trim()) ? `（维护者备注：${params.note.trim()}）` : ''
       const isSkipPublic = Boolean(
         override?.skipPublicWrite
         || override?.finalOutcome === 'skip_publish'

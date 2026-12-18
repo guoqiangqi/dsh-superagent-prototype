@@ -156,16 +156,18 @@ export class GithubForge implements Forge {
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal): Promise<void> {
     const commands = this.call(signal)
-    if (add) {
-      try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`) }
+    const addList = [...new Set(add.split(',').map(s => s.trim()).filter(Boolean))]
+    for (const label of addList) {
+      try { await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${label}`) }
       catch (error) {
         if (!(error instanceof CliError) || (error.code !== 404 && error.code !== 422)) throw error
-        await commands.api('labels', '--method', 'POST', '-f', `name=${add}`, '-f', 'color=ededed', '-f', 'description=Issue content check')
-        await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${add}`)
+        await commands.api('labels', '--method', 'POST', '-f', `name=${label}`, '-f', 'color=ededed', '-f', 'description=Issue content check').catch(() => {})
+        await commands.api(`issues/${number}/labels`, '--method', 'POST', '-f', `labels[]=${label}`)
       }
     }
-    if (remove) {
-      try { await commands.api(`issues/${number}/labels/${encodeURIComponent(remove)}`, '--method', 'DELETE') }
+    const removeList = [...new Set(remove.split(',').map(s => s.trim()).filter(Boolean))]
+    for (const label of removeList) {
+      try { await commands.api(`issues/${number}/labels/${encodeURIComponent(label)}`, '--method', 'DELETE') }
       catch (error) { if (!(error instanceof CliError) || error.code !== 404) throw error }
     }
   }

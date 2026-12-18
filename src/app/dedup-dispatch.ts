@@ -302,10 +302,8 @@ export class DedupDispatch {
       if (item.pull && item.state !== 'open') return false
       if (item.updatedAt && Date.parse(item.updatedAt) < cutoff) return false
       if (item.labels.some(l => config.excludeLabels?.includes(l))) return false
-      if (item.state !== 'open' && item.labels.some(l => {
-        const low = l.toLowerCase()
-        return low === 'rate-limited' || low === dupLabelLower
-      })) return false
+      if (item.labels.some(l => l.toLowerCase() === dupLabelLower)) return false
+      if (item.state !== 'open' && item.labels.some(l => l.toLowerCase() === 'rate-limited')) return false
       return true
     }).slice(0, config.maxCandidates ?? 8)
     if (!candidates.length) {
@@ -632,8 +630,73 @@ export class DedupDispatch {
     }
 
     // Never close/mark current as duplicate of an item that is itself already labeled duplicate (live race guard).
+    // Instead, follow its canonical target (from KV) or fall back to the next non-duplicate candidate so duplicates are not missed.
     const dupLabel = settings.duplicateLabel.toLowerCase()
     if (refreshedTarget.labels.some(label => label.toLowerCase() === dupLabel)) {
+      const priorTargetRec = this.store.get(this.recordKey(forge.source, refreshedTarget.pull, refreshedTarget.number))
+      const canonicalNum = priorTargetRec?.target
+      const fallbackOrder: CorpusItem[] = []
+      const seenFallback = new Set<string>([
+        `${refreshedTarget.pull ? 'pull' : 'issue'}:${refreshedTarget.number}`,
+        `${current.pull ? 'pull' : 'issue'}:${current.number}`,
+      ])
+      if (canonicalNum && canonicalNum > 0) {
+        const canonicalInPool = [...decision.related, ...allCandidates.map(c => c.item)]
+          .find(c => c.pull === refreshedTarget.pull && c.number === canonicalNum)
+        fallbackOrder.push(canonicalInPool ?? {
+          number: canonicalNum,
+          pull: refreshedTarget.pull,
+          title: '',
+          body: '',
+          state: 'open',
+          author: '',
+          labels: [],
+        })
+        seenFallback.add(`${refreshedTarget.pull ? 'pull' : 'issue'}:${canonicalNum}`)
+      }
+      for (const cand of [...decision.related, ...allCandidates.map(c => c.item)]) {
+        const k = `${cand.pull ? 'pull' : 'issue'}:${cand.number}`
+        if (seenFallback.has(k) || cand.pull !== current.pull) continue
+        if (cand.labels.some(l => l.toLowerCase() === dupLabel)) continue
+        seenFallback.add(k)
+        fallbackOrder.push(cand)
+      }
+      for (const cand of fallbackOrder.slice(0, 3)) {
+        try {
+          const loaded = await forge.load(cand.number, cand.pull, this.signal)
+          const candLabels = (loaded.labels ?? []).map(l => l.name)
+          if (candLabels.some(l => l.toLowerCase() === dupLabel)) continue
+          const candState = loaded.state === 'open' ? 'open' : (cand.pull && loaded.merged ? 'merged' : 'closed')
+          if (current.pull && cand.pull && candState !== 'open') continue
+          const refreshedCand: CorpusItem = {
+            ...cand,
+            title: loaded.title || cand.title,
+            body: loaded.body ?? cand.body,
+            state: candState,
+            labels: candLabels,
+          }
+          this.sync.upsertItem(forge, refreshedCand)
+          const redirectedReason = decision.reason
+            ? `${decision.reason}（已自动归并至规范主单 #${refreshedCand.number}）`
+            : `与规范主单 #${refreshedCand.number} 同根重复。`
+          return {
+            ...decision,
+            target: refreshedCand,
+            related: [refreshedCand],
+            reason: redirectedReason,
+            ...(decision.comment ? {
+              comment: decision.verdict === 'related'
+                ? relatedComment({ pull: current.pull, items: [{ item: refreshedCand }], reason: redirectedReason, confidence: decision.confidence })
+                : duplicateComment({
+                    pull: current.pull,
+                    target: refreshedCand,
+                    reason: redirectedReason,
+                    closed: decision.closeCurrent,
+                  }),
+            } : {}),
+          }
+        } catch { /* try next fallback candidate */ }
+      }
       return { verdict: 'accept', confidence: 'low', blocked: false, closeCurrent: false, addDuplicateLabel: false, related: [], reason: decision.reason }
     }
     // Never close an older open item in favor of a newer open item.

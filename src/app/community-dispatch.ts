@@ -660,7 +660,7 @@ export class CommunityDispatch {
     const inputSha256 = copy?.sha256
     const verifyLabels = current.labels
       .map(l => l.trim().toLowerCase())
-      .filter(l => l && !/^(?:(?:kind|area|priority|sig|triage)\/|good-first-issue$|issue-check-(?:passed|failed)$|pr-check-(?:passed|failed)$|needs-more-info$|needs-human-review$|guard-override$|dedup-override$|duplicate$|stale$|verified$|already-fixed$|out-of-scope$|invalid$)/i.test(l))
+      .filter(l => l && !/^(?:(?:kind|area|priority|sig|triage)\/|good-first-issue$|issue-check-(?:passed|failed)$|pr-check-(?:passed|failed)$|needs-more-info$|needs-confirm(?:ation)?$|confirmed$|question$|needs-human-review$|guard-override$|dedup-override$|duplicate$|stale$|verified$|already-fixed$|out-of-scope$|invalid$)/i.test(l))
       .sort()
     const fingerprint = createHash('sha256').update(JSON.stringify([current.title, current.body, verifyLabels, config.sourceAttribution,
       sandboxEnabled, config.sandboxCommand, config.sandboxTimeoutSeconds, inputSha256])).digest('hex')
@@ -905,8 +905,8 @@ export class CommunityDispatch {
       ? plan.labelsToAdd.filter(label => !/^(?:good-first-issue|priority\/|kind\/)/i.test(label))
       : plan.labelsToAdd
 
-    for (const label of labelsToApply) {
-      await forge.setLabels(current.number, label, '', this.signal).catch(() => {})
+    if (labelsToApply.length > 0) {
+      await forge.setLabels(current.number, labelsToApply.join(','), '', this.signal).catch(() => {})
     }
     if (plan.rootCauseComment && !verified) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
@@ -1186,7 +1186,14 @@ export class CommunityDispatch {
         } catch { boundedRerunAllowed = false }
       }
       if (boundedRerunAllowed && forge.rerunFailedChecks) {
-        const triggered = await forge.rerunFailedChecks(number, this.signal).catch(() => false)
+        const rerunFn = () => forge.rerunFailedChecks!(number, this.signal)
+        const triggered = await (this.policyEngine
+          ? this.policyEngine.withExplicitMandate(
+              this.policyEngine.resolveAutomatedPolicyActor(forge.repository, forge.login),
+              { repoKey: forge.repository, targetNumber: number, isPull: true, scenarioId: 'pr_ci_diagnosis' },
+              rerunFn,
+            )
+          : rerunFn()).catch(() => false)
         if (triggered) nextReruns = priorReruns + 1
       }
       const extractedGateRuleId = (() => {
@@ -1497,8 +1504,18 @@ export class CommunityDispatch {
             const comments = await forge.comments(item.number, item.pull, this.signal).catch(() => [] as ForgeComment[])
             await this.publishOnce(forge, item.number, item.pull, comments, STALE_MARKER, effectiveDecision.comment)
           }
-          if (item.pull) await forge.closePull(item.number, this.signal)
-          else await forge.closeIssue(item.number, 'not_planned', this.signal)
+          const runStaleClose = () => item.pull
+            ? forge.closePull(item.number, this.signal)
+            : forge.closeIssue(item.number, 'not_planned', this.signal)
+          if (this.policyEngine) {
+            await this.policyEngine.withExplicitMandate(
+              this.policyEngine.resolveAutomatedPolicyActor(forge.repository, forge.login),
+              { repoKey: forge.repository, targetNumber: item.number, isPull: item.pull, scenarioId: 'stale_lifecycle' },
+              runStaleClose,
+            )
+          } else {
+            await runStaleClose()
+          }
           const delivery = this.policyEngine?.latestEgressForRelay({ source: forge.source, place: kind, number: item.number })
           if (delivery && delivery.deliveryState !== 'executed') continue
           this.corpus.upsert(forge.source, forge.repository, [{ ...item, state: 'closed', updatedAt: nowIso }])
