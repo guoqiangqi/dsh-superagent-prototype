@@ -5,6 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { formatGovernanceReport } from '../analysis/report.ts'
 import { duplicateTargetNoticeComment } from '../plugins/intake-dedup/comment.ts'
+import { automaticScenario, writeReceipt } from './automatic-write.ts'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
@@ -21,7 +22,7 @@ import {
   ForgeCommunityRosterLoader,
   fromSaSettingsV2,
   isSafeRepoRelativePath,
-  normalizePolicyInput,
+  normalizePolicyInput, resolveCommunityRoster,
   parseCommunityPolicyYaml,
   parsePolicyYaml,
   PolicyGatedForge,
@@ -81,8 +82,8 @@ import {
 import { stringify as stringifyYaml } from 'yaml'
 import type { Forge, ForgeComment, ForgeItem, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { KV } from '../kv.ts'
-import type { Settings } from '../policy.ts'
+import { KV, type CommunitySource } from '../kv.ts'
+import { SettingsSchema, type Settings } from '../policy.ts'
 import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
 import { GovernanceSlotAdapters, mergeWithGovernance, type ThirdPartyPluginManifest } from './governance-slot-adapters.ts'
 import {
@@ -135,10 +136,12 @@ export interface PolicyEffectiveView {
   }
   readonly business: CompiledBusinessRules
   readonly effectiveYaml: string
+  readonly communityPolicy?: CommunitySource
   readonly communityYaml: string
   /** Repository-level `.community-workflow/policy.yaml` GitOps sync status (maintained by repo maintainers via PRs). */
   readonly repoPolicy: {
-    readonly path: '.community-workflow/policy.yaml'
+    readonly path: string
+    readonly sourceKind?: 'git' | 'imported' | 'none'
     readonly found: boolean
     readonly branch: string
     readonly commitSha: string
@@ -520,6 +523,7 @@ export class PolicyEngineBridge {
       orgBaseline,
       ...(this.sourceMode === 'repo-strict' ? { initialRepoPolicy: mergedOverlay } : { initialPanelOverlay: mergedOverlay }),
       stateStore: this.stateStore,
+      validateCompiled: candidate => this.projectCompiledBackToStore(candidate, true, true),
       baselineFetcher: {
         reader: {
           readFileAtProtectedSha: async (path, ref) => {
@@ -536,7 +540,7 @@ export class PolicyEngineBridge {
               if ((detail?.status ?? detail?.code) === 404) return undefined
               throw error
             })
-            if (refreshCtx && path === '.community-workflow/policy.yaml' && content !== undefined) {
+            if (refreshCtx && path === this.service.core.getRepoPolicyPath(refreshCtx.repoKey) && content !== undefined) {
               refreshCtx.fetchedYaml = content
             }
             return content
@@ -572,7 +576,9 @@ export class PolicyEngineBridge {
         for (const extraRepo of this.activeRepoKeys()) {
           if (extraRepo === repoKey) continue
           try {
-            this.service.applyPanelPatch({ repoKey: extraRepo, patch: seedPatch, operatorLogin: 'startup-seed' })
+            const local = fromSaSettingsV2(this.toLegacySettingsLike(initialSettings, extraRepo))
+            const service = { ...mergedOverlay.service, rbac: local.service?.rbac ?? {} }
+            this.service.applyPanelPatch({ repoKey: extraRepo, patch: { ...seedPatch, service }, operatorLogin: 'startup-seed' })
           } catch { /* best-effort seed for secondary bound repo */ }
         }
       }
@@ -582,6 +588,19 @@ export class PolicyEngineBridge {
       for (const key of this.activeRepoKeys()) {
         const patch = patches[key.toLowerCase()]
         if (patch) this.service.applyPanelPatch({ repoKey: key, patch, operatorLogin: 'startup-repo-overlay' })
+      }
+    }
+    const paths = this.store.get(KV.policyEngine.repoYamlPaths) ?? {}
+    const imports = this.store.get(KV.policyEngine.importedRepoYamls) ?? {}
+    for (const key of this.activeRepoKeys()) {
+      const path = paths[key.toLowerCase()]
+      if (path) this.service.core.setRepoPolicyPath(key, path)
+      const saved = imports[key.toLowerCase()]
+      if (saved) {
+        const compiled = this.service.core.importRepoYaml({ repoKey: key, yamlText: saved.yaml })
+        this.lastRepoSyncAtByRepo.set(key, saved.importedAt)
+        this.syncCompiledSlotPlugins(compiled)
+        this.syncEffectiveToStore(compiled)
       }
     }
     if (!options.isChildRuntime) {
@@ -666,16 +685,21 @@ export class PolicyEngineBridge {
   evaluateToolGuard(
     execution: { name?: string; arguments?: unknown } | undefined,
     opts?: {
+      readonly repoKey?: string
       readonly ticketId?: string
       readonly sessionRole?: 'orchestrator' | 'worker' | 'subagent' | 'sandbox'
     },
   ): string | undefined {
     if (!execution?.name) return undefined
-    const repoKey = this.currentRepoKey()
+    const worker = opts?.ticketId ? this.store.tickets.get(opts.ticketId) : undefined
+    const source = worker?.channels.find(c => c.source === 'github' || c.source === 'gitcode')?.source
+    const repoKey = opts?.repoKey ?? (source ? this.getForges?.()?.get(source)?.repository : undefined)
+      ?? this.scopeStorage.getStore()?.scope.mandate?.pinnedSnapshot?.repoKey ?? this.currentRepoKey()
     const effectivePolicy = this.service.effectiveWithProvenance(repoKey).compiled
     const takenOver = opts?.ticketId ? this.isTicketTakenOver(opts.ticketId) : false
     const activeScope = this.scopeStorage.getStore()?.scope
     const decision = evaluateMonotonicToolGuard({
+      ...this.policyPaths(repoKey),
       toolName: execution.name,
       arguments: execution.arguments,
       sessionRole: opts?.sessionRole,
@@ -888,9 +912,9 @@ export class PolicyEngineBridge {
   ): PolicyDecisionResult {
     const repoKey = opts?.repoKey?.trim() || this.currentRepoKey()
     const compiled = this.service.effectiveWithProvenance(repoKey).compiled
-    const rawResult = evaluatePolicyDecision(compiled, request, this.service.getCircuitBreaker().snapshot())
+    const rawResult = evaluatePolicyDecision(compiled, { ...request, ...this.policyPaths(repoKey) }, this.service.getCircuitBreaker().snapshot())
     const isRuntime = (opts?.source ?? 'runtime') === 'runtime'
-    const enforced = this.gate3Enforced || this.sourceMode === 'repo-strict'
+    const enforced = this.gate3Enforced || this.sourceMode === 'repo-strict' || this.hasEgressCeiling()
     const isObservePass = isRuntime
       && !enforced
       && (rawResult.verdict === 'record_shadow' || rawResult.verdict === 'hold_draft')
@@ -1074,7 +1098,7 @@ export class PolicyEngineBridge {
     const addCandidate = (raw?: string): void => {
       if (!raw) return
       const trimmed = raw.trim()
-      if (!trimmed || trimmed.includes(':')) return
+      if (!trimmed || /[:@]/.test(trimmed)) return
       if (isSafeRepoRelativePath(trimmed)) paths.add(trimmed)
     }
     const refreshCtx = this.refreshContextStorage.getStore()
@@ -1103,14 +1127,14 @@ export class PolicyEngineBridge {
    * `community_roster` pointing at a repository whitelisted by `L-Org allowed_roster_repos`.
    */
   private async loadSigRosterBundleForRefresh(req: {
+    readonly force?: boolean
     readonly repoKey: string
     readonly targetBranch: string
     readonly baselineCommitSha: string
   }): Promise<SigRosterBundle | undefined> {
     const refreshCtx = this.refreshContextStorage.getStore()
-    const yamlText = refreshCtx ? refreshCtx.fetchedYaml : this.service.core.getRepoYaml(req.repoKey)
-    if (!yamlText?.trim()) return undefined
-
+    const yamlText = refreshCtx && this.service.core.getRepoSourceKind(req.repoKey) !== 'imported'
+      ? refreshCtx.fetchedYaml : refreshCtx?.fetchedYaml ?? this.service.core.getRepoYaml(req.repoKey)
     let rosterCfg: {
       readonly enabled?: boolean
       readonly repo?: string
@@ -1120,8 +1144,8 @@ export class PolicyEngineBridge {
       readonly sig_names?: readonly string[]
     } | undefined
     try {
-      const normalized = normalizePolicyInput(parsePolicyYaml(yamlText))
-      rosterCfg = normalized.v1.admission?.community_roster
+      const normalized = normalizePolicyInput(yamlText ? parsePolicyYaml(yamlText) : undefined)
+      rosterCfg = resolveCommunityRoster(this.service.core.getOrgBaseline(), normalized.v2.service?.rbac)
     } catch {
       return undefined
     }
@@ -1213,7 +1237,7 @@ export class PolicyEngineBridge {
       ? `sig-roster:${branch}`
       : req.baselineCommitSha
     try {
-      const loaded = await loader.loadBundle(rosterSha)
+      const loaded = await loader.loadBundle(rosterSha, req.force)
       if (loaded.error) {
         this.log(`policy-engine: sig_roster load used LKG for ${sourceRepo}: ${loaded.error.message}`)
       }
@@ -1224,14 +1248,17 @@ export class PolicyEngineBridge {
     }
   }
 
-  private toLegacySettingsLike(settings: Settings): Parameters<typeof fromSaSettingsV2>[0] {
+  private toLegacySettingsLike(settings: Settings, key = this.currentRepoKey()): Parameters<typeof fromSaSettingsV2>[0] {
     const mappedSources: Record<string, {
       readonly bots?: readonly { readonly id: string }[]
       readonly fallback?: readonly { readonly id: string }[]
       readonly admins?: readonly { readonly id: string }[]
       readonly maintainers?: readonly { readonly id: string }[]
     }> = {}
+    const bindings = this.boundRepoBindings()
+    const selected = bindings.filter(b => b.repoKey.toLowerCase() === key.toLowerCase()).map(b => b.platform)
     for (const [srcId, srcPolicy] of Object.entries(settings.policy.sources)) {
+      if (bindings.length && !selected.some(id => id === srcId)) continue
       const rec = srcPolicy as Record<string, unknown>
       const bots = Array.isArray(rec.bots) ? rec.bots.filter((x): x is { id: string } => typeof (x as { id?: unknown })?.id === 'string') : []
       const fallback = Array.isArray(rec.fallback) ? rec.fallback.filter((x): x is { id: string } => typeof (x as { id?: unknown })?.id === 'string') : []
@@ -1245,7 +1272,8 @@ export class PolicyEngineBridge {
     }
 
     return {
-      sources: settings.sources,
+      sources: bindings.length ? Object.fromEntries(Object.entries(settings.sources).filter(([source]) =>
+        selected.some(platform => platform === source))) : settings.sources,
       eval: {
         mode: settings.eval.mode,
         timeoutMs: settings.eval.timeoutSeconds * 1000,
@@ -1322,6 +1350,25 @@ export class PolicyEngineBridge {
 
   getSnapshot(repoKey?: string): PolicySnapshot {
     return this.service.getSnapshot(repoKey?.trim() || this.currentRepoKey())
+  }
+
+  /** Legacy installations did not enforce the synthesized window and queue defaults. */
+  configuredGuardLimits(repoKey: string) {
+    const compiled = this.getCompiled(repoKey)
+    const org = this.service.core.getOrgBaseline().defaultService?.ingress?.guard
+    const guard = compiled.service.ingress.guard
+    return {
+      duplicateWindowMinutes: compiled.provenance['service.ingress.guard.duplicate_window_minutes'] === 'l-repo-yaml'
+        ? guard.duplicateWindowMinutes : org?.duplicateWindowMinutes,
+      maxPendingNonMaintainer: compiled.provenance['service.ingress.guard.max_pending_non_maintainer'] === 'l-repo-yaml'
+        ? guard.maxPendingNonMaintainer : org?.maxPendingNonMaintainer,
+    }
+  }
+
+  /** Only an explicit YAML cell can tighten the legacy Source admission matrix. */
+  sourceAdmissionOff(source: string, cell: import('../admission.ts').AdmissionCell): boolean {
+    const key = this.boundRepoBindings().find(binding => binding.platform === source)?.repoKey
+    return this.serviceRules(key).ingress.sourceAdmission.offCells?.includes(cell) ?? false
   }
 
   serviceRules(repoKey?: string): CompiledServiceRules {
@@ -1453,14 +1500,16 @@ export class PolicyEngineBridge {
     mergedNext.version = 2
     const nextOverlayYaml = stringifyYaml(mergedNext)
     const prevOverlayYaml = this.store.get(KV.policyEngine.panelOverlayYaml) ?? stringifyYaml(this.panelOverlayRaw)
-    if (nextOverlayYaml === prevOverlayYaml) return
+    if (nextOverlayYaml === prevOverlayYaml && this.activeRepoKeys().length === 1) return
 
     const targetKeys = this.activeRepoKeys()
     let anyOk = false
     for (const rk of targetKeys) {
       const res = this.service.applyPanelPatch({
         repoKey: rk,
-        patch,
+        patch: rk === this.currentRepoKey() ? patch : {
+          ...patch, service: fromSaSettingsV2(this.toLegacySettingsLike(settings, rk)).service,
+        },
         operatorLogin: 'settings-sync',
       })
       if (res.ok) anyOk = true
@@ -1509,18 +1558,20 @@ export class PolicyEngineBridge {
     }, fn)
   }
 
+  getMaintainerPendingCounts(repoKey = this.currentRepoKey()): Record<string, number> {
+    const counts: Record<string, number> = Object.create(null)
+    for (const draft of this.stateStore.listDrafts({ repoKey, status: 'pending' })) {
+      for (const login of new Set(draft.routedMaintainers ?? [])) counts[login] = (counts[login] ?? 0) + 1
+    }
+    return counts
+  }
+
   /**
-   * Wraps a raw `Forge` with `PolicyGatedForge` (Gate ③) when `gate3Enforced` is active, `sourceMode === 'repo-strict'`,
-   * or an emergency circuit breaker is tripped (so tripped circuits in observe mode still enforce draft/shadow/off).
+   * Keeps one live delegate per Forge so in-flight tasks observe new ceilings, circuits and takeovers.
    * Persists held drafts, shadow records, and intercepts into `SqlitePolicyStateStore` cleanly.
    */
   wrapForge(forge: Forge): Forge {
     this.rawForgeBySource.set(forge.source, forge)
-    const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
-    const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers && !this.getFeatureFlags().livePlatformPermissionCheck) {
-      return forge
-    }
     const cached = this.gatedForgeCache.get(forge)
     if (cached) return cached as unknown as Forge
 
@@ -1530,8 +1581,8 @@ export class PolicyEngineBridge {
       getCompiledPolicy: () => {
         const compiled = this.getCompiled(repoKey)
         const forceAutoScenario = bridge.scopeStorage.getStore()?.forceScenarioAuto
-        if (this.gate3Enforced || this.sourceMode === 'repo-strict') {
-          if (forceAutoScenario) {
+        if (this.gate3Enforced || this.sourceMode === 'repo-strict' || this.hasEgressCeiling()) {
+          if (forceAutoScenario && !this.hasEgressCeiling()) {
             const currentMode = compiled.service.egress.scenarios[forceAutoScenario]
             const circuits = this.service.getCircuitBreaker().snapshot()
             if (currentMode === 'draft' && !circuits.has(`scenario:${forceAutoScenario}`)) {
@@ -1636,8 +1687,7 @@ export class PolicyEngineBridge {
         }
         return true
       },
-      // Maintainer approval quota checks are currently disabled; return empty pending counts so Gate ③ never reroutes or caps approvals by quota.
-      getMaintainerPendingCounts: () => ({}),
+      getMaintainerPendingCounts: () => this.getMaintainerPendingCounts(repoKey),
       getPolicyDiffsSinceSnapshot: (snapshotId) => {
         const matched = this.listRetroactiveDiffs(50, repoKey).filter(r => r.fromSnapshotId === snapshotId)
         return matched.length > 0 ? matched.flatMap(r => [...r.diffs]) : undefined
@@ -1665,6 +1715,8 @@ export class PolicyEngineBridge {
       },
       throwOnIntercept: false,
       onDecision: (decision, kind) => {
+        const receipt = writeReceipt.getStore()
+        if (receipt && decision.verdict !== 'send_auto') receipt.permitted = false
         const nowIso = new Date().toISOString()
         const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
         this.stateStore.appendTrace({ id: `tr_${id}`, repoKey, trace: decision.trace, recordedAt: nowIso })
@@ -1732,7 +1784,10 @@ export class PolicyEngineBridge {
           // Merge PolicyV2 `service.rbac.maintainers` into `routedMaintainers` so repo maintainers always receive
           // drafts in their personal `assigned_to_me` bucket even when repo MAINTAINERS only lists an admin.
           const rbacMaintainers = this.getCompiled(repoKey).service?.rbac?.maintainers ?? []
-          const mergedRouted = [...new Set([...(decision.routedMaintainers ?? []), ...rbacMaintainers].filter(Boolean))]
+          const pending = this.getMaintainerPendingCounts(repoKey)
+          const limit = this.getCompiled(repoKey).egress.attention.maxPendingPerMaintainer
+          const mergedRouted = [...new Set([...(decision.routedMaintainers ?? []),
+            ...rbacMaintainers.filter(login => (pending[login] ?? 0) < limit)].filter(Boolean))]
           this.stateStore.enqueueDraft({
             draftId,
             repoKey,
@@ -1833,7 +1888,15 @@ export class PolicyEngineBridge {
         const val = Reflect.get(target, prop, receiver)
         if (typeof val !== 'function') return val
         return (...args: unknown[]) => {
-          const activeScope = bridge.scopeStorage.getStore()?.scope
+          const scope = bridge.scopeStorage.getStore()?.scope
+          const scenario = automaticScenario.getStore()
+          const activeScope = scenario ? { ...scope, scenarioId: scenario } : scope
+          if (!bridge.gate3Enforced && bridge.sourceMode !== 'repo-strict' && !bridge.hasEgressCeiling()
+            && !bridge.activeTakeoverTickets.size && !bridge.getFeatureFlags().livePlatformPermissionCheck
+            && !bridge.service.getCircuitBreaker().snapshot().size) {
+            const direct = Reflect.get(forge, prop)
+            if (typeof direct === 'function') return Reflect.apply(direct, forge, args)
+          }
           const invoke = () => activeScope
             ? target.withScope(activeScope, () => Promise.resolve((val as (...a: unknown[]) => unknown).apply(target, args)))
             : (val as (...a: unknown[]) => unknown).apply(target, args)
@@ -1912,6 +1975,15 @@ export class PolicyEngineBridge {
     return this.effectiveView()
   }
 
+  burstCeiling(): number | undefined {
+    return this.service.core.getOrgBaseline().lockedFloors?.maxBurstLimitPer10m
+  }
+
+  hasEgressCeiling(): boolean {
+    const ceiling = this.service.core.getOrgBaseline().lockedFloors?.maxEgressMode
+    return ceiling !== undefined && ceiling !== 'auto'
+  }
+
   isGate3Enforced(): boolean {
     return this.gate3Enforced
   }
@@ -1932,7 +2004,10 @@ export class PolicyEngineBridge {
     const pendingDrafts = this.stateStore.listDrafts({ repoKey: targetRepoKey?.trim() ? [repoKey] : this.activeRepoKeys(), status: 'pending' })
     const org = this.service.core.getOrgBaseline()
     const rawSettings = this.store.settings()
+    const rawYaml = this.service.core.getRepoYaml(repoKey)
     const fieldComparisons = computePolicyFieldComparisons(eff.compiled, org, {
+      includeDefaults: true,
+      parsedRepoV2: rawYaml ? normalizePolicyInput(parsePolicyYaml(rawYaml)).v2 : undefined,
       guardEnabled: this.panelOverlayRaw.service?.ingress?.guard?.enabled ?? rawSettings.guard.enabled,
       guardBurst: this.panelOverlayRaw.service?.ingress?.guard?.burst_limit_per_10m ?? rawSettings.guard.burstLimitPerTenMin,
       requireCiForMerge: this.panelOverlayRaw.business?.workflow?.require_ci_for_merge ?? rawSettings.policy.workflow.requireCiForMerge,
@@ -1975,6 +2050,7 @@ export class PolicyEngineBridge {
       },
       business: eff.compiled.business,
       effectiveYaml: eff.effectiveYaml,
+      communityPolicy: this.communitySource(),
       communityYaml: this.communityYaml.trim() ? this.communityYaml : exportCommunityPolicyYaml(org),
       repoPolicy: (() => {
         const rawYaml = this.service.core.getRepoYaml(repoKey)
@@ -1983,7 +2059,8 @@ export class PolicyEngineBridge {
         const nowMs = Date.now()
         const activeCandidatesCount = eff.compiled.admission.candidateCommitters.filter(c => Date.parse(c.expiresAt) > nowMs).length
         return {
-          path: '.community-workflow/policy.yaml' as const,
+          path: this.service.core.getRepoPolicyPath(repoKey),
+          sourceKind: this.service.core.getRepoSourceKind(repoKey),
           found,
           branch: eff.compiled.snapshot.targetBranch,
           commitSha: eff.compiled.snapshot.baselineCommitSha,
@@ -2204,10 +2281,11 @@ export class PolicyEngineBridge {
   /** Projects the active compiled Policy Engine rules (L-Sys / L-Org / L-Repo YAML / fallback) into Settings store so Settings pages stay synced. */
   syncEffectiveToStore(compiled?: CompiledPolicy): void {
     const active = compiled ?? this.service.effectiveWithProvenance(this.currentRepoKey()).compiled
-    this.projectCompiledBackToStore(active, true)
+    if (active.snapshot.repoKey === this.currentRepoKey()) this.projectCompiledBackToStore(active, true)
   }
 
-  private projectCompiledBackToStore(compiled: CompiledPolicy, includeAllLayers = false): void {
+  private projectCompiledBackToStore(compiled: CompiledPolicy, includeAllLayers = false, validateOnly = false): void {
+    if (!validateOnly && compiled.snapshot.repoKey !== this.currentRepoKey()) return
     const current = this.store.settings()
     const shouldSync = (field: string): boolean => includeAllLayers || compiled.provenance[field] === 'panel'
     const next: Settings = {
@@ -2235,6 +2313,13 @@ export class PolicyEngineBridge {
       },
       guard: {
         ...current.guard,
+        ...(includeAllLayers ? {
+          duplicateWindowMinutes: compiled.service.ingress.guard.duplicateWindowMinutes,
+          maxPendingNonMaintainer: compiled.service.ingress.guard.maxPendingNonMaintainer,
+          blockEmptyBody: compiled.service.ingress.guard.blockEmptyBody,
+          minBodyLength: compiled.service.ingress.guard.minBodyLength,
+          blockedLogins: [...compiled.service.ingress.guard.blockedAuthors],
+        } : {}),
         enabled: shouldSync('service.ingress.guard.enabled') ? compiled.service.ingress.guard.enabled : current.guard.enabled,
         trustRoster: shouldSync('service.ingress.guard.trust_roster') ? compiled.service.ingress.guard.trustRoster : current.guard.trustRoster,
         burstLimitPerTenMin: shouldSync('service.ingress.guard.burst_limit_per_10m') ? compiled.service.ingress.guard.burstLimitPer10m : current.guard.burstLimitPerTenMin,
@@ -2245,34 +2330,69 @@ export class PolicyEngineBridge {
       },
       dedup: {
         ...current.dedup,
+        ...(includeAllLayers ? {
+          similarityThreshold: compiled.business.dedup.similarityThreshold,
+          lookbackDays: compiled.business.dedup.lookbackDays,
+          maxCandidates: compiled.business.dedup.maxCandidates,
+          excludeLabels: [...compiled.business.dedup.excludeLabels],
+        } : {}),
         enabled: shouldSync('business.dedup.enabled') ? compiled.business.dedup.enabled : current.dedup.enabled,
       },
       autoResponder: {
         ...current.autoResponder,
+        ...(includeAllLayers ? {
+          confidenceThreshold: compiled.business.issue.autoResponder.confidenceThreshold,
+          maxRefs: compiled.business.issue.autoResponder.maxReferences,
+        } : {}),
         enabled: shouldSync('business.issue.auto_responder.enabled') ? compiled.business.issue.autoResponder.enabled : current.autoResponder.enabled,
         verifyValidity: shouldSync('business.issue.auto_responder.verify_validity') ? compiled.business.issue.autoResponder.verifyValidity : current.autoResponder.verifyValidity,
         sourceAttribution: shouldSync('business.issue.auto_responder.source_attribution') ? compiled.business.issue.autoResponder.sourceAttribution : current.autoResponder.sourceAttribution,
       },
       issueCheck: {
         ...current.issueCheck,
+        ...(includeAllLayers ? {
+          requiredSections: [...compiled.business.issue.check.requiredSections],
+          autoComment: compiled.business.issue.check.autoComment,
+          failedLabel: compiled.business.issue.check.missingInfoLabel,
+        } : {}),
         enabled: shouldSync('business.issue.check.enabled') ? compiled.business.issue.check.enabled : current.issueCheck.enabled,
       },
       triageLabel: {
         ...current.triageLabel,
+        ...(includeAllLayers ? {
+          roster: compiled.business.issue.triageLabel.roster,
+          autoAssign: compiled.business.issue.triageLabel.autoAssign,
+          labelRules: Object.fromEntries(Object.entries(compiled.business.issue.triageLabel.labelRules).map(([k, v]) => [k, [...v]])),
+          defaultLabels: [...compiled.business.issue.triageLabel.defaultLabels],
+        } : {}),
         enabled: shouldSync('business.issue.triage_label.enabled') ? compiled.business.issue.triageLabel.enabled : current.triageLabel.enabled,
       },
       prCheck: {
         ...current.prCheck,
+        ...(includeAllLayers ? {
+          maxDiffLines: compiled.business.prCheck.maxDiffLines,
+          allowedTitlePattern: compiled.business.prCheck.allowedTitlePattern,
+          roster: compiled.business.prCheck.roster,
+        } : {}),
         enabled: shouldSync('business.pr_check.enabled') ? compiled.business.prCheck.enabled : current.prCheck.enabled,
         conflictWarning: shouldSync('business.pr_check.conflict_warning') ? compiled.business.prCheck.conflictWarning : current.prCheck.conflictWarning,
         requireIssueRef: shouldSync('business.pr_check.require_linked_issue') ? compiled.business.prCheck.requireLinkedIssue : current.prCheck.requireIssueRef,
       },
       ciDoctor: {
         ...current.ciDoctor,
+        ...(includeAllLayers ? {
+          autoDiagnoseFailures: compiled.business.ciDoctor.autoDiagnoseFailures,
+          maxLogLines: compiled.business.ciDoctor.maxLogLines,
+          ignoreJobs: [...compiled.business.ciDoctor.ignoreJobs],
+        } : {}),
         enabled: shouldSync('business.ci_doctor.enabled') ? compiled.business.ciDoctor.enabled : current.ciDoctor.enabled,
       },
       stale: {
         ...current.stale,
+        ...(includeAllLayers ? {
+          closePr: compiled.business.stale.closePr,
+          exemptMilestones: [...compiled.business.stale.exemptMilestones],
+        } : {}),
         enabled: shouldSync('business.stale.enabled') ? compiled.business.stale.enabled : current.stale.enabled,
         issueWarnDays: shouldSync('business.stale.days_before_stale') ? compiled.business.stale.daysBeforeStale : current.stale.issueWarnDays,
         issueCloseDays: shouldSync('business.stale.days_before_close') ? compiled.business.stale.daysBeforeClose : current.stale.issueCloseDays,
@@ -2281,6 +2401,15 @@ export class PolicyEngineBridge {
       },
       review: {
         ...current.review,
+        ...(includeAllLayers ? {
+          enabled: compiled.business.review.enabled,
+          autoReviewOnOpen: compiled.business.review.autoReviewOnOpen,
+          incrementalReview: compiled.business.review.incrementalReview,
+          strictMode: compiled.business.review.strictMode,
+          maxFiles: compiled.business.review.maxFiles,
+          ignoreGlobs: [...compiled.business.review.ignoreGlobs],
+          checklist: [...compiled.business.review.checklist],
+        } : {}),
         ownership: shouldSync('business.review.roster') ? compiled.business.review.roster : current.review.ownership,
         ...(shouldSync('service.rbac.maintainers_file') && compiled.service.rbac.maintainersFile
           ? { maintainersFile: compiled.service.rbac.maintainersFile }
@@ -2290,8 +2419,9 @@ export class PolicyEngineBridge {
           : {}),
       },
     }
-    if (JSON.stringify(next) === JSON.stringify(current)) return
-    this.store.saveSettings(next, {
+    const validated = SettingsSchema.parse(next)
+    if (validateOnly || JSON.stringify(validated) === JSON.stringify(current)) return
+    this.store.saveSettings(validated, {
       source: 'internal',
       policyVersion: compiled.snapshot.snapshotId,
       policyChanged: true,
@@ -2299,20 +2429,148 @@ export class PolicyEngineBridge {
     })
   }
 
+  private readonly repoMutationGen = new Map<string, number>()
+  private advance(repo: string): void {
+    this.repoMutationGen.set(repo, (this.repoMutationGen.get(repo) ?? 0) + 1)
+  }
+
+  private policyPaths(repoKey: string) {
+    return { repoPolicyPath: this.service.core.getRepoPolicyPath(repoKey), communityPolicyPath: this.communitySource().path }
+  }
+
+  setRepoPolicyPath(path: string, repoKey = this.currentRepoKey()): void {
+    this.service.core.setRepoPolicyPath(repoKey, path)
+    this.advance(repoKey)
+    this.store.set(KV.policyEngine.repoYamlPaths, {
+      ...this.store.get(KV.policyEngine.repoYamlPaths), [repoKey.toLowerCase()]: path,
+    })
+    this.bumpRevision()
+  }
+
+  importRepoYaml(yamlText: string, operatorLogin: string, repoKey = this.currentRepoKey(), expectedRevision?: number): PanelPatchResult {
+    const conflict = this.revisionConflictError(expectedRevision)
+    if (conflict) return { ok: false, errorCode: 'REVISION_CONFLICT', currentRevision: this.revision, errors: [conflict] }
+    try {
+      const previous = this.getCompiled(repoKey)
+      const importedAt = new Date().toISOString()
+      const revision = this.revision + 1
+      const compiled = this.service.core.importRepoYaml({ repoKey, yamlText }, (candidate, save) => {
+        this.store.atomic(() => {
+          this.store.set(KV.policyEngine.importedRepoYamls, {
+            ...this.store.get(KV.policyEngine.importedRepoYamls), [repoKey.toLowerCase()]: { yaml: yamlText, importedAt, operatorLogin },
+          })
+          this.store.set(KV.policyEngine.revision, revision)
+          this.syncEffectiveToStore(candidate)
+          save()
+        })
+        this.revision = revision
+        this.advance(repoKey)
+      })
+      this.lastRepoSyncAtByRepo.set(repoKey, importedAt)
+      this.lastRepoSyncErrorByRepo.delete(repoKey)
+      this.syncCompiledSlotPlugins(compiled)
+      this.recordPathBDiffIfChanged(repoKey, previous, compiled, importedAt)
+      this.refreshRosters(repoKey)
+      return { ok: true, revision, currentRevision: revision, warnings: compiled.warnings }
+    } catch (error) {
+      return { ok: false, errorCode: 'VALIDATION_FAILED', errors: [String(error)] }
+    }
+  }
+
+  private refreshRosters(repoKey: string): void {
+    if (!this.getForges) return
+    const fetchedYaml = this.service.core.getRepoYaml(repoKey)
+    void this.refreshContextStorage.run({ repoKey, fetchedYaml }, () => this.service.core.refreshImportedRosters(repoKey))
+      .catch(error => this.log('policy-engine: 名册刷新失败，保留已有名册 ' + String(error)))
+  }
+
+  communitySource(): CommunitySource {
+    return this.store.get(KV.policyEngine.communitySource) ?? {
+      path: '.community-workflow/community-policy.yaml', sourceKind: this.communityYaml.trim() ? 'imported' : 'builtin',
+    }
+  }
+
+  private communityGeneration = 0
+  setCommunitySource(source: CommunitySource): void {
+    this.communityGeneration++
+    this.store.set(KV.policyEngine.communitySource, source)
+  }
+
+  async pullCommunity(
+    save: (source: CommunitySource) => void = source => this.setCommunitySource(source),
+    broadcast: (yaml: string) => { ok: boolean; error?: string } = yaml => this.updateCommunityPolicyYaml(yaml, undefined, 'git'),
+  ) {
+    const source = this.communitySource()
+    const gen = ++this.communityGeneration
+    let broadcasting = false
+    try {
+      if (!source.repo) throw new Error('请先配置社区仓库')
+      const forge = this.resolveForgeForRepo(source.repo)
+      if (!forge) throw new Error('社区仓库不可用')
+      const path = forge.repository.toLowerCase() === source.repo.toLowerCase() ? source.path : source.repo + ':' + source.path
+      const yaml = await forge.readFile(path, source.branch)
+      if (gen !== this.communityGeneration) return { ok: false, error: '过期拉取已丢弃' }
+      if (!yaml?.trim()) throw new Error('远端未找到有效社区策略文件 ' + path)
+      broadcasting = true
+      const result = broadcast(yaml)
+      if (!result.ok) throw new Error(result.error)
+      return { ok: true, effective: this.effectiveView() }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err)
+      if (gen === this.communityGeneration || broadcasting) {
+        try { save({ ...source, error }) }
+        catch (failure) { return { ok: false, error: error + '，同步状态保存失败 ' + String(failure) } }
+      }
+      return { ok: false, error }
+    }
+  }
+
+  previewCommunity(yaml: string, repoKey = this.currentRepoKey()) {
+    if (!yaml.trim()) throw new Error('社区策略不能为空')
+    for (const key of this.activeRepoKeys()) this.getCompiled(key)
+    this.getCompiled(repoKey)
+    const { policies, nextOrg } = this.service.core.previewOrgBaseline(yaml)
+    return { policy: policies.get(repoKey)!, standardYaml: exportCommunityPolicyYaml(nextOrg) }
+  }
+
+  communityRollback() {
+    const restore = this.service.core.captureCommunityRollback()
+    const yaml = this.communityYaml
+    const source = this.communitySource()
+    const settings = this.store.settings()
+    const revision = this.revision
+    return () => {
+      this.communityYaml = yaml
+      restore()
+      this.store.set(KV.policyEngine.communityYaml, yaml)
+      this.setCommunitySource(source)
+      this.revision = revision
+      this.store.set(KV.policyEngine.revision, revision)
+      this.store.saveSettings(settings)
+      for (const key of this.activeRepoKeys()) this.syncCompiledSlotPlugins(this.getCompiled(key))
+    }
+  }
+
   updateCommunityPolicyYaml(
     yamlText: string,
     expectedRevision?: number,
+    sourceKind: 'imported' | 'git' = 'imported',
   ): { readonly ok: boolean; readonly errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; readonly currentRevision?: number; readonly error?: string; readonly effective?: PolicyEffectiveView } {
     const conflict = this.revisionConflictError(expectedRevision)
     if (conflict) {
       return { ok: false, errorCode: 'REVISION_CONFLICT', currentRevision: this.revision, error: conflict }
     }
-    const prevYaml = this.communityYaml
-    const res = this.service.core.updateOrgBaselineFromYaml(yamlText)
-    if (!res.ok) {
-      return { ok: false, errorCode: 'VALIDATION_FAILED', currentRevision: this.revision, error: res.error }
-    }
+    try { this.previewCommunity(yamlText) }
+    catch (err) { return { ok: false, errorCode: 'VALIDATION_FAILED', error: String(err) } }
+    const rollback = this.communityRollback()
     try {
+      const res = this.service.core.updateOrgBaselineFromYaml(yamlText)
+      if (!res.ok) throw new Error(res.error)
+      for (const key of this.activeRepoKeys()) {
+        this.advance(key)
+        this.syncCompiledSlotPlugins(this.getCompiled(key))
+      }
+      this.setCommunitySource({ ...this.communitySource(), sourceKind, syncedAt: new Date().toISOString(), error: undefined })
       this.communityYaml = yamlText
       this.store.set(KV.policyEngine.communityYaml, yamlText)
       this.syncEffectiveToStore()
@@ -2321,8 +2579,7 @@ export class PolicyEngineBridge {
       return { ok: true, currentRevision: this.revision, effective: this.effectiveView() }
     } catch (err) {
       // Atomic rollback of L-Org baseline on persistence error.
-      this.communityYaml = prevYaml
-      if (prevYaml.trim()) this.service.core.updateOrgBaselineFromYaml(prevYaml)
+      rollback()
       return {
         ok: false,
         errorCode: 'VALIDATION_FAILED',
@@ -2483,7 +2740,7 @@ export class PolicyEngineBridge {
 
   async refreshBaseline(params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
     const repoKey = params?.repoKey?.trim() || this.currentRepoKey()
-    const flight = JSON.stringify([repoKey, params?.targetBranch, params?.baselineCommitSha, !params?.repoKey])
+    const flight = JSON.stringify([repoKey, this.service.core.getRepoPolicyPath(repoKey), this.repoMutationGen.get(repoKey), params?.targetBranch, params?.baselineCommitSha, !params?.repoKey])
     const running = this.pendingRefreshes.get(flight)
     if (running) return running
     const request = this.refreshProtectedRepo(repoKey, params).finally(() => this.pendingRefreshes.delete(flight))
@@ -2494,12 +2751,17 @@ export class PolicyEngineBridge {
   private readonly pendingRefreshes = new Map<string, Promise<PolicyRefreshResult>>()
 
   private async refreshProtectedRepo(repoKey: string, params?: { readonly repoKey?: string; readonly targetBranch?: string; readonly baselineCommitSha?: string; readonly force?: boolean }): Promise<PolicyRefreshResult> {
-    const revBefore = this.revision
+    const current = this.service.core.beginRefresh(repoKey)
+    const gen = this.repoMutationGen.get(repoKey)
+    const stale = (): PolicyRefreshResult => ({
+      compiled: this.getCompiled(repoKey), usedFallback: true, changed: false, changedDomains: [], error: new Error('过期拉取已丢弃'),
+    })
     const prevYaml = this.service.core.getRepoYaml(repoKey)
     let prevCompiled: CompiledPolicy | undefined
     try { prevCompiled = this.service.getCompiled(repoKey) } catch { prevCompiled = undefined }
     if (params?.force) this.detectedBranchByRepo.delete(repoKey)
     const targetBranch = await this.resolveDefaultBranchForRepo(repoKey, params?.targetBranch)
+    if (!current() || gen !== this.repoMutationGen.get(repoKey)) return stale()
     const baselineCommitSha = params?.baselineCommitSha ?? `protected:${targetBranch}:${Date.now()}`
     const refreshCtx: { readonly repoKey: string; fetchedYaml?: string } = { repoKey }
     const res = await this.refreshContextStorage.run(refreshCtx, () =>
@@ -2510,6 +2772,14 @@ export class PolicyEngineBridge {
         force: params?.force,
       }),
     )
+    if (!current() || gen !== this.repoMutationGen.get(repoKey)) return stale()
+    if (!res.usedFallback) {
+      const imports = this.store.get(KV.policyEngine.importedRepoYamls)
+      if (imports?.[repoKey.toLowerCase()]) {
+        delete imports[repoKey.toLowerCase()]
+        this.store.set(KV.policyEngine.importedRepoYamls, imports)
+      }
+    }
     const nowIso = new Date().toISOString()
     this.lastRepoSyncAtByRepo.set(repoKey, nowIso)
     this.lastRepoSyncErrorByRepo.set(repoKey, res.usedFallback && res.error ? res.error.message : undefined)
@@ -2523,7 +2793,7 @@ export class PolicyEngineBridge {
     // Only project back to Store.settings() when remote `.community-workflow/policy.yaml` actually appeared,
     // changed, or was removed (never when a concurrent local `settings.pause()` / `settings.save()` raced
     // with an in-flight baseline fetch on a repo with no policy YAML change).
-    if (repoYamlChanged && this.revision === revBefore && repoKey === this.currentRepoKey()) {
+    if (repoYamlChanged) {
       this.syncEffectiveToStore(this.service.getCompiled(repoKey))
       this.bumpRevision()
     }
@@ -3011,7 +3281,7 @@ export class PolicyEngineBridge {
   }): RelayEgressState | undefined {
     const hasActiveCircuits = this.service.getCircuitBreaker().snapshot().size > 0
     const hasActiveTakeovers = this.activeTakeoverTickets.size > 0
-    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !hasActiveCircuits && !hasActiveTakeovers && !this.getFeatureFlags().livePlatformPermissionCheck) {
+    if (!this.gate3Enforced && this.sourceMode !== 'repo-strict' && !this.hasEgressCeiling() && !hasActiveCircuits && !hasActiveTakeovers && !this.getFeatureFlags().livePlatformPermissionCheck) {
       return undefined
     }
     const nowMs = Date.now()

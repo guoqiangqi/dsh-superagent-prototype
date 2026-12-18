@@ -47,9 +47,12 @@ export function evaluateGuard(input: {
   isEdit?: boolean
   autoCloseOnRateLimit?: boolean
   profile: DeveloperProfileRecord
-  settings: GuardSettings
+  settings: GuardSettings & { maxBurstLimitPerTenMin?: number }
 }): GuardDecision {
   const { title, body, pull, isComment = false, isEdit = false, profile, settings } = input
+  if (settings.blockedLogins?.some(id => id.toLowerCase() === profile.login.toLowerCase())) {
+    return { outcome: 'spam', blocked: true, quarantine: true, reason: '账号受入口策略限制' }
+  }
   const combined = `${title}\n${body}`.trim()
 
   // 1. Prompt-injection detection (blocks automated LLM execution & flags for human review)
@@ -73,6 +76,10 @@ export function evaluateGuard(input: {
         }
       }
     }
+  }
+
+  if (!isComment && ((settings.blockEmptyBody && !body.trim()) || body.trim().length < (settings.minBodyLength ?? 0))) {
+    return { outcome: 'spam', blocked: true, quarantine: true, reason: '正文未达到仓库最低长度要求' }
   }
 
   // 2. Spam / link-flood detection
@@ -107,7 +114,8 @@ export function evaluateGuard(input: {
   const mult = rateMultiplier(profile.trustTier)
   if (!isEdit && Number.isFinite(mult)) {
     const effectiveHourly = Math.max(1, Math.floor(settings.rateLimitPerHour * mult))
-    const effectiveBurst = Math.max(1, Math.floor(settings.burstLimitPerTenMin * mult))
+    const effectiveBurst = Math.min(settings.maxBurstLimitPerTenMin ?? Infinity,
+      Math.max(1, Math.floor(settings.burstLimitPerTenMin * mult)))
     if (profile.burstCount > effectiveBurst || profile.windowCount > effectiveHourly) {
       const reason = `账号 @${profile.login}（画像等级：${profile.trustTier}，信用分：${profile.score}）短时间内提交频率超出限额（10 分钟内 ${profile.burstCount}/${effectiveBurst}，1 小时内 ${profile.windowCount}/${effectiveHourly}）。`
       const willAutoClose = Boolean(input.autoCloseOnRateLimit)

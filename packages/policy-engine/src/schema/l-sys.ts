@@ -58,6 +58,12 @@ export function isSafeRepoRelativePath(value: string): boolean {
   return true
 }
 
+/** A policy path is always local. Forge reserves ":" and "@" for roster references. */
+export function isSafeRepoPolicyPath(value: string): boolean {
+  return typeof value === 'string' && value === value.trim() && isSafeRepoRelativePath(value)
+    && !/[:@\x00-\x1f\x7f]/.test(value) && /\.ya?ml$/i.test(value)
+}
+
 const FORBIDDEN_TUNING_RULES: Readonly<Partial<Record<TuningAdviceAction, string>>> = Object.freeze({
   skip_sha_hardware_verification: 'L-SYS-VERIFY-01: P8 commit-tree SHA 4-element hardware verification cannot be bypassed',
   grant_sandbox_write_token: 'L-SYS-SANDBOX-01: Execution sandbox and plugins must hold zero platform write tokens',

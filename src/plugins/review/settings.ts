@@ -29,6 +29,13 @@ export const DEFAULT_REVIEW_AGENTS = [
 ] as const
 
 export const ReviewSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  autoReviewOnOpen: z.boolean().optional(),
+  incrementalReview: z.boolean().optional(),
+  strictMode: z.boolean().optional(),
+  maxFiles: z.number().int().nonnegative().optional(),
+  ignoreGlobs: z.array(z.string()).optional(),
+  checklist: z.array(z.string()).optional(),
   when: z.array(z.enum(['pr_bound', 'head_advanced'])).min(1).default(['pr_bound', 'head_advanced']),
   ownership: z.enum(['owners', 'maintainers', 'either']).default('either'),
   /** Legacy fallback path used when the Source does not configure `ownersFile`. */

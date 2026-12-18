@@ -14,10 +14,7 @@ import { formatProjectDisplayName, formatProjectOptionLabel, formatProjectRepos,
 import {
   computeLineDiff,
   extractDraftPreview,
-  mergeCommunityYamlFromForm,
-  resolveGroupProvenance,
   splitCsv,
-  type CommunityFormState,
   type EgressMode,
 } from './policy-center-utils.ts'
 import { usePanel } from './provider.tsx'
@@ -414,72 +411,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
-  // L-Org Community Floors & Fallback Defaults form state (`community-policy.yaml`)
   const [communityYaml, setCommunityYaml] = useState('')
-  const [orgForm, setOrgForm] = useState<CommunityFormState>({
-    communityName: 'default-community',
-    allowedRepos: 'cann/community',
-    lockedAdmins: '',
-    maxEgressMode: '',
-    maxBurst: '',
-    enforceRequireCiForMerge: true,
-    enforceGuardEnabled: true,
-    defGuardEnabled: true,
-    defGuardBurst: '10',
-    defGuardRoster: 'either',
-    defMaxPending: '5',
-    defScenarios: {},
-    defDedupEnabled: true,
-    defDedupThreshold: '0.78',
-    defIssueCheckEnabled: true,
-    defPrCheckEnabled: true,
-    defVerifyEnabled: false,
-    defVerifyValidity: false,
-    defVerifyAttribution: false,
-    defTriageEnabled: false,
-    defWfRoster: 'maintainers',
-    defWfPrByPath: true,
-    defWfFallbackRoot: true,
-    defWfRequireCi: true,
-    defRevEnabled: true,
-    defRevRoster: 'owners',
-    defRevMaxFiles: '50',
-    defCiEnabled: false,
-    defStaleEnabled: false,
-    defStaleDays: '60',
-    defStaleCloseDays: '14',
-  })
-  const [savedOrgSnapshot, setSavedOrgSnapshot] = useState('')
-
-  // Legacy sa-panel inline override state (only rendered when repo explicitly uses `sa-panel`)
-  const [repoAdmins, setRepoAdmins] = useState('')
-  const [repoMaintainers, setRepoMaintainers] = useState('')
-  const [repoMaintFile, setRepoMaintFile] = useState('MAINTAINERS')
-  const [repoOwnersFile, setRepoOwnersFile] = useState('OWNERS')
-  const [guardEnabled, setGuardEnabled] = useState(true)
-  const [guardRoster, setGuardRoster] = useState<'none' | 'maintainers' | 'owners' | 'either'>('either')
-  const [guardBurst, setGuardBurst] = useState('10')
-  const [scenarios, setScenarios] = useState<Record<string, EgressMode>>({})
-  const [maxPending, setMaxPending] = useState('5')
-  const [dedupEnabled, setDedupEnabled] = useState(true)
-  const [dedupThreshold, setDedupThreshold] = useState('0.78')
-  const [checkEnabled, setCheckEnabled] = useState(true)
-  const [prCheckEnabled, setPrCheckEnabled] = useState(true)
-  const [verifyEnabled, setVerifyEnabled] = useState(false)
-  const [verifyValidity, setVerifyValidity] = useState(false)
-  const [verifyAttribution, setVerifyAttribution] = useState(false)
-  const [triageEnabled, setTriageEnabled] = useState(false)
-  const [wfRoster, setWfRoster] = useState<'maintainers' | 'owners' | 'either'>('maintainers')
-  const [wfPrByPath, setWfPrByPath] = useState(true)
-  const [wfFallbackRoot, setWfFallbackRoot] = useState(true)
-  const [wfRequireCi, setWfRequireCi] = useState(true)
-  const [revEnabled, setRevEnabled] = useState(true)
-  const [revRoster, setRevRoster] = useState<'maintainers' | 'owners' | 'either'>('owners')
-  const [revMaxFiles, setRevMaxFiles] = useState('50')
-  const [ciEnabled, setCiEnabled] = useState(false)
-  const [staleEnabled, setStaleEnabled] = useState(false)
-  const [staleDays, setStaleDays] = useState('60')
-  const [staleCloseDays, setStaleCloseDays] = useState('14')
+  const [communityRepo, setCommunityRepo] = useState('')
+  const [branch, setBranch] = useState('')
+  const [communityPath, setCommunityPath] = useState('')
+  const [repoPath, setRepoPath] = useState('')
+  const [level, setLevel] = useState<'community' | 'repo'>('repo')
 
   // YAML workbench
   const [candidateYaml, setCandidateYaml] = useState('')
@@ -519,77 +456,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     setBusinessGroup(next.businessGroup)
   }, [targetTab])
 
-  const hydrateForms = (eff: EffectiveData) => {
-    const org = eff.orgBaseline
-    const d = org?.defaults
-    const nextOrg: CommunityFormState = {
-      communityName: org?.communityName ?? 'default-community',
-      allowedRepos: (org?.allowedRosterRepos ?? []).join(', '),
-      lockedAdmins: (org?.lockedFloors?.lockedAdmins ?? []).join(', '),
-      maxEgressMode: org?.lockedFloors?.maxEgressMode ?? '',
-      maxBurst: org?.lockedFloors?.maxBurstLimitPer10m !== undefined ? String(org.lockedFloors.maxBurstLimitPer10m) : '',
-      enforceRequireCiForMerge: org?.lockedFloors?.requireCiForMerge ?? true,
-      enforceGuardEnabled: org?.lockedFloors?.enforceGuardEnabled ?? true,
-      defGuardEnabled: d?.guard?.enabled ?? true,
-      defGuardBurst: String(d?.guard?.burstLimitPer10m ?? 10),
-      defGuardRoster: d?.guard?.trustRoster ?? 'either',
-      defMaxPending: String(d?.maxPendingPerMaintainer ?? 5),
-      defScenarios: { ...(d?.scenarios ?? {}) },
-      defDedupEnabled: d?.dedup?.enabled ?? true,
-      defDedupThreshold: String(d?.dedup?.similarityThreshold ?? 0.78),
-      defIssueCheckEnabled: d?.issueCheck?.enabled ?? true,
-      defPrCheckEnabled: d?.prCheck?.enabled ?? true,
-      defVerifyEnabled: d?.autoResponder?.enabled ?? false,
-      defVerifyValidity: d?.autoResponder?.verifyValidity ?? false,
-      defVerifyAttribution: d?.autoResponder?.sourceAttribution ?? false,
-      defTriageEnabled: d?.triageLabel?.enabled ?? false,
-      defWfRoster: d?.workflow?.roster ?? 'maintainers',
-      defWfPrByPath: d?.workflow?.prByPath ?? true,
-      defWfFallbackRoot: d?.workflow?.fallbackToRoot ?? true,
-      defWfRequireCi: d?.workflow?.requireCiForMerge ?? true,
-      defRevEnabled: d?.review?.enabled ?? true,
-      defRevRoster: d?.review?.roster ?? 'owners',
-      defRevMaxFiles: String(d?.review?.maxFiles ?? 50),
-      defCiEnabled: d?.ciDoctor?.enabled ?? false,
-      defStaleEnabled: d?.stale?.enabled ?? false,
-      defStaleDays: String(d?.stale?.daysBeforeStale ?? 60),
-      defStaleCloseDays: String(d?.stale?.daysBeforeClose ?? 14),
-    }
-    setOrgForm(nextOrg)
-    setSavedOrgSnapshot(JSON.stringify(nextOrg))
-
-    const svc = eff.service
-    const biz = eff.business
-    setRepoAdmins((svc.rbac?.admins ?? []).join(', '))
-    setRepoMaintainers((svc.rbac?.maintainers ?? []).join(', '))
-    setRepoMaintFile(svc.rbac?.maintainersFile ?? 'MAINTAINERS')
-    setRepoOwnersFile(svc.rbac?.ownersFile ?? 'OWNERS')
-    setGuardEnabled(svc.ingress?.guard?.enabled ?? true)
-    setGuardRoster(svc.ingress?.guard?.trustRoster ?? 'either')
-    setGuardBurst(String(svc.ingress?.guard?.burstLimitPer10m ?? 10))
-    setScenarios({ ...(svc.egress?.scenarios ?? {}) })
-    setMaxPending(String(svc.egress?.attention?.maxPendingPerMaintainer ?? 5))
-    setDedupEnabled(biz.dedup?.enabled ?? true)
-    setDedupThreshold(String(biz.dedup?.similarityThreshold ?? 0.78))
-    setCheckEnabled(biz.issue?.check?.enabled ?? true)
-    setPrCheckEnabled(biz.prCheck?.enabled ?? true)
-    setVerifyEnabled(biz.issue?.autoResponder?.enabled ?? false)
-    setVerifyValidity(biz.issue?.autoResponder?.verifyValidity ?? false)
-    setVerifyAttribution(biz.issue?.autoResponder?.sourceAttribution ?? false)
-    setTriageEnabled(biz.issue?.triageLabel?.enabled ?? false)
-    setWfRoster(biz.workflow?.roster ?? 'maintainers')
-    setWfPrByPath(biz.workflow?.prByPath ?? true)
-    setWfFallbackRoot(biz.workflow?.fallbackToRoot ?? true)
-    setWfRequireCi(biz.workflow?.requireCiForMerge ?? true)
-    setRevEnabled(biz.review?.enabled ?? true)
-    setRevRoster(biz.review?.roster ?? 'owners')
-    setRevMaxFiles(String(biz.review?.maxFiles ?? 50))
-    setCiEnabled(biz.ciDoctor?.enabled ?? false)
-    setStaleEnabled(biz.stale?.enabled ?? false)
-    setStaleDays(String(biz.stale?.daysBeforeStale ?? 60))
-    setStaleCloseDays(String(biz.stale?.daysBeforeClose ?? 14))
-  }
-
   const reload = useCallback(async (targetProject?: string, limitOverride?: 30 | 100, targetRepoKey?: string) => {
     const proj = targetProject ?? inspectedProject
     const lim = limitOverride ?? auditLimit
@@ -608,7 +474,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       setAudit(aud)
       setCriteria(pending)
       setProjects(list.items)
-      hydrateForms(eff)
+      setCommunityRepo(eff.communityPolicy?.repo ?? '')
+      setBranch(eff.communityPolicy?.branch ?? '')
+      setCommunityPath(eff.communityPolicy?.path ?? '.community-workflow/community-policy.yaml')
+      setRepoPath(eff.repoPolicy.path)
+      setValidation(undefined)
+      setShowYamlDiff(false)
       setCandidateYaml(eff.repoPolicy?.rawYaml || eff.effectiveYaml)
       setCommunityYaml(eff.communityYaml)
     } catch (err) {
@@ -624,9 +495,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   /** Zero-reload switch of the currently inspected repository inside Policy Center (with unsaved-edit protection). */
   const inspectRepo = (projectId: string, repoKey?: string) => {
     if (projectId === inspectedProject && repoKey === inspectedRepoKey) return
-    if (savedOrgSnapshot && JSON.stringify(orgForm) !== savedOrgSnapshot) {
-      if (!window.confirm('当前社区策略表单有未保存修改，切换仓库将放弃这些修改，确认继续？')) return
-    }
+    if (busy) return
+    setEffective(undefined)
     ++requestId.current
     setCriteria(undefined)
     setAudit(undefined)
@@ -657,7 +527,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
 
   const changeMode = async (patch: { sourceMode?: 'sa-panel' | 'hybrid' | 'repo-strict'; gate3Enforced?: boolean }) => {
     if (patch.gate3Enforced === false && effective?.gate3Enforced) {
-      if (!window.confirm('关闭 AI 外发拦截后，所有草稿/影子场景将不再拦截外发，确认关闭？')) return
+      if (!window.confirm('关闭常规外发拦截？社区硬上限、严格模式与熔断仍然生效。')) return
     }
     if (patch.sourceMode && patch.sourceMode !== effective?.sourceMode) {
       const modeDesc = patch.sourceMode === 'repo-strict'
@@ -665,7 +535,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         : patch.sourceMode === 'hybrid'
           ? '仓库 YAML 优先（推荐）'
           : '面板兼容模式'
-      if (!window.confirm(`确认将「${formatPolicyRepo(effective?.repoKey) || inspectedProject}」的策略来源切换为「${modeDesc}」？`)) return
+      if (!window.confirm(`确认将当前项目（全部绑定仓库）的策略来源切换为「${modeDesc}」？`)) return
     }
     setBusy(true); setError(''); setNotice('')
     try {
@@ -689,11 +559,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     try {
       const res = await call('POST policy/refresh', {
         project: inspectedProject,
-        body: { force: true, ...(inspectedRepoKey ? { repoKey: inspectedRepoKey } : {}) },
+        body: { force: true, repoKey: inspectedRepoKey || effective?.repoKey },
       })
+      if (res.usedFallback) throw new Error(res.error || '回退上次有效快照')
       setEffective(res.effective)
       setCandidateYaml(res.effective.repoPolicy?.rawYaml || res.effective.effectiveYaml)
-      setNotice(res.usedFallback ? `回退上次有效快照：${res.error ?? ''}` : `${t('policyCenterRefreshed')} (${res.changedDomains.join(', ') || '无变更'})`)
+      setNotice(`${t('policyCenterRefreshed')} (${res.changedDomains.join(', ') || '无变更'})`)
       await reload(inspectedProject, undefined, inspectedRepoKey)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -703,96 +574,97 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const refreshAllBaselines = async () => {
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await call('POST policy/refresh-all')
+      const res = await call('POST policy/refresh-all', { project: inspectedProject })
       const found = res.items.filter(item => item.found).length
-      setNotice(t('policyCenterRefreshAllDone', { count: res.items.length, found }))
-      await reload(inspectedProject)
+      const issues = [res.communitySync?.error, ...res.items.map(item => item.error)].filter(Boolean)
+      setNotice([t('policyCenterRefreshAllDone', { count: res.items.length, found }), ...issues].join(' · '))
+      if (!issues.length) await reload(inspectedProject)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
   }
 
-  const saveModulePatch = async (patch: Record<string, unknown>) => {
+  const repoKey = inspectedRepoKey ?? effective?.repoKey
+  const applyYaml = async (org: boolean, yaml: string) => {
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await call('POST policy/apply-patch', {
-        project: inspectedProject,
-        body: {
-          patch,
-          operatorLogin: panelOperator,
-          ...(effective ? { expectedRevision: effective.revision } : {}),
-        },
-      })
-      if (!res.ok) {
-        if (res.errorCode === 'REVISION_CONFLICT') { setError(t('policyCenterRevisionConflict')); await reload(inspectedProject) }
-        else setError(res.errors?.join('; ') ?? res.errorCode ?? 'Save failed')
-        return
-      }
-      setNotice(t('policyCenterModuleSaved'))
-      await reload(inspectedProject)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally { setBusy(false) }
-  }
-
-  const saveCommunityYaml = async (explicitYaml?: string) => {
-    const yamlToSave = explicitYaml ?? mergeCommunityYamlFromForm(communityYaml, orgForm)
-    const repoCount = Math.max(1, projects.length || 1)
-    if (repoCount > 1) {
-      if (!window.confirm(`确认保存社区底线与兜底规则，并同步广播至全部 ${repoCount} 个纳管仓库？`)) return
-    }
-    setBusy(true); setError(''); setNotice('')
-    try {
-      const res = await call('PUT policy/community', {
-        project: inspectedProject,
-        body: { yaml: yamlToSave, ...(effective ? { expectedRevision: effective.revision } : {}) },
-      })
-      if (!res.ok) {
-        if (res.errorCode === 'REVISION_CONFLICT') { setError(t('policyCenterRevisionConflict')); await reload(inspectedProject) }
-        else setError(res.error ?? 'Invalid community-policy.yaml')
-        return
-      }
-      setNotice(
-        res.propagatedProjects?.length
+      const expectedRevision = effective?.revision
+      if (org) {
+        const res = await call('PUT policy/community', { project: inspectedProject, body: { yaml, expectedRevision } })
+        if (!res.ok) throw new Error(res.error)
+        setNotice(res.propagatedProjects?.length
           ? t('policyCenterCommunityPropagated', { count: res.propagatedProjects.length, projects: res.propagatedProjects.join(', ') })
-          : t('policyCenterCommunitySaved'),
-      )
-      await reload(inspectedProject)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally { setBusy(false) }
+          : t('policyCenterCommunitySaved'))
+      } else {
+        const res = await call('POST policy/import-repo-yaml', { project: inspectedProject, body: { repoKey, yaml, expectedRevision } })
+        if (!res.ok) throw new Error(res.errors?.join(' · ') ?? res.errorCode)
+        setNotice(t('policyCenterYamlApplied'))
+      }
+      await reload()
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
   }
 
-  const validateYaml = async () => {
+  const pull = async (org: boolean) => {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const res = org
+        ? await call('POST policy/pull-community', { project: inspectedProject, body: {
+            repo: communityRepo.trim(), branch: branch.trim() || undefined, path: communityPath.trim(),
+          } })
+        : await call('PUT policy/repo-path', { project: inspectedProject, body: { repoKey, policyPath: repoPath.trim(), refresh: true } })
+      if (!res.ok) throw new Error(res.error)
+      await reload()
+      setNotice(!org && !res.effective?.repoPolicy.found ? '远端未找到仓库 YAML，沿用社区兜底' : '路径已保存，策略已同步')
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  const updateText = (org: boolean, text: string) => {
+    if (org) setCommunityYaml(text)
+    else setCandidateYaml(text)
+    setLevel(org ? 'community' : 'repo')
+    setValidation(undefined)
+    setShowYamlDiff(false)
+  }
+
+  const picker = (org: boolean, immediate: boolean) => {
+    const name = org ? '社区' : '仓库'
+    return <label className="dt-btn dt-btn-sm dt-btn-outline dt-policy-picker">
+      {immediate ? '导入本地' : '载入'}{name} YAML
+      <input type="file" accept=".yaml,.yml" disabled={busy || (immediate && !(org ? canEditOrg : canEditRepo))}
+        onChange={async e => {
+          const file = e.currentTarget.files?.[0]
+          e.currentTarget.value = ''
+          if (!file) return
+          setBusy(true)
+          try {
+            if (!/\.ya?ml$/i.test(file.name) || file.size > 256 * 1024) throw new Error('请选择不超过 256 KiB 的 YAML 文件')
+            const text = await file.text()
+            if (immediate) await applyYaml(org, text)
+            else updateText(org, text)
+          } catch (err) { setError(String(err)) } finally { setBusy(false) }
+        }} />
+    </label>
+  }
+
+  const validateYaml = async (org: boolean, action: 'validate' | 'diff' | 'export') => {
     setBusy(true); setError('')
     try {
-      setValidation(await call('POST policy/validate', { project: inspectedProject, body: { yaml: candidateYaml } }))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally { setBusy(false) }
-  }
-
-  const applyYaml = async () => {
-    setBusy(true); setError(''); setNotice('')
-    try {
-      const res = await call('POST policy/apply-yaml', {
-        project: inspectedProject,
-        body: {
-          yaml: candidateYaml,
-          operatorLogin: panelOperator,
-          ...(effective ? { expectedRevision: effective.revision } : {}),
-        },
-      })
-      if (!res.ok) {
-        if (res.errorCode === 'REVISION_CONFLICT') { setError(t('policyCenterRevisionConflict')); await reload(inspectedProject) }
-        else setError(res.errors?.join('; ') ?? res.errorCode ?? 'Apply YAML failed')
-        return
+      const target = org ? 'community' : 'repo'
+      const result = await call('POST policy/validate', { project: inspectedProject, body: {
+        level: target, repoKey, yaml: org ? communityYaml : candidateYaml,
+      } })
+      setLevel(target)
+      setValidation(result)
+      setShowYamlDiff(action === 'diff' && result.valid)
+      const text = org ? result.standardYaml : result.previewYaml
+      if (action === 'export' && text && result.valid) {
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(new Blob([text], { type: 'application/yaml' }))
+        link.download = org ? 'community-policy.yaml' : 'policy.yaml'
+        link.click()
+        URL.revokeObjectURL(link.href)
       }
-      setNotice(t('policyCenterYamlApplied'))
-      await reload(inspectedProject)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally { setBusy(false) }
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
   }
 
   const tripCircuit = async () => {
@@ -908,8 +780,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const pendingDrafts = audit?.drafts.filter(d => d.status === 'pending' && d.repoKey.toLowerCase() === effective?.repoKey.toLowerCase()) ?? []
   const pendingCriteria = criteria?.items.filter(c => c.repoKey.toLowerCase() === effective?.repoKey.toLowerCase()) ?? []
   const reviewableIds = new Set(criteria?.reviewableIds)
-  const isStrict = effective?.sourceMode === 'repo-strict'
-  const isGitOpsMode = effective?.sourceMode !== 'sa-panel'
   const activeRepoLabel = formatPolicyRepo(effective?.repoKey) || effective?.repoKey || inspectedProject
   const caps = new Set(effective?.access?.capabilities ?? [])
   const canEditOrg = !effective?.access || caps.has('policy.edit.org')
@@ -917,35 +787,31 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const canTripCircuit = !effective?.access || caps.has('policy.circuit.trip')
   const canResetCircuit = !effective?.access || caps.has('policy.circuit.reset')
   const canResolveDraft = !effective?.access || caps.has('policy.draft.resolve')
-  const repoDisabled = busy || isStrict || !canEditRepo
-  const orgDisabled = busy || !canEditOrg
-  const orgDirty = Boolean(savedOrgSnapshot && JSON.stringify(orgForm) !== savedOrgSnapshot)
-
   const compOf = (field: string) => effective?.fieldComparisons?.find(c => c.field === field)
   const originOf = (field: string) => compOf(field)?.origin ?? effective?.provenance?.[field] ?? 'panel'
-  const provOf = (fields: string | readonly string[]) =>
-    resolveGroupProvenance(Array.isArray(fields) ? fields : [fields], effective?.fieldComparisons, effective?.provenance)
   const egressBadgeFor = (scenarioId: ScenarioKey | undefined): MatrixRow['egressBadge'] => {
     if (!effective || !scenarioId) return undefined
     const tripped = effective.activeCircuits.find(c => c.targetKey === `scenario:${scenarioId}`)
     if (tripped) return { label: `熔断→${tripped.cappedMode}`, tone: 'danger' }
-    if (!effective.gate3Enforced) return { label: '外发未拦', tone: 'neutral' }
+    if (!effective.gate3Enforced && effective.sourceMode !== 'repo-strict' && (!orgFloor?.maxEgressMode || orgFloor.maxEgressMode === 'auto')) return { label: '外发未拦', tone: 'neutral' }
     const mode = effective.service.egress?.scenarios?.[scenarioId] ?? 'shadow'
     const tone = mode === 'auto' ? 'success' : mode === 'draft' ? 'warning' : mode === 'shadow' ? 'info' : 'neutral'
     return { label: `外发:${mode}`, tone }
   }
-  const repoReadCell = (fields: string | readonly string[], summary: string, legacyEditor: ReactNode): ReactNode => {
-    if (!isGitOpsMode) return legacyEditor
-    const p = provOf(fields)
-    const firstField = Array.isArray(fields) ? fields[0]! : fields
-    const rawOverride = compOf(firstField)?.override
-    const displaySummary = p.clamped && rawOverride !== undefined
-      ? (typeof rawOverride === 'boolean' ? (rawOverride ? '开启' : '关闭') : String(rawOverride))
-      : summary
+  const display = (value: unknown): string => {
+    if (value === undefined || value === null) return '—'
+    if (typeof value === 'boolean') return value ? '开启' : '关闭'
+    if (Array.isArray(value)) return value.map(display).join('、') || '空列表'
+    if (typeof value !== 'object') return String(value)
+    return Object.entries(value).map(([key, item]) => key + ' · ' + display(item)).join('，') || '空配置'
+  }
+  const repoReadCell = (field: string) => {
+    const c = compOf(field)
+    const explicit = c?.origin === 'l-repo-yaml' && c.override !== undefined
     return <div className="dt-policy-cell-eff">
-      <span>{p.hasRepoYamlConfig ? displaySummary : '未配置'}</span>
-      <span className="dt-tag" data-tone={p.hasRepoYamlConfig ? (p.clamped ? 'warning' : 'info') : 'neutral'}>
-        {p.hasRepoYamlConfig ? (p.clamped ? '仓库 YAML · 被钳制' : '仓库 YAML') : '沿用社区兜底'}
+      {explicit && <span>{display(c.override)}</span>}
+      <span className="dt-tag" data-tone={explicit ? (c.clamped ? 'warning' : 'info') : 'neutral'}>
+        {explicit ? (c.clamped ? '仓库 YAML · 被钳制' : '仓库 YAML') : '沿用社区兜底'}
       </span>
     </div>
   }
@@ -960,8 +826,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           running: true,
           configured: true,
           health: 'ready',
-          githubRepo: effective.repoKey,
-          gitcodeRepo: null,
+          githubRepo: effective.boundRepos?.find(b => b.platform === 'github')?.repoKey ?? (effective.boundRepos?.length ? null : effective.repoKey),
+          gitcodeRepo: effective.boundRepos?.find(b => b.platform === 'gitcode')?.repoKey ?? null,
           activeWorkers: 0,
           indexedItems: 0,
           openIssues: 0,
@@ -1018,200 +884,46 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const orgFloor = effective?.orgBaseline?.lockedFloors
 
   // ============================================================================
-  // Layer 2 Groups for Service Policies (4 Control Objects)
-  // L-Org column edits BOTH hard floors (`locked_floors`) & fallback defaults (`defaults`)
-  // ============================================================================
-  const rbacRows: MatrixRow[] = effective ? [
-    {
-      id: 'rbac-admins',
-      name: '管理员账号列表（Admin）',
-      desc: '拥有社区底线编辑、熔断复位及全部治理权限的最高角色。',
-      lSys: <span className="dt-tag" data-tone="danger">Bot/非显式委派不可提权</span>,
-      lOrg: <input type="text" placeholder="社区锁定管理员 (逗号分隔)" value={orgForm.lockedAdmins} disabled={orgDisabled}
-        onChange={e => setOrgForm(f => ({ ...f, lockedAdmins: e.target.value }))} style={{ width: '100%' }} />,
-      lRepo: repoReadCell(
-        'service.rbac.admins',
-        (effective.service.rbac?.admins ?? []).join(', ') || '(未指定)',
-        <input type="text" placeholder="仓库管理员" value={repoAdmins} disabled={repoDisabled} onChange={e => setRepoAdmins(e.target.value)} style={{ width: '100%' }} />,
-      ),
-      effectiveValue: (effective.service.rbac?.admins ?? []).join(', ') || '(空)',
-      origin: originOf('service.rbac.admins'),
-    },
-    {
-      id: 'rbac-maintainers',
-      name: '维护者 / Committer 名册与跨仓 SIG 花名册',
-      desc: '维护者（SIG/全仓）与 Committer（单仓/目录）通过 OWNERS / MAINTAINERS 或跨仓 SIG 名册生效；维护者有权审批草稿、触发熔断与合入他人 PR。',
-      lSys: <span className="dt-tag" data-tone="danger">严禁外部 PR 作者自合入</span>,
-      lOrg: <input type="text" placeholder="跨仓名册白名单 (如 cann/community)" value={orgForm.allowedRepos} disabled={orgDisabled}
-        onChange={e => setOrgForm(f => ({ ...f, allowedRepos: e.target.value }))} style={{ width: '100%' }} />,
-      lRepo: repoReadCell(
-        'service.rbac.maintainers',
-        effective.repoPolicy?.sigRoster
-          ? `SIG 名册 ${effective.repoPolicy.sigRoster.sourceRepo}@${effective.repoPolicy.sigRoster.sourceBranch} (${effective.repoPolicy.sigRoster.matchedSigs.join(', ') || '全部'})`
-          : ((effective.service.rbac?.maintainers ?? []).join(', ') || `${repoMaintFile} / ${repoOwnersFile}`),
-        <div className="dt-actions">
-          <input type="text" placeholder="维护者 login" value={repoMaintainers} disabled={repoDisabled} onChange={e => setRepoMaintainers(e.target.value)} />
-          <input type="text" placeholder="MAINTAINERS" value={repoMaintFile} disabled={repoDisabled} onChange={e => setRepoMaintFile(e.target.value)} style={{ width: '110px' }} />
-          <input type="text" placeholder="OWNERS" value={repoOwnersFile} disabled={repoDisabled} onChange={e => setRepoOwnersFile(e.target.value)} style={{ width: '90px' }} />
-        </div>,
-      ),
-      effectiveValue: effective.repoPolicy?.sigRoster
-        ? `Maintainers(${effective.repoPolicy.sigRoster.maintainers.length}) · Committers(${effective.repoPolicy.sigRoster.committers.length}) · 观察期候补(${effective.repoPolicy.sigRoster.activeCandidatesCount})`
-        : ((effective.service.rbac?.maintainers ?? []).join(', ') || `文件: ${(effective.service.rbac?.ownersFiles ?? ['OWNERS']).join(', ')}`),
-      origin: originOf('service.rbac.maintainers'),
-    },
-    {
-      id: 'rbac-community',
-      name: '社区组织名称与四角色边界（Admin > Maintainer > Committer > Contributor）',
-      desc: '统一四角色体系；观察期候补 Committer（candidate_committers）属于 Contributor 培养特征，仅非绑定陪审，不可独立写代码或合入。',
-      lSys: <span className="dt-tag" data-tone="danger">候补 Committer 禁写/合入</span>,
-      lOrg: <input type="text" value={orgForm.communityName} disabled={orgDisabled}
-        onChange={e => setOrgForm(f => ({ ...f, communityName: e.target.value }))} style={{ width: '100%' }} />,
-      lRepo: <span className="dt-hint">继承社区基线</span>,
-      effectiveValue: effective.orgBaseline?.communityName ?? 'default-community',
-      origin: 'l-org',
-    },
-  ] : []
-
-  const guardRows: MatrixRow[] = effective ? [
-    (() => {
-      const p = provOf('service.ingress.guard.enabled')
-      return {
-        id: 'guard-enabled',
-        name: '入口防刷与异常拦截',
-        desc: '新 Issue/PR 自动防刷与提示词注入检测，异常隔离。',
-        lSys: <span className="dt-tag" data-tone="danger">仅读受保护分支</span>,
-        lOrg: <div className="dt-policy-tier-stack">
-          <div className="dt-policy-tier-row dt-policy-tier-floor">
-            <span className="dt-policy-tier-tag">硬底线</span>
-            <label><input type="checkbox" checked={orgForm.enforceGuardEnabled} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, enforceGuardEnabled: e.target.checked }))} /> 强制开启</label>
-          </div>
-          <div className="dt-policy-tier-row dt-policy-tier-fallback">
-            <span className="dt-policy-tier-tag">兜底默认</span>
-            <label><input type="checkbox" checked={orgForm.defGuardEnabled} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defGuardEnabled: e.target.checked }))} /> 默认开启</label>
-          </div>
-        </div>,
-        lRepo: repoReadCell(
-          'service.ingress.guard.enabled',
-          guardEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={guardEnabled} disabled={repoDisabled} onChange={e => setGuardEnabled(e.target.checked)} /> 启用入口风控</label>,
-        ),
-        effectiveValue: effective.service.ingress?.guard?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('intake_coarse_screening'),
-      }
-    })(),
-    (() => {
-      const p = provOf('service.ingress.guard.burst_limit_per_10m')
-      return {
-        id: 'guard-burst',
-        name: '10 分钟提交限流上限',
-        desc: '非可信账号 10 分钟内超出此条数即触发隔离标签。',
-        lSys: <span className="dt-hint">必须 ≥ 1</span>,
-        lOrg: <div className="dt-policy-tier-stack">
-          <div className="dt-policy-tier-row dt-policy-tier-floor">
-            <span className="dt-policy-tier-tag">硬上限</span>
-            <input type="number" min={1} max={1000} placeholder="不限" value={orgForm.maxBurst} disabled={orgDisabled}
-              onChange={e => setOrgForm(f => ({ ...f, maxBurst: e.target.value }))} style={{ width: '68px' }} />
-          </div>
-          <div className="dt-policy-tier-row dt-policy-tier-fallback">
-            <span className="dt-policy-tier-tag">兜底默认</span>
-            <input type="number" min={1} max={500} value={orgForm.defGuardBurst} disabled={orgDisabled}
-              onChange={e => setOrgForm(f => ({ ...f, defGuardBurst: e.target.value }))} style={{ width: '68px' }} />
-          </div>
-        </div>,
-        lRepo: repoReadCell(
-          'service.ingress.guard.burst_limit_per_10m',
-          `${guardBurst} 条 / 10m`,
-          <input type="number" min={1} max={500} value={guardBurst} disabled={repoDisabled} onChange={e => setGuardBurst(e.target.value)} style={{ width: '86px' }} />,
-        ),
-        effectiveValue: `${effective.service.ingress?.guard?.burstLimitPer10m ?? 10} 条 / 10m`,
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-      }
-    })(),
-    {
-      id: 'guard-roster',
-      name: '风控免检可信名册',
-      desc: '命中维护者 / OWNERS 名册的账号免受限流隔离。',
-      lSys: <span className="dt-hint">—</span>,
-      lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-        <span className="dt-policy-tier-tag">兜底默认</span>
-        <select value={orgForm.defGuardRoster} disabled={orgDisabled}
-          onChange={e => setOrgForm(f => ({ ...f, defGuardRoster: e.target.value as 'none' | 'maintainers' | 'owners' | 'either' }))}>
-          <option value="either">either（任一）</option><option value="maintainers">maintainers</option><option value="owners">owners</option><option value="none">none</option>
-        </select>
-      </div>,
-      lRepo: repoReadCell(
-        'service.ingress.guard.trust_roster',
-        guardRoster,
-        <select value={guardRoster} disabled={repoDisabled} onChange={e => setGuardRoster(e.target.value as 'none' | 'maintainers' | 'owners' | 'either')}>
-          <option value="none">none（不免检）</option><option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either（任一命中）</option>
-        </select>,
-      ),
-      effectiveValue: effective.service.ingress?.guard?.trustRoster ?? 'either',
-      origin: originOf('service.ingress.guard.trust_roster'),
-    },
-  ] : []
-
-  const egressRows: MatrixRow[] = effective ? [
-    {
-      id: 'egress-ceiling',
-      name: '自动化外发上限',
-      desc: '硬底线限制全社区最高外发级别（维护者审批配额已关闭）。',
-      lSys: <span className="dt-tag" data-tone="danger">熔断仅单向降级</span>,
+  const row = (field: string, name: string, options: {
+    floor?: unknown; ceiling?: unknown; plugin?: string; redLine?: string; scenario?: ScenarioKey; desc?: string
+  } = {}): MatrixRow => {
+    const c = compOf(field)
+    const floor = options.plugin && orgFloor?.floorPlugins.includes(options.plugin) ? true : options.floor
+    const cap = options.ceiling
+    return {
+      id: field, name, desc: options.desc ?? field.split('.').at(-1)!,
+      lSys: options.redLine ?? '—',
       lOrg: <div className="dt-policy-tier-stack">
-        <div className="dt-policy-tier-row dt-policy-tier-floor">
-          <span className="dt-policy-tier-tag">硬上限</span>
-          <select value={orgForm.maxEgressMode} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, maxEgressMode: e.target.value as '' | EgressMode }))}>
-            <option value="">不限</option><option value="off">off</option><option value="shadow">shadow</option><option value="draft">draft</option><option value="auto">auto</option>
-          </select>
-        </div>
+        {floor !== undefined && <span className="dt-policy-tier-row dt-policy-tier-floor"><span className="dt-policy-tier-tag">硬底线</span>{display(floor)}</span>}
+        {cap !== undefined && <span className="dt-policy-tier-row dt-policy-tier-floor"><span className="dt-policy-tier-tag">硬上限</span>{display(cap)}</span>}
+        <span className="dt-policy-tier-row dt-policy-tier-fallback"><span className="dt-policy-tier-tag">兜底默认</span>{display(c?.inherited)}</span>
       </div>,
-      lRepo: <span className="dt-hint">遵循组织上限</span>,
-      effectiveValue: `上限 ${orgFloor?.maxEgressMode ?? '不限'}`,
-      origin: orgFloor?.maxEgressMode ? 'l-org' : 'l-sys',
-    },
-    ...SCENARIO_META.map(sc => {
-      const field = `service.egress.scenarios.${sc.id}`
-      const p = provOf(field)
-      const liveMode = effective.service.egress?.scenarios?.[sc.id] ?? 'shadow'
-      const tripped = effective.activeCircuits.find(c => c.targetKey === `scenario:${sc.id}`)
-      return {
-        id: `egress-${sc.id}`,
-        name: sc.title,
-        desc: sc.desc,
-        lSys: <span className="dt-hint">经外发门禁</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <select value={orgForm.defScenarios[sc.id] ?? ''} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defScenarios: { ...f.defScenarios, [sc.id]: e.target.value as '' | EgressMode } }))}>
-            <option value="">内置 (shadow)</option>
-            <option value="off">off（关闭）</option>
-            <option value="shadow">shadow（影子）</option>
-            <option value="draft">draft（草稿）</option>
-            <option value="auto">auto（自动）</option>
-          </select>
-        </div>,
-        lRepo: repoReadCell(
-          field,
-          EGRESS_LABELS[scenarios[sc.id] ?? liveMode],
-          <select value={scenarios[sc.id] ?? liveMode} disabled={repoDisabled}
-            onChange={e => setScenarios(prev => ({ ...prev, [sc.id]: e.target.value as EgressMode }))}>
-            <option value="off">off（关闭）</option><option value="shadow">shadow（影子）</option><option value="draft">draft（草稿）</option><option value="auto">auto（自动）</option>
-          </select>,
-        ),
-        effectiveValue: tripped ? `${EGRESS_LABELS[tripped.cappedMode]}（已熔断）` : EGRESS_LABELS[liveMode],
-        origin: tripped ? 'circuit' : p.origin,
-        clamped: Boolean(tripped) || p.clamped,
-        clampedHint: tripped ? `熔断原因：${tripped.reason}` : p.clampedHint,
-      }
-    }),
-  ] : []
+      lRepo: repoReadCell(field), effectiveValue: display(c?.effective),
+      origin: c?.origin, clamped: c?.clamped, clampedHint: c?.clampedHint,
+      egressBadge: egressBadgeFor(options.scenario),
+    }
+  }
+  const rbacRows = [
+    row('service.rbac.admins', '管理员账号', { floor: orgFloor?.lockedAdmins.length ? orgFloor.lockedAdmins : undefined }),
+    row('service.rbac.maintainers', '维护者', { redLine: '禁止自合入' }),
+    row('service.rbac.community_roster', '跨仓 SIG 花名册', { redLine: '只允许白名单仓库', desc: effective?.orgBaseline.allowedRosterRepos.join('、') }),
+    row('service.rbac.candidate_committers', '候补 Committer', { redLine: '禁止提权' }),
+    row('service.rbac.owners_files', '责任人文件'),
+  ]
+  const guardRows = [
+    row('service.ingress.guard.enabled', '入口防刷与异常拦截', { plugin: 'intake-guard', floor: orgFloor?.enforceGuardEnabled || undefined }),
+    row('service.ingress.guard.burst_limit_per_10m', '10 分钟提交限流上限', { redLine: '至少 1 次', ceiling: orgFloor?.maxBurstLimitPer10m }),
+    row('service.ingress.guard.trust_roster', '可信名册'),
+    row('service.ingress.guard.blocked_authors', '拦截账号'),
+  ]
+  const egressRows = [
+    ...SCENARIO_META.map(sc => row('service.egress.scenarios.' + sc.id, sc.title, {
+      desc: sc.desc, scenario: sc.id, ceiling: orgFloor?.maxEgressMode, redLine: '熔断仅降级',
+    })),
+    row('service.egress.attention.max_pending_per_maintainer', '每人待办上限'),
+    row('service.egress.attention.batch_digest_minutes', '摘要间隔（分钟）'),
+    row('service.egress.attention.module_fallbacks', '模块替补路由'),
+  ]
 
   const sandboxRows: MatrixRow[] = effective ? [
     {
@@ -1239,9 +951,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   ] : []
 
   // ============================================================================
-  // Layer 2 Groups for Business Policies (9-Node Community Governance Pipeline)
-  // L-Org column edits community fallback defaults (`defaults.business.*`) & floors
-  // ============================================================================
   const tierBadgeOf = (fields: readonly string[], hardFloor = false): { label: string; tone: 'danger' | 'warning' | 'info' | 'neutral' } => {
     if (fields.some(f => originOf(f) === 'l-sys')) return { label: '红线', tone: 'danger' }
     if (fields.some(f => compOf(f)?.clamped)) return { label: '底线锁定', tone: 'warning' }
@@ -1250,336 +959,45 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     return { label: '兜底', tone: 'neutral' }
   }
 
-  const dedupRows: MatrixRow[] = effective ? [
-    (() => {
-      const fields = ['business.dedup.enabled', 'business.dedup.similarity_threshold'] as const
-      const p = provOf(fields)
-      return {
-        id: 'biz-dedup',
-        name: '历史根因去重识别',
-        desc: '检索历史 Issue/PR，命中同根重复单时关联原单并止损。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defDedupEnabled} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defDedupEnabled: e.target.checked }))} /> 开启</label>
-          <label>阈值:<input type="number" step="0.01" min={0.1} max={1} value={orgForm.defDedupThreshold} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defDedupThreshold: e.target.value }))} style={{ width: '64px' }} /></label>
-        </div>,
-        lRepo: repoReadCell(
-          fields,
-          dedupEnabled ? `开启（阈值 ${dedupThreshold}）` : '关闭',
-          <div className="dt-actions">
-            <label><input type="checkbox" checked={dedupEnabled} disabled={repoDisabled} onChange={e => setDedupEnabled(e.target.checked)} /> 开启</label>
-            <label>阈值: <input type="number" step="0.01" min={0.1} max={1} value={dedupThreshold} disabled={repoDisabled} onChange={e => setDedupThreshold(e.target.value)} style={{ width: '70px' }} /></label>
-          </div>,
-        ),
-        effectiveValue: effective.business.dedup?.enabled ? `开启（阈值 ${effective.business.dedup.similarityThreshold}）` : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('issue_root_cause_dedup'),
-      }
-    })(),
-  ] : []
-
-  const checkRows: MatrixRow[] = effective ? [
-    (() => {
-      const p = provOf('business.issue.check.enabled')
-      return {
-        id: 'biz-issue-check',
-        name: 'Issue 模板规范检查',
-        desc: '校验复现步骤与环境信息，缺失时贴标引导补充。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defIssueCheckEnabled} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defIssueCheckEnabled: e.target.checked }))} /> 开启</label>
-        </div>,
-        lRepo: repoReadCell(
-          'business.issue.check.enabled',
-          checkEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={checkEnabled} disabled={repoDisabled} onChange={e => setCheckEnabled(e.target.checked)} /> 开启</label>,
-        ),
-        effectiveValue: effective.business.issue?.check?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('issue_missing_info'),
-      }
-    })(),
-    (() => {
-      const p = provOf('business.pr_check.enabled')
-      return {
-        id: 'biz-pr-check',
-        name: 'PR 预检（冲突 / 关联单）',
-        desc: '进入代码评审前校验 PR 关联单、冲突与描述规范。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defPrCheckEnabled} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defPrCheckEnabled: e.target.checked }))} /> 开启</label>
-        </div>,
-        lRepo: repoReadCell(
-          'business.pr_check.enabled',
-          prCheckEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={prCheckEnabled} disabled={repoDisabled} onChange={e => setPrCheckEnabled(e.target.checked)} /> 开启</label>,
-        ),
-        effectiveValue: effective.business.prCheck?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('pr_incremental_review'),
-      }
-    })(),
-  ] : []
-
-  const verifyRows: MatrixRow[] = effective ? [
-    (() => {
-      const fields = ['business.issue.auto_responder.verify_validity', 'business.issue.auto_responder.source_attribution'] as const
-      const p = provOf(fields)
-      return {
-        id: 'biz-verify-validity',
-        name: 'Issue 有效性验证与源码归因',
-        desc: '只读核验问题是否有效/属于本仓，并定位源码根因。',
-        lSys: <span className="dt-tag" data-tone="danger">只读源码 · 零写凭据</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defVerifyValidity} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defVerifyValidity: e.target.checked }))} /> 验证</label>
-          <label><input type="checkbox" checked={orgForm.defVerifyAttribution} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defVerifyAttribution: e.target.checked }))} /> 归因</label>
-        </div>,
-        lRepo: repoReadCell(
-          fields,
-          `验证=${verifyValidity ? '开' : '关'} · 归因=${verifyAttribution ? '开' : '关'}`,
-          <div className="dt-actions">
-            <label><input type="checkbox" checked={verifyValidity} disabled={repoDisabled} onChange={e => setVerifyValidity(e.target.checked)} /> 有效性验证</label>
-            <label><input type="checkbox" checked={verifyAttribution} disabled={repoDisabled} onChange={e => setVerifyAttribution(e.target.checked)} /> 源码归因</label>
-          </div>,
-        ),
-        effectiveValue: `验证=${effective.business.issue?.autoResponder?.verifyValidity ? '开' : '关'} · 归因=${effective.business.issue?.autoResponder?.sourceAttribution ? '开' : '关'}`,
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('issue_auto_response'),
-      }
-    })(),
-  ] : []
-
-  const triageRows: MatrixRow[] = effective ? [
-    (() => {
-      const p = provOf('business.issue.auto_responder.enabled')
-      return {
-        id: 'biz-auto-responder',
-        name: 'Issue 自动答疑与首响',
-        desc: '结合文档与历史单输出首响排查建议。',
-        lSys: <span className="dt-hint">受外发门禁约束</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defVerifyEnabled} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defVerifyEnabled: e.target.checked }))} /> 开启</label>
-        </div>,
-        lRepo: repoReadCell(
-          'business.issue.auto_responder.enabled',
-          verifyEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={verifyEnabled} disabled={repoDisabled} onChange={e => setVerifyEnabled(e.target.checked)} /> 开启</label>,
-        ),
-        effectiveValue: effective.business.issue?.autoResponder?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('issue_auto_response'),
-      }
-    })(),
-    (() => {
-      const p = provOf('business.issue.triage_label.enabled')
-      return {
-        id: 'biz-triage-label',
-        name: 'Issue 智能分类打标',
-        desc: '按语义自动贴分类标签（bug / feature / question 等）。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defTriageEnabled} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defTriageEnabled: e.target.checked }))} /> 开启</label>
-        </div>,
-        lRepo: repoReadCell(
-          'business.issue.triage_label.enabled',
-          triageEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={triageEnabled} disabled={repoDisabled} onChange={e => setTriageEnabled(e.target.checked)} /> 开启</label>,
-        ),
-        effectiveValue: effective.business.issue?.triageLabel?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('reviewer_recommendation'),
-      }
-    })(),
-  ] : []
-
-  const workflowRows: MatrixRow[] = effective ? [
-    (() => {
-      const fields = ['business.workflow.roster', 'business.workflow.pr_by_path', 'business.workflow.fallback_to_root'] as const
-      const p = provOf(fields)
-      return {
-        id: 'biz-workflow-routing',
-        name: '责任人路由与路径匹配',
-        desc: '按变更路径从 OWNERS / MAINTAINERS 自动分派责任人。',
-        lSys: <span className="dt-hint">仅采信受保护分支</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <select value={orgForm.defWfRoster} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defWfRoster: e.target.value as 'maintainers' | 'owners' | 'either' }))}>
-            <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
-          </select>
-          <label><input type="checkbox" checked={orgForm.defWfPrByPath} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defWfPrByPath: e.target.checked }))} /> 按路径</label>
-          <label><input type="checkbox" checked={orgForm.defWfFallbackRoot} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defWfFallbackRoot: e.target.checked }))} /> 根回退</label>
-        </div>,
-        lRepo: repoReadCell(
-          fields,
-          `${wfRoster}（路径=${wfPrByPath ? '开' : '关'} · 根回退=${wfFallbackRoot ? '开' : '关'}）`,
-          <div className="dt-actions">
-            <select value={wfRoster} disabled={repoDisabled} onChange={e => setWfRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
-              <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
-            </select>
-            <label><input type="checkbox" checked={wfPrByPath} disabled={repoDisabled} onChange={e => setWfPrByPath(e.target.checked)} /> 按路径</label>
-            <label><input type="checkbox" checked={wfFallbackRoot} disabled={repoDisabled} onChange={e => setWfFallbackRoot(e.target.checked)} /> 根回退</label>
-          </div>,
-        ),
-        effectiveValue: `${effective.business.workflow?.roster ?? 'maintainers'}（路径=${effective.business.workflow?.prByPath ? '开' : '关'}）`,
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('reviewer_recommendation'),
-      }
-    })(),
-    (() => {
-      const p = provOf('business.workflow.require_ci_for_merge')
-      return {
-        id: 'biz-require-ci',
-        name: 'PR 合入前强制 CI 通过',
-        desc: '未通过必选 CI 的 PR 禁止通过 @合入 指令合入。',
-        lSys: <span className="dt-tag" data-tone="danger">禁止 --admin 绕过</span>,
-        lOrg: <div className="dt-policy-tier-stack">
-          <div className="dt-policy-tier-row dt-policy-tier-floor">
-            <span className="dt-policy-tier-tag">硬底线</span>
-            <label><input type="checkbox" checked={orgForm.enforceRequireCiForMerge} disabled={orgDisabled}
-              onChange={e => setOrgForm(f => ({ ...f, enforceRequireCiForMerge: e.target.checked }))} /> 全社区强制 CI</label>
-          </div>
-          <div className="dt-policy-tier-row dt-policy-tier-fallback">
-            <span className="dt-policy-tier-tag">兜底默认</span>
-            <label><input type="checkbox" checked={orgForm.defWfRequireCi} disabled={orgDisabled}
-              onChange={e => setOrgForm(f => ({ ...f, defWfRequireCi: e.target.checked }))} /> 默认要求 CI</label>
-          </div>
-        </div>,
-        lRepo: repoReadCell(
-          'business.workflow.require_ci_for_merge',
-          wfRequireCi ? '要求 CI 通过' : '可选',
-          <label><input type="checkbox" checked={wfRequireCi} disabled={repoDisabled} onChange={e => setWfRequireCi(e.target.checked)} /> 要求 CI 通过</label>,
-        ),
-        effectiveValue: effective.business.workflow?.requireCiForMerge ? '强制通过' : '可选',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-      }
-    })(),
-  ] : []
-
-  const reviewRows: MatrixRow[] = effective ? [
-    (() => {
-      const fields = ['business.review.enabled', 'business.review.roster', 'business.review.max_files'] as const
-      const p = provOf(fields)
-      return {
-        id: 'biz-review',
-        name: 'PR 增量代码评审与上限',
-        desc: 'PR 新建/更新时触发评审，限制单次最大文件数。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defRevEnabled} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defRevEnabled: e.target.checked }))} /> 开启</label>
-          <label>上限:<input type="number" min={1} max={500} value={orgForm.defRevMaxFiles} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defRevMaxFiles: e.target.value }))} style={{ width: '62px' }} /></label>
-        </div>,
-        lRepo: repoReadCell(
-          fields,
-          revEnabled ? `开启（${revRoster} · ≤${revMaxFiles} 文件）` : '关闭',
-          <div className="dt-actions">
-            <label><input type="checkbox" checked={revEnabled} disabled={repoDisabled} onChange={e => setRevEnabled(e.target.checked)} /> 开启</label>
-            <select value={revRoster} disabled={repoDisabled} onChange={e => setRevRoster(e.target.value as 'maintainers' | 'owners' | 'either')}>
-              <option value="maintainers">maintainers</option><option value="owners">owners</option><option value="either">either</option>
-            </select>
-            <label>上限: <input type="number" min={1} max={500} value={revMaxFiles} disabled={repoDisabled} onChange={e => setRevMaxFiles(e.target.value)} style={{ width: '68px' }} /></label>
-          </div>,
-        ),
-        effectiveValue: effective.business.review?.enabled ? `开启（≤${effective.business.review.maxFiles} 文件）` : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('pr_incremental_review'),
-      }
-    })(),
-  ] : []
-
-  const ciRows: MatrixRow[] = effective ? [
-    (() => {
-      const p = provOf('business.ci_doctor.enabled')
-      return {
-        id: 'biz-ci-doctor',
-        name: 'CI 失败日志诊断（CI Doctor）',
-        desc: '流水线失败时自动分析日志并匹配规则库输出修复建议。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defCiEnabled} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defCiEnabled: e.target.checked }))} /> 开启</label>
-        </div>,
-        lRepo: repoReadCell(
-          'business.ci_doctor.enabled',
-          ciEnabled ? '开启' : '关闭',
-          <label><input type="checkbox" checked={ciEnabled} disabled={repoDisabled} onChange={e => setCiEnabled(e.target.checked)} /> 开启</label>,
-        ),
-        effectiveValue: effective.business.ciDoctor?.enabled ? '开启' : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('pr_ci_diagnosis'),
-      }
-    })(),
-  ] : []
-
-  const staleRows: MatrixRow[] = effective ? [
-    (() => {
-      const fields = ['business.stale.enabled', 'business.stale.days_before_stale', 'business.stale.days_before_close'] as const
-      const p = provOf(fields)
-      return {
-        id: 'biz-stale',
-        name: '沉寂单提醒与自动关闭',
-        desc: '长期无互动的开放单先贴 stale 提醒，超期后自动关闭。',
-        lSys: <span className="dt-hint">—</span>,
-        lOrg: <div className="dt-policy-tier-row dt-policy-tier-fallback">
-          <span className="dt-policy-tier-tag">兜底默认</span>
-          <label><input type="checkbox" checked={orgForm.defStaleEnabled} disabled={orgDisabled} onChange={e => setOrgForm(f => ({ ...f, defStaleEnabled: e.target.checked }))} /> 开启</label>
-          <label>提醒:<input type="number" min={7} max={365} value={orgForm.defStaleDays} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defStaleDays: e.target.value }))} style={{ width: '56px' }} /></label>
-          <label>关闭:<input type="number" min={1} max={180} value={orgForm.defStaleCloseDays} disabled={orgDisabled}
-            onChange={e => setOrgForm(f => ({ ...f, defStaleCloseDays: e.target.value }))} style={{ width: '56px' }} /></label>
-        </div>,
-        lRepo: repoReadCell(
-          fields,
-          staleEnabled ? `开启（${staleDays}d / +${staleCloseDays}d）` : '关闭',
-          <div className="dt-actions">
-            <label><input type="checkbox" checked={staleEnabled} disabled={repoDisabled} onChange={e => setStaleEnabled(e.target.checked)} /> 开启</label>
-            <label>提醒天: <input type="number" min={7} max={365} value={staleDays} disabled={repoDisabled} onChange={e => setStaleDays(e.target.value)} style={{ width: '64px' }} /></label>
-            <label>关闭天: <input type="number" min={1} max={180} value={staleCloseDays} disabled={repoDisabled} onChange={e => setStaleCloseDays(e.target.value)} style={{ width: '64px' }} /></label>
-          </div>,
-        ),
-        effectiveValue: effective.business.stale?.enabled
-          ? `开启（${effective.business.stale.daysBeforeStale}d / +${effective.business.stale.daysBeforeClose}d）`
-          : '关闭',
-        origin: p.origin,
-        clamped: p.clamped,
-        clampedHint: p.clampedHint,
-        egressBadge: egressBadgeFor('stale_lifecycle'),
-      }
-    })(),
-  ] : []
+  const dedupRows = [
+    row('business.dedup.enabled', '历史根因去重', { plugin: 'intake-dedup', scenario: 'issue_root_cause_dedup' }),
+    row('business.dedup.similarity_threshold', '相似度阈值'),
+    row('business.dedup.max_candidates', '候选单上限'),
+  ]
+  const checkRows = [
+    row('business.issue.check.enabled', 'Issue 规范检查', { plugin: 'issue-check', scenario: 'issue_missing_info' }),
+    row('business.issue.check.required_sections', '必填章节'),
+    row('business.pr_check.enabled', 'PR 预检', { plugin: 'pr-check' }),
+    row('business.pr_check.max_diff_lines', '变更行数上限'),
+  ]
+  const verifyRows = [
+    row('business.issue.auto_responder.verify_validity', 'Issue 有效性验证'),
+    row('business.issue.auto_responder.source_attribution', '源码归因', { redLine: '只读源码' }),
+  ]
+  const triageRows = [
+    row('business.issue.auto_responder.enabled', '自动答疑', { plugin: 'auto-responder', scenario: 'issue_auto_response' }),
+    row('business.issue.triage_label.enabled', '分诊打标', { plugin: 'triage-label' }),
+  ]
+  const workflowRows = [
+    row('business.workflow.roster', '责任人路由'),
+    row('business.workflow.require_ci_for_merge', '合入前 CI 必须通过', { floor: orgFloor?.requireCiForMerge || undefined, redLine: '禁止绕过审核' }),
+    row('business.slot_plugins', '插槽插件', { redLine: '零写凭据' }),
+    row('business.skills_and_specs', '仓库规范与 Skill 库', { redLine: '底线 Skill 不可替换' }),
+  ]
+  const reviewRows = [
+    row('business.review.enabled', '代码评审', { plugin: 'review', scenario: 'pr_incremental_review' }),
+    row('business.review.incremental_review', '增量评审'),
+    row('business.review.max_files', '单次评审文件上限'),
+  ]
+  const ciRows = [
+    row('business.ci_doctor.enabled', 'CI 失败诊断', { plugin: 'ci-doctor', scenario: 'pr_ci_diagnosis' }),
+    row('business.verification.rules', '验收任务与硬件标签', { redLine: '按合入提交核验' }),
+  ]
+  const staleRows = [
+    row('business.stale.enabled', '沉寂单治理', { plugin: 'stale', scenario: 'stale_lifecycle' }),
+    row('business.stale.days_before_stale', '提醒天数'),
+    row('business.stale.days_before_close', '关闭天数'),
+  ]
 
   // Live 9-node Community Governance Pipeline derived directly from compiled Policy Engine state
   type BizPipeNode = {
@@ -1652,7 +1070,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const svcPipelineNodes: readonly { id: ServiceGroupId; label: string; enabled: boolean; badge: { label: string; tone: 'danger' | 'warning' | 'info' | 'neutral' } }[] = effective ? [
     { id: 'rbac', label: '① 权限与角色', enabled: true, badge: tierBadgeOf(['service.rbac.admins', 'service.rbac.maintainers'], (orgFloor?.lockedAdmins?.length ?? 0) > 0) },
     { id: 'guard', label: '② 入口风控', enabled: Boolean(effective.service.ingress?.guard?.enabled), badge: tierBadgeOf(['service.ingress.guard.enabled', 'service.ingress.guard.burst_limit_per_10m'], Boolean(orgFloor?.enforceGuardEnabled || orgFloor?.maxBurstLimitPer10m !== undefined)) },
-    { id: 'egress', label: '③ 外发自动化', enabled: effective.gate3Enforced, badge: tierBadgeOf(SCENARIO_META.map(s => `service.egress.scenarios.${s.id}`), Boolean(orgFloor?.maxEgressMode)) },
+    { id: 'egress', label: '③ 外发自动化', enabled: effective.gate3Enforced || effective.sourceMode === 'repo-strict'
+      || Boolean(orgFloor?.maxEgressMode && orgFloor.maxEgressMode !== 'auto'), badge: tierBadgeOf(SCENARIO_META.map(s => `service.egress.scenarios.${s.id}`), Boolean(orgFloor?.maxEgressMode)) },
     { id: 'sandbox', label: '④ 执行沙箱', enabled: true, badge: { label: '红线', tone: 'danger' } },
   ] : []
 
@@ -1680,19 +1099,13 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <option value="sa-panel">面板兼容模式</option>
           </select>
         </label>
-        <label title="开启后按 9 场景自动化等级拦截外发；关闭则仅记录不拦截">
+        <label title="社区硬上限、严格模式与熔断始终生效">
           <input type="checkbox" checked={effective.gate3Enforced} disabled={busy || !canEditOrg}
             onChange={e => void changeMode({ gate3Enforced: e.target.checked })} />{' '}
           {t('policyCenterGate3Toggle')}
         </label>
         <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditRepo} onClick={refreshBaseline}>
           {t('policyCenterRefresh')}
-        </button>
-      </div>
-      <div className="dt-actions">
-        {orgDirty && <span className="dt-tag" data-tone="warning">{t('policyCenterOrgUnsaved')}</span>}
-        <button type="button" className={`dt-btn dt-btn-sm ${orgDirty ? 'dt-btn-primary' : 'dt-btn-outline'}`} disabled={orgDisabled} onClick={() => void saveCommunityYaml()}>
-          {t('policyCenterSaveCommunity')}{totalRepos > 1 ? `（广播 ${totalRepos} 仓）` : ''}
         </button>
       </div>
     </div>
@@ -1742,7 +1155,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <h3 className="dt-block-title">{t('policyCenterRulesOverview')}</h3>
           </div>
           <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy || !canEditOrg} onClick={() => void refreshAllBaselines()}>
-            {totalRepos > 1 ? t('policyCenterRefreshAll') : t('policyCenterRefresh')}
+            {t('policyCenterRefreshAll')}
           </button>
         </div>
 
@@ -1769,7 +1182,8 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <div className="dt-kpi-label">外发门禁</div>
             <div>
               <span className="dt-tag" data-tone={effective.gate3Enforced ? 'info' : 'warning'}>
-                {effective.gate3Enforced ? '严格拦截已启用' : '仅观察记录'}
+                {effective.gate3Enforced || effective.sourceMode === 'repo-strict' ? '严格拦截已启用'
+                  : orgFloor?.maxEgressMode && orgFloor.maxEgressMode !== 'auto' ? '社区硬上限生效' : '仅观察记录'}
               </span>
             </div>
             <div className="dt-hint">平台红线已启用</div>
@@ -1827,6 +1241,35 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         </div>
       </section>
 
+      <section className="dt-block dt-form dt-policy-sources">
+        <h3 className="dt-block-title">YAML 策略源路径与一键导入</h3>
+        {renderControlPlaneBar()}
+        {([true, false] as const).map(org => {
+          const source = org ? effective.communityPolicy : effective.repoPolicy
+          const disabled = busy || !(org ? canEditOrg : canEditRepo)
+          return <div key={String(org)} className="dt-policy-source" data-source={org ? 'community' : 'repo'}>
+            <div className="dt-actions">
+              <strong>{org ? '社区级 · L-Org' : '仓库级 · L-Repo'}</strong>
+              <span className="dt-tag" data-tone={source?.sourceKind === 'git' ? 'success' : 'info'}>
+                {source?.sourceKind === 'git' ? 'Git 同步' : source?.sourceKind === 'imported' ? '本地导入' : org ? '内置默认' : '沿用社区兜底'}
+              </span>
+              <span className="dt-hint">{org ? '应用到所有运行仓库' : activeRepoLabel}</span>
+              {source?.error && <span className="dt-error">{source.error}</span>}
+            </div>
+            <div className="dt-actions">
+              {org && <>
+                <input aria-label="社区仓库" placeholder="owner/repo" value={communityRepo} disabled={disabled} onChange={e => setCommunityRepo(e.target.value)} />
+                <input className="dt-policy-branch" aria-label="社区分支" placeholder="默认分支" value={branch} disabled={disabled} onChange={e => setBranch(e.target.value)} />
+              </>}
+              <input className="dt-policy-path" aria-label={org ? '社区 YAML 路径' : '仓库 YAML 路径'} value={org ? communityPath : repoPath}
+                disabled={disabled} onChange={e => (org ? setCommunityPath : setRepoPath)(e.target.value)} />
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={disabled || (org && !communityRepo.trim())} onClick={() => void pull(org)}>保存路径并拉取</button>
+              {picker(org, true)}
+            </div>
+          </div>
+        })}
+      </section>
+
       {/* Sub-navigation bar inside Section 1: Rule Config */}
       <div className="dt-actions">
         {([
@@ -1847,7 +1290,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* SECTION 1 · RULE CONFIG: SERVICE POLICIES -> 4 Control Objects        */}
     {/* ===================================================================== */}
     {effective && primarySection === 'rules' && ruleSubTab === 'service' && <section className="dt-form dt-block">
-      {renderControlPlaneBar()}
       {renderHierarchyLegend()}
 
       <div className="dt-pipeline-card">
@@ -1857,9 +1299,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <span className="dt-tag" data-tone="outline">{activeRepoLabel}</span>
             <button type="button" className={`dt-pill${!serviceGroup ? ' dt-pill-active' : ''}`} onClick={() => setServiceGroup(undefined)}>全部</button>
           </div>
-          {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
             {t('policyCenterOpenYamlTemplate')} →
-          </button>}
+          </button>
         </div>
         <div className="dt-pipeline-strip">
           {svcPipelineNodes.map((node, idx) => (
@@ -1887,17 +1329,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">1. 权限与角色（RBAC & 花名册）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                service: {
-                  rbac: {
-                    admins: splitCsv(repoAdmins),
-                    maintainers: splitCsv(repoMaintainers),
-                    ...(repoMaintFile.trim() ? { maintainers_file: repoMaintFile.trim() } : {}),
-                    ...(repoOwnersFile.trim() ? { owners_file: repoOwnersFile.trim() } : {}),
-                  },
-                },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('source'), true) }}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1910,14 +1341,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">2. 入口风控与准入（Ingress & Guard）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                service: {
-                  ingress: {
-                    guard: { enabled: guardEnabled, trust_roster: guardRoster, burst_limit_per_10m: Math.max(1, Number(guardBurst) || 10) },
-                  },
-                },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('guard'), true) }}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1930,20 +1353,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">3. 外发门禁与 9 场景自动化等级（含无 YAML 兜底默认值）</h4>
           <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" disabled={orgDisabled}
-              onClick={() => setOrgForm(f => ({ ...f, defScenarios: Object.fromEntries(SCENARIO_META.map(s => [s.id, 'shadow' as const])) }))}>
-              兜底全设影子
-            </button>
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" disabled={orgDisabled}
-              onClick={() => setOrgForm(f => ({ ...f, defScenarios: Object.fromEntries(SCENARIO_META.map(s => [s.id, 'draft' as const])) }))}>
-              兜底全设草稿
-            </button>
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                service: {
-                  egress: { scenarios, attention: { max_pending_per_maintainer: Math.max(1, Number(maxPending) || 5) } },
-                },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('eval'), true) }}>
               {t('policyRefBackToSetting')} →
             </button>
@@ -1967,7 +1376,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* SECTION 1 · RULE CONFIG: BUSINESS POLICIES -> 9-Node Pipeline         */}
     {/* ===================================================================== */}
     {effective && primarySection === 'rules' && ruleSubTab === 'business' && <section className="dt-form dt-block">
-      {renderControlPlaneBar()}
       {renderHierarchyLegend()}
 
       <div className="dt-pipeline-card">
@@ -1977,9 +1385,9 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
             <span className="dt-tag" data-tone="outline">{activeRepoLabel}</span>
             <button type="button" className={`dt-pill${!businessGroup ? ' dt-pill-active' : ''}`} onClick={() => setBusinessGroup(undefined)}>全部节点</button>
           </div>
-          {isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => setRuleSubTab('yaml')}>
             {t('policyCenterOpenYamlTemplate')} →
-          </button>}
+          </button>
         </div>
 
         <div className="dt-pipeline-strip" role="group" aria-label={t('govPipelineTitle')}>
@@ -2028,10 +1436,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageGuard')}（入口风控底线）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                service: { ingress: { guard: { enabled: guardEnabled, trust_roster: guardRoster, burst_limit_per_10m: Math.max(1, Number(guardBurst) || 10) } } },
-              })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={guardRows} />
@@ -2041,10 +1445,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageDedup')}</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { dedup: { enabled: dedupEnabled, similarity_threshold: Math.min(1, Math.max(0.1, Number(dedupThreshold) || 0.78)) } },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('ops'), true) }}>
               语料库与运维 →
             </button>
@@ -2057,10 +1457,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageCheck')}（Issue 规范 / PR 预检）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { issue: { check: { enabled: checkEnabled } }, pr_check: { enabled: prCheckEnabled } },
-              })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={checkRows} />
@@ -2070,10 +1466,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageVerify')}（有效性验证 / 源码归因）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { issue: { auto_responder: { enabled: verifyEnabled, verify_validity: verifyValidity, source_attribution: verifyAttribution } } },
-              })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={verifyRows} />
@@ -2083,10 +1475,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageTriage')}（自动答疑 / 智能打标）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { issue: { auto_responder: { enabled: verifyEnabled }, triage_label: { enabled: triageEnabled } } },
-              })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={triageRows} />
@@ -2096,10 +1484,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageWorkflow')}（责任人路由 / 合入 CI 底线）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { workflow: { roster: wfRoster, pr_by_path: wfPrByPath, fallback_to_root: wfFallbackRoot, require_ci_for_merge: wfRequireCi } },
-              })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={workflowRows} />
@@ -2109,10 +1493,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageReview')}（PR 增量评审）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { review: { enabled: revEnabled, roster: revRoster, max_files: Math.max(1, Number(revMaxFiles) || 50) } },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('review'), true) }}>
               评审 Agent 提示词 →
             </button>
@@ -2125,8 +1505,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageCiDoctor')}</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({ business: { ci_doctor: { enabled: ciEnabled } } })}>{t('policyCenterSaveModule')}</button>}
           </div>
         </div>
         <PolicyComparisonTable rows={ciRows} />
@@ -2136,10 +1514,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         <div className="dt-head">
           <h4 className="dt-section-title">{t('govStageStale')}（沉寂清理）</h4>
           <div className="dt-actions">
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled}
-              onClick={() => void saveModulePatch({
-                business: { stale: { enabled: staleEnabled, days_before_stale: Math.max(7, Number(staleDays) || 60), days_before_close: Math.max(1, Number(staleCloseDays) || 14) } },
-              })}>{t('policyCenterSaveModule')}</button>}
             <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => { setActiveProject(inspectedProject); navigate(settingsRoute('ops'), true) }}>
               手动巡检与运维 →
             </button>
@@ -2197,74 +1571,40 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* ===================================================================== */}
     {/* SECTION 1 · RULE CONFIG: DUAL YAML WORKBENCH                          */}
     {/* ===================================================================== */}
-    {effective && primarySection === 'rules' && ruleSubTab === 'yaml' && (() => {
-      const repoDiff = showYamlDiff ? computeLineDiff(effective.effectiveYaml, candidateYaml) : []
-      return <>
-        <section className="dt-form dt-block">
-          <div className="dt-head">
-            <h3 className="dt-block-title">{t('policyCenterCommunityYaml')}</h3>
-            <span className="dt-tag" data-tone="warning">广播范围：{Math.max(1, totalRepos)} 仓</span>
-          </div>
-          <p className="dt-hint">维护 <code>locked_floors</code>（强制底线）与 <code>defaults</code>（无 YAML 兜底）；表单保存仅增量更新对应字段，不丢失自定义配置。</p>
-          <textarea rows={14} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={communityYaml}
-            onChange={e => setCommunityYaml(e.target.value)} />
-          <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={orgDisabled}
-              onClick={() => void saveCommunityYaml(communityYaml)}>
-              {t('policyCenterSaveCommunity')}
-            </button>
-          </div>
-        </section>
-
-        <section className="dt-form dt-block">
-          <div className="dt-head">
-            <h3 className="dt-block-title">{t('policyCenterYamlWorkbench')} — {activeRepoLabel}</h3>
-            <div className="dt-actions">
-              <span className="dt-hint">快照 <code>{effective.snapshot.snapshotId}</code></span>
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-ghost" onClick={() => {
-                void navigator.clipboard?.writeText('.community-workflow/policy.yaml')
-                setNotice('已复制文件路径：.community-workflow/policy.yaml')
-              }}>复制路径</button>
-            </div>
-          </div>
-          <p className="dt-hint">{t('policyCenterYamlHint')}</p>
-          <textarea rows={16} className="dt-pre" style={{ width: '100%', boxSizing: 'border-box' }} value={candidateYaml}
-            onChange={e => setCandidateYaml(e.target.value)} />
-          <div className="dt-actions">
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={validateYaml}>
-              {t('policyCenterValidateYaml')}
-            </button>
-            <button type="button" className={`dt-btn dt-btn-sm ${showYamlDiff ? 'dt-btn-primary' : 'dt-btn-outline'}`}
-              onClick={() => setShowYamlDiff(v => !v)}>
-              {showYamlDiff ? '隐藏 Diff' : '对比生效 Diff'}
-            </button>
-            {!isGitOpsMode && <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={repoDisabled} onClick={applyYaml}>
-              {t('policyCenterApplyYaml')}
-            </button>}
-            {effective.repoPolicy?.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.repoPolicy.rawYaml!)}>
-              {t('policyCenterLoadRawRepoYaml')}
-            </button>}
-            <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" onClick={() => setCandidateYaml(effective.effectiveYaml)}>
-              {t('policyCenterExportYaml')}
-            </button>
-          </div>
-          {showYamlDiff && <div className="dt-section">
-            {repoDiff.length === 0
-              ? <p className="dt-hint">候选 YAML 与当前生效 YAML 无差异。</p>
-              : <pre className="dt-policy-diff">{repoDiff.map((line, i) => (
-                  <span key={i} className={line.kind === 'add' ? 'dt-policy-diff-add' : line.kind === 'del' ? 'dt-policy-diff-del' : 'dt-policy-diff-ctx'}>
-                    {line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}{line.text}
-                  </span>
-                ))}</pre>}
-          </div>}
-          {validation && <div className="dt-section">
-            <span className="dt-tag" data-tone={validation.valid ? 'success' : 'danger'}>{validation.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>
-            {validation.errors.length > 0 && <ul className="dt-list">{validation.errors.map((e, i) => <li key={i} className="dt-error">{e}</li>)}</ul>}
-            {validation.warnings.length > 0 && <ul className="dt-list">{validation.warnings.map((w, i) => <li key={i} className="dt-hint">[{w.code}] {w.message}</li>)}</ul>}
-          </div>}
-        </section>
-      </>
-    })()}
+    {effective && primarySection === 'rules' && ruleSubTab === 'yaml' && (['community', 'repo'] as const).map(target => {
+      const org = target === 'community'
+      const yaml = org ? communityYaml : candidateYaml
+      const result = target === level ? validation : undefined
+      const diff = showYamlDiff && result?.previewYaml ? computeLineDiff(effective.effectiveYaml, result.previewYaml) : undefined
+      return <section key={target} className="dt-form dt-block">
+        <div className="dt-head">
+          <h3 className="dt-block-title">{org ? '社区策略 · 全仓广播' : '仓库策略 · ' + activeRepoLabel}</h3>
+          <span className="dt-hint">快照 {effective.snapshot.snapshotId}</span>
+        </div>
+        <textarea rows={14} className="dt-pre" aria-label={org ? '社区 YAML' : '仓库 YAML'} disabled={busy}
+          value={yaml} onChange={e => updateText(org, e.target.value)} />
+        <div className="dt-actions">
+          {picker(org, false)}
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'validate')}>
+            {org ? '校验社区 YAML' : t('policyCenterValidateYaml')}
+          </button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'diff')}>对比生效 Diff</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !(org ? canEditOrg : canEditRepo)}
+            onClick={() => void applyYaml(org, yaml)}>{org ? '导入并广播全仓' : '导入当前仓库'}</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'export')}>导出标准 v2 YAML</button>
+          {!org && effective.repoPolicy.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline"
+            onClick={() => updateText(false, effective.repoPolicy.rawYaml!)}>{t('policyCenterLoadRawRepoYaml')}</button>}
+        </div>
+        {result && <div className="dt-section">
+          <span className="dt-tag" data-tone={result.valid ? 'success' : 'danger'}>{result.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>
+          {result.errors.map((e, i) => <p key={i} className="dt-error">{e}</p>)}
+          {result.warnings.map((w, i) => <p key={i} className="dt-hint">{w.message}</p>)}
+        </div>}
+        {diff && <pre className="dt-policy-diff">{diff.length ? diff.map((line, i) =>
+          <span key={i} className={line.kind === 'add' ? 'dt-policy-diff-add' : line.kind === 'del' ? 'dt-policy-diff-del' : 'dt-policy-diff-ctx'}>{line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}{line.text}</span>
+        ) : '与当前生效规则一致'}</pre>}
+      </section>
+    })}
 
     {/* ===================================================================== */}
     {/* SECTION 2 · DECISION BOARD: Decisions Overview + Telemetry/SOP/Sim    */}

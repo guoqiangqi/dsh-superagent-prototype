@@ -41,6 +41,8 @@ export interface PolicyDecisionRequest {
   readonly burstCountIn10m?: number
   readonly mandateStrength?: 'explicit' | 'inferred'
   readonly ticketTakenOver?: boolean
+  readonly repoPolicyPath?: string
+  readonly communityPolicyPath?: string
   readonly toolName?: string
   readonly toolArguments?: unknown
 }
@@ -198,6 +200,8 @@ export function evaluatePolicyDecision(
   // -------------------------------------------------------------------------
   if (request.toolName) {
     const toolDecision = evaluateMonotonicToolGuard({
+      repoPolicyPath: request.repoPolicyPath,
+      communityPolicyPath: request.communityPolicyPath,
       toolName: request.toolName,
       arguments: request.toolArguments,
       takenOver: request.ticketTakenOver,

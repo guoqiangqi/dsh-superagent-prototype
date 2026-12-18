@@ -1,4 +1,5 @@
 /** Assigns module owners and turns one @mention into one ticket, a close, a merge, or a refusal across GitHub and GitCode. */
+import { scenarioForge } from './automatic-write.ts'
 import { proposeAssistedFix } from './assisted-fix.ts'
 import { formatGovernanceReport } from '../analysis/report.ts'
 import { isDocumentationIssue } from '../plugins/auto-responder/verify.ts'
@@ -211,7 +212,7 @@ export class WorkflowDispatch {
     const said = this.said(trigger.text)
     const activeRepoKey = this.forges.get(source)?.repository
     const rbacRole = this.policyEngine?.resolveActorRole({ login: actor, isHuman: true }, activeRepoKey)
-    const admin = Boolean(allowedSender(this.settings(), { source, id: actor })) || rbacRole?.role === 'admin'
+    const admin = rbacRole ? rbacRole.role === 'admin' : Boolean(allowedSender(this.settings(), { source, id: actor }))
     // Route explicit PR re-review mentions (e.g. `@agent 再次review`, `@agent 重新评审`) straight to ReviewDispatch.request
     // so unchanged PR commits receive a clear explanation instead of opening an unrelated `explain` worker ticket.
     const spokenForReview = trigger.text.replace(/\[?@[A-Za-z0-9_-]+\]?(?:\([^)]+\))?/g, '').trim()
@@ -400,7 +401,7 @@ export class WorkflowDispatch {
   ): Promise<string[]> {
     const key = this.ownerKey(number, pull, source)
     const saved = this.store.get(key)
-    const forge = this.forges.require(source)
+    const forge = scenarioForge(this.forges.require(source), 'reviewer_recommendation')
     const item = await forge.load(number, pull)
     if (item.state && item.state !== 'open') return []
     if (skipIfPrCheckFailed && pull && (item.labels ?? []).some(l => sameName(l.name, this.settings().prCheck.failedLabel))) return []

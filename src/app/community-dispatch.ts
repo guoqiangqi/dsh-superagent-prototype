@@ -1,4 +1,5 @@
 /** Unified governance dispatcher coordinating intake-guard, auto-responder, issue-triage-label, pr-check, ci-doctor, and stale-lifecycle plugins. */
+import { scenarioForge } from './automatic-write.ts'
 import { issueSandboxCopy, runIsolatedSandbox } from './isolated-sandbox.ts'
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -115,7 +116,7 @@ export class CommunityDispatch {
       source,
       repo,
       login,
-      isMaintainerOrAllowed: Boolean(allowedSender(this.settings(), { source, id: login })) || preserveRosterMaintainer || engineMaintainer,
+      isMaintainerOrAllowed: resolvedRole ? engineMaintainer : Boolean(allowedSender(this.settings(), { source, id: login })) || preserveRosterMaintainer,
       trustedLogins: config.trustedLogins,
     }, { prsMerged: 1 })
     this.corpus.setPluginCache(source, repo, 'profile-merged', 'pull', number, 'merged', { merged: true })
@@ -136,22 +137,30 @@ export class CommunityDispatch {
       enabled: engineGuard.enabled,
       trustRoster: engineGuard.trustRoster,
       burstLimitPerTenMin: engineGuard.burstLimitPer10m,
+      maxBurstLimitPerTenMin: this.policyEngine?.burstCeiling?.(),
       quarantineLabel: engineGuard.quarantineLabel,
-      trustedLogins: [...new Set([...base.trustedLogins, ...engineGuard.trustedAuthors])],
+      trustedLogins: [...engineGuard.trustedAuthors],
+      blockedLogins: [...engineGuard.blockedAuthors],
+      blockEmptyBody: engineGuard.blockEmptyBody,
+      minBodyLength: engineGuard.minBodyLength,
+      ...this.policyEngine?.configuredGuardLimits?.(repoKey),
     }
   }
 
   async guardItem(number: number, pull: boolean, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<GuardDecision> {
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'intake_coarse_screening')
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     const config = this.effectiveGuardConfig(forge.repository)
     if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     try {
       const item = preloaded ?? await forge.load(number, pull, this.signal)
       if (item.state !== 'open') return { outcome: 'allow', blocked: false, quarantine: false, reason: 'not-open' }
+      if (config.blockedLogins?.some(id => sameName(id, item.user.login))) {
+        return { outcome: 'spam', blocked: true, quarantine: true, reason: '账号受入口策略限制' }
+      }
       const labels = (item.labels ?? []).map(l => l.name.toLowerCase())
       const kind = pull ? 'pull' : 'issue'
-      const fingerprint = JSON.stringify([item.user.login, item.title, item.body, item.head?.sha, this.policyEngine?.getFeatureFlags().externalProfilePlugins])
+      const fingerprint = JSON.stringify([item.user.login, item.title, item.body, item.head?.sha, config, this.policyEngine?.getFeatureFlags().externalProfilePlugins])
       const cached = this.corpus.getPluginCache<GuardDecision>(forge.source, forge.repository, 'intake-guard', kind, number)
       if (labels.includes('guard-override')) {
         const allow: GuardDecision = { outcome: 'allow', blocked: false, quarantine: false, reason: 'guard-override' }
@@ -217,8 +226,8 @@ export class CommunityDispatch {
         return allow
       }
       const resolvedActor = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
-      const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
-        || Boolean(resolvedActor?.isMaintainer || resolvedActor?.isCommitter)
+      const listedAllowed = resolvedActor ? resolvedActor.isMaintainer || resolvedActor.isCommitter
+        : Boolean(allowedSender(this.settings(), { source: forge.source, id: login }))
       const inTrusted = config.trustedLogins.some(t => sameName(t, login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, login)
       const profileCtx: ProfileContext = {
@@ -255,6 +264,28 @@ export class CommunityDispatch {
           if (res.outcome === 'prompt_injection') recordDeveloperSignal(this.corpus, profileCtx, { injectionHits: 1 })
           return res
         })()
+
+      if (!decision.blocked && !profileCtx.isMaintainerOrAllowed && !inTrusted
+        && (config.duplicateWindowMinutes || config.maxPendingNonMaintainer)) {
+        const since = new Date(Date.now() - (config.duplicateWindowMinutes ?? 0) * 60_000).toISOString()
+        const history = this.corpus.intakeHistory(source, forge.repository, login, kind, number, since)
+        const norm = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase()
+        const title = norm(item.title)
+        const body = norm(item.body ?? '')
+        const duplicate = config.duplicateWindowMinutes && history.some(other => other.updated_at && other.updated_at >= since
+          && ((title && norm(other.title) === title) || (body && norm(other.body) === body)))
+        if (duplicate) {
+          decision = { outcome: 'spam', blocked: true, quarantine: true, reason: '同一作者在限制窗口内提交了重复标题或正文' }
+        } else if (config.maxPendingNonMaintainer && history.filter(other => other.state === 'open').length >= config.maxPendingNonMaintainer) {
+          const reason = '同一作者的未处理条目已达上限 ' + config.maxPendingNonMaintainer
+          decision = { outcome: 'rate_limited', blocked: true, quarantine: false, reason, comment: formatRateLimitComment(willAutoCloseRateLimited, reason) }
+        }
+        this.corpus.upsert(source, forge.repository, [{
+          ...this.corpus.getItem(source, forge.repository, pull, number),
+          number, pull, title: item.title, body: item.body ?? '', state: 'open', author: login,
+          labels: item.labels.map(label => label.name), updatedAt: item.updatedAt ?? new Date().toISOString(),
+        }])
+      }
 
       // A verified Twin rehearsal can add a rate limit only. Never change trust, bypass an
       // existing denial, or attach a demo count to a different item or to an edit.
@@ -416,14 +447,17 @@ export class CommunityDispatch {
     login: string
     text: string
   }): Promise<GuardDecision> {
-    const forge = this.forges.get(input.source)
+    const forge = scenarioForge(this.forges.get(input.source), 'intake_coarse_screening')
     if (!forge) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'no-forge' }
     const config = this.effectiveGuardConfig(forge.repository)
     if (!config.enabled) return { outcome: 'allow', blocked: false, quarantine: false, reason: 'disabled' }
     try {
+      if (config.blockedLogins?.some(id => sameName(id, input.login))) {
+        return { outcome: 'spam', blocked: true, quarantine: true, reason: '账号受入口策略限制' }
+      }
       const resolvedCommentActor = this.policyEngine?.resolveActorRole({ login: input.login, isHuman: true }, forge.repository)
-      const listedAllowed = Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
-        || Boolean(resolvedCommentActor?.isMaintainer || resolvedCommentActor?.isCommitter)
+      const listedAllowed = resolvedCommentActor ? resolvedCommentActor.isMaintainer || resolvedCommentActor.isCommitter
+        : Boolean(allowedSender(this.settings(), { source: forge.source, id: input.login }))
       const inTrusted = config.trustedLogins.some(t => sameName(t, input.login))
       const inRoster = listedAllowed || inTrusted ? false : await this.isRosterMaintainer(forge, input.login)
       const isMaintainer = listedAllowed || inTrusted || inRoster
@@ -520,7 +554,7 @@ export class CommunityDispatch {
   }> {
     const s = this.settings()
     if (!s.autoResponder.enabled && !s.autoResponder.verifyValidity) return { skipTriage: false, verifiedValid: false }
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'issue_auto_response')
     if (!forge) return { skipTriage: false, verifiedValid: false }
     try {
       const item = preloaded ?? await forge.load(number, false, this.signal)
@@ -572,7 +606,7 @@ export class CommunityDispatch {
   async labelIssue(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem): Promise<void> {
     const s = this.settings()
     if (!s.triageLabel.enabled) return
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'reviewer_recommendation')
     if (!forge) return
     try {
       const item = preloaded ?? await forge.load(number, false, this.signal)
@@ -742,10 +776,13 @@ export class CommunityDispatch {
   }
 
   private async runAutoResponder(forge: Forge, current: CorpusItem, verification?: IssueVerificationDraft | null): Promise<void> {
-    const fingerprint = `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
+    const config = this.settings().autoResponder
+    const meetsThreshold = (level: 'high' | 'medium' | 'low') =>
+      ({ high: 1, medium: 0.5, low: 0 })[level] >= (config.confidenceThreshold ?? 0.5)
+    if (verification && !meetsThreshold(verification.confidence)) verification = null
+    const fingerprint = String(config.confidenceThreshold) + `${current.title}\n${current.body}\nverify=${verification?.verdict ?? 'off'}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'auto-responder', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
-    const config = this.settings().autoResponder
     if (this.policyEngine) {
       const dec = this.policyEngine.decide(
         { trigger: 'issue.opened', actorLogin: current.author || 'external', scenarioId: 'issue_auto_response' },
@@ -778,7 +815,7 @@ export class CommunityDispatch {
             this.signal,
           )
         const parsed = parseAutoResponse(raw, resolved)
-        if (parsed && parsed.answerable && parsed.confidence !== 'low' && parsed.summary) {
+        if (parsed && parsed.answerable && meetsThreshold(parsed.confidence) && parsed.summary) {
           draft = parsed
         }
       } else {
@@ -810,7 +847,7 @@ export class CommunityDispatch {
   }
 
   private async runTriageLabel(forge: Forge, current: CorpusItem): Promise<void> {
-    const fingerprint = `${current.title}\n${current.body}`
+    const fingerprint = JSON.stringify(this.settings().triageLabel) + `${current.title}\n${current.body}`
     const cached = this.corpus.getPluginCache<{ done: boolean }>(forge.source, forge.repository, 'issue-triage-label', 'issue', current.number)
     if (cached && cached.fingerprint === fingerprint) return
     if (this.policyEngine) {
@@ -922,7 +959,7 @@ export class CommunityDispatch {
    */
   async checkPull(number: number, source: ForgeSource = 'github', preloaded?: ForgeItem, forceRecheck = false): Promise<PrCheckResult> {
     const config = this.settings().prCheck
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'intake_coarse_screening')
     const unavailable = (): PrCheckResult => ({
       passed: false, blocked: true, failures: ['未能完成 PR 前置检查，等待重新检查'], warnings: [], conflicts: [],
     })
@@ -946,15 +983,17 @@ export class CommunityDispatch {
         }
         return { passed: true, blocked: false, failures: [], warnings: [], conflicts: [] }
       }
-      const pullFiles = config.blockSecrets && typeof forge.pullFiles === 'function'
+      // Platform totals cover truncated patches. Fall back to the visible diff when totals are unavailable.
+      const diffLines = item.additions !== undefined && item.deletions !== undefined ? item.additions + item.deletions : undefined
+      const pullFiles = (config.blockSecrets || (config.maxDiffLines && diffLines === undefined)) && typeof forge.pullFiles === 'function'
         ? await forge.pullFiles(number, this.signal).catch(() => undefined)
         : undefined
       const rawPaths = pullFiles?.length ? pullFiles.map(f => f.filename) : await forge.changedPaths(number, this.signal).catch(() => [])
       const paths = filterChangedPaths(rawPaths)
-      const patches = pullFiles?.filter(f => paths.includes(f.filename)).map(f => ({ path: f.filename, ...(f.patch ? { patch: f.patch } : {}) }))
+      const patches = pullFiles?.map(f => ({ path: f.filename, ...(f.patch ? { patch: f.patch } : {}) }))
       const flags = this.policyEngine?.getFeatureFlags()
       const verification = (flags?.retroactiveSpecRecheckDispatch || flags?.externalCiNpuOrchestrator) ? this.policyEngine?.getCompiled(forge.repository).snapshot.domains.verification : ''
-      const fingerprint = JSON.stringify([item.title, item.body, item.head?.sha, item.baseRef, rawPaths, verification, flags?.externalCiNpuOrchestrator])
+      const fingerprint = JSON.stringify([item.title, item.body, item.head?.sha, item.baseRef, rawPaths, diffLines, config, verification, flags?.externalCiNpuOrchestrator])
       const cached = this.corpus.getPluginCache<PrCheckResult>(forge.source, forge.repository, 'pr-check', 'pull', number)
       const ciFingerprint = JSON.stringify([fingerprint, item.baseSha, item.mergeCommitSha])
       if (!forceRecheck && cached && cached.fingerprint === fingerprint) {
@@ -976,6 +1015,7 @@ export class CommunityDispatch {
         title: item.title,
         body: item.body ?? '',
         changedPaths: paths,
+        ...(diffLines !== undefined ? { diffLines } : {}),
         ...(patches?.length ? { patches } : {}),
         conflicts,
         settings: config,
@@ -1059,8 +1099,8 @@ export class CommunityDispatch {
     if (this.signal.aborted || this.paused?.()) return
     const config = this.settings().ciDoctor
     const enabled = this.policyEngine ? this.policyEngine.businessRules().ciDoctor.enabled : config.enabled
-    if (!enabled) return
-    const forge = this.forges.get(source)
+    if (!enabled || config.autoDiagnoseFailures === false || (jobName && config.ignoreJobs?.includes(jobName))) return
+    const forge = scenarioForge(this.forges.get(source), 'pr_ci_diagnosis')
     if (!forge) return
     try {
       const pr = await forge.load(number, true, this.signal)
@@ -1069,7 +1109,10 @@ export class CommunityDispatch {
       // Enrich summary & jobName with real failing check annotations / Actions log excerpts when supported by the Forge.
       const fetchedLogs = forge.failedCheckLogs ? await forge.failedCheckLogs(number, this.signal).catch(() => undefined) : undefined
       const effectiveJobName = jobName || fetchedLogs?.jobName
-      const effectiveSummary = redactSandboxOutput(fetchedLogs?.detail ? `${summary.trim()}\n\n${fetchedLogs.detail}` : summary)
+      if (fetchedLogs?.jobName && config.ignoreJobs?.includes(fetchedLogs.jobName)) return
+      const redacted = redactSandboxOutput(fetchedLogs?.detail ? `${summary.trim()}\n\n${fetchedLogs.detail}` : summary)
+      const effectiveSummary = config.maxLogLines === undefined ? redacted
+        : redacted.split(/\r?\n/).slice(0, config.maxLogLines).join('\n')
       const fingerprint = `${headSha}\n${effectiveJobName ?? ''}\n${effectiveSummary.trim()}`
       const cached = this.corpus.getPluginCache<{ headSha: string; reruns: number }>(forge.source, forge.repository, 'ci-doctor', 'pull', number)
       if (cached && cached.fingerprint === fingerprint) return
@@ -1364,7 +1407,7 @@ export class CommunityDispatch {
       && !labels.some(l => sameName(l, checkFailedLabel) || sameName(l, this.settings().guard.quarantineLabel))
 
     for (const source of this.forges.available()) {
-      const forge = this.forges.get(source)
+      const forge = scenarioForge(this.forges.get(source), 'stale_lifecycle')
       if (!forge) continue
       await this.ensureCorpusFresh?.(source).catch(() => {})
       const openItems = this.corpus.listOpen(forge.source, forge.repository)
@@ -1388,15 +1431,10 @@ export class CommunityDispatch {
           continue
         }
         const liveLabels = (live.labels ?? []).map(l => l.name)
-        const effectiveDecision = live.updatedAt
-          ? evaluateStale({
-            item: { ...item, labels: liveLabels, updatedAt: live.updatedAt },
-            ...(state ? { state } : {}),
-            checkFailedLabel,
-            settings: config,
-            nowMs,
-          })
-          : decision
+        const effectiveDecision = evaluateStale({
+          item: { ...item, labels: liveLabels, updatedAt: live.updatedAt ?? item.updatedAt, milestone: live.milestone },
+          ...(state ? { state } : {}), checkFailedLabel, settings: config, nowMs,
+        })
         const nowIso = new Date(nowMs).toISOString()
         if (considerClaim && this.policyEngine && (this.tell || this.onClaimWindowElapsed) && live.updatedAt && eligibleLabels(liveLabels)
           && (!enabled || effectiveDecision.action !== 'close')) {
@@ -1505,7 +1543,7 @@ export class CommunityDispatch {
 
   /** True when `login` is an admin (`allowedSender` or `service.rbac`), in `guard.trustedLogins`, or listed in the Source roster selected by `guard.trustRoster`. */
   async isTrustedMaintainer(forge: Forge, login: string): Promise<boolean> {
-    if (allowedSender(this.settings(), { source: forge.source, id: login })) return true
+    if (!this.policyEngine && allowedSender(this.settings(), { source: forge.source, id: login })) return true
     const resolvedTrust = this.policyEngine?.resolveActorRole({ login, isHuman: true }, forge.repository)
     if (resolvedTrust?.isMaintainer || resolvedTrust?.isCommitter) return true
     if (this.effectiveGuardConfig(forge.repository).trustedLogins.some(t => sameName(t, login))) return true

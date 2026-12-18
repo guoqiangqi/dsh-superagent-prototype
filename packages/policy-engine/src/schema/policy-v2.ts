@@ -149,7 +149,7 @@ export const ServiceRbacBlockSchema = z
     trusted_bots: z.array(LoginSchema).max(50).optional(),
     maintainers_file: SafeRosterPathRefSchema.optional(),
     owners_file: SafeRosterPathRefSchema.optional(),
-    owners_files: z.array(SafeRelativePathSchema).min(1).max(10).optional(),
+    owners_files: z.array(SafeRelativePathSchema.refine(path => !/[:@]/.test(path), 'Expected a local roster path')).min(1).max(10).optional(),
     community_roster: CommunityRosterRefSchema.optional(),
     candidate_committers: z
       .array(CandidateCommitterEntrySchema)
@@ -310,7 +310,9 @@ export const BusinessPrCheckBlockSchema = z
     conflict_warning: z.boolean().optional(),
     require_linked_issue: z.boolean().optional(),
     max_diff_lines: z.number().int().min(10).max(100_000).optional(),
-    allowed_title_pattern: z.string().trim().min(1).max(200).optional(),
+    allowed_title_pattern: z.string().trim().min(1).max(200).refine(value => {
+      try { new RegExp(value); return true } catch { return false }
+    }, '标题正则表达式无效').optional(),
     roster: NonNoneRosterSchema.optional(),
   })
   .strict()
@@ -383,6 +385,19 @@ export function isPolicyV2Input(input: unknown): input is PolicyV2Input {
   return typeof input === 'object' && input !== null && (input as { version?: unknown }).version === 2
 }
 
+export function canonicalPluginId(id: string): string {
+  return id === 'issue-triage-label' ? 'triage-label' : id === 'stale-lifecycle' ? 'stale' : id
+}
+
+export function canonicalPlugins<T extends object>(entries: Readonly<Record<string, T>> = {}): Record<string, T> {
+  const result: Record<string, T> = Object.create(null)
+  for (const [name, entry] of Object.entries(entries)) {
+    const id = canonicalPluginId(name)
+    result[id] = { ...result[id], ...entry }
+  }
+  return result
+}
+
 /**
  * Normalizes either a legacy `version: 1` `RepoPolicy` or a `version: 2` `PolicyV2`
  * into a unified `{ v1: RepoPolicy; v2: PolicyV2 }` pair so both v1 and v2 consumers stay 100% consistent.
@@ -403,7 +418,7 @@ export function normalizePolicyInput(input: AnyRepoPolicyInput | undefined): {
   if (isPolicyV2Input(input)) {
     const v2 = PolicyV2Schema.parse(input)
     const plugins: Record<string, Record<string, unknown>> = {
-      ...(v2.business?.plugins ?? {}),
+      ...canonicalPlugins(v2.business?.plugins),
     }
 
     if (v2.service?.ingress?.guard) {
@@ -478,10 +493,10 @@ export function normalizePolicyInput(input: AnyRepoPolicyInput | undefined): {
     if (v2.service?.rbac?.owners_files) {
       localOwnersFiles.push(...v2.service.rbac.owners_files)
     } else {
-      if (v2.service?.rbac?.owners_file && isSafeRepoRelativePath(v2.service.rbac.owners_file)) {
+      if (v2.service?.rbac?.owners_file && !v2.service.rbac.owners_file.includes(':') && isSafeRepoRelativePath(v2.service.rbac.owners_file)) {
         localOwnersFiles.push(v2.service.rbac.owners_file)
       }
-      if (v2.service?.rbac?.maintainers_file && isSafeRepoRelativePath(v2.service.rbac.maintainers_file)) {
+      if (v2.service?.rbac?.maintainers_file && !v2.service.rbac.maintainers_file.includes(':') && isSafeRepoRelativePath(v2.service.rbac.maintainers_file)) {
         localOwnersFiles.push(v2.service.rbac.maintainers_file)
       }
     }
@@ -518,7 +533,7 @@ export function normalizePolicyInput(input: AnyRepoPolicyInput | undefined): {
 
   // Legacy version: 1 -> project cleanly into v2 view
   const v1 = RepoPolicySchema.parse(input)
-  const plugins = v1.orchestration?.plugins ?? {}
+  const plugins = canonicalPlugins(v1.orchestration?.plugins)
   const guardCfg = plugins['intake-guard']
   const dedupCfg = plugins['intake-dedup']
   const arCfg = plugins['auto-responder']
@@ -603,6 +618,7 @@ export function normalizePolicyInput(input: AnyRepoPolicyInput | undefined): {
         },
       } : {}),
       ...(v1.verification ? { verification: v1.verification } : {}),
+      ...(v1.orchestration?.slot_plugins ? { slot_plugins: v1.orchestration.slot_plugins } : {}),
       ...(v1.orchestration?.skills_and_specs ? { skills_and_specs: v1.orchestration.skills_and_specs } : {}),
       ...(Object.keys(plugins).length > 0 ? { plugins } : {}),
     },
@@ -622,6 +638,7 @@ export function parsePolicyYaml(yamlContent: string): RepoPolicy | PolicyV2 {
     throw new RepoPolicyParseError(`Invalid YAML syntax in policy.yaml: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (raw === null || raw === undefined) {
+    if (yamlContent.trim()) throw new RepoPolicyParseError('仓库策略必须包含 YAML 映射')
     return PolicyV2Schema.parse({ version: 2 })
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -653,7 +670,7 @@ export function parsePolicyYaml(yamlContent: string): RepoPolicy | PolicyV2 {
  * Serializes a compiled policy back into clean, deterministic `version: 2` YAML
  * suitable for Web UI export, PR generation, or `policy.yaml` round-tripping.
  */
-export function exportPolicyYaml(compiled: CompiledPolicy): string {
+export function effectivePolicyDocument(compiled: CompiledPolicy) {
   const scenarios: Record<string, string> = {}
   for (const id of SCENARIO_IDS) {
     scenarios[id] = compiled.service.egress.scenarios[id]
@@ -674,26 +691,25 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
     labelRules[k] = [...v]
   }
 
-  const doc: Record<string, unknown> = {
+  return {
     version: 2,
     service: {
       rbac: {
-        ...(compiled.service.rbac.admins.length > 0 ? { admins: [...compiled.service.rbac.admins] } : {}),
-        ...(compiled.service.rbac.maintainers.length > 0 ? { maintainers: [...compiled.service.rbac.maintainers] } : {}),
-        ...(compiled.service.rbac.trustedBots.size > 0 ? { trusted_bots: [...compiled.service.rbac.trustedBots].sort() } : {}),
+        admins: [...compiled.service.rbac.admins],
+        maintainers: [...compiled.service.rbac.maintainers],
+        trusted_bots: [...compiled.service.rbac.trustedBots].sort(),
         ...(compiled.service.rbac.maintainersFile ? { maintainers_file: compiled.service.rbac.maintainersFile } : {}),
         ...(compiled.service.rbac.ownersFile ? { owners_file: compiled.service.rbac.ownersFile } : {}),
+        ...(compiled.admission.communityRoster ? { community_roster: compiled.admission.communityRoster } : {}),
         owners_files: [...compiled.service.rbac.ownersFiles],
         strict_case_id: compiled.service.rbac.strictCaseId,
-        ...(compiled.admission.candidateCommitters.length > 0 ? {
-          candidate_committers: compiled.admission.candidateCommitters.map(c => ({
-            gitcode_id: c.gitcodeId,
-            mentor: c.mentor,
-            paths: [...c.paths],
-            ...(c.startedAt ? { started_at: c.startedAt } : {}),
-            expires_at: c.expiresAt,
-          })),
-        } : {}),
+        candidate_committers: compiled.admission.candidateCommitters.map(c => ({
+          gitcode_id: c.gitcodeId,
+          mentor: c.mentor,
+          paths: [...c.paths],
+          ...(c.startedAt ? { started_at: c.startedAt } : {}),
+          expires_at: c.expiresAt,
+        })),
         permissions,
       },
       ingress: {
@@ -709,16 +725,16 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
           max_pending_non_maintainer: compiled.service.ingress.guard.maxPendingNonMaintainer,
           block_empty_body: compiled.service.ingress.guard.blockEmptyBody,
           min_body_length: compiled.service.ingress.guard.minBodyLength,
-          ...(compiled.service.ingress.guard.trustedAuthors.length > 0 ? { trusted_authors: [...compiled.service.ingress.guard.trustedAuthors] } : {}),
-          ...(compiled.service.ingress.guard.blockedAuthors.length > 0 ? { blocked_authors: [...compiled.service.ingress.guard.blockedAuthors] } : {}),
+          trusted_authors: [...compiled.service.ingress.guard.trustedAuthors],
+          blocked_authors: [...compiled.service.ingress.guard.blockedAuthors],
         },
         source_admission: {
           listed_unaddressed: compiled.service.ingress.sourceAdmission.listedUnaddressed,
           unlisted_addressed: compiled.service.ingress.sourceAdmission.unlistedAddressed,
-          unlisted_unaddressed: compiled.service.ingress.sourceAdmission.unlistedUnaddressed,
-          ...(compiled.service.ingress.sourceAdmission.fallbackReviewers.length > 0
-            ? { fallback_reviewers: [...compiled.service.ingress.sourceAdmission.fallbackReviewers] }
-            : {}),
+          ...(compiled.service.ingress.sourceAdmission.unlistedUnaddressed !== 'off'
+            || compiled.service.ingress.sourceAdmission.offCells?.includes('unlistedUnaddressed')
+            ? { unlisted_unaddressed: compiled.service.ingress.sourceAdmission.unlistedUnaddressed } : {}),
+          fallback_reviewers: [...compiled.service.ingress.sourceAdmission.fallbackReviewers],
         },
       },
       egress: {
@@ -726,7 +742,7 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
         attention: {
           max_pending_per_maintainer: compiled.service.egress.attention.maxPendingPerMaintainer,
           batch_digest_minutes: compiled.service.egress.attention.batchDigestMinutes,
-          ...(Object.keys(moduleFallbacks).length > 0 ? { module_fallbacks: moduleFallbacks } : {}),
+          module_fallbacks: moduleFallbacks,
         },
         require_human_approval_for_high_risk: compiled.service.egress.requireHumanApprovalForHighRisk,
       },
@@ -752,20 +768,20 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
         incremental_review: compiled.business.review.incrementalReview,
         strict_mode: compiled.business.review.strictMode,
         max_files: compiled.business.review.maxFiles,
-        ...(compiled.business.review.ignoreGlobs.length > 0 ? { ignore_globs: [...compiled.business.review.ignoreGlobs] } : {}),
-        ...(compiled.business.review.checklist.length > 0 ? { checklist: [...compiled.business.review.checklist] } : {}),
+        ignore_globs: [...compiled.business.review.ignoreGlobs],
+        checklist: [...compiled.business.review.checklist],
       },
       dedup: {
         enabled: compiled.business.dedup.enabled,
         similarity_threshold: compiled.business.dedup.similarityThreshold,
         lookback_days: compiled.business.dedup.lookbackDays,
         max_candidates: compiled.business.dedup.maxCandidates,
-        ...(compiled.business.dedup.excludeLabels.length > 0 ? { exclude_labels: [...compiled.business.dedup.excludeLabels] } : {}),
+        exclude_labels: [...compiled.business.dedup.excludeLabels],
       },
       issue: {
         check: {
           enabled: compiled.business.issue.check.enabled,
-          ...(compiled.business.issue.check.requiredSections.length > 0 ? { required_sections: [...compiled.business.issue.check.requiredSections] } : {}),
+          required_sections: [...compiled.business.issue.check.requiredSections],
           missing_info_label: compiled.business.issue.check.missingInfoLabel,
           auto_comment: compiled.business.issue.check.autoComment,
         },
@@ -780,8 +796,8 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
           enabled: compiled.business.issue.triageLabel.enabled,
           roster: compiled.business.issue.triageLabel.roster,
           auto_assign: compiled.business.issue.triageLabel.autoAssign,
-          ...(Object.keys(labelRules).length > 0 ? { label_rules: labelRules } : {}),
-          ...(compiled.business.issue.triageLabel.defaultLabels.length > 0 ? { default_labels: [...compiled.business.issue.triageLabel.defaultLabels] } : {}),
+          label_rules: labelRules,
+          default_labels: [...compiled.business.issue.triageLabel.defaultLabels],
         },
       },
       pr_check: {
@@ -794,8 +810,7 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
       },
       verification: {
         doc_only_exempt_globs: [...compiled.business.verification.docOnlyExemptGlobs],
-        ...(compiled.business.verification.rules.length > 0 ? {
-          rules: compiled.business.verification.rules.map(r => ({
+        rules: compiled.business.verification.rules.map(r => ({
             id: r.id,
             target_branches: [...r.targetBranches],
             paths: [...r.paths],
@@ -804,25 +819,36 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
             optional_ci_jobs: [...r.optionalCiJobs],
             retroactive: r.retroactive,
           })),
-        } : {}),
       },
       ci_doctor: {
         enabled: compiled.business.ciDoctor.enabled,
         auto_diagnose_failures: compiled.business.ciDoctor.autoDiagnoseFailures,
         max_log_lines: compiled.business.ciDoctor.maxLogLines,
-        ...(compiled.business.ciDoctor.ignoreJobs.length > 0 ? { ignore_jobs: [...compiled.business.ciDoctor.ignoreJobs] } : {}),
+        ignore_jobs: [...compiled.business.ciDoctor.ignoreJobs],
       },
       stale: {
         enabled: compiled.business.stale.enabled,
         days_before_stale: compiled.business.stale.daysBeforeStale,
         days_before_close: compiled.business.stale.daysBeforeClose,
         stale_label: compiled.business.stale.staleLabel,
-        ...(compiled.business.stale.exemptLabels.length > 0 ? { exempt_labels: [...compiled.business.stale.exemptLabels] } : {}),
-        ...(compiled.business.stale.exemptMilestones.length > 0 ? { exempt_milestones: [...compiled.business.stale.exemptMilestones] } : {}),
+        exempt_labels: [...compiled.business.stale.exemptLabels],
+        exempt_milestones: [...compiled.business.stale.exemptMilestones],
         close_pr: compiled.business.stale.closePr,
       },
+      plugins: Object.fromEntries(Object.entries(compiled.orchestration.plugins).map(([id, p]) =>
+        [id, { ...p.config, enabled: p.enabled }])),
+      ...(compiled.orchestration.slotPlugins ? {
+        slot_plugins: Object.fromEntries(Object.entries(compiled.orchestration.slotPlugins).map(([id, p]) =>
+          [id, {
+            plugin_id: p.pluginId, version: p.version, requires_write_token: false,
+            reads_from: p.readsFrom,
+            writes_to: p.writesTo?.map(w => ({ sub_store_id: w.subStoreId, write_mode: w.writeMode })),
+          }])),
+      } : {}),
       ...(compiled.business.assets.length > 0 ? {
-        skills_and_specs: compiled.business.assets.map(a => ({
+        // Project prechecks are injected by the compiler and do not consume repository entries.
+        skills_and_specs: compiled.business.assets.filter(a => !a.lockedByProjectFloor ||
+          (a.id !== 'issue-precheck-skill' && a.id !== 'pr-precheck-skill')).map(a => ({
           id: a.id,
           kind: a.kind,
           path: a.repoRelativePath,
@@ -834,6 +860,10 @@ export function exportPolicyYaml(compiled: CompiledPolicy): string {
     },
   }
 
+}
+
+export function exportPolicyYaml(compiled: CompiledPolicy): string {
+  const doc = effectivePolicyDocument(compiled)
   const headerDoc: Record<string, unknown> = {
     version: 2,
     kind: 'RepoPolicy',

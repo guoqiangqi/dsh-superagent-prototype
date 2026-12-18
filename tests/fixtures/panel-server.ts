@@ -412,7 +412,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     snapshot: { snapshotId: 'snap_test', repoKey: 'owner/repo', targetBranch: 'main', baselineCommitSha: 'panel:test', sourceMode: 'hybrid', compiledAt: '2026-12-08T00:00:00Z', domains: { admission: 'adm_1', orchestration: 'orc_1', verification: 'ver_1', egress: 'egr_1' } },
     provenance: { 'service.ingress.guard.burst_limit_per_10m': 'l-repo-yaml' },
     fieldComparisons: [
-      { field: 'service.ingress.guard.burst_limit_per_10m', module: 'guard', effective: 10, inherited: 10, origin: 'l-repo-yaml', clamped: false },
+      { field: 'service.ingress.guard.burst_limit_per_10m', module: 'guard', effective: 10, override: 10, inherited: 10, origin: 'l-repo-yaml', clamped: false },
     ],
     procedures: [
       {
@@ -430,7 +430,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-    repoPolicy: { path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
+    communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+    repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
     orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
   }) },
@@ -448,15 +449,20 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-    repoPolicy: { path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
+    communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+    repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
     orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
   }) },
   'POST policy/validate': { body: true, answer: () => ({ valid: true, errors: [], warnings: [] }) },
+  'PUT policy/community-source': { body: true, answer: ({ body }) => ({ ok: true, source: { ...body, sourceKind: 'builtin' } }) },
+  'POST policy/pull-community': { body: 'optional', answer: () => ({ ok: true }) },
+  'PUT policy/repo-path': { body: true, answer: ({ body }) => ({ ok: body.policyPath !== 'missing.yaml', error: body.policyPath === 'missing.yaml' ? 'file missing' : undefined, effective: ROUTES['GET policy/effective'].answer({ params: {} as never, query: {}, body: undefined as never }) as ApiResponse<'GET policy/effective'> }) },
+  'POST policy/import-repo-yaml': { body: true, answer: () => ({ ok: true, revision: 2 }) },
   'POST policy/apply-yaml': { body: true, answer: () => ({ ok: true, revision: 2 }) },
   'POST policy/apply-patch': { body: true, answer: () => ({ ok: true, revision: 2 }) },
   'PUT policy/community': { body: true, answer: () => ({ ok: true, currentRevision: 2, propagatedProjects: ['default'] }) },
-  'POST policy/refresh': { answer: () => ({
+  'POST policy/refresh': { body: 'optional', answer: () => ({
     usedFallback: false, changed: false, changedDomains: [],
     effective: {
       repoKey: 'owner/repo', revision: 1, sourceMode: 'hybrid', gate3Enforced: false,
@@ -472,7 +478,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
       business: {} as never,
       effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-      repoPolicy: { path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
+      communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+    repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
       orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
       warnings: [], activeCircuits: [], pendingDraftCount: 0,
     },

@@ -1,3 +1,12 @@
+export interface CommunitySource {
+  repo?: string
+  branch?: string
+  path: string
+  sourceKind: 'git' | 'imported' | 'builtin'
+  syncedAt?: string
+  error?: string
+}
+
 /**
  * Typed key-value store keys and key families grouped by the single component that owns and writes each family.
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
@@ -123,6 +132,9 @@ export const KV = {
   /** Policy Engine: authoritative source mode, community-level L-Org YAML, persisted panel overlay YAML, Gate ③ enforcement switch, feature flags, and optimistic revision counter. */
   policyEngine: {
     sourceMode: record<'sa-panel' | 'hybrid' | 'repo-strict'>('policy-engine-source-mode'),
+    communitySource: record<CommunitySource>('policy-engine-community-source'),
+    repoYamlPaths: record<Record<string, string>>('policy-engine-repo-yaml-paths'),
+    importedRepoYamls: record<Record<string, { yaml: string; importedAt: string; operatorLogin: string }>>('policy-engine-imported-repo-yamls'),
     communityYaml: record<string>('policy-engine-community-yaml'),
     repoPanelPatches: record<Record<string, Record<string, unknown>>>('policy-engine-repo-panel-patches'),
     panelOverlayYaml: record<string>('policy-engine-panel-overlay-yaml'),

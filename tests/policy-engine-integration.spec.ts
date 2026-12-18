@@ -15,6 +15,7 @@ import { HealthBoard } from '../src/infra/health.ts'
 import { WorkflowDispatch } from '../src/app/workflow-dispatch.ts'
 import { IssueConfirmation } from '../src/app/issue-confirm.ts'
 import { CommunityDispatch } from '../src/app/community-dispatch.ts'
+import { IssueCheckDispatch } from '../src/app/issue-check-dispatch.ts'
 import { DedupDispatch } from '../src/app/dedup-dispatch.ts'
 import { CorpusStore } from '../src/analysis/corpus.ts'
 import { ForgeRegistry, type Forge, type ForgeItem } from '../src/hosting/forge.ts'
@@ -82,6 +83,54 @@ describe('Policy Engine × SuperAgent end-to-end integration (Phases 2–4)', ()
       const d = dirs.pop()
       if (d) rmSync(d, { recursive: true, force: true })
     }
+  })
+
+  it('restores the exact first strict snapshot including startup pause, without recompiling an empty baseline', () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.saveSettings(SettingsSchema.parse({ paused: true }))
+    const engine = new PolicyEngineBridge({ store, getRepository: () => 'org/repo', initialSourceMode: 'repo-strict' })
+    onTestFinished(() => { engine.dispose(); store.close() })
+    const previous = engine.getCompiled()
+    expect(previous.service.ingress.paused).toBe(true)
+    const restore = engine.communityRollback()
+    expect(engine.updateCommunityPolicyYaml('version: 2\ncommunity_name: temporary').ok).toBe(true)
+    restore()
+    expect(engine.getCompiled()).toBe(previous)
+    expect(store.settings().paused).toBe(true)
+  })
+
+  it('binds CANN issue labels and comments to the scenario even on an old observe-mode Forge', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const raw = makeFakeForge({ repository: 'oss-compass-cann-demo/ops-nn' })
+    const engine = new PolicyEngineBridge({ store, getRepository: () => raw.repository })
+    onTestFinished(() => { engine.dispose(); store.close() })
+    const retained = engine.wrapForge(raw)
+    const example = (name: string) => {
+      const standalone = new URL('../packages/policy-engine/examples/cann/' + name + '.yaml', import.meta.url)
+      const monorepo = new URL('../../packages/policy-engine/examples/cann/' + name + '.yaml', import.meta.url)
+      return readFileSync(existsSync(standalone) ? standalone : monorepo, 'utf8')
+    }
+    expect(engine.updateCommunityPolicyYaml(example('community-policy')).ok).toBe(true)
+    expect(engine.importRepoYaml(example('ops-nn-policy'), 'owner').ok).toBe(true)
+    const checker = new IssueCheckDispatch(new Context(), () => ({} as Commands), store, () => store.settings(),
+      new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => retained }))
+    await checker.run(55)
+    expect(raw.addedLabels).toHaveLength(0)
+    expect(raw.postedComments).toHaveLength(0)
+    const drafts = engine.listDrafts('pending').filter(d => d.scenarioId === 'issue_missing_info')
+    expect(drafts.some(d => d.payload.add === 'needs-info')).toBe(true)
+    expect(drafts.some(d => d.payload.op === 'comment')).toBe(true)
+    await retained.setLabels(56, 'unrecognized', '')
+    expect(raw.addedLabels).toHaveLength(0)
+    expect(engine.listDrafts('pending').some(d => d.payload.add === 'unrecognized')).toBe(true)
+    expect(engine.updateCommunityPolicyYaml(example('community-policy').replace('max_egress_mode: draft', 'max_egress_mode: shadow')).ok).toBe(true)
+    await retained.setLabels(57, 'other', '')
+    expect(raw.addedLabels).toHaveLength(0)
+    expect(engine.auditView().shadows.length).toBeGreaterThan(0)
   })
 
   it('persists bounded snapshots, circuits, takeovers, leases, drafts, shadows, intercepts & deliveries in SQLite across reopen', () => {
@@ -365,6 +414,89 @@ locked_floors:
     bridge.dispose()
     corpus.close()
     store.close()
+  })
+
+  it('pulls scoped paths, imports authoritative YAML and applies it at ingress, RBAC, plugin and Forge boundaries', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const corpus = new CorpusStore(':memory:')
+    const files = new Map<string, string>([
+      ['cann/community:governance/org.yml', 'version: 2\ncommunity_name: from-git'],
+      ['cfg/local.yaml', 'version: 2\nbusiness: {review: {max_files: 25}}'],
+    ])
+    const readFile = vi.fn(async (path: string, _ref?: string) => files.get(path))
+    const raw = makeFakeForge({ readFile })
+    const forges = new ForgeRegistry({ github: () => raw })
+    const bridge = new PolicyEngineBridge({ store, getRepository: () => raw.repository, getForges: () => forges, initialSourceMode: 'repo-strict' })
+    onTestFinished(() => { bridge.dispose(); store.close(); corpus.close() })
+    type Handler = (req: unknown, res: unknown) => Promise<void>
+    let handler: Handler = async () => {}
+    registerHttp({ webServer: { host: '127.0.0.1', port: 3082,
+      register: (route: { handler: Handler }) => { handler = route.handler; return () => {} },
+    } } as never, { ready: Promise.resolve(), store, policyEngine: bridge } as unknown as HttpHost)
+    const write = async (method: string, path: string, body: unknown, operator?: string) => {
+      let status = 0, text = ''
+      await handler({
+        method, url: '/orchestrator/api/policy/' + path,
+        headers: Object.fromEntries(Object.entries({
+          host: '127.0.0.1:3082', 'Content-Type': 'application/json', 'X-Orchestrator-Request': '1',
+          ...(operator ? { 'x-dsh-operator': operator } : {}),
+        }).map(([name, value]) => [name.toLowerCase(), value])),
+        async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) },
+      }, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+      return { status, ...JSON.parse(text) }
+    }
+    const repoKey = raw.repository
+    const loc = { repo: 'cann/community', branch: 'stable', path: 'governance/org.yml' }
+    expect((await write('PUT', 'community-source', { ...loc, branch: '../bad' })).status).toBe(400)
+    expect((await write('PUT', 'repo-path', { repoKey, policyPath: 'evil/repo:file.yaml@ref' })).status).toBe(400)
+    expect((await write('POST', 'pull-community', loc)).ok).toBe(true)
+    expect(readFile).toHaveBeenCalledWith('cann/community:governance/org.yml', 'stable')
+    expect(bridge.communitySource().sourceKind).toBe('git')
+    expect((await write('PUT', 'repo-path', { repoKey, policyPath: 'cfg/local.yaml', refresh: true })).ok).toBe(true)
+    expect(bridge.businessRules().review.maxFiles).toBe(25)
+    files.delete('cann/community:governance/org.yml')
+    expect((await write('POST', 'refresh-all', {})).communitySync.ok).toBe(false)
+    expect(bridge.effectiveView().orgBaseline.communityName).toBe('from-git')
+    const yaml = [
+      'version: 2', 'service:', '  rbac: {maintainers: [ops-lead]}',
+      '  ingress: {guard: {burst_limit_per_10m: 50}}',
+      '  egress: {scenarios: {issue_root_cause_dedup: auto, issue_auto_response: shadow, issue_missing_info: draft}}',
+      'business:', '  dedup: {enabled: true, similarity_threshold: 0.73}',
+      '  review: {enabled: true, max_files: 22}', '  issue: {check: {enabled: true, required_sections: [Environment], missing_info_label: missing-env, auto_comment: false}}',
+    ].join('\n')
+    expect((await write('POST', 'import-repo-yaml', { repoKey, yaml }, 'stranger')).status).toBe(403)
+    expect((await write('POST', 'import-repo-yaml', { repoKey, yaml })).ok).toBe(true)
+    const invalid = yaml.replace('missing-env', 'invalid label')
+    expect((await write('POST', 'import-repo-yaml', { repoKey, yaml: invalid })).ok).toBe(false)
+    expect(bridge.businessRules().issue.check.missingInfoLabel).toBe('missing-env')
+    expect(bridge.resolveActorRole({ login: 'ops-lead', isHuman: true }).role).toBe('maintainer')
+    expect(store.settings()).toMatchObject({ guard: { burstLimitPerTenMin: 50 }, review: { maxFiles: 22 },
+      dedup: { similarityThreshold: 0.73 }, issueCheck: { requiredSections: ['Environment'] } })
+    const signal = new AbortController().signal
+    const checker = new IssueCheckDispatch(new Context(), () => ({} as Commands), store, () => store.settings(), signal, () => {}, undefined, forges)
+    await checker.run(101)
+    expect(raw.addedLabels.some(l => l.add === 'missing-env')).toBe(true)
+    const gated = bridge.wrapForge(raw)
+    await gated.comment(1, '<!-- dsh-superagent-dedup -->\nDuplicate', false)
+    await gated.comment(2, '<!-- dsh-superagent-auto-responder -->\nAdvice', false)
+    expect(raw.postedComments.map(c => c.number)).toEqual([1])
+    expect((await write('PUT', 'community', { yaml: 'version: 2\nlocked_floors: {max_burst_limit_per_10m: 1, max_egress_mode: draft}' })).ok).toBe(true)
+    bridge.setSourceMode('hybrid')
+    expect(bridge.isGate3Enforced()).toBe(false)
+    expect(bridge.effectiveView().fieldComparisons).toContainEqual(expect.objectContaining({
+      field: 'service.ingress.guard.burst_limit_per_10m', override: 50, effective: 1, clamped: true,
+    }))
+    expect(bridge.decide({ trigger: 'issue.opened', actorLogin: 'dev', scenarioId: 'issue_root_cause_dedup' }).verdict).toBe('hold_draft')
+    await bridge.withExplicitMandate('ops-lead', { scenarioId: 'issue_root_cause_dedup', forceScenarioAuto: true },
+      () => bridge.wrapForge(raw).comment(3, '<!-- dsh-superagent-dedup -->\nDuplicate', false))
+    expect(raw.postedComments).toHaveLength(1)
+    expect(bridge.listDrafts('pending').some(d => d.payload.targetNumber === 3)).toBe(true)
+    const dispatch = new CommunityDispatch(new Context(), () => ({} as Commands), corpus, () => store.settings(), signal,
+      () => {}, undefined, forges, undefined, undefined, undefined, undefined, bridge)
+    expect((await dispatch.guardItem(4, false, 'github')).blocked).toBe(false)
+    expect((await dispatch.guardItem(5, false, 'github')).outcome).toBe('rate_limited')
   })
 
   it('serves all Policy Center HTTP APIs end-to-end via registerHttp', async () => {
@@ -834,6 +966,31 @@ locked_floors:
     expect(opsBridge.businessRules().review.maxFiles).toBe(27)
     expect(opsBridge.serviceRules().egress.scenarios.issue_auto_response).toBe('draft')
 
+    const before = defaultBridge.effectiveView()
+    const beforeSettings = manager.defaultRuntime().store.settings()
+    const failed = vi.spyOn(opsBridge, 'updateCommunityPolicyYaml').mockReturnValueOnce({ ok: false, error: 'simulated write failure' })
+    expect(manager.broadcastCommunityPolicyYaml('version: 2\ncommunity_name: rejected')).toMatchObject({ ok: false })
+    expect(failed).toHaveBeenCalled()
+    failed.mockRestore()
+    expect(defaultBridge.effectiveView()).toMatchObject({
+      revision: before.revision, communityYaml: before.communityYaml, communityPolicy: before.communityPolicy,
+      snapshot: { snapshotId: before.snapshot.snapshotId },
+    })
+    expect(manager.defaultRuntime().store.settings()).toEqual(beforeSettings)
+    expect(existsSync(join(rootDir, 'community-policy.yaml'))).toBe(false)
+    expect(existsSync(join(rootDir, 'community-policy-source.json'))).toBe(false)
+    const originalSave = manager.saveCommunitySource.bind(manager)
+    const failAfterWrite = vi.spyOn(manager, 'saveCommunitySource').mockImplementationOnce(source => {
+      originalSave(source)
+      throw new Error('failure after source file creation')
+    })
+    const original = defaultBridge.getCompiled()
+    expect(manager.broadcastCommunityPolicyYaml('version: 2\ncommunity_name: partial')).toMatchObject({ ok: false })
+    failAfterWrite.mockRestore()
+    expect(defaultBridge.getCompiled()).toBe(original)
+    expect(existsSync(join(rootDir, 'community-policy.yaml'))).toBe(false)
+    expect(existsSync(join(rootDir, 'community-policy-source.json'))).toBe(false)
+
     // Wire registerCommunityHttp and update L-Org from child repo context (`x-orchestrator-project: ops-nn`)
     type Handler = (req: unknown, res: unknown) => Promise<void>
     let handler: Handler = async () => {}
@@ -850,12 +1007,18 @@ locked_floors:
           host: '127.0.0.1:3082',
           'x-orchestrator-request': '1',
           'x-orchestrator-project': project,
+          'Content-Type': 'application/json',
         },
         async *[Symbol.asyncIterator]() { yield* chunks },
       }
       await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
       return { status, body: JSON.parse(text) as Record<string, unknown> }
     }
+
+    const location = { repo: 'cann/community', branch: 'master', path: 'rules/community.yaml' }
+    expect((await callCommunityHttp('PUT', 'policy/community-source', location)).body.ok).toBe(true)
+    expect(JSON.parse(readFileSync(join(rootDir, 'community-policy-source.json'), 'utf8'))).toMatchObject(location)
+    expect(opsBridge.communitySource()).toMatchObject(location)
 
     const orgUpdate = await callCommunityHttp('PUT', 'policy/community', {
       yaml: [
@@ -1132,7 +1295,7 @@ locked_floors:
         github: { enabled: true, config: { repository: 'org/gh-repo' } },
         gitcode: { enabled: true, config: { repository: 'org/gc-repo' } },
       },
-      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }] } } },
+      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }, { id: 'gh-only' }] }, gitcode: { allowed: [{ id: 'admin-alice' }] } } },
     }))
     const ghForge = makeFakeForge({ source: 'github', hostLabel: 'GitHub', repository: 'org/gh-repo' })
     const gcForge = makeFakeForge({ source: 'gitcode', hostLabel: 'GitCode', repository: 'org/gc-repo' })
@@ -1149,6 +1312,8 @@ locked_floors:
       service: { egress: { scenarios: { issue_auto_response: 'draft' } } },
     }, 'admin-alice')
 
+    expect(bridge.getCompiled('org/gc-repo').service.rbac.admins).not.toContain('gh-only')
+    expect(bridge.getCompiled('org/gh-repo').service.rbac.admins).toContain('gh-only')
     const gatedGc = bridge.wrapForge(gcForge)
     await gatedGc.comment(12, 'Automated reply\n<!-- dsh-superagent-auto-responder -->', false)
 
@@ -1326,7 +1491,7 @@ locked_floors:
     dirs.push(dir)
     const store = new Store(join(dir, 'orchestrator.sqlite'))
     store.saveSettings(SettingsSchema.parse({
-      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }] } } },
+      policy: { sources: { gitcode: { allowed: [{ id: 'admin-alice' }] } } },
       issueCheck: { enabled: false },
       prCheck: { enabled: true, failedLabel: 'pr-check-failed' },
     }))
@@ -1525,7 +1690,7 @@ locked_floors:
         github: { enabled: true, config: { repository: 'org/gh-repo' } },
         gitcode: { enabled: true, config: { repository: 'org/gc-repo' } },
       },
-      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }] } } },
+      policy: { sources: { github: { allowed: [{ id: 'admin-alice' }, { id: 'gh-only' }] }, gitcode: { allowed: [{ id: 'admin-alice' }] } } },
       stale: { issueWarnDays: 30 },
     }))
     let repoPolicyYaml: string | undefined = 'version: 2\nbusiness:\n  stale:\n    days_before_stale: 25\n'
@@ -3057,6 +3222,8 @@ locked_floors:
       status: 'pending', createdAt: new Date().toISOString(),
       payload: { source: 'github', op: 'merge', targetNumber: 7, isPull: true, expectedHeadSha: 'head_sha_1' },
     })
+    expect(bridge.getMaintainerPendingCounts(forge.repository)).toEqual({ alice: 1 })
+    expect(bridge.getMaintainerPendingCounts('org/other')).toEqual({})
     const resolve = () => bridge.resolveDraft({ draftId: 'merge', decision: 'approved', operatorLogin: 'alice' })
     const current = await forge.load(7, true)
     vi.spyOn(forge, 'load').mockImplementationOnce(async () => {
@@ -3069,6 +3236,7 @@ locked_floors:
     expect(forge.mergedNumbers).toEqual([])
     expect((await resolve()).ok).toBe(true)
     expect(forge.mergedNumbers).toEqual([7])
+    expect(bridge.getMaintainerPendingCounts(forge.repository)).toEqual({})
   })
 
   it('routes explicit PR re-review mentions to ReviewDispatch and replies with explanation when PR commit head is unchanged', async () => {
@@ -3801,7 +3969,8 @@ it('wires ForgeCommunityRosterLoader, dynamic OWNERS paths, and dual-host forge 
       'maintainers:',
       '  - gitcode_id: org-lead',
     ].join('\n')
-    const sigInfoYaml = [
+    let remotePolicy: string | undefined = policyYaml
+    let sigInfoYaml = [
       'name: sig-ops-nn',
       'maintainers:',
       '  - gitcode_id: sig-maint-bob',
@@ -3821,7 +3990,7 @@ it('wires ForgeCommunityRosterLoader, dynamic OWNERS paths, and dual-host forge 
       repository: 'cann/ops-nn',
       readFile: async (path: string, ref?: string) => {
         readCalls.push({ source: 'gitcode', path, ref })
-        if (path === '.community-workflow/policy.yaml') return policyYaml
+        if (path === '.community-workflow/policy.yaml') return remotePolicy
         if (path === 'ops/OWNERS') return 'approvers:\n  - path-owner-zoe\n'
         if (path === 'cann/community:CANN/org-info.yaml@master') return orgInfoYaml
         if (path === 'cann/community:CANN/sigs/sig-ops-nn/sig-info.yaml@master') return sigInfoYaml
@@ -3879,6 +4048,14 @@ it('wires ForgeCommunityRosterLoader, dynamic OWNERS paths, and dual-host forge 
     })
     expect(view.repoPolicy.sigRoster?.maintainers).toContain('sig-maint-bob')
     expect(view.repoPolicy.sigRoster?.committers).toContain('ops-committer-eve')
+    expect(bridge.importRepoYaml(policyYaml, 'owner').ok).toBe(true)
+    remotePolicy = undefined
+    sigInfoYaml = sigInfoYaml.replace('ops-committer-eve', 'ops-committer-new')
+    const retained = await bridge.refreshBaseline({ repoKey: 'cann/ops-nn', force: true })
+    expect(retained.usedFallback).toBe(true)
+    expect(bridge.effectiveView().repoPolicy.sourceKind).toBe('imported')
+    expect(bridge.resolveActorRole({ login: 'ops-committer-new', isHuman: true }).role).toBe('committer')
+    expect(bridge.resolveActorRole({ login: 'ops-committer-eve', isHuman: true }).role).toBe('contributor')
   } finally {
     bridge?.dispose()
     store.close()

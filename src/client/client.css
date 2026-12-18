@@ -479,6 +479,19 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-policy-ref { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; background: var(--dsw-alias-bg-module-platform); border: 0.5px solid var(--dsw-alias-border-l3); }
 .dt-policy-ref-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dt-policy-ref-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dt-policy-sources .dt-policy-source { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--dsw-alias-border-l3); }
+.dt-policy-source .dt-actions { flex-wrap: wrap; }
+.dt-policy-source input:not([type=file]), .dt-policy-sources select { box-sizing: border-box; min-width: 0; height: 32px; padding: 0 9px; font: inherit; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 7px; }
+.dt-policy-source input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
+.dt-policy-source input { flex: 1 1 232px; }
+.dt-policy-source input.dt-policy-branch { flex: 0 1 90px; }
+.dt-policy-source input.dt-policy-path { flex: 2 1 260px; font-family: monospace; }
+.dt-policy-source .dt-btn { height: 32px; box-sizing: border-box; }
+.dt-policy-picker { position: relative; overflow: hidden; }
+.dt-policy-picker:focus-within { outline: 2px solid currentColor; }
+.dt-policy-picker:has(:disabled) { opacity: .5; }
+.dt-policy-picker input[type=file] { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.dt-policy-matrix-wrap table { min-width: 760px; table-layout: fixed; overflow-wrap: anywhere; }
 .dt-policy-matrix-wrap { width: 100%; overflow-x: auto; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
 .dt-policy-repo-scroll { width: 100%; max-height: 185px; overflow: auto; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
 .dt-policy-repo-scroll thead th { position: sticky; top: 0; z-index: 1; }

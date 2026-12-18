@@ -373,7 +373,7 @@ describe('Production stability, third-party slot fallback, signed NPU receipt & 
         if (path !== '.community-workflow/policy.yaml') return undefined
         if (failMode === 'network_500') throw new Error('HTTP 500 upstream outage')
         if (failMode === 'bad_yaml') return 'version: 2\n::invalid::[yaml'
-        return 'version: 2\nbusiness:\n  stale:\n    days_before_stale: 21\n'
+        return 'version: 2\nservice: {rbac: {admins: [admin-ops]}}\nbusiness:\n  stale:\n    days_before_stale: 21\n'
       },
     })
     const forges = new ForgeRegistry({ gitcode: () => forge })

@@ -4,6 +4,9 @@ import { z } from 'zod'
 const Label = z.string().trim().min(1).max(50).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'A repository label name')
 
 export const PrCheckSettingsSchema = z.object({
+  maxDiffLines: z.number().int().nonnegative().optional(),
+  allowedTitlePattern: z.string().optional(),
+  roster: z.enum(['maintainers', 'owners', 'either']).optional(),
   enabled: z.boolean().default(false),
   /** Require PR description to reference an Issue (e.g. Fixes #123 / Refs #123). */
   requireIssueRef: z.boolean().default(false),

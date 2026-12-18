@@ -49,6 +49,7 @@ function setup() {
     slotAdapters, stateStore,
     getFeatureFlags: () => slotAdapters.getFeatureFlags(),
     getCompiled: () => compiled,
+    listDrafts: () => [],
     checkMergeReadiness: vi.fn(() => undefined),
     acquireWriteLease: vi.fn(() => ({ leaseId: 'attempt' })),
     revokeWriteLease: vi.fn(),

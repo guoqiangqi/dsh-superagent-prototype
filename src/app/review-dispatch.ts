@@ -1,3 +1,5 @@
+import { matchesGlob } from 'node:path'
+import { scenarioForge } from './automatic-write.ts'
 import { reviewConclusion } from './dispatch-event-recorder.ts'
 import type { PipelineEventInput } from '../analysis/corpus.ts'
 import type { DecisionTargetBinding } from './policy-state-store.ts'
@@ -100,6 +102,8 @@ export class ReviewDispatch {
     const review = this.ctx.get('superagentReview') as ReviewRegistry | undefined
     if (!review) return
     const saved = this.settings().review
+    if (!force && (saved.enabled === false || (when === 'pr_bound' && saved.autoReviewOnOpen === false)
+      || (when === 'head_advanced' && saved.incrementalReview === false))) return
     const sourceRoster = resolveReviewRosterFiles(this.settings(), source)
     const plan = appliedReview(review.installed(), saved, this.settings().policy.workflow.maintainersFile, sourceRoster)
     if (!force && !plan.rules.when.includes(when as ReviewWhen)) return
@@ -120,7 +124,7 @@ export class ReviewDispatch {
       this.log(`review request reply on ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
   }
   private async run(review: ReviewRegistry, number: number, when: ReviewCause, plan: ReviewPlan, maxRounds: number, source: string, replyContext?: ReviewRequestContext): Promise<void> {
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'pr_incremental_review')
     if (!forge) return
     const pull = await forge.loadOpenPull(number, this.signal)
     if (!pull) return
@@ -176,7 +180,22 @@ export class ReviewDispatch {
     }
     this.inflight.add(token)
     try {
-      const files = await forge.pullFiles(number, this.signal)
+      const { maxFiles, ignoreGlobs, checklist, strictMode } = this.settings().review
+      const changed = await forge.pullFiles(number, this.signal)
+      const files = changed.filter(file => !ignoreGlobs?.some(pattern => matchesGlob(file.filename, pattern)))
+      if (changed.length && !files.length) {
+        this.record(source, number, 'skipped', '全部变更文件已按仓库规范忽略')
+        return
+      }
+      const body = [pull.body,
+        ...(strictMode ? ['严格评审模式。逐项核查变更风险、边界条件和测试证据。'] : []),
+        ...(checklist?.length ? ['仓库评审清单', ...checklist.map(line => '- ' + line)] : []),
+        ...(files.length !== changed.length ? ['仅评审以下文件', ...files.map(file => file.filename)] : []),
+      ].join('\n')
+      if (maxFiles && files.length > maxFiles) {
+        this.record(source, number, 'skipped', '超过单次自动评审文件上限，请维护者拆分或人工评审')
+        return
+      }
       const hist = await forge.reviewHistory(number, this.signal)
       const limited = await this.limit(forge, number, using, maxRounds, hist.markers)
       const capped = using.agents.some(agent => agent.enabled) && !limited.agents.some(agent => agent.enabled)
@@ -185,11 +204,11 @@ export class ReviewDispatch {
       let reviewOutcome: 'approved' | 'changes_requested' | 'commented' | 'held_draft' | undefined
       let combined: { summary: string; comments: number } | undefined
       const outcomes = limited.agents.some(agent => agent.enabled) ? await review.schedule({
-        when, number: pull.number, head: pull.head, title: pull.title, body: pull.body, files,
+        when, number: pull.number, head: pull.head, title: pull.title, body, files,
         read: path => forge.readFile(path, pull.base, this.signal),
         markers: async () => hist.markers,
         history: async () => hist.history,
-        cursor: agents => this.enqueue(`${source}:${number}`, () => this.claudeReview(forge, number, pull.head, pull.base, pull.title, pull.body, agents, hist.discussion)),
+        cursor: agents => this.enqueue(`${source}:${number}`, () => this.claudeReview(forge, number, pull.head, pull.base, pull.title, body, agents, hist.discussion)),
         publish: async post => {
           const posted = await forge.publishReview(number, pull.head, post, files, this.signal)
           const content = `${post.summary}\n${post.body}`

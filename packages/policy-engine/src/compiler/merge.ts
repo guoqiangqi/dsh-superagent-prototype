@@ -7,12 +7,15 @@ import {
   DEFAULT_L_ORG_BASELINE,
   DEFAULT_SERVICE_RULES_BASELINE,
   type LOrgBaseline,
+  resolveCommunityRoster,
 } from '../schema/l-org.ts'
 import { assertLSysCompiledPolicy, PolicyInvariantError } from '../schema/l-sys.ts'
 import {
   DEFAULT_RBAC_PERMISSIONS,
   L_SYS_MAINTAINER_ONLY_ACTIONS,
   normalizePolicyInput,
+  canonicalPluginId,
+  canonicalPlugins,
   parsePolicyYaml,
   type AnyRepoPolicyInput,
   type PolicyV2,
@@ -222,7 +225,8 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   mergeExternalRef(parsedOwnersRef, 'owners')
   mergeExternalRef(parsedMaintainersRef, 'maintainers')
 
-  const rosterCfg = repo.admission?.community_roster
+  const defaults = org.defaults
+  const rosterCfg = resolveCommunityRoster(org, repoV2.service?.rbac)
   const requestedRosterRepo = rosterCfg?.repo ?? org.defaultRosterConfig.repo
   if (rosterCfg?.repo) {
     const allowedLower = new Set(org.allowedRosterRepos.map(r => r.toLowerCase()))
@@ -282,11 +286,10 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   }
 
   const trustedBots = new Set<string>([
-    ...org.trustedBots.map(b => b.toLowerCase()),
-    ...(repo.admission?.trusted_bots ?? []).map(b => b.toLowerCase()),
+    ...(repo.admission?.trusted_bots ?? defaults?.service?.rbac?.trusted_bots ?? org.trustedBots).map(b => b.toLowerCase()),
     ...(sourceMode !== 'repo-strict' ? (panelV2?.service?.rbac?.trusted_bots ?? []).map(b => b.toLowerCase()) : []),
   ])
-  provenance['service.rbac.trusted_bots'] = repo.admission?.trusted_bots?.length
+  provenance['service.rbac.trusted_bots'] = repo.admission?.trusted_bots
     ? (sourceMode === 'sa-panel' ? 'panel' : 'l-repo-yaml')
     : 'l-org'
 
@@ -295,25 +298,23 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   const explicitAdmins = [
     ...new Set([
       ...lockedAdmins,
-      ...(org.defaultService?.rbac?.admins ?? []),
-      ...(repoV2.service?.rbac?.admins ?? []),
-      ...(sourceMode !== 'repo-strict' ? (panelV2?.service?.rbac?.admins ?? []) : []),
+      ...(repoV2.service?.rbac?.admins ?? org.defaultService?.rbac?.admins ?? []),
+      ...(!hasRepoPolicy && !org.defaultService?.rbac?.admins && sourceMode !== 'repo-strict' ? (panelV2?.service?.rbac?.admins ?? []) : []),
     ]),
   ]
   provenance['service.rbac.admins'] = lockedAdmins.length > 0
     ? 'l-org'
-    : repoV2.service?.rbac?.admins?.length
+    : repoV2.service?.rbac?.admins
       ? (sourceMode === 'sa-panel' ? 'panel' : 'l-repo-yaml')
       : 'l-org'
 
   const explicitMaintainers = [
     ...new Set([
-      ...(org.defaultService?.rbac?.maintainers ?? []),
-      ...(repoV2.service?.rbac?.maintainers ?? []),
-      ...(sourceMode !== 'repo-strict' ? (panelV2?.service?.rbac?.maintainers ?? []) : []),
+      ...(repoV2.service?.rbac?.maintainers ?? org.defaultService?.rbac?.maintainers ?? []),
+      ...(!hasRepoPolicy && !org.defaultService?.rbac?.maintainers && sourceMode !== 'repo-strict' ? (panelV2?.service?.rbac?.maintainers ?? []) : []),
     ]),
   ]
-  provenance['service.rbac.maintainers'] = repoV2.service?.rbac?.maintainers?.length
+  provenance['service.rbac.maintainers'] = repoV2.service?.rbac?.maintainers
     ? (sourceMode === 'sa-panel' ? 'panel' : 'l-repo-yaml')
     : 'l-org'
 
@@ -352,7 +353,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
 
   // Candidate committers
   const strictCandidateCase = resolvedSigRoster?.strictCaseGitcodeId ?? org.defaultRosterConfig.strictCaseGitcodeId
-  const repoCandidates: CandidateCommitterRecord[] = (repo.admission?.candidate_committers ?? []).map(item =>
+  const repoCandidates: CandidateCommitterRecord[] = (repo.admission?.candidate_committers ?? defaults?.service?.rbac?.candidate_committers ?? []).map(item =>
     Object.freeze({
       gitcodeId: item.gitcode_id,
       mentor: item.mentor,
@@ -387,7 +388,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     panelVal: panelGuard?.enabled,
     sourceMode,
   })
-  const enforceGuardFloor = org.lockedFloors?.enforceGuardEnabled ?? org.floorPlugins.includes('intake-guard')
+  const enforceGuardFloor = org.lockedFloors?.enforceGuardEnabled || org.floorPlugins.includes('intake-guard') || org.lockedFloors?.floorPlugins.includes('intake-guard')
   if (enforceGuardFloor && !guardEnabled) {
     guardEnabled = true
     provenance['service.ingress.guard.enabled'] = 'l-org'
@@ -479,7 +480,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   const repoSa = repoV2.service?.ingress?.source_admission
   const panelSa = panelV2?.service?.ingress?.source_admission
 
-  const compiledSourceAdmission = Object.freeze({
+  const admissionModes = {
     listedUnaddressed: pickWithProvenance(provenance, 'service.ingress.source_admission.listed_unaddressed', {
       defaultVal: saDef.listedUnaddressed,
       orgVal: orgSa?.listedUnaddressed,
@@ -508,7 +509,12 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       panelVal: panelSa?.fallback_reviewers,
       sourceMode,
     })]),
-  })
+  }
+  const cells = ['listedUnaddressed', 'unlistedAddressed', 'unlistedUnaddressed'] as const
+  const offCells = cells.filter(cell => admissionModes[cell] === 'off' && (
+    cell !== 'unlistedUnaddressed' || orgSa?.unlistedUnaddressed !== undefined || repoSa?.unlisted_unaddressed !== undefined
+  ))
+  const compiledSourceAdmission = Object.freeze({ ...admissionModes, offCells: Object.freeze(offCells) })
 
   const compiledServiceIngress = Object.freeze({
     evalMode: pickWithProvenance(provenance, 'service.ingress.eval_mode', {
@@ -538,26 +544,30 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
 
   // 3. Orchestration domain merge (with L-Org monotonic floor clamping)
   const floorPlugins = new Set<string>([
-    ...org.floorPlugins,
-    ...(org.lockedFloors?.floorPlugins ?? []),
+    ...org.floorPlugins.map(canonicalPluginId),
+    ...(org.lockedFloors?.floorPlugins ?? []).map(canonicalPluginId),
   ])
+  const requestedPlugins = canonicalPlugins(repo.orchestration?.plugins)
+  const panelPlugins = canonicalPlugins(panelV2?.business?.plugins)
+  const defaultPlugins = canonicalPlugins(defaults?.business?.plugins)
   const mergedPlugins: Record<string, { readonly enabled: boolean; readonly config: Readonly<Record<string, unknown>> }> = {}
 
   const allPluginIds = new Set<string>([
     ...Object.keys(org.defaultPlugins),
-    ...Object.keys(repo.orchestration?.plugins ?? {}),
-    ...(sourceMode !== 'repo-strict' ? Object.keys(panelV2?.business?.plugins ?? {}) : []),
+    ...Object.keys(requestedPlugins),
+    ...(sourceMode !== 'repo-strict' ? Object.keys(panelPlugins) : []),
     ...floorPlugins,
   ])
 
   for (const pluginId of [...allPluginIds].sort()) {
     const orgEntry = org.defaultPlugins[pluginId]
-    const repoEntry = repo.orchestration?.plugins?.[pluginId]
-    const panelEntry = sourceMode !== 'repo-strict' ? panelV2?.business?.plugins?.[pluginId] : undefined
+    const repoEntry = requestedPlugins[pluginId]
+    const panelEntry = sourceMode !== 'repo-strict' ? panelPlugins[pluginId] : undefined
     const { enabled: repoEnabled, ...repoRestConfig } = repoEntry ?? {}
     const { enabled: panelEnabled, ...panelRestConfig } = panelEntry ?? {}
 
     let enabled = repoEnabled ?? (sourceMode === 'sa-panel' ? panelEnabled : undefined) ?? panelEnabled ?? orgEntry?.enabled ?? true
+    if (floorPlugins.has(pluginId)) provenance['orchestration.plugins.' + pluginId + '.enabled'] = 'l-org'
     if (floorPlugins.has(pluginId) && !enabled) {
       enabled = true
       warnings.push({
@@ -568,8 +578,8 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
 
     const mergedConfig = Object.freeze({
       ...(orgEntry?.config ?? {}),
-      ...repoRestConfig,
       ...(sourceMode !== 'repo-strict' ? panelRestConfig : {}),
+      ...repoRestConfig,
     })
     mergedPlugins[pluginId] = Object.freeze({ enabled, config: mergedConfig })
   }
@@ -584,7 +594,15 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   const skillsAndSpecs: MountedSemanticAsset[] = []
   const seenFloorSkillIds = new Set<string>()
 
+  const assets = new Map((defaults?.business?.skills_and_specs ?? []).map(item => [item.id, item]))
   for (const item of repo.orchestration?.skills_and_specs ?? []) {
+    if (lockedFloorSkillIds.has(item.id) && assets.has(item.id) && !floorSkillById.has(item.id)) {
+      warnings.push({ code: 'ORG_FLOOR_CLAMPED', message: 'Locked community Skill: ' + item.id })
+      continue
+    }
+    assets.set(item.id, item)
+  }
+  for (const item of assets.values()) {
     const floorSpec = lockedFloorSkillIds.has(item.id) ? floorSkillById.get(item.id) : undefined
     if (floorSpec) {
       seenFloorSkillIds.add(item.id)
@@ -656,30 +674,29 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
 
   // Compile optional L-Repo 10-slot replacement declarations (clamping locked L-Org floor `client.precheck-skill`)
   const compiledSlotPlugins: Record<string, SlotPluginOverride> = {}
-  if (repo.orchestration?.slot_plugins) {
-    for (const [rawSlotId, entry] of Object.entries(repo.orchestration.slot_plugins)) {
-      if (!entry) continue
-      const slotId = rawSlotId as WorkflowPluginSlotId
-      const descriptor = WORKFLOW_PLUGIN_SLOT_REGISTRY[slotId]
-      if (!descriptor) continue
-      if (!descriptor.replaceableSlot || !descriptor.openEcosystemSlot) {
-        warnings.push({
-          code: 'ORG_FLOOR_CLAMPED',
-          message: `Repository attempted to replace locked L-Org project floor slot "${slotId}" with "${entry.plugin_id}@${entry.version}"; clamped back to immutable project baseline.`,
-        })
-        continue
-      }
-      const writesTo = entry.writes_to?.map(w => Object.freeze({ subStoreId: w.sub_store_id, writeMode: w.write_mode }))
-      assertSlotPluginAssets(slotId, entry.reads_from ?? [], writesTo ?? [])
-      compiledSlotPlugins[slotId] = Object.freeze({
-        slotId,
-        pluginId: entry.plugin_id,
-        version: entry.version,
-        requiresWriteToken: false as const,
-        ...(entry.reads_from ? { readsFrom: Object.freeze([...entry.reads_from]) } : {}),
-        ...(writesTo ? { writesTo: Object.freeze(writesTo) } : {}),
+  const slots = { ...defaults?.business?.slot_plugins, ...repo.orchestration?.slot_plugins }
+  for (const [rawSlotId, entry] of Object.entries(slots)) {
+    if (!entry) continue
+    const slotId = rawSlotId as WorkflowPluginSlotId
+    const descriptor = WORKFLOW_PLUGIN_SLOT_REGISTRY[slotId]
+    if (!descriptor) continue
+    if (!descriptor.replaceableSlot || !descriptor.openEcosystemSlot) {
+      warnings.push({
+        code: 'ORG_FLOOR_CLAMPED',
+        message: `Repository attempted to replace locked L-Org project floor slot "${slotId}" with "${entry.plugin_id}@${entry.version}"; clamped back to immutable project baseline.`,
       })
+      continue
     }
+    const writesTo = entry.writes_to?.map(w => Object.freeze({ subStoreId: w.sub_store_id, writeMode: w.write_mode }))
+    assertSlotPluginAssets(slotId, entry.reads_from ?? [], writesTo ?? [])
+    compiledSlotPlugins[slotId] = Object.freeze({
+      slotId,
+      pluginId: entry.plugin_id,
+      version: entry.version,
+      requiresWriteToken: false as const,
+      ...(entry.reads_from ? { readsFrom: Object.freeze([...entry.reads_from]) } : {}),
+      ...(writesTo ? { writesTo: Object.freeze(writesTo) } : {}),
+    })
   }
 
   // 4. Verification domain merge
@@ -690,7 +707,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     panelVal: panelV2?.business?.verification?.doc_only_exempt_globs,
     sourceMode,
   })])
-  const verificationRules: CompiledVerificationRule[] = (repo.verification?.rules ?? []).map(rule =>
+  const verificationRules: CompiledVerificationRule[] = (repo.verification?.rules ?? defaults?.business?.verification?.rules ?? []).map(rule =>
     Object.freeze({
       id: rule.id,
       targetBranches: Object.freeze([...rule.target_branches]),
@@ -726,6 +743,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   const moduleFallbacks: Record<string, readonly string[]> = {}
   const mergedFallbackSource = {
     ...(sourceMode !== 'repo-strict' ? (panelV2?.service?.egress?.attention?.module_fallbacks ?? {}) : {}),
+    ...org.defaultService?.egress?.moduleFallbacks,
     ...(repo.egress?.attention?.module_fallbacks ?? {}),
   }
   for (const [globKey, logins] of Object.entries(mergedFallbackSource)) {
@@ -766,6 +784,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     }),
     ingress: compiledServiceIngress,
     egress: Object.freeze({
+      maxEgressMode: org.lockedFloors?.maxEgressMode,
       scenarios: Object.freeze(scenarios),
       attention: Object.freeze({
         maxPendingPerMaintainer,
@@ -777,6 +796,21 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
   })
 
   // 6. Business Rules domain merge
+  const moduleEnabled = (pluginId: string, field: string, values: Parameters<typeof pickWithProvenance<boolean>>[2]) => {
+    const enabled = pickWithProvenance(provenance, field, {
+      ...values,
+      orgVal: values.orgVal ?? defaultPlugins[pluginId]?.enabled,
+      repoVal: values.repoVal ?? requestedPlugins[pluginId]?.enabled,
+    })
+    const plugin = mergedPlugins[pluginId]
+    if (plugin && !floorPlugins.has(pluginId) && plugin.enabled !== enabled) {
+      mergedPlugins[pluginId] = Object.freeze({ ...plugin, enabled })
+    }
+    if (!floorPlugins.has(pluginId)) return enabled
+    provenance[field] = 'l-org'
+    if (!enabled) warnings.push({ code: 'ORG_FLOOR_CLAMPED', message: field + ' is locked on by ' + pluginId })
+    return true
+  }
   const bizDef = DEFAULT_BUSINESS_RULES_BASELINE
   const orgBiz = org.defaultBusiness
   const repoBiz = repoV2.business
@@ -832,24 +866,28 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       assessmentRules: Object.freeze({
         enabled: pickWithProvenance(provenance, 'business.workflow.assessment_rules.enabled', {
           defaultVal: bizDef.workflow.assessmentRules.enabled,
+          orgVal: orgBiz?.workflow?.assessmentRules?.enabled,
           repoVal: repoBiz?.workflow?.assessment_rules?.enabled,
           panelVal: panelBiz?.workflow?.assessment_rules?.enabled,
           sourceMode,
         }),
         minDescriptionLength: pickWithProvenance(provenance, 'business.workflow.assessment_rules.min_description_length', {
           defaultVal: bizDef.workflow.assessmentRules.minDescriptionLength,
+          orgVal: orgBiz?.workflow?.assessmentRules?.minDescriptionLength,
           repoVal: repoBiz?.workflow?.assessment_rules?.min_description_length,
           panelVal: panelBiz?.workflow?.assessment_rules?.min_description_length,
           sourceMode,
         }),
         requireReproSteps: pickWithProvenance(provenance, 'business.workflow.assessment_rules.require_repro_steps', {
           defaultVal: bizDef.workflow.assessmentRules.requireReproSteps,
+          orgVal: orgBiz?.workflow?.assessmentRules?.requireReproSteps,
           repoVal: repoBiz?.workflow?.assessment_rules?.require_repro_steps,
           panelVal: panelBiz?.workflow?.assessment_rules?.require_repro_steps,
           sourceMode,
         }),
         labelPrefix: pickWithProvenance(provenance, 'business.workflow.assessment_rules.label_prefix', {
           defaultVal: bizDef.workflow.assessmentRules.labelPrefix,
+          orgVal: orgBiz?.workflow?.assessmentRules?.labelPrefix,
           repoVal: repoBiz?.workflow?.assessment_rules?.label_prefix,
           panelVal: panelBiz?.workflow?.assessment_rules?.label_prefix,
           sourceMode,
@@ -857,7 +895,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       }),
     }),
     review: Object.freeze({
-      enabled: pickWithProvenance(provenance, 'business.review.enabled', {
+      enabled: moduleEnabled('review', 'business.review.enabled', {
         defaultVal: bizDef.review.enabled,
         orgVal: orgBiz?.review?.enabled,
         repoVal: repoBiz?.review?.enabled,
@@ -915,7 +953,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       })]),
     }),
     dedup: Object.freeze({
-      enabled: pickWithProvenance(provenance, 'business.dedup.enabled', {
+      enabled: moduleEnabled('intake-dedup', 'business.dedup.enabled', {
         defaultVal: bizDef.dedup.enabled,
         orgVal: orgBiz?.dedup?.enabled,
         repoVal: repoBiz?.dedup?.enabled,
@@ -953,7 +991,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     }),
     issue: Object.freeze({
       check: Object.freeze({
-        enabled: pickWithProvenance(provenance, 'business.issue.check.enabled', {
+        enabled: moduleEnabled('issue-check', 'business.issue.check.enabled', {
           defaultVal: bizDef.issue.check.enabled,
           orgVal: orgBiz?.issue?.check?.enabled,
           repoVal: repoBiz?.issue?.check?.enabled,
@@ -983,7 +1021,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
         }),
       }),
       autoResponder: Object.freeze({
-        enabled: pickWithProvenance(provenance, 'business.issue.auto_responder.enabled', {
+        enabled: moduleEnabled('auto-responder', 'business.issue.auto_responder.enabled', {
           defaultVal: bizDef.issue.autoResponder.enabled,
           orgVal: orgBiz?.issue?.autoResponder?.enabled,
           repoVal: repoBiz?.issue?.auto_responder?.enabled,
@@ -1020,7 +1058,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
         }),
       }),
       triageLabel: Object.freeze({
-        enabled: pickWithProvenance(provenance, 'business.issue.triage_label.enabled', {
+        enabled: moduleEnabled('triage-label', 'business.issue.triage_label.enabled', {
           defaultVal: bizDef.issue.triageLabel.enabled,
           orgVal: orgBiz?.issue?.triageLabel?.enabled,
           repoVal: repoBiz?.issue?.triage_label?.enabled,
@@ -1056,7 +1094,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       }),
     }),
     prCheck: Object.freeze({
-      enabled: pickWithProvenance(provenance, 'business.pr_check.enabled', {
+      enabled: moduleEnabled('pr-check', 'business.pr_check.enabled', {
         defaultVal: bizDef.prCheck.enabled,
         orgVal: orgBiz?.prCheck?.enabled,
         repoVal: repoBiz?.pr_check?.enabled,
@@ -1112,7 +1150,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       rules: Object.freeze(verificationRules),
     }),
     ciDoctor: Object.freeze({
-      enabled: pickWithProvenance(provenance, 'business.ci_doctor.enabled', {
+      enabled: moduleEnabled('ci-doctor', 'business.ci_doctor.enabled', {
         defaultVal: bizDef.ciDoctor.enabled,
         orgVal: orgBiz?.ciDoctor?.enabled,
         repoVal: repoBiz?.ci_doctor?.enabled,
@@ -1142,7 +1180,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       })]),
     }),
     stale: Object.freeze({
-      enabled: pickWithProvenance(provenance, 'business.stale.enabled', {
+      enabled: moduleEnabled('stale', 'business.stale.enabled', {
         defaultVal: bizDef.stale.enabled,
         orgVal: orgBiz?.stale?.enabled,
         repoVal: repoBiz?.stale?.enabled,
@@ -1195,6 +1233,21 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
     assets: Object.freeze(skillsAndSpecs),
   })
 
+  // Keep the legacy projection deterministic even when YAML omitted a built-in or requested a clamped value.
+  const projectPlugin = (id: string, enabled: boolean, config: Record<string, unknown> = {}) => {
+    mergedPlugins[id] = Object.freeze({ enabled, config: Object.freeze({ ...mergedPlugins[id]?.config, ...config }) })
+  }
+  const { review, dedup, issue, prCheck, stale, ciDoctor } = compiledBusiness
+  projectPlugin('intake-guard', compiledGuard.enabled, { burst_limit_per_10m: compiledGuard.burstLimitPer10m, trust_roster: compiledGuard.trustRoster })
+  projectPlugin('intake-dedup', dedup.enabled, { similarity_threshold: dedup.similarityThreshold })
+  projectPlugin('issue-check', issue.check.enabled)
+  projectPlugin('auto-responder', issue.autoResponder.enabled, { verify_validity: issue.autoResponder.verifyValidity, source_attribution: issue.autoResponder.sourceAttribution })
+  projectPlugin('triage-label', issue.triageLabel.enabled, { roster: issue.triageLabel.roster })
+  projectPlugin('pr-check', prCheck.enabled, { conflict_warning: prCheck.conflictWarning })
+  projectPlugin('ci-doctor', ciDoctor.enabled)
+  projectPlugin('stale', stale.enabled, { days_before_stale: stale.daysBeforeStale, days_before_close: stale.daysBeforeClose })
+  projectPlugin('review', review.enabled, { roster: review.roster })
+
   // Compute domain-partitioned PolicySnapshot (both v1 4-domain and v2 6-domain)
   const structuralAssets = skillsAndSpecs.map(({ baselineCommitSha: _sha, ...structural }) => structural)
   const snapshot = computePolicySnapshot({
@@ -1209,12 +1262,14 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
         ownersMap,
         trustedBots,
         candidateCommitters: mergedCandidates,
+        ...(rosterCfg ? { communityRoster: rosterCfg } : {}),
         ...(resolvedSigRoster ? { sigRoster: resolvedSigRoster } : {}),
       },
       orchestration: {
         floorPlugins,
         plugins: mergedPlugins,
         skillsAndSpecs: structuralAssets,
+        ...(Object.keys(compiledSlotPlugins).length ? { slotPlugins: compiledSlotPlugins } : {}),
       },
       verification: {
         docOnlyExemptGlobs,
@@ -1234,12 +1289,14 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
         rbac: compiledService.rbac,
         ownersMap,
         candidateCommitters: mergedCandidates,
+        ...(rosterCfg ? { communityRoster: rosterCfg } : {}),
         ...(resolvedSigRoster ? { sigRoster: resolvedSigRoster } : {}),
       },
       serviceIngress: compiledService.ingress,
       serviceEgress: compiledService.egress,
       businessWorkflow: compiledBusiness.workflow,
       businessGovernance: {
+        plugins: mergedPlugins, slotPlugins: compiledSlotPlugins,
         review: compiledBusiness.review,
         dedup: compiledBusiness.dedup,
         issue: compiledBusiness.issue,
@@ -1259,6 +1316,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       ownersMap,
       trustedBots,
       candidateCommitters: Object.freeze(mergedCandidates),
+      ...(rosterCfg ? { communityRoster: rosterCfg } : {}),
       ...(resolvedSigRoster ? { sigRoster: resolvedSigRoster } : {}),
     }),
     orchestration: Object.freeze({
@@ -1272,6 +1330,7 @@ export function compilePolicy(input: CompilePolicyInput): CompiledPolicy {
       rules: Object.freeze(verificationRules),
     }),
     egress: Object.freeze({
+      maxEgressMode: org.lockedFloors?.maxEgressMode,
       scenarios: Object.freeze(scenarios),
       attention: Object.freeze({
         maxPendingPerMaintainer,
@@ -1306,6 +1365,7 @@ export class SafePolicyCompiler {
   }
 
   compileFromYaml(params: {
+    readonly validateCompiled?: (compiled: CompiledPolicy) => void
     readonly repoKey: string
     readonly targetBranch: string
     readonly baselineCommitSha: string
@@ -1332,6 +1392,7 @@ export class SafePolicyCompiler {
         sigRosterBundle: params.sigRosterBundle,
         orgBaseline: this.orgBaseline,
       })
+      params.validateCompiled?.(compiled)
       this.lkgByRepo.set(params.repoKey, compiled)
       return { policy: compiled, usedFallback: false }
     } catch (err) {

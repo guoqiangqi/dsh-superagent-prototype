@@ -25,6 +25,7 @@ export function evaluatePrCheck(input: {
   title: string
   body: string
   changedPaths: readonly string[]
+  diffLines?: number
   patches?: readonly { path: string; patch?: string }[]
   conflicts: readonly ConflictingPullMatch[]
   settings: PrCheckSettings
@@ -34,6 +35,14 @@ export function evaluatePrCheck(input: {
   const { title, body, changedPaths, patches, conflicts, settings, authorTrustTier } = input
   const failures: string[] = []
   const warnings: string[] = []
+
+  if (settings.allowedTitlePattern && !new RegExp(settings.allowedTitlePattern).test(title)) {
+    failures.push('PR 标题不符合仓库规范，请按 ' + settings.allowedTitlePattern + ' 修改。')
+  }
+  if (settings.maxDiffLines) {
+    const lines = input.diffLines ?? patches?.reduce((sum, file) => sum + (file.patch?.match(/^[+-](?!\+\+ |-- )/gm)?.length ?? 0), 0)
+    if (lines !== undefined && lines > settings.maxDiffLines) warnings.push('变更共 ' + lines + ' 行，超过 ' + settings.maxDiffLines + ' 行，建议拆分 PR。')
+  }
 
   // 1. Description completeness
   const cleanBody = body.replace(/<!--[\s\S]*?-->/g, '').trim()

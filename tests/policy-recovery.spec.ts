@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
 import { Store } from '../src/app/store.ts'
 import { SqlitePolicyStateStore } from '../src/app/policy-state-store.ts'
@@ -13,13 +13,19 @@ const peer = 'org/peer'
 function createProject() {
   const dir = mkdtempSync(join(tmpdir(), 'sa-recovery-'))
   const path = join(dir, 'policy.sqlite')
-  const remote = { yaml: 'version: 2\nbusiness:\n  stale:\n    days_before_stale: 25\n' as string | undefined, down: false, reads: 0 }
+  const remote = { owners: undefined as string | undefined, rosterDown: false, yaml: 'version: 2\nbusiness:\n  stale:\n    days_before_stale: 25\n' as string | undefined, down: false, reads: 0 }
+  let delayed: Promise<string | undefined> | undefined
   const forges = new ForgeRegistry({
     github: () => ({
       repository: repo, source: 'github', defaultBranch: async () => 'master',
       readFile: async (file: string) => {
+        if (file === 'OWNERS') {
+          if (remote.rosterDown) throw new Error('owners unavailable')
+          return remote.owners
+        }
         if (file !== '.community-workflow/policy.yaml') return undefined
         remote.reads++
+        if (delayed) return delayed
         if (remote.down) throw new Error('protected read timed out')
         return remote.yaml
       },
@@ -32,7 +38,7 @@ function createProject() {
   let engine = open()
   const close = () => { engine.dispose(); store.close() }
   onTestFinished(() => { close(); rmSync(dir, { recursive: true, force: true }) })
-  return { remote, get engine() { return engine }, get store() { return store },
+  return { remote, delay(value?: Promise<string | undefined>) { delayed = value }, get engine() { return engine }, get store() { return store },
     restart() { close(); store = new Store(path); engine = open() } }
 }
 
@@ -154,4 +160,77 @@ it.each([false, true])('rolls back delivery acceptance on retention failure, inc
   }
   expect(ledger.hasSeenDelivery('next')).toBe(!nested)
   expect(ledger.hasSeenDelivery('first')).toBe(nested)
+})
+
+it('drops stale Git reads, restores imported YAML after restart and isolates peer settings and tool guards', async () => {
+  const p = createProject()
+  let finish!: (value: string) => void
+  p.delay(new Promise(resolve => { finish = resolve }))
+  const pending = p.engine.refreshBaseline({ repoKey: repo })
+  await vi.waitFor(() => expect(p.remote.reads).toBe(1))
+  const yaml = 'version: 2\nbusiness: {review: {max_files: 17}}'
+  expect(p.engine.importRepoYaml(yaml, 'owner', repo).ok).toBe(true)
+  finish(p.remote.yaml!)
+  await pending
+  expect(p.engine.effectiveView().repoPolicy).toMatchObject({ sourceKind: 'imported', rawYaml: yaml })
+  p.engine.setRepoPolicyPath('peer/custom.yml', peer)
+  expect(p.engine.importRepoYaml(yaml.replace('17', '31'), 'owner', peer).ok).toBe(true)
+  expect(p.engine.businessRules(peer).review.maxFiles).toBe(31)
+  expect(p.store.settings().review.maxFiles).toBe(17)
+  const edit = { name: 'edit', arguments: { path: 'peer/custom.yml' } }
+  expect(p.engine.evaluateToolGuard(edit, { repoKey: peer })).toContain('L_SYS_POLICY_FILE_MUTATION')
+  expect(p.engine.evaluateToolGuard(edit, { repoKey: repo })).toBeUndefined()
+  p.restart()
+  expect(p.engine.effectiveView(undefined, peer).repoPolicy).toMatchObject({ path: 'peer/custom.yml', sourceKind: 'imported' })
+  expect(p.store.settings().review.maxFiles).toBe(17)
+})
+
+it('drops a late independent Git deletion before publication', async () => {
+  const p = createProject()
+  let finish!: (value: undefined) => void
+  p.delay(new Promise(resolve => { finish = resolve }))
+  const older = p.engine.refreshBaseline({ repoKey: repo, baselineCommitSha: 'old' })
+  await vi.waitFor(() => expect(p.remote.reads).toBe(1))
+  p.delay()
+  await p.engine.refreshBaseline({ repoKey: repo, baselineCommitSha: 'new' })
+  finish(undefined)
+  expect((await older).usedFallback).toBe(true)
+  expect(p.engine.getCompiled().snapshot.baselineCommitSha).toBe('new')
+  expect(p.engine.businessRules().stale.daysBeforeStale).toBe(25)
+})
+
+it.each(['kv', 'policy_snapshots'])('leaves the compiled policy, revision and saved YAML intact when import fails writing %s', table => {
+  const p = createProject()
+  const before = p.engine.effectiveView()
+  p.store.db.exec("CREATE TRIGGER fail_import BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT,'storage fault'); END;")
+  expect(p.engine.importRepoYaml('version: 2\nbusiness: {review: {max_files: 3}}', 'owner').ok).toBe(false)
+  expect(p.engine.getCompiled().snapshot.snapshotId).toBe(before.snapshot.snapshotId)
+  expect(p.engine.getRevision()).toBe(before.revision)
+  expect(p.engine.effectiveView().repoPolicy.found).toBe(false)
+  p.store.db.exec('DROP TRIGGER fail_import')
+  p.restart()
+  expect(p.engine.getCompiled().snapshot.snapshotId).toBe(before.snapshot.snapshotId)
+})
+
+it('keeps imported YAML but updates, retains on errors and revokes missing OWNERS independently', async () => {
+  const p = createProject()
+  p.remote.yaml = undefined
+  const yaml = 'version: 2\nservice: {rbac: {admins: [], maintainers: []}, ingress: {source_admission: {unlisted_unaddressed: off}}}'
+  expect(p.engine.sourceAdmissionOff('github', 'unlistedUnaddressed')).toBe(false)
+  expect(p.engine.importRepoYaml(yaml, 'owner').ok).toBe(true)
+  expect(p.engine.sourceAdmissionOff('github', 'unlistedUnaddressed')).toBe(true)
+  expect(p.engine.sourceAdmissionOff('gitcode', 'unlistedUnaddressed')).toBe(false)
+  const role = () => p.engine.resolveActorRole({ login: 'new-owner', isHuman: true }).role
+  const refresh = () => p.engine.refreshBaseline({ repoKey: repo, force: true })
+  p.remote.owners = '- @new-owner'
+  expect((await refresh()).usedFallback).toBe(true)
+  expect(role()).not.toBe('contributor')
+  p.remote.rosterDown = true
+  await refresh()
+  expect(role()).not.toBe('contributor')
+  p.remote.rosterDown = false
+  p.remote.owners = undefined
+  await refresh()
+  expect(role()).toBe('contributor')
+  expect(p.engine.effectiveView().repoPolicy).toMatchObject({ sourceKind: 'imported', rawYaml: yaml })
 })

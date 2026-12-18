@@ -8,6 +8,8 @@ import { CorpusStore, toUtcIso } from '../src/analysis/corpus.ts'
 import { extractSignals, tokenize } from '../src/analysis/normalize.ts'
 import { retrieveCandidates, type CorpusItem } from '../src/analysis/retrieve.ts'
 import { CorpusSync } from '../src/analysis/sync.ts'
+import { PolicyEngineBridge } from '../src/app/policy-engine-bridge.ts'
+import { Store } from '../src/app/store.ts'
 import { DedupDispatch } from '../src/app/dedup-dispatch.ts'
 import { ForgeRegistry, type Forge, type ForgeItem, type ForgeListPageOptions } from '../src/hosting/forge.ts'
 import type { Commands } from '../src/infra/commands.ts'
@@ -145,7 +147,7 @@ describe('intake-dedup decision guardrails', () => {
 })
 
 describe('DedupDispatch integration across GitHub and GitCode', () => {
-  function harness(source: 'github' | 'gitcode', response: string, dedupOverrides: Record<string, unknown> = {}) {
+  function harness(source: 'github' | 'gitcode', response: string, dedupOverrides: Record<string, unknown> = {}, candidates = CORPUS) {
     const ctx = new Context()
     let llmCalls = 0
     ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
@@ -172,7 +174,7 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
       maintainers: async () => '',
       readFile: async () => undefined,
       listDirectory: async () => [],
-      listRecent: async () => CORPUS,
+      listRecent: async () => candidates,
       comment: async (n, body, pull = false) => { posted.push({ number: n, pull, body }) },
       updateComment: async () => {},
       addAssignee: async () => {},
@@ -215,6 +217,30 @@ describe('DedupDispatch integration across GitHub and GitCode', () => {
     const reopened = await h.dispatch.run(20, false, source)
     expect(reopened.blocked).toBe(false)
     expect(h.closedIssues).toEqual([20])
+  })
+
+  it('invalidates cached results on rule changes and filters stale and excluded matches before the cap', async () => {
+    const rules = { similarityThreshold: 0.01, maxCandidates: 1, lookbackDays: 7, excludeLabels: ['skip', 'docs'] }
+    const similar = { ...CORPUS[1]!, title: 'README 缺少查看运行状态说明', body: 'README.md Setup 一节没有说明怎么查看服务运行状态。' }
+    const h = harness('github', JSON.stringify({ verdict: 'accept', confidence: 'high' }), rules, [
+      { ...similar, number: 8, labels: ['skip'] },
+      { ...similar, number: 9, labels: [], updatedAt: '2020-01-01T00:00:00Z' }, CORPUS[1]!,
+    ])
+    try {
+      const run = () => h.dispatch.run(20, false, 'github')
+      await run()
+      expect(h.llmCalls()).toBe(0)
+      rules.excludeLabels = ['skip']
+      await run()
+      await run()
+      expect(h.llmCalls()).toBe(1)
+      rules.lookbackDays++
+      await run()
+      expect(h.llmCalls()).toBe(2)
+      rules.similarityThreshold = 0.02
+      await run()
+      expect(h.llmCalls()).toBe(3)
+    } finally { h.dispatch.close() }
   })
 
   it('consolidates incremental Issue context onto target and blocks duplicate PR auto-review', async () => {
@@ -722,6 +748,30 @@ describe('production CorpusStore (FTS5 + signal inverted index) and CorpusSync',
       expect(mandateCalls).toEqual([{ targetNumber: 174, forceScenarioAuto: true }])
       expect(closedIssues).toEqual([174])
       expect(labeledIssues).toEqual([{ number: 174, add: 'duplicate' }])
+
+      // Replay the high-confidence event through the real policy bridge with a community ceiling.
+      const durable = new Store(join(dir, 'orchestrator.sqlite'))
+      durable.saveSettings(settings)
+      const bridge = new PolicyEngineBridge({ store: durable, getRepository: () => forge.repository, initialSourceMode: 'hybrid' })
+      try {
+        expect(bridge.updateCommunityPolicyYaml('version: 2\nlocked_floors: {max_egress_mode: draft}').ok).toBe(true)
+        expect(bridge.importRepoYaml('version: 2\nservice: {egress: {scenarios: {issue_root_cause_dedup: auto}}}\nbusiness: {dedup: {enabled: true, similarity_threshold: 0.01}}', 'admin').ok).toBe(true)
+        const gated = new ForgeRegistry({ gitcode: () => bridge.wrapForge(forge) })
+        const guarded = new DedupDispatch(
+          ctx, () => ({} as Commands), durable, () => durable.settings(), new AbortController().signal, () => {},
+          undefined, gated, corpus, undefined, undefined, undefined, undefined, bridge,
+        )
+        const replay = await guarded.run(174, false, 'gitcode', liveItems.get(174))
+        expect(corpus.getItem('gitcode', 'demo/ops-nn', false, 174)?.state).toBe('open')
+        expect(replay).toMatchObject({ verdict: 'duplicate', blocked: true, target: 168 })
+        expect(bridge.listDrafts('pending').some(d => d.scenarioId === 'issue_root_cause_dedup' && d.payload.targetNumber === 174)).toBe(true)
+        expect(closedIssues).toEqual([174])
+        expect(labeledIssues).toEqual([{ number: 174, add: 'duplicate' }])
+        expect(pendingDrafts.some(d => d.payload.targetNumber === 174)).toBe(false)
+      } finally {
+        bridge.dispose()
+        durable.close()
+      }
       corpus.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })

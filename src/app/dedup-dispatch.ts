@@ -1,3 +1,4 @@
+import { scenarioForge, completedWrite } from './automatic-write.ts'
 import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** Schedules the intake-dedup plugin before Issue Check / Triage and before PR Triage / Review across GitHub and GitCode. */
 import type { Context } from '@deepseek-ai/cordis'
@@ -92,7 +93,7 @@ export class DedupDispatch {
     if (!config.enabled) return { verdict: 'accept', blocked: false }
     const lockKey = `${source}:${pull ? 'pull' : 'issue'}:${number}`
     if (this.running.has(lockKey)) return { verdict: 'accept', blocked: false }
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'issue_root_cause_dedup')
     if (!forge || (!forge.listPage && !forge.listRecent)) return { verdict: 'accept', blocked: false }
     this.running.add(lockKey)
 
@@ -228,7 +229,8 @@ export class DedupDispatch {
     ))
     const pendingDraftActive = hasPendingDedupDraftNow()
     const reopenedAfterClose = Boolean(prior?.closed) && !pendingDraftActive
-    const baseFingerprint = `${item.title}\n${item.body ?? ''}`
+    const rules = JSON.stringify([config.similarityThreshold, config.lookbackDays, config.maxCandidates, config.excludeLabels])
+    const baseFingerprint = rules + '\n' + `${item.title}\n${item.body ?? ''}`
     const headSha = item.head?.sha ?? ''
     // Fast-path cache hit when title/body and headSha are unchanged (avoids redundant changedPaths API calls).
     if (prior && (prior.fingerprint === `${baseFingerprint}\n${headSha}` || (prior.headSha === headSha && prior.fingerprint.startsWith(`${baseFingerprint}\n`)))) {
@@ -287,19 +289,25 @@ export class DedupDispatch {
     this.sync.upsertItem(forge, current)
     await this.sync.ensureFresh(forge, config.lookbackLimit, this.signal)
 
-    const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
+    const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current, {
+      minScore: config.similarityThreshold, topK: Infinity,
+    })
     // Keep dedup same-kind (Issue↔Issue, open PR↔open PR), and never treat a closed
     // flood/rate-limited rejection, an already-closed duplicate child, or a non-open PR as a canonical target.
     const dupLabelLower = config.duplicateLabel.toLowerCase()
+    const cutoff = Date.now() - (config.lookbackDays ?? Infinity) * 86_400_000
     const candidates = rawCandidates.filter(c => {
-      if (c.item.pull !== current.pull) return false
-      if (c.item.pull && c.item.state !== 'open') return false
-      if (c.item.state !== 'open' && c.item.labels.some(l => {
+      const { item } = c
+      if (item.pull !== current.pull) return false
+      if (item.pull && item.state !== 'open') return false
+      if (item.updatedAt && Date.parse(item.updatedAt) < cutoff) return false
+      if (item.labels.some(l => config.excludeLabels?.includes(l))) return false
+      if (item.state !== 'open' && item.labels.some(l => {
         const low = l.toLowerCase()
         return low === 'rate-limited' || low === dupLabelLower
       })) return false
       return true
-    })
+    }).slice(0, config.maxCandidates ?? 8)
     if (!candidates.length) {
       this.corpus.recordMetric(forge.source, forge.repository, { evaluated: 1 })
       this.store.set(key, { fingerprint, verdict: 'accept', blocked: false })
@@ -372,6 +380,7 @@ export class DedupDispatch {
       (decision.verdict === 'duplicate' || decision.verdict === 'consolidate')
       && decision.confidence === 'high'
       && this.policyEngine
+      && !this.policyEngine.hasEgressCeiling?.()
       && (dedupEgressMode === 'auto' || dedupEgressMode === 'draft'),
     )
     const policyActor = compiledPolicy?.service.rbac.admins[0] ?? compiledPolicy?.service.rbac.maintainers[0] ?? 'system-policy'
@@ -383,7 +392,7 @@ export class DedupDispatch {
       if (!autoExecuteHighConfidence || !this.policyEngine) return fn()
       return this.policyEngine.withExplicitMandate(
         policyActor,
-        { targetNumber: targetNum, isPull: targetPull, scenarioId: 'issue_root_cause_dedup', forceScenarioAuto: true },
+        { repoKey: forge.repository, targetNumber: targetNum, isPull: targetPull, scenarioId: 'issue_root_cause_dedup', forceScenarioAuto: true },
         fn,
       )
     }
@@ -416,6 +425,7 @@ export class DedupDispatch {
       }
       throw lastErr
     }
+    let closeDelivered = false
     await runWithHighConfidenceMandate(number, pull, async () => {
       if (decision.closeCurrent) {
         // Pre-mark local corpus as closed before mutating remote platform so local SA readers (sidebar/mirror)
@@ -431,18 +441,21 @@ export class DedupDispatch {
           const comments = await forge.comments(number, pull, this.signal).catch(() => [] as ForgeComment[])
           await withTransientRetry('comment', () => this.publishComment(forge, number, pull, comments, decision.comment!))
         }
+        let labelDelivered = false
         await Promise.all([
-          pull
+          completedWrite(() => pull
             ? withTransientRetry('closePull', () => forge.closePull(number, this.signal))
-            : withTransientRetry('closeIssue', () => forge.closeIssue(number, 'not_planned', this.signal)),
+            : withTransientRetry('closeIssue', () => forge.closeIssue(number, 'not_planned', this.signal)))
+            .then(ok => { closeDelivered = ok }),
           decision.addDuplicateLabel
-            ? withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)).catch(err =>
-              this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
+            ? completedWrite(() => withTransientRetry('label', () => forge.setLabels(number, config.duplicateLabel, '', this.signal, pull)))
+              .then(ok => { labelDelivered = ok })
+              .catch(err => this.log(`dedup label ${forge.source} #${number} failed: ${err instanceof Error ? err.message : String(err)}`))
             : Promise.resolve(),
         ])
-        // If Gate ③ intercepted the close into a pending draft, restore local corpus state to `open`.
-        if (hasPendingDedupDraftNow()) {
-          this.sync.upsertItem(forge, { ...current, state: 'open' })
+        // If Gate ③ intercepted the close (into draft, shadow, or deny), restore local corpus state to `open`.
+        if (!closeDelivered || hasPendingDedupDraftNow()) {
+          this.sync.upsertItem(forge, { ...current, state: 'open', labels: labelDelivered ? nextLabels : current.labels })
         }
       } else {
         if (decision.addDuplicateLabel) {
@@ -465,7 +478,7 @@ export class DedupDispatch {
     // Low/medium-confidence dedup awaiting Maintainer review in `draft` mode (or any held dedup draft)
     // blocks downstream `issue-check` & `triageIssue` until the Maintainer decides whether to close or keep the item.
     const heldAsPendingDraft = hasPendingDedupDraftNow()
-    const actuallyClosed = Boolean(decision.closeCurrent && !heldAsPendingDraft)
+    const actuallyClosed = closeDelivered && !heldAsPendingDraft
     const pendingHumanReviewBlock = Boolean(
       (heldAsPendingDraft || (decision.requiresReview && dedupEgressMode === 'draft'))
       && decision.verdict !== 'accept'
@@ -513,7 +526,7 @@ export class DedupDispatch {
     })
     if (decision.verdict !== 'accept') {
       const relay = dedupRelay({
-        source: forge.source, number, pull, verdict: decision.verdict, blocked: effectiveBlocked, closed: decision.closeCurrent,
+        source: forge.source, number, pull, verdict: decision.verdict, blocked: effectiveBlocked, closed: actuallyClosed,
         ...(targetNumber ? { target: targetNumber } : {}),
         related: decision.related.map(r => r.number),
         reason: decision.reason,

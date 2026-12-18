@@ -247,6 +247,8 @@ export interface CompiledGuardRules {
 }
 
 export interface CompiledSourceAdmissionRules {
+  /** The historical implicit unlisted default was advisory. Only explicit off cells reject events. */
+  readonly offCells?: readonly ('listedUnaddressed' | 'unlistedAddressed' | 'unlistedUnaddressed')[]
   readonly listedUnaddressed: 'off' | 'observe' | 'auto'
   readonly unlistedAddressed: 'off' | 'observe' | 'auto'
   readonly unlistedUnaddressed: 'off' | 'observe' | 'auto'
@@ -262,6 +264,7 @@ export interface CompiledServiceIngressRules {
 }
 
 export interface CompiledServiceEgressRules {
+  readonly maxEgressMode?: EgressMode
   readonly scenarios: Readonly<Record<ScenarioId, EgressMode>>
   readonly attention: {
     readonly maxPendingPerMaintainer: number
@@ -381,6 +384,7 @@ export interface CompiledPolicy {
     readonly ownersMap: ReadonlyMap<string, readonly string[]>
     readonly trustedBots: ReadonlySet<string>
     /** Probationary committers in observation period (bound to mentor + module paths + hard `expiresAt`, non-binding review only). */
+    readonly communityRoster?: NonNullable<NonNullable<import('../schema/policy-v2.ts').PolicyV2['service']>['rbac']>['community_roster']
     readonly candidateCommitters: readonly CandidateCommitterRecord[]
     /** Optional resolved centralized SIG roster (e.g. `cann/community` `CANN/sigs/*\/sig-info.yaml`). */
     readonly sigRoster?: ResolvedRepoSigRoster
@@ -396,6 +400,7 @@ export interface CompiledPolicy {
     readonly rules: readonly CompiledVerificationRule[]
   }
   readonly egress: {
+    readonly maxEgressMode?: EgressMode
     readonly scenarios: Readonly<Record<ScenarioId, EgressMode>>
     readonly attention: {
       readonly maxPendingPerMaintainer: number

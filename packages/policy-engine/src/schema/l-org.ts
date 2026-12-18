@@ -17,6 +17,8 @@ import {
 } from '../types/index.ts'
 import {
   BusinessRulesBlockSchema,
+  canonicalPluginId,
+  canonicalPlugins,
   DEFAULT_RBAC_PERMISSIONS,
   ServiceRulesBlockSchema,
 } from './policy-v2.ts'
@@ -41,6 +43,9 @@ export interface LOrgLockedFloors {
 }
 
 export interface LOrgBaseline {
+  /** Keep the validated wire representation, including extension keys and explicit empty lists. */
+  readonly defaults?: CommunityPolicy['defaults']
+  readonly metadata?: CommunityPolicy['metadata']
   readonly communityName?: string
   readonly ownersFiles: readonly string[]
   readonly trustedBots: readonly string[]
@@ -48,6 +53,7 @@ export interface LOrgBaseline {
   readonly allowedRosterRepos: readonly string[]
   /** Default SIG directory & org-info path inside the whitelisted community governance repository. */
   readonly defaultRosterConfig: {
+    readonly enabled?: boolean
     readonly repo: string
     readonly branch: string
     readonly sigsDir: string
@@ -80,12 +86,16 @@ export interface LOrgBaseline {
     readonly egress: Partial<{
       readonly requireHumanApprovalForHighRisk: boolean
       readonly scenarios: Readonly<Partial<Record<ScenarioId, EgressMode>>>
+      readonly batchDigestMinutes: number
+      readonly moduleFallbacks: Readonly<Record<string, readonly string[]>>
       readonly maxPendingPerMaintainer: number
     }>
   }>
   /** Community-level default Business Rules (v2). */
   readonly defaultBusiness?: Partial<{
-    readonly workflow: Partial<CompiledBusinessRules['workflow']>
+    readonly workflow: Partial<Omit<CompiledBusinessRules['workflow'], 'assessmentRules'>> & {
+      readonly assessmentRules?: Partial<CompiledBusinessRules['workflow']['assessmentRules']>
+    }
     readonly review: Partial<CompiledBusinessRules['review']>
     readonly dedup: Partial<CompiledBusinessRules['dedup']>
     readonly issue: {
@@ -331,6 +341,7 @@ export const CommunityPolicySchema = z
     allowed_roster_repos: z.array(RepoSlugSchema).min(1).max(50).optional(),
     default_roster: z
       .object({
+        enabled: z.boolean().optional(),
         repo: RepoSlugSchema.optional(),
         branch: z.string().trim().min(1).max(120).optional(),
         sigs_dir: z.string().trim().min(1).max(300).optional(),
@@ -379,6 +390,7 @@ export function parseCommunityPolicyYaml(
     throw new RepoPolicyParseError(`Invalid YAML syntax in community-policy.yaml: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (raw === null || raw === undefined) {
+    if (yamlContent.trim()) throw new RepoPolicyParseError('社区策略必须包含 YAML 映射')
     return base
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -402,7 +414,7 @@ export function buildLOrgBaselineFromCommunityPolicy(
   const floorPlugins = [
     ...new Set([
       ...base.floorPlugins,
-      ...(policy.locked_floors?.floor_plugins ?? []),
+      ...(policy.locked_floors?.floor_plugins ?? []).map(canonicalPluginId),
     ]),
   ]
   const floorSkillIds = [
@@ -425,7 +437,7 @@ export function buildLOrgBaselineFromCommunityPolicy(
     ...base.defaultPlugins,
   }
   if (biz?.plugins) {
-    for (const [id, entry] of Object.entries(biz.plugins)) {
+    for (const [id, entry] of Object.entries(canonicalPlugins(biz.plugins))) {
       const { enabled, ...rest } = entry
       const prev = defaultPlugins[id]
       defaultPlugins[id] = Object.freeze({
@@ -458,6 +470,8 @@ export function buildLOrgBaselineFromCommunityPolicy(
 
   return Object.freeze({
     ...base,
+    defaults: policy.defaults ?? base.defaults,
+    metadata: policy.metadata ?? base.metadata,
     communityName: policy.community_name ?? base.communityName,
     ownersFiles: Object.freeze(svc?.rbac?.owners_files ?? [...base.ownersFiles]),
     trustedBots: Object.freeze([
@@ -465,6 +479,7 @@ export function buildLOrgBaselineFromCommunityPolicy(
     ]),
     allowedRosterRepos: Object.freeze(allowedRosterRepos),
     defaultRosterConfig: Object.freeze({
+      enabled: policy.default_roster?.enabled ?? base.defaultRosterConfig.enabled,
       repo: policy.default_roster?.repo ?? base.defaultRosterConfig.repo,
       branch: policy.default_roster?.branch ?? base.defaultRosterConfig.branch,
       sigsDir: policy.default_roster?.sigs_dir ?? base.defaultRosterConfig.sigsDir,
@@ -508,6 +523,8 @@ export function buildLOrgBaselineFromCommunityPolicy(
     }),
     defaultService: svc ? Object.freeze({
       rbac: svc.rbac ? Object.freeze({
+        ...(svc.rbac.owners_files ? { ownersFiles: svc.rbac.owners_files } : {}),
+        ...(svc.rbac.trusted_bots ? { trustedBots: new Set(svc.rbac.trusted_bots) } : {}),
         ...(svc.rbac.admins ? { admins: Object.freeze([...svc.rbac.admins]) } : {}),
         ...(svc.rbac.maintainers ? { maintainers: Object.freeze([...svc.rbac.maintainers]) } : {}),
         ...(svc.rbac.maintainers_file ? { maintainersFile: svc.rbac.maintainers_file } : {}),
@@ -542,8 +559,10 @@ export function buildLOrgBaselineFromCommunityPolicy(
           }),
         } : {}),
       }) : undefined,
-      egress: (svc.egress?.require_human_approval_for_high_risk !== undefined || svc.egress?.scenarios || svc.egress?.attention?.max_pending_per_maintainer !== undefined)
+      egress: svc.egress
         ? Object.freeze({
+            batchDigestMinutes: svc.egress.attention?.batch_digest_minutes,
+            moduleFallbacks: svc.egress.attention?.module_fallbacks,
             ...(svc.egress.require_human_approval_for_high_risk !== undefined
               ? { requireHumanApprovalForHighRisk: svc.egress.require_human_approval_for_high_risk }
               : {}),
@@ -556,6 +575,12 @@ export function buildLOrgBaselineFromCommunityPolicy(
     }) : base.defaultService,
     defaultBusiness: biz ? Object.freeze({
       workflow: biz.workflow ? Object.freeze({
+        ...(biz.workflow.assessment_rules ? { assessmentRules: {
+          enabled: biz.workflow.assessment_rules.enabled,
+          minDescriptionLength: biz.workflow.assessment_rules.min_description_length,
+          requireReproSteps: biz.workflow.assessment_rules.require_repro_steps,
+          labelPrefix: biz.workflow.assessment_rules.label_prefix,
+        } } : {}),
         ...(biz.workflow.roster ? { roster: biz.workflow.roster } : {}),
         ...(biz.workflow.pr_by_path !== undefined ? { prByPath: biz.workflow.pr_by_path } : {}),
         ...(biz.workflow.fallback_to_root !== undefined ? { fallbackToRoot: biz.workflow.fallback_to_root } : {}),
@@ -645,6 +670,7 @@ export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
     ...(org.communityName ? { community_name: org.communityName } : {}),
     allowed_roster_repos: [...org.allowedRosterRepos],
     default_roster: {
+      enabled: org.defaultRosterConfig.enabled,
       repo: org.defaultRosterConfig.repo,
       branch: org.defaultRosterConfig.branch,
       sigs_dir: org.defaultRosterConfig.sigsDir,
@@ -660,88 +686,12 @@ export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
       ...(org.lockedFloors?.maxBurstLimitPer10m !== undefined ? { max_burst_limit_per_10m: org.lockedFloors.maxBurstLimitPer10m } : {}),
       ...(org.lockedFloors?.requireCiForMerge !== undefined ? { require_ci_for_merge: org.lockedFloors.requireCiForMerge } : {}),
       ...(org.lockedFloors?.enforceGuardEnabled !== undefined ? { enforce_guard_enabled: org.lockedFloors.enforceGuardEnabled } : {}),
-      ...(org.lockedFloors?.lockedAdmins?.length ? { locked_admins: [...org.lockedFloors.lockedAdmins] } : {}),
+      ...(org.lockedFloors?.lockedAdmins ? { locked_admins: [...org.lockedFloors.lockedAdmins] } : {}),
     },
   }
 
-  // Export explicit community fallback defaults (`defaults.service` / `defaults.business`) when configured
-  const defaultsSvc: Record<string, unknown> = {}
-  const ds = org.defaultService
-  if (ds?.ingress?.guard) {
-    const g = ds.ingress.guard
-    const guardOut: Record<string, unknown> = {
-      ...(g.enabled !== undefined ? { enabled: g.enabled } : {}),
-      ...(g.trustRoster !== undefined ? { trust_roster: g.trustRoster } : {}),
-      ...(g.burstLimitPer10m !== undefined ? { burst_limit_per_10m: g.burstLimitPer10m } : {}),
-      ...(g.quarantineLabel !== undefined ? { quarantine_label: g.quarantineLabel } : {}),
-    }
-    if (Object.keys(guardOut).length > 0) defaultsSvc.ingress = { guard: guardOut }
-  }
-  if (ds?.egress) {
-    const egOut: Record<string, unknown> = {
-      ...(ds.egress.scenarios && Object.keys(ds.egress.scenarios).length > 0 ? { scenarios: { ...ds.egress.scenarios } } : {}),
-      ...(ds.egress.maxPendingPerMaintainer !== undefined ? { attention: { max_pending_per_maintainer: ds.egress.maxPendingPerMaintainer } } : {}),
-      ...(ds.egress.requireHumanApprovalForHighRisk !== undefined ? { require_human_approval_for_high_risk: ds.egress.requireHumanApprovalForHighRisk } : {}),
-    }
-    if (Object.keys(egOut).length > 0) defaultsSvc.egress = egOut
-  }
-
-  const defaultsBiz: Record<string, unknown> = {}
-  const db = org.defaultBusiness
-  if (db?.dedup) {
-    const out = {
-      ...(db.dedup.enabled !== undefined ? { enabled: db.dedup.enabled } : {}),
-      ...(db.dedup.similarityThreshold !== undefined ? { similarity_threshold: db.dedup.similarityThreshold } : {}),
-    }
-    if (Object.keys(out).length > 0) defaultsBiz.dedup = out
-  }
-  if (db?.issue) {
-    const issueOut: Record<string, unknown> = {}
-    if (db.issue.check?.enabled !== undefined) issueOut.check = { enabled: db.issue.check.enabled }
-    if (db.issue.autoResponder) {
-      const ar = {
-        ...(db.issue.autoResponder.enabled !== undefined ? { enabled: db.issue.autoResponder.enabled } : {}),
-        ...(db.issue.autoResponder.verifyValidity !== undefined ? { verify_validity: db.issue.autoResponder.verifyValidity } : {}),
-        ...(db.issue.autoResponder.sourceAttribution !== undefined ? { source_attribution: db.issue.autoResponder.sourceAttribution } : {}),
-      }
-      if (Object.keys(ar).length > 0) issueOut.auto_responder = ar
-    }
-    if (db.issue.triageLabel?.enabled !== undefined) issueOut.triage_label = { enabled: db.issue.triageLabel.enabled }
-    if (Object.keys(issueOut).length > 0) defaultsBiz.issue = issueOut
-  }
-  if (db?.prCheck?.enabled !== undefined) defaultsBiz.pr_check = { enabled: db.prCheck.enabled }
-  if (db?.workflow) {
-    const wf = {
-      ...(db.workflow.roster !== undefined ? { roster: db.workflow.roster } : {}),
-      ...(db.workflow.prByPath !== undefined ? { pr_by_path: db.workflow.prByPath } : {}),
-      ...(db.workflow.fallbackToRoot !== undefined ? { fallback_to_root: db.workflow.fallbackToRoot } : {}),
-      ...(db.workflow.requireCiForMerge !== undefined ? { require_ci_for_merge: db.workflow.requireCiForMerge } : {}),
-    }
-    if (Object.keys(wf).length > 0) defaultsBiz.workflow = wf
-  }
-  if (db?.review) {
-    const rv = {
-      ...(db.review.enabled !== undefined ? { enabled: db.review.enabled } : {}),
-      ...(db.review.roster !== undefined ? { roster: db.review.roster } : {}),
-      ...(db.review.maxFiles !== undefined ? { max_files: db.review.maxFiles } : {}),
-    }
-    if (Object.keys(rv).length > 0) defaultsBiz.review = rv
-  }
-  if (db?.ciDoctor?.enabled !== undefined) defaultsBiz.ci_doctor = { enabled: db.ciDoctor.enabled }
-  if (db?.stale) {
-    const st = {
-      ...(db.stale.enabled !== undefined ? { enabled: db.stale.enabled } : {}),
-      ...(db.stale.daysBeforeStale !== undefined ? { days_before_stale: db.stale.daysBeforeStale } : {}),
-      ...(db.stale.daysBeforeClose !== undefined ? { days_before_close: db.stale.daysBeforeClose } : {}),
-    }
-    if (Object.keys(st).length > 0) defaultsBiz.stale = st
-  }
-  if (Object.keys(defaultsSvc).length > 0 || Object.keys(defaultsBiz).length > 0) {
-    doc.defaults = {
-      ...(Object.keys(defaultsSvc).length > 0 ? { service: defaultsSvc } : {}),
-      ...(Object.keys(defaultsBiz).length > 0 ? { business: defaultsBiz } : {}),
-    }
-  }
+  if (org.metadata) doc.metadata = org.metadata
+  if (org.defaults) doc.defaults = org.defaults
 
   return [
     '# ============================================================================',
@@ -751,4 +701,17 @@ export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
     stringifyYaml(doc, { lineWidth: 100 }).trimEnd(),
     '',
   ].join('\n')
+}
+
+/** Merge the selected SIGs independently of the community repository, branch and enable switch. */
+export function resolveCommunityRoster(org: LOrgBaseline, repo?: NonNullable<NonNullable<CommunityPolicy['defaults']>['service']>['rbac']) {
+  const inherited = org.defaults?.service?.rbac?.community_roster
+  const local = repo?.community_roster
+  const base = org.defaultRosterConfig
+  if (!local && !inherited && base.enabled === undefined) return undefined
+  return {
+    enabled: base.enabled ?? true, repo: base.repo, branch: base.branch, sigs_dir: base.sigsDir,
+    org_info_path: base.orgInfoPath, strict_case_gitcode_id: base.strictCaseGitcodeId,
+    ...inherited, ...local,
+  }
 }

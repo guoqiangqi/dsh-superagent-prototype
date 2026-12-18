@@ -5,7 +5,7 @@
  */
 import { compilePolicy, SafePolicyCompiler } from '../compiler/merge.ts'
 import type { SigRosterBundle } from '../compiler/sig-roster.ts'
-import { isSafeRepoRelativePath, PolicyInvariantError } from '../schema/l-sys.ts'
+import { isSafeRepoPolicyPath, isSafeRepoRelativePath, PolicyInvariantError } from '../schema/l-sys.ts'
 import { isSafeRosterPathRef, type PolicyV2Input } from '../schema/policy-v2.ts'
 import type { RepoPolicyInput } from '../schema/repo-policy.ts'
 import type { CompiledPolicy, EgressMode, PolicySourceMode, RosterPreference } from '../types/index.ts'
@@ -112,6 +112,10 @@ export interface LegacySaSettingsLike {
   }
 }
 
+function isLocalRosterPath(path: string): boolean {
+  return !/[:@]/.test(path) && isSafeRepoRelativePath(path)
+}
+
 /**
  * Deterministically maps DSH-SA panel `Settings` into a v2 `PolicyV2Input` structure
  * covering all 9 governance plugins, Service RBAC, Guard, and external roster references.
@@ -161,21 +165,21 @@ export function fromSaSettingsV2(settings: LegacySaSettingsLike): PolicyV2Input 
     const maints = typeof src.config?.maintainersFile === 'string' ? src.config.maintainersFile.trim() : ''
     if (owners && isSafeRosterPathRef(owners)) {
       if (!ownersFileRef) ownersFileRef = owners
-      if (isSafeRepoRelativePath(owners)) localOwnersFiles.add(owners)
+      if (isLocalRosterPath(owners)) localOwnersFiles.add(owners)
     }
     if (maints && isSafeRosterPathRef(maints)) {
       if (!maintainersFileRef) maintainersFileRef = maints
-      if (isSafeRepoRelativePath(maints)) localOwnersFiles.add(maints)
+      if (isLocalRosterPath(maints)) localOwnersFiles.add(maints)
     }
   }
 
   const legacyMaintainers = settings.policy?.workflow?.maintainersFile?.trim()
   if (legacyMaintainers && isSafeRosterPathRef(legacyMaintainers)) {
     if (!maintainersFileRef) maintainersFileRef = legacyMaintainers
-    if (isSafeRepoRelativePath(legacyMaintainers)) localOwnersFiles.add(legacyMaintainers)
+    if (isLocalRosterPath(legacyMaintainers)) localOwnersFiles.add(legacyMaintainers)
   }
 
-  const hasCustomOwnersFiles = localOwnersFiles.size > 1 || (legacyMaintainers !== undefined && isSafeRepoRelativePath(legacyMaintainers))
+  const hasCustomOwnersFiles = localOwnersFiles.size > 1 || (legacyMaintainers !== undefined && isLocalRosterPath(legacyMaintainers))
 
   return {
     version: 2,
@@ -348,14 +352,14 @@ export function fromSaSettings(settings: LegacySaSettingsLike): RepoPolicyInput 
   for (const src of Object.values(settings.sources ?? {})) {
     const owners = typeof src.config?.ownersFile === 'string' ? src.config.ownersFile.trim() : ''
     const maintainers = typeof src.config?.maintainersFile === 'string' ? src.config.maintainersFile.trim() : ''
-    if (owners && isSafeRepoRelativePath(owners)) ownersFiles.add(owners)
-    if (maintainers && isSafeRepoRelativePath(maintainers)) ownersFiles.add(maintainers)
+    if (owners && isLocalRosterPath(owners)) ownersFiles.add(owners)
+    if (maintainers && isLocalRosterPath(maintainers)) ownersFiles.add(maintainers)
   }
   const legacyMaintainers = settings.policy?.workflow?.maintainersFile?.trim()
-  if (legacyMaintainers && isSafeRepoRelativePath(legacyMaintainers)) {
+  if (legacyMaintainers && isLocalRosterPath(legacyMaintainers)) {
     ownersFiles.add(legacyMaintainers)
   }
-  const hasCustomOwnersFiles = ownersFiles.size > 1 || (legacyMaintainers && isSafeRepoRelativePath(legacyMaintainers))
+  const hasCustomOwnersFiles = ownersFiles.size > 1 || (legacyMaintainers && isLocalRosterPath(legacyMaintainers))
   return {
     version: 1,
     admission: {
@@ -430,11 +434,25 @@ export interface ProtectedBaselineReader {
   readFileAtProtectedSha(path: string, targetBranchCommitSha: string): Promise<string | undefined>
 }
 
-export class PolicySourceLoader {
+export class RepoPolicyPaths {
+  private readonly paths = new Map<string, string>()
+
+  setRepoPolicyPath(repoKey: string, path: string): void {
+    if (!isSafeRepoPolicyPath(path)) throw new PolicyInvariantError('UNSAFE_POLICY_PATH', 'Invalid repository YAML path')
+    this.paths.set(repoKey, path)
+  }
+
+  getRepoPolicyPath(repoKey: string): string {
+    return this.paths.get(repoKey) ?? '.community-workflow/policy.yaml'
+  }
+}
+
+export class PolicySourceLoader extends RepoPolicyPaths {
   private readonly compiler = new SafePolicyCompiler()
   private readonly mode: PolicySourceMode
 
   constructor(mode: PolicySourceMode = 'repo-strict') {
+    super()
     this.mode = mode
   }
 
@@ -481,7 +499,7 @@ export class PolicySourceLoader {
     }
 
     const yamlText = params.reader
-      ? await params.reader.readFileAtProtectedSha('.community-workflow/policy.yaml', params.targetBranchCommitSha)
+      ? await params.reader.readFileAtProtectedSha(this.getRepoPolicyPath(params.repoKey), params.targetBranchCommitSha)
       : undefined
 
     const ownersPaths = params.ownersCandidatePaths ?? ['OWNERS', 'MAINTAINERS']

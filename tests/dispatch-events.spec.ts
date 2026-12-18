@@ -115,3 +115,19 @@ it('F3: successful correctness plus timed-out security records an incomplete rou
   expect(f.events[0]?.detail).toContain('LGTM')
   expect(f.events[0]?.detail).toContain('security: timeout')
 })
+
+it('filters ignored paths before the review cap and supplies strict instructions and checklist', async () => {
+  const f = fixture()
+  Object.assign(f.settings.review, { strictMode: true, checklist: ['核对边界'], ignoreGlobs: ['generated/**'], maxFiles: 1 })
+  f.forge.pullFiles = async () => ['generated/lib/a.ts', 'src/b.ts'].map(filename => ({ filename, status: 'modified' }))
+  const registry = new ReviewRegistry(f.ctx, { when: ['pr_bound'], ownership: 'owners', ownersFile: 'OWNERS', maintainersFile: 'MAINTAINERS', requireOwnership: false }, async () => 'LGTM')
+  registry.add({ id: 'correctness', name: 'Correctness', focus: 'correctness', enabled: true, model: { provider: 'test', model: 'test' } })
+  const scheduled = vi.spyOn(registry, 'schedule').mockResolvedValue([])
+  const dispatch = new ReviewDispatch(f.ctx, () => ({}) as Commands, new AbortController().signal, () => {}, () => f.settings, f.store, undefined, undefined, f.forges)
+  dispatch.request(7)
+  await vi.waitFor(() => expect(scheduled).toHaveBeenCalled())
+  const job = scheduled.mock.calls[0]![0]
+  expect(job.files.map(file => file.filename)).toEqual(['src/b.ts'])
+  expect(job.body).toContain('严格评审')
+  expect(job.body).toContain('核对边界')
+})

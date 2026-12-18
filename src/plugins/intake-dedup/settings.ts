@@ -9,6 +9,10 @@ const ModelChoiceSchema = z.object({
 }).strict()
 
 export const DedupSettingsSchema = z.object({
+  similarityThreshold: z.number().min(0).max(1).optional(),
+  lookbackDays: z.number().int().nonnegative().optional(),
+  maxCandidates: z.number().int().nonnegative().optional(),
+  excludeLabels: z.array(z.string()).optional(),
   enabled: z.boolean().default(false),
   /** Model override for semantic duplicate/relation judgment; `null` inherits the DSH default model. */
   model: ModelChoiceSchema.nullable().default(null),

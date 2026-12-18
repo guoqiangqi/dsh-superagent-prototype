@@ -81,12 +81,16 @@ export function buildTriageLabelPlan(input: {
   )
 
   const existingLower = new Set(item.labels.map(l => l.toLowerCase()))
+  const matched = Object.entries(settings.labelRules ?? {})
+    .filter(([, keywords]) => keywords.some(key => key.trim() && text.toLowerCase().includes(key.trim().toLowerCase())))
+    .map(([label]) => label)
   const labelsToAdd = [
+    ...(matched.length ? matched : settings.defaultLabels ?? []),
     kind,
     ...(priority ? [priority] : []),
     ...areaLabels,
     ...(goodFirstIssue ? ['good-first-issue'] : []),
-  ].filter(label => !existingLower.has(label.toLowerCase()))
+  ].filter((label, i, all) => !existingLower.has(label.toLowerCase()) && all.indexOf(label) === i)
 
   // 5. Bug root-cause context hint (suspect paths + error fingerprints + recent merged PRs touching those paths)
   let rootCauseComment: string | undefined

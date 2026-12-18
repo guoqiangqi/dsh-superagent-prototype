@@ -607,7 +607,8 @@ export class PolicyGatedForge<
         readSet,
       },
       {
-        latestCompiled,
+        // Permission checks may yield while a new community policy is being installed.
+        latestCompiled: this.options.getCompiledPolicy(),
         circuitState: this.options.circuitBreaker?.snapshot() ?? new Map(),
         ticketFrozenOrTakenOver: ticketFrozen,
         writeLeaseStillValid: writeLeaseValid,

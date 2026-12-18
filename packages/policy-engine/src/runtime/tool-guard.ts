@@ -21,6 +21,8 @@ export interface MonotonicToolGuardInput {
   readonly takenOver?: boolean
   readonly explicitMandate?: boolean
   readonly targetBranch?: string
+  readonly repoPolicyPath?: string
+  readonly communityPolicyPath?: string
   readonly effectivePolicy: CompiledPolicy
 }
 
@@ -47,9 +49,10 @@ const FORCE_PUSH_PATTERN = /\bgit\s+(?:-[^\n]*?\s+)?push\b[^\n]*(?:--force(?:-wi
 const ADMIN_MERGE_PATTERN = /\bgh\s+pr\s+merge\b[^\n]*--admin\b/i
 const SECRET_ENV_PATTERN = /\$\{?(?:GH_TOKEN|GITHUB_TOKEN|GITCODE_TOKEN|DEEPSEEK_API_KEY|FEISHU_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\}?|(?:^|[;&|]\s*)(?:printenv|env)\b(?!\s+[A-Z_][A-Z0-9_]*=)/i
 const NET_EXFIL_PATTERN = /\b(?:curl|wget|nc|ncat|netcat|httpie)\b|(?:^|[;&|]\s*)http\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|https?:\/\/)|urllib|requests\.post|fetch\(/i
-const SHELL_POLICY_MUTATION_PATTERN = /(?:>|>>|\btee\b|\bsed\s+-i|\bmv\b|\brm\b|\bcp\b)[^\n]*(?:\.community-workflow\/policy\.ya?ml|community-policy\.ya?ml|\bOWNERS\b|\bMAINTAINERS\b)/i
+const SHELL_WRITE = /(?:>|\b(?:tee|mv|rm|cp|touch|truncate|unlink|install|sed\s+-\w*i|perl\s+-\w*i|Set-Content|Out-File)\b)/i
 
 function extractCommand(args: unknown): string | undefined {
+  if (typeof args === 'string') return args
   if (!args || typeof args !== 'object') return undefined
   const rec = args as Record<string, unknown>
   if (typeof rec.command === 'string') return rec.command
@@ -58,6 +61,7 @@ function extractCommand(args: unknown): string | undefined {
 }
 
 function extractTargetPath(args: unknown): string | undefined {
+  if (typeof args === 'string') return args
   if (!args || typeof args !== 'object') return undefined
   const rec = args as Record<string, unknown>
   for (const key of ['path', 'file_path', 'filePath', 'target', 'filename']) {
@@ -66,12 +70,18 @@ function extractTargetPath(args: unknown): string | undefined {
   return undefined
 }
 
-function isProtectedPolicyFile(rawPath: string): boolean {
-  const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
-  const base = normalized.split('/').pop() ?? normalized
-  return PROTECTED_POLICY_PATHS.some(p =>
-    normalized === p || normalized.endsWith(`/${p}`) || (p === 'owners' && base === 'owners') || (p === 'maintainers' && base === 'maintainers'),
-  )
+function normalizePath(value: string): string {
+  return value.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/(^|\/)\.\//g, '$1').toLowerCase()
+}
+
+function targetsPolicy(value: string, paths: string[]): boolean {
+  const parts: string[] = []
+  for (const segment of normalizePath(value).split('/')) {
+    if (segment === '..') parts.pop()
+    else if (segment && segment !== '.') parts.push(segment)
+  }
+  const normalized = parts.join('/')
+  return paths.some(path => normalized === path || normalized.endsWith('/' + path))
 }
 
 /**
@@ -102,10 +112,18 @@ export function evaluateMonotonicToolGuard(input: MonotonicToolGuardInput): Mono
     }
   }
 
+  const paths = [...PROTECTED_POLICY_PATHS]
+  for (const path of [input.repoPolicyPath, input.communityPolicyPath]) {
+    if (path) paths.push(normalizePath(path))
+  }
+
   // 3. L-Sys: File write/edit tools cannot silently mutate policy or roster files without explicit human mandate.
   if (isFileWrite && !input.explicitMandate) {
     const targetPath = extractTargetPath(input.arguments)
-    if (targetPath && isProtectedPolicyFile(targetPath)) {
+    const patch = tool === 'apply_patch' ? (typeof input.arguments === 'string' ? input.arguments
+      : (input.arguments as { patch?: string } | undefined)?.patch) : undefined
+    if ((targetPath && targetsPolicy(targetPath, paths)) || (typeof patch === 'string' &&
+      patch.split('\n').some(line => targetsPolicy(line.replace(/^\*\*\* [^:]+:\s*/, '').trim(), paths)))) {
       return {
         allowed: false,
         ruleId: 'L_SYS_POLICY_FILE_MUTATION',
@@ -132,7 +150,8 @@ export function evaluateMonotonicToolGuard(input: MonotonicToolGuardInput): Mono
           reason: `[L-Sys:L_SYS_ADMIN_MERGE_BYPASS] Merging with --admin to bypass CI/review protection is forbidden by L-Sys red-line.`,
         }
       }
-      if (!input.explicitMandate && SHELL_POLICY_MUTATION_PATTERN.test(command)) {
+      if (!input.explicitMandate && SHELL_WRITE.test(command)
+        && paths.some(path => normalizePath(command.replace(/['"]/g, '')).includes(path))) {
         return {
           allowed: false,
           ruleId: 'L_SYS_POLICY_FILE_MUTATION',

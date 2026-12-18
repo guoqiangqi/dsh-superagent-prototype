@@ -132,7 +132,7 @@ export class ForgeCommunityRosterLoader {
     }
   }
 
-  async loadBundle(communityCommitSha: string): Promise<{
+  async loadBundle(communityCommitSha: string, force = false): Promise<{
     readonly bundle: SigRosterBundle
     readonly usedCachedOrLkg: boolean
     readonly error?: Error
@@ -146,7 +146,7 @@ export class ForgeCommunityRosterLoader {
     }
 
     const now = this.nowMs()
-    if (this.cached && this.cached.commitSha === sha && now - this.cached.fetchedAtMs < this.cacheTtlMs) {
+    if (!force && this.cached && this.cached.commitSha === sha && now - this.cached.fetchedAtMs < this.cacheTtlMs) {
       return { bundle: this.cached.bundle, usedCachedOrLkg: true }
     }
 

@@ -8,6 +8,9 @@ const ModelChoiceSchema = z.object({
 }).strict()
 
 export const CiDoctorSettingsSchema = z.object({
+  autoDiagnoseFailures: z.boolean().optional(),
+  maxLogLines: z.number().int().nonnegative().optional(),
+  ignoreJobs: z.array(z.string()).optional(),
   enabled: z.boolean().default(false),
   /** Optional model override for deep root-cause summaries; deterministic classification runs even without a model. */
   model: ModelChoiceSchema.nullable().default(null),

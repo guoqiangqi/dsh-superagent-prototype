@@ -8,11 +8,12 @@ const ModelChoiceSchema = z.object({
 }).strict()
 
 export const AutoResponderSettingsSchema = z.object({
+  confidenceThreshold: z.number().min(0).max(1).optional(),
   enabled: z.boolean().default(false),
   /** Model override for synthesizing troubleshooting replies; `null` inherits the DSH default model. */
   model: ModelChoiceSchema.nullable().default(null),
   /** Maximum resolved historical Issues/PRs included as references. */
-  maxRefs: z.number().int().min(1).max(8).default(3),
+  maxRefs: z.number().int().min(1).max(20).default(3),
   /** Whether to also scan repository docs (README.md / SETUP.md) for quick-answer snippets. */
   scanDocs: z.boolean().default(true),
   /** Enable Issue validity verification (valid / already fixed / expected behavior / out of scope). Default OFF. */

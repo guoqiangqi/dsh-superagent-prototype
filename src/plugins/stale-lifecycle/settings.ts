@@ -4,11 +4,13 @@ import { z } from 'zod'
 const Label = z.string().trim().min(1).max(50).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'A repository label name')
 
 export const StaleSettingsSchema = z.object({
+  closePr: z.boolean().optional(),
+  exemptMilestones: z.array(z.string()).optional(),
   enabled: z.boolean().default(false),
   /** Days of inactivity before warning a normal open Issue. */
-  issueWarnDays: z.number().int().min(1).max(365).default(14),
+  issueWarnDays: z.number().int().min(1).max(3650).default(14),
   /** Days after warning (total inactivity) before auto-closing an inactive Issue. */
-  issueCloseDays: z.number().int().min(2).max(365).default(21),
+  issueCloseDays: z.number().int().min(1).max(365).default(21),
   /** Days of inactivity before warning an open Pull Request. */
   prWarnDays: z.number().int().min(1).max(365).default(14),
   /** Days of inactivity before auto-closing an abandoned Pull Request. */

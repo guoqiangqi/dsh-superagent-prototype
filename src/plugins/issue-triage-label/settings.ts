@@ -8,6 +8,10 @@ const ModelChoiceSchema = z.object({
 }).strict()
 
 export const TriageLabelSettingsSchema = z.object({
+  roster: z.enum(['maintainers', 'owners', 'either']).optional(),
+  autoAssign: z.boolean().optional(),
+  labelRules: z.record(z.string(), z.array(z.string())).optional(),
+  defaultLabels: z.array(z.string()).optional(),
   enabled: z.boolean().default(false),
   /** Optional model override for richer classification; works deterministically even when no model is available. */
   model: ModelChoiceSchema.nullable().default(null),

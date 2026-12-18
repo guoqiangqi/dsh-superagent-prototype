@@ -1,0 +1,183 @@
+# oss-compass-cann-demo/ops-nn 演示配置。用于 cann/ops-nn 时改名并切换下方名册仓。
+# 登录名、插件版本、规范文件和 CI 任务需替换为实际值。导入不会安装插件。
+version: 2
+kind: RepoPolicy
+metadata:
+  name: oss-compass-cann-demo/ops-nn
+  description: 算子仓增量评审与 A2 硬件验收
+  owner_sig: sig-ops
+
+service:
+  rbac:
+    admins: [ops-admin]
+    maintainers: [ops-maintainer]
+    trusted_bots: [cann-robot]
+    owners_file: OWNERS
+    maintainers_file: MAINTAINERS
+    owners_files: [OWNERS, MAINTAINERS]
+    strict_case_id: true
+    community_roster:
+      enabled: true
+      repo: oss-compass-cann-demo/community  # 正式仓改为 cann/community
+      branch: master
+      sigs_dir: CANN/sigs
+      org_info_path: CANN/org-info.yaml
+      sig_names: [sig-ops]
+      strict_case_gitcode_id: true
+    # 候补仅参与指定路径的协作，不授予正式合入权限。
+    candidate_committers:
+      - gitcode_id: ops-candidate
+        mentor: ops-maintainer
+        paths: ['norm/**']
+        started_at: '2026-12-01'
+        expires_at: '2027-06-01'
+    permissions:
+      issue.explain: [contributor, committer, maintainer, admin]
+      issue.code: [committer, maintainer, admin]
+      pull.merge: [maintainer, admin]
+      governance.takeover: [maintainer, admin]
+
+  ingress:
+    eval_mode: observe
+    eval_timeout_ms: 120000
+    paused: false
+    guard:
+      enabled: true
+      trust_roster: maintainers
+      burst_limit_per_10m: 6  # 低于社区默认 10，硬上限 15
+      duplicate_window_minutes: 30
+      max_pending_non_maintainer: 5
+      block_empty_body: true
+      min_body_length: 20
+      quarantine_label: needs-human-review
+      trusted_authors: [ops-maintainer]
+      blocked_authors: []
+    source_admission:
+      listed_unaddressed: observe
+      unlisted_addressed: observe
+      unlisted_unaddressed: off
+      fallback_reviewers: [ops-maintainer]
+
+  egress:
+    # auto 用于演示仓库请求值。配套社区上限为 draft，实际进入待审批队列。
+    scenarios:
+      intake_coarse_screening: shadow
+      issue_root_cause_dedup: auto
+      issue_missing_info: draft
+      issue_auto_response: shadow
+      reviewer_recommendation: draft
+      pr_competing_selection: off
+      pr_incremental_review: auto
+      pr_ci_diagnosis: draft
+      stale_lifecycle: shadow
+    attention:
+      max_pending_per_maintainer: 3
+      batch_digest_minutes: 15
+      module_fallbacks:
+        'norm/**': [ops-maintainer]  # 保留社区的通配替补
+    require_human_approval_for_high_risk: true
+
+business:
+  workflow:
+    roster: owners
+    pr_by_path: true
+    fallback_to_root: true
+    require_ci_for_merge: true
+    max_auto_reviewers: 2
+    assessment_rules: {enabled: true, min_description_length: 20, require_repro_steps: true, label_prefix: triage/}
+  review:
+    enabled: true
+    roster: owners
+    auto_review_on_open: true
+    incremental_review: true
+    strict_mode: true
+    max_files: 32
+    ignore_globs: ['**/*.lock']
+    checklist: [张量边界, 数值精度, 算子回归]
+  dedup:
+    enabled: true
+    similarity_threshold: 0.85
+    lookback_days: 60
+    max_candidates: 5
+    exclude_labels: [security, keep-open]
+  issue:
+    check:
+      enabled: true
+      required_sections: [问题描述, 复现步骤, 硬件环境]
+      missing_info_label: needs-info
+      auto_comment: true
+    auto_responder:
+      enabled: true
+      verify_validity: true
+      source_attribution: true
+      max_references: 4
+      confidence_threshold: 0.85
+    triage_label:
+      enabled: true
+      roster: owners
+      auto_assign: false
+      label_rules: {norm: [rms_norm, layer_norm]}
+      default_labels: [needs-triage]
+  pr_check:
+    enabled: true
+    conflict_warning: true
+    require_linked_issue: true
+    max_diff_lines: 1500
+    allowed_title_pattern: '^(fix|feat|test|docs|refactor)(\(.+\))?: .+'
+    roster: owners
+
+  # 插槽只声明读写范围。验证证据库可追加事实，工程判据库只提候选，须维护者确认。
+  slot_plugins:
+    pr.code-review:
+      plugin_id: cann-ops-review
+      version: '1.0.0'
+      requires_write_token: false
+      reads_from: [spec_skill.coding_design_spec, criterion.code_review_rule]
+      writes_to:
+        - {sub_store_id: evidence.review_closure_record, write_mode: auto_append_fact}
+        - {sub_store_id: criterion.code_review_rule, write_mode: propose_candidate_criterion}
+  plugins:
+    cann-ops-review: {enabled: true, check_precision: true}
+  # 仅挂载目标受保护分支中的规范。两个预检 Skill 由社区自动注入。
+  skills_and_specs:
+    - id: ops-design
+      kind: spec
+      path: docs/ops-design.md
+      applies_to_paths: ['norm/**', 'math/**']
+      stages: [P3, P5]
+      enforcement: advisory
+    - id: ops-a2-check
+      kind: skill
+      path: .community-workflow/skills/a2/SKILL.md
+      applies_to_paths: ['norm/**', 'math/**']
+      stages: [P4, P8]
+      enforcement: enforced
+
+  verification:
+    doc_only_exempt_globs: ['docs/**', '**/*.md']
+    rules:
+      - id: common-ci
+        target_branches: [main, master]
+        paths: ['**']
+        required_ci_jobs: [unit-tests]
+        optional_ci_jobs: [lint]
+      - id: operator-a2
+        target_branches: [main, master]
+        paths: ['norm/**', 'math/**']
+        required_ci_jobs: [ops-a2-tests]
+        required_hardware_labels: ['npu:A2']  # 强制核验最终合入 SHA 的实机回执需开启 npuShaHardwareReceiptGate。
+        optional_ci_jobs: [benchmark]
+        retroactive: true
+  ci_doctor:
+    enabled: true
+    auto_diagnose_failures: true
+    max_log_lines: 800
+    ignore_jobs: [nightly-benchmark]
+  stale:
+    enabled: true
+    days_before_stale: 45
+    days_before_close: 14
+    stale_label: stale
+    exempt_labels: [pinned, security, keep-open]
+    exempt_milestones: [release]
+    close_pr: false

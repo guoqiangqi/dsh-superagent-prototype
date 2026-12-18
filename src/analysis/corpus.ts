@@ -816,6 +816,13 @@ export class CorpusStore {
   }
 
   /** Lists all currently open Issues and/or PRs in a repository for lifecycle sweeps and conflict detection. */
+  /** Scope rate checks to one repository and author, independent of stale sweep pagination. */
+  intakeHistory(source: string, repo: string, author: string, kind: 'issue' | 'pull', number: number, since: string) {
+    return this.db.prepare(
+      "SELECT title, body, state, updated_at FROM corpus_item WHERE source = ? AND repo = ? AND author = ? COLLATE NOCASE AND NOT (kind = ? AND number = ?) AND (state = 'open' OR updated_at >= ?)",
+    ).all(source, repo, author, kind, number, since) as { title: string; body: string; state: string; updated_at: string | null }[]
+  }
+
   listOpen(source: string, repo: string, kind?: 'issue' | 'pull', limit = 500): CorpusItem[] {
     if (this.closed) return []
     const cols = 'number, kind, state, title, body, author, original_author, labels_json, assignees_json, paths_json, created_at, updated_at, head_ref, base_ref, head_sha, url'

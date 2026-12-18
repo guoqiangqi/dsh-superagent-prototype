@@ -1,3 +1,4 @@
+import { scenarioForge } from './automatic-write.ts'
 import type { PipelineEventInput } from '../analysis/corpus.ts'
 import type { DecisionTargetBinding } from './policy-state-store.ts'
 /** Runs the issue-check plugin for one GitHub or GitCode issue and writes the comment and labels via ForgeRegistry. */
@@ -85,7 +86,7 @@ export class IssueCheckDispatch {
     const config = this.settings().issueCheck
     const lockKey = `${source}:${number}`
     if (!config.enabled || this.running.has(lockKey)) return
-    const forge = this.forges.get(source)
+    const forge = scenarioForge(this.forges.get(source), 'issue_missing_info')
     if (!forge) return
     this.running.add(lockKey)
     try {
@@ -135,7 +136,8 @@ export class IssueCheckDispatch {
       return
     }
     const title = issue.title, body = issue.body ?? ''
-    const fingerprint = `${CHECK_REVISION}\n${title}\n${body}`
+    const sections = config.requiredSections ?? []
+    const fingerprint = `${CHECK_REVISION}\n${sections.length ? JSON.stringify(sections) + '\n' : ''}${title}\n${body}`
     if (prior?.fingerprint === fingerprint) {
       this.report(number, prior.status, prior.passed, undefined, undefined, true, forge.source)
       return
@@ -160,8 +162,13 @@ export class IssueCheckDispatch {
       decision = analysis ? decide({ title, body, templates, analysis, previouslyCommented }) : decision
     }
     if (decision.retry) throw new Error('the model called the selected template wrong and named that same template')
+    const headings = body.split(/\r?\n/).map(line => line.replace(/^\s*#+\s*/, '').trim().toLowerCase())
+    const missing = sections.filter(name => !headings.includes(name.toLowerCase()))
+    if (missing.length) {
+      decision = { passed: false, status: 'no_match', text: CHECK_MARKER + '\n请补充以下章节：' + missing.join('、') }
+    }
     await forge.setLabels(number, decision.passed ? config.passedLabel : config.failedLabel, decision.passed ? config.failedLabel : config.passedLabel, this.signal)
-    if (decision.text) await this.publish(forge, number, comments, decision.text)
+    if (decision.text && config.autoComment !== false) await this.publish(forge, number, comments, decision.text)
     const activeTemplate = analysis?.templateName ? templates.find(item => item.name === analysis.templateName) : undefined
     const snapshot = buildSnapshot(activeTemplate, body, analysis)
     this.store.set(resultKey, { fingerprint, passed: decision.passed, status: decision.status, ...(snapshot ? { snapshot } : {}) })

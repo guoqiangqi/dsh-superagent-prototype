@@ -178,7 +178,7 @@ export const reviewEgress: ReviewEgressFn = (
   // 6. 4-State Scenario Egress & Orthogonal Runtime Circuit Breaker Evaluation
   const repoMode: EgressMode = request.scenarioId
     ? live.latestCompiled.egress.scenarios[request.scenarioId]
-    : 'auto'
+    : request.mandate.strength === 'explicit' ? 'auto' : live.latestCompiled.egress.maxEgressMode ?? 'auto'
 
   const { effectiveMode, circuitTripped } = resolveEffectiveEgressMode(
     repoMode,

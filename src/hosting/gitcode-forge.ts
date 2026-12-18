@@ -14,6 +14,9 @@ import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
 interface Person { login?: string }
 interface RawItem {
+  milestone?: { title: string } | null
+  additions?: number
+  deletions?: number
   number?: number
   title?: string
   body?: string | null
@@ -81,6 +84,8 @@ function itemOf(raw: RawItem, number: number, pull: boolean, agentLogin?: string
   })
   return {
     number: Number.isFinite(num) && num > 0 ? num : number, title: raw.title ?? '', body: raw.body ?? '', state: gitcodeState(raw.state),
+    ...(typeof raw.additions === 'number' && typeof raw.deletions === 'number' ? { additions: raw.additions, deletions: raw.deletions } : {}),
+    ...(raw.milestone?.title ? { milestone: raw.milestone } : {}),
     user: { login: prov.effectiveLogin || 'ghost' },
     labels: (raw.labels ?? []).flatMap(label => label.name ? [{ name: label.name }] : []),
     assignees: people(raw),
@@ -337,6 +342,7 @@ export class GitcodeForge implements Forge {
     const parsed = parseRosterPath(path)
     if (parsed?.external) {
       const effectiveRef = parsed.ref ?? ref
+      if (/\.ya?ml$/i.test(parsed.path)) return gitcodeFile(this.client, path, effectiveRef, signal)
       const cacheKey = `gitcode:ext:${parsed.repository}:${parsed.path}@${effectiveRef ?? ''}`
       return this.externalCache.getOrFetch(cacheKey, () => gitcodeFile(this.client, path, effectiveRef, signal))
     }

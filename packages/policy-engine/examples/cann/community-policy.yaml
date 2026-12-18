@@ -1,0 +1,116 @@
+# CANN 社区策略。将本文件放入社区仓受保护分支，或由社区管理员导入。
+# 示例账户、CI 任务及路径用于演示。正式启用前逐项核对平台登录名和分支保护。
+version: 2
+kind: CommunityPolicy
+metadata:
+  description: CANN 算子仓通用准入、评审与验收规则
+  maintainer_sig: sig-ops
+community_name: CANN
+
+# 仅允许从这两个仓读取集中名册。正式环境可删除演示仓并同步修改仓库引用。
+allowed_roster_repos: [cann/community, oss-compass-cann-demo/community]
+default_roster:
+  repo: cann/community
+  branch: master
+  sigs_dir: CANN/sigs
+  org_info_path: CANN/org-info.yaml
+  strict_case_gitcode_id: true  # 大小写必须与平台 ID 一致
+
+# 仓库只能收紧。锁定插件会同时锁定业务或服务开关。
+locked_floors:
+  floor_plugins: [intake-guard]
+  floor_skills: [issue-precheck-skill, pr-precheck-skill]
+  enforce_guard_enabled: true
+  max_burst_limit_per_10m: 15
+  require_ci_for_merge: true
+  locked_admins: [cann-policy-admin]  # 启用前替换为审核过的社区管理员
+  # 演示期只生成草稿。即使关闭常规外发拦截，高置信查重仍不能自动发布。
+  max_egress_mode: draft
+
+# 未配置仓库文件或省略某一字段时，按字段继承以下默认值。
+defaults:
+  service:
+    rbac:
+      maintainers: [cann-maintainer]
+      trusted_bots: [cann-robot]
+      owners_files: [OWNERS, MAINTAINERS]
+      strict_case_id: true
+      permissions:
+        issue.explain: [contributor, committer, maintainer, admin]
+        pull.merge: [maintainer, admin]
+    ingress:
+      eval_mode: observe
+      eval_timeout_ms: 120000
+      paused: false
+      guard:
+        enabled: true
+        trust_roster: maintainers
+        burst_limit_per_10m: 10
+        duplicate_window_minutes: 60
+        max_pending_non_maintainer: 10
+        block_empty_body: true
+        min_body_length: 12
+        quarantine_label: needs-human-review
+        trusted_authors: []
+        blocked_authors: []
+      source_admission:
+        listed_unaddressed: observe
+        unlisted_addressed: observe
+        unlisted_unaddressed: off
+        fallback_reviewers: [cann-maintainer]
+    egress:
+      # off 关闭，shadow 仅记账，draft 等待审批，auto 允许自动处理。
+      scenarios:
+        intake_coarse_screening: shadow
+        issue_root_cause_dedup: draft
+        issue_missing_info: draft
+        issue_auto_response: shadow
+        reviewer_recommendation: shadow
+        pr_competing_selection: off
+        pr_incremental_review: draft
+        pr_ci_diagnosis: shadow
+        stale_lifecycle: off
+      attention:
+        max_pending_per_maintainer: 5
+        batch_digest_minutes: 30
+        module_fallbacks:
+          '*': [cann-maintainer]  # 没有更具体匹配时使用
+      require_human_approval_for_high_risk: true
+
+  business:
+    workflow: {roster: maintainers, pr_by_path: true, fallback_to_root: true, require_ci_for_merge: true, max_auto_reviewers: 2}
+    review:
+      enabled: true
+      roster: owners
+      auto_review_on_open: true
+      incremental_review: true
+      strict_mode: true
+      max_files: 50
+      ignore_globs: ['**/*.lock']
+      checklist: [边界条件, 回归测试]
+    dedup: {enabled: true, similarity_threshold: 0.8, lookback_days: 90, max_candidates: 8, exclude_labels: [security]}
+    issue:
+      check: {enabled: true, required_sections: [问题描述, 复现步骤], missing_info_label: needs-info, auto_comment: true}
+      auto_responder: {enabled: true, verify_validity: true, source_attribution: true, max_references: 3, confidence_threshold: 0.8}
+      triage_label: {enabled: true, roster: maintainers, auto_assign: false, default_labels: [needs-triage]}
+    pr_check: {enabled: true, conflict_warning: true, require_linked_issue: true, max_diff_lines: 2000, roster: owners}
+    # 仓库显式配置 rules 会整体替换下列列表，需一并列出仍需保留的公共任务。
+    verification:
+      doc_only_exempt_globs: ['docs/**', '**/*.md']
+      rules:
+        - id: common-ci
+          target_branches: [master, main]
+          paths: ['**']
+          required_ci_jobs: [unit-tests]
+          required_hardware_labels: []
+          optional_ci_jobs: [lint]
+          retroactive: false
+    ci_doctor: {enabled: true, auto_diagnose_failures: true, max_log_lines: 500, ignore_jobs: []}
+    stale:
+      enabled: false
+      days_before_stale: 60
+      days_before_close: 14
+      stale_label: stale
+      exempt_labels: [security, pinned]
+      exempt_milestones: []
+      close_pr: false

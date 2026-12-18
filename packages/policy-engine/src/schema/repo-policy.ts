@@ -52,7 +52,7 @@ const RepoSlugSchema = z
 
 export const CommunityRosterRefSchema = z
   .object({
-    enabled: z.boolean().default(true),
+    enabled: z.boolean().optional(),
     repo: RepoSlugSchema.optional(),
     branch: z.string().trim().min(1).max(120).optional(),
     sigs_dir: SafeRelativePathSchema.optional(),
@@ -79,7 +79,7 @@ export const CandidateCommitterEntrySchema = z
 
 export const AdmissionBlockSchema = z
   .object({
-    owners_files: z.array(SafeRelativePathSchema).min(1).max(10).optional(),
+    owners_files: z.array(SafeRelativePathSchema.refine(path => !/[:@]/.test(path), 'Expected a local roster path')).min(1).max(10).optional(),
     trusted_bots: z.array(LoginSchema).max(50).optional(),
     community_roster: CommunityRosterRefSchema.optional(),
     candidate_committers: z

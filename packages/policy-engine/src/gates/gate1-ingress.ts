@@ -279,6 +279,17 @@ export const evaluateIngress: EvaluateIngressFn = (
     }
   }
 
+  const offCells = compiled.service.ingress.sourceAdmission.offCells
+  if (offCells?.length) {
+    const listed = isCommitterOrMaintainer || isRegisteredSigContributor(compiled, input.actor.login, input.nowIso)
+    const addressed = input.addressedToAgent || intent !== undefined
+    const cell = listed ? (addressed ? undefined : 'listedUnaddressed')
+      : addressed ? 'unlistedAddressed' : 'unlistedUnaddressed'
+    if (cell && offCells.includes(cell)) {
+      return { verdict: 'deny', reasonCode: 'SOURCE_ADMISSION_OFF', trace: makeTrace(compiled, 'SOURCE_ADMISSION_OFF') }
+    }
+  }
+
   // 4. Explicit Addressed Human Commands (`@agent ...`)
   if (input.addressedToAgent || intent !== undefined) {
     const strictCase = compiled.admission.sigRoster?.strictCaseGitcodeId ?? true

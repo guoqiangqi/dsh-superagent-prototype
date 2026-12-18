@@ -13,6 +13,9 @@ import { ExternalFileCache, parseRosterPath } from './roster.ts'
 
 const Person = z.object({ login: z.string() })
 const ItemSchema = z.object({
+  milestone: z.object({ title: z.string() }).nullish(),
+  additions: z.number().nullish(),
+  deletions: z.number().nullish(),
   number: z.number(),
   title: z.string(),
   body: z.string().nullish(),
@@ -86,6 +89,8 @@ export class GithubForge implements Forge {
   async load(number: number, pull: boolean, signal?: AbortSignal): Promise<ForgeItem> {
     const raw = await this.call(signal).api(ItemSchema, pull ? `pulls/${number}` : `issues/${number}`)
     return {
+      ...(raw.additions != null && raw.deletions != null ? { additions: raw.additions, deletions: raw.deletions } : {}),
+      ...(raw.milestone ? { milestone: raw.milestone } : {}),
       number: raw.number,
       title: raw.title,
       body: raw.body ?? '',
@@ -309,10 +314,11 @@ export class GithubForge implements Forge {
     if (parsed?.external) {
       const effectiveRef = parsed.ref ?? ref
       const cacheKey = `github:ext:${parsed.repository}:${parsed.path}@${effectiveRef ?? ''}`
-      return this.externalCache.getOrFetch(cacheKey, async () => {
+      const read = async () => {
         try { return await this.call(signal).readRepoFile(parsed.repository, parsed.path, effectiveRef) }
         catch (error) { if (error instanceof CliError && error.code === 404) return undefined; throw error }
-      })
+      }
+      return /\.ya?ml$/i.test(parsed.path) ? read() : this.externalCache.getOrFetch(cacheKey, read)
     }
     const encoded = path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : ''

@@ -518,3 +518,11 @@ describe('bots and events without a sender', () => {
       ['ci', { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false }]])
   })
 })
+
+it('applies an explicit YAML off cell before inferred follow-ups', () => {
+  const message = unaddressed({ meta: { chatId: OBSERVED, direct: false } })
+  expect(policy.gate(message, thread(), [])).toMatchObject({ admissible: true })
+  const blocked = settingsPolicy(base, sources, (_, cell) => cell === 'listedUnaddressed')
+  expect(blocked.gate(message, thread(), [])).toEqual({ admissible: false, reason: 'admission_ignored' })
+  expect(blocked.gate(feishu(), thread(), [])).toMatchObject({ admissible: true, strength: 'explicit' })
+})

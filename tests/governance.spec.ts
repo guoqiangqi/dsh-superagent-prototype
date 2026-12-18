@@ -184,10 +184,11 @@ describe('stale-lifecycle two-stage governance for Issues & PRs', () => {
 
 describe('CommunityDispatch end-to-end integration & weekly insights report', () => {
   it('runs guard, auto-responder, triage-label, pr-check, ci-doctor, stale-sweep, and aggregates communityInsights', async () => {
+    let confidence = 'high'
     const ctx = new Context()
     ctx.reflect.provide('sessionController', { modelCatalog: async () => ({ default: { provider: 'moark', model: 'deepseek-v4.1-flash' } }) })
     ctx.reflect.provide('superagentAutoResponder', {
-      synthesize: async () => JSON.stringify({ answerable: true, confidence: 'high', summary: '请在配置文件中设置 MOARK_API_KEY。', steps: ['检查环境变量'], ref_numbers: [10] }),
+      synthesize: async () => JSON.stringify({ answerable: true, confidence, summary: '请在配置文件中设置 MOARK_API_KEY。', steps: ['检查环境变量'], ref_numbers: [10] }),
     })
     const corpus = new CorpusStore(':memory:')
     corpus.upsert('github', 'acme/demo', [
@@ -229,14 +230,15 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
       prepareReviewWorktree: async () => '/tmp',
     }
 
+    const limits = { confidenceThreshold: 0.8, autoDiagnoseFailures: true }
     const dispatch = new CommunityDispatch(
       ctx, () => ({}) as Commands, corpus,
       () => SettingsSchema.parse({
         guard: { enabled: true },
-        autoResponder: { enabled: true },
-        triageLabel: { enabled: true },
+        autoResponder: { enabled: true, confidenceThreshold: limits.confidenceThreshold },
+        triageLabel: { enabled: true, labelRules: { config: ['MOARK_API_KEY'] } },
         prCheck: { enabled: true, conflictWarning: true },
-        ciDoctor: { enabled: true },
+        ciDoctor: { enabled: true, autoDiagnoseFailures: limits.autoDiagnoseFailures, ignoreJobs: ['optional'], maxLogLines: 1 },
         stale: { enabled: true, prWarnDays: 10, prCloseDays: 20 },
       }),
       new AbortController().signal, () => {}, (_id, text) => { told.push(text) },
@@ -252,10 +254,15 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
 
     // 2. Normal question passes guard -> receives auto-responder + structured labels (skipped if issue-check-failed)
     expect((await dispatch.guardItem(90, false, 'github')).blocked).toBe(false)
+    confidence = 'medium'
+    await dispatch.autoRespondIssue(90, 'github')
+    expect(posted.some(p => p.number === 90)).toBe(false)
+    limits.confidenceThreshold = 0.5
     await dispatch.autoRespondIssue(90, 'github')
     expect(posted.some(p => p.number === 90 && p.body.includes('MOARK_API_KEY'))).toBe(true)
     await dispatch.labelIssue(90, 'github')
     expect(labelsAdded.some(l => l.number === 90 && l.add === 'kind/question')).toBe(true)
+    expect(labelsAdded).toContainEqual({ number: 90, add: 'config' })
 
     // 3. PR check detects conflict with open PR #70 and caches result by fingerprint
     const prCheck = await dispatch.checkPull(92, 'github')
@@ -264,7 +271,14 @@ describe('CommunityDispatch end-to-end integration & weekly insights report', ()
     await dispatch.checkPull(92, 'github') // idempotent cache hit
 
     // 4. CI doctor auto-reruns flaky infra error
+    limits.autoDiagnoseFailures = false
     await dispatch.diagnoseCi(92, '503 Service Unavailable ETIMEDOUT', 'github')
+    limits.autoDiagnoseFailures = true
+    await dispatch.diagnoseCi(92, '503 Service Unavailable ETIMEDOUT', 'github', false, 'optional')
+    expect(rerunCount).toBe(0)
+    expect(corpus.getPluginCache('github', 'acme/demo', 'ci-doctor', 'pull', 92)).toBeUndefined()
+    await dispatch.diagnoseCi(92, '503 Service Unavailable ETIMEDOUT\ntruncated-suffix', 'github')
+    expect(corpus.getPluginCache('github', 'acme/demo', 'ci-doctor', 'pull', 92)?.fingerprint).not.toContain('truncated-suffix')
     expect(rerunCount).toBe(1)
 
     // 5. Stale sweep warns inactive PR #70
@@ -883,4 +897,72 @@ it('scopes a verified four-item Twin funnel to the fifth issue without changing 
     { createdAt: new Date(Date.now() - 601_000).toISOString() }, { backgroundNumbers: [1, 1, 2, 3] }]) {
     expect(await check({ ...receipt, ...delta })).toBe('allow')
   }
+})
+
+it('enforces guard windows, pending limits and blocked authors before trust and cached overrides', async () => {
+  const corpus = new CorpusStore(':memory:')
+  const blockedLogins: string[] = []
+  const settings = () => SettingsSchema.parse({ guard: {
+    enabled: true, trustRoster: 'none', duplicateWindowMinutes: 5, maxPendingNonMaintainer: 2,
+    blockedLogins, trustedLogins: ['trusted'],
+  } })
+  const forge = {
+    source: 'github', repository: 'org/repo', login: 'bot', setLabels: async () => {}, comments: async () => [],
+    comment: async () => {}, maintainers: async () => '',
+  }
+  const dispatch = new CommunityDispatch(new Context(), () => ({} as Commands), corpus, settings,
+    new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge as unknown as Forge }))
+  const run = (number: number, title: string, login = 'alice', labels: string[] = []) =>
+    dispatch.guardItem(number, false, 'github', { number, title, body: 'report ' + number, user: { login },
+      labels: labels.map(name => ({ name })), assignees: [], state: 'open' })
+  try {
+    expect((await run(1, 'Fix kernel')).blocked).toBe(false)
+    expect(await run(2, 'fix   kernel')).toMatchObject({ blocked: true, outcome: 'spam' })
+    expect(await run(3, 'Fix docs')).toMatchObject({ blocked: true, outcome: 'rate_limited' })
+    expect((await run(4, 'Fix kernel', 'trusted')).blocked).toBe(false)
+    blockedLogins.push('trusted')
+    expect((await run(4, 'Fix kernel', 'trusted')).blocked).toBe(true)
+    expect((await run(4, 'Fix kernel', 'trusted', ['guard-override'])).blocked).toBe(true)
+  } finally { corpus.close() }
+})
+
+it('checks the title and diff size, maps paths and adds fallback labels only on a miss', () => {
+  const check = evaluatePrCheck({ number: 1, title: 'wrong', body: 'details', changedPaths: ['a'],
+    patches: [{ path: 'a', patch: '@@ -1 +1 @@\n-old\n+new' }], conflicts: [],
+    settings: PrCheckSettingsSchema.parse({ minDescriptionLength: 0, maxDiffLines: 1, allowedTitlePattern: '^fix: ' }) })
+  expect(check.failures.join(' ')).toContain('标题')
+  expect(check.warnings.join(' ')).toContain('2 行')
+  const full = evaluatePrCheck({ number: 1, title: 'fix: ok', body: 'details', changedPaths: ['a'], diffLines: 301,
+    conflicts: [], settings: PrCheckSettingsSchema.parse({ minDescriptionLength: 0, maxDiffLines: 300 }) })
+  expect(full.warnings.join(' ')).toContain('301 行')
+  const triage = (body: string) => buildTriageLabelPlan({ item: { number: 1, title: 'report', labels: [], body },
+    settings: TriageLabelSettingsSchema.parse({ labelRules: { norm: ['src/norm/'] }, defaultLabels: ['unclassified'] }) }).labelsToAdd
+  expect(triage('src/norm/a.cpp')).toContain('norm')
+  expect(triage('src/norm/a.cpp')).not.toContain('unclassified')
+  expect(triage('other')).toContain('unclassified')
+})
+
+it('rechecks milestone exemptions and PR closure permission against the live target', async () => {
+  const corpus = new CorpusStore(':memory:')
+  const updatedAt = '2026-01-01T00:00:00Z'
+  const closed: number[] = []
+  const milestone = { title: 'Release' }
+  const forge = {
+    source: 'github', repository: 'org/repo', login: 'bot',
+    load: async (n: number) => ({ state: 'open', milestone: n === 1 ? milestone : null, labels: [{ name: 'stale' }] }),
+    comments: async () => [], comment: async () => {}, closePull: async (n: number) => closed.push(n),
+    closeIssue: async (n: number) => closed.push(n),
+  }
+  const dispatch = new CommunityDispatch(new Context(), () => ({} as Commands), corpus,
+    () => SettingsSchema.parse({ stale: { enabled: true, closePr: false, exemptMilestones: ['Release'] } }),
+    new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge as unknown as Forge }))
+  try {
+    for (const number of [1, 2, 3]) {
+      const pull = number === 2
+      corpus.upsert('github', forge.repository, [{ number, pull, state: 'open', title: 'old', author: 'dev', body: '', labels: ['stale'], updatedAt }])
+      corpus.setStaleState('github', forge.repository, pull ? 'pull' : 'issue', number, { warnedAt: updatedAt })
+    }
+    await dispatch.sweepStale(Date.parse('2026-12-01T00:00:00Z'))
+    expect(closed).toEqual([3])
+  } finally { corpus.close() }
 })

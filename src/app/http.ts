@@ -12,10 +12,10 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
 import {
-  SHARED_ASSET_SUB_STORE_REGISTRY, WORKFLOW_PLUGIN_SLOT_REGISTRY, type SharedAssetSubStoreId, type WorkflowPluginSlotId,
+  exportPolicyYaml, isSafeRepoPolicyPath, SHARED_ASSET_SUB_STORE_REGISTRY, WORKFLOW_PLUGIN_SLOT_REGISTRY, type SharedAssetSubStoreId, type WorkflowPluginSlotId,
   POLICY_ACTIONS, SCENARIO_IDS, type CircuitCappedMode, type CircuitTargetKey, type DraftQueueRecord, type PolicyPanelCapability, type PolicySourceMode } from '@community-workflows/policy-engine'
 import type { CommunityDispatch } from './community-dispatch.ts'
-import type { CommunityManager } from './community-manager.ts'
+import { CommunityLocation, type CommunityManager } from './community-manager.ts'
 import type { DedupDispatch } from './dedup-dispatch.ts'
 import type { PolicyEngineBridge } from './policy-engine-bridge.ts'
 import { canReviewCriterionCandidate, isCriterionProposal, type PersistedCriterionCandidateRecord } from './policy-state-store.ts'
@@ -82,6 +82,7 @@ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<un
     if (size > maxBytes) throw new RouteError(400, `Request exceeds ${maxBytes} bytes`)
     chunks.push(bytes)
   }
+  if (!size && req.url?.split('?')[0] === '/orchestrator/api/policy/pull-community') return {}
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
   catch { throw new RouteError(400, 'The request body is not JSON') }
 }
@@ -318,8 +319,18 @@ async function reviewCriterion(engine: PolicyEngineBridge | undefined,
   return { ok: true, candidate }
 }
 
-function routes(runtime: HttpHost): Routes {
+type CommunityRoutes = Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml' | 'refreshAllBaselines' | 'saveCommunitySource' | 'pullCommunity'>>
+
+function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string): Routes {
   const { store } = runtime
+  const saveLocation = (input: unknown) => {
+    const location = CommunityLocation.parse(input)
+    const { sourceKind, syncedAt } = runtime.policyEngine!.communitySource()
+    const source = { ...location, sourceKind, syncedAt }
+    if (manager?.saveCommunitySource) manager.saveCommunitySource(source)
+    else runtime.policyEngine!.setCommunitySource(source)
+    return source
+  }
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   const requireEdit = (operator?: string, repoKey?: string) => {
@@ -461,9 +472,44 @@ function routes(runtime: HttpHost): Routes {
       }
     },
     'POST policy/validate': async ({ body }) => {
-      if (!runtime.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
-      const req = z.object({ yaml: z.string().max(256 * 1024), repoKey: z.string().trim().min(1).max(200).optional() }).parse(await body())
-      return runtime.policyEngine.validateCandidateYaml(req.yaml, req.repoKey)
+      const engine = runtime.policyEngine
+      if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
+      const req = z.object({ yaml: z.string().max(256 * 1024), repoKey: z.string().trim().min(1).max(200).optional(),
+        level: z.enum(['community', 'repo']).optional() }).parse(await body(512 * 1024))
+      const key = req.repoKey ? boundRepo(engine, req.repoKey) : undefined
+      if (req.level !== 'community') return engine.validateCandidateYaml(req.yaml, key)
+      try {
+        const { policy, standardYaml } = engine.previewCommunity(req.yaml, key)
+        return { valid: true, errors: [], warnings: policy.warnings, previewSnapshot: policy.snapshot, previewYaml: exportPolicyYaml(policy), standardYaml }
+      } catch (err) { return { valid: false, errors: [String(err)], warnings: [] } }
+    },
+    'PUT policy/community-source': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.org', operator)
+      return { ok: true, source: saveLocation(await body()) }
+    },
+    'POST policy/pull-community': async ({ body, operator }) => {
+      requirePolicyAccess('policy.edit.org', operator)
+      const input = await body()
+      if (input && Object.keys(input).length) saveLocation(input)
+      return manager?.pullCommunity ? manager.pullCommunity(projectId) : runtime.policyEngine!.pullCommunity()
+    },
+    'PUT policy/repo-path': async ({ body, operator }) => {
+      const req = z.object({ repoKey: z.string().optional(), policyPath: z.string().max(300).refine(isSafeRepoPolicyPath),
+        refresh: z.boolean().optional() }).strict().parse(await body())
+      const engine = runtime.policyEngine!
+      const key = requireEdit(operator, req.repoKey || engine.getSnapshot().repoKey)!
+      if (engine.isAmbiguousRepository(key)) throw new RouteError(409, '当前项目绑定了两个平台的同名仓库，无法唯一确定目标仓库。请分别绑定到独立项目。')
+      engine.setRepoPolicyPath(req.policyPath, key)
+      const result = req.refresh ? await engine.refreshBaseline({ repoKey: key, force: true }) : undefined
+      return { ok: !result?.usedFallback, error: result?.error?.message, effective: engine.effectiveView(operator, key) }
+    },
+    'POST policy/import-repo-yaml': async ({ body, operator }) => {
+      const req = z.object({ yaml: z.string().max(256 * 1024), repoKey: z.string().optional(),
+        expectedRevision: z.number().int().positive().optional() }).parse(await body(512 * 1024))
+      const engine = runtime.policyEngine!
+      const key = requireEdit(operator, req.repoKey || engine.getSnapshot().repoKey)!
+      if (engine.isAmbiguousRepository(key)) throw new RouteError(409, '当前项目绑定了两个平台的同名仓库，无法唯一确定目标仓库。请分别绑定到独立项目。')
+      return engine.importRepoYaml(req.yaml, operator ?? 'panel-admin', key, req.expectedRevision)
     },
     'POST policy/apply-yaml': async ({ body, operator }) => {
       const req = z.object({
@@ -488,7 +534,7 @@ function routes(runtime: HttpHost): Routes {
       const req = z.object({
         yaml: z.string().max(256 * 1024),
         expectedRevision: z.number().int().positive().optional(),
-      }).parse(await body())
+      }).parse(await body(512 * 1024))
       return runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision)
     },
     'POST policy/refresh': async ({ body, operator }) => {
@@ -509,6 +555,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST policy/refresh-all': async ({ operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
+      const communitySync = runtime.policyEngine!.communitySource().repo ? await runtime.policyEngine!.pullCommunity() : undefined
       const bindings = runtime.policyEngine!.boundRepoBindings()
       if (bindings.length > 1) {
         const items = await Promise.all(bindings.map(async b => {
@@ -524,11 +571,12 @@ function routes(runtime: HttpHost): Routes {
             ...(res.error ? { error: res.error.message } : {}),
           }
         }))
-        return { items }
+        return { items, communitySync }
       }
       const res = await runtime.policyEngine!.refreshBaseline({ force: true })
       const eff = runtime.policyEngine!.effectiveView(operator)
       return {
+        communitySync,
         items: [{
           id: eff.repoKey,
           repoKey: eff.repoKey,
@@ -977,7 +1025,7 @@ const UpdateProjectBody = z.object({
 export function registerCommunityHttp(
   ctx: Context,
   manager: Pick<CommunityManager, 'ready' | 'resolveHost' | 'listProjects' | 'overview' | 'createProject' | 'updateProject' | 'removeProject'>
-    & Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml' | 'refreshAllBaselines'>>,
+    & CommunityRoutes,
 ): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const disposers = [
@@ -1006,13 +1054,16 @@ export function registerCommunityHttp(
         // Writes affecting the community require the bound operator's administrator
         // grant on all running projects, not just the currently selected project.
         const communityWrite = (segments[0] === 'community' && segments[1] === 'projects' && method !== 'GET')
-          || (segments[0] === 'policy' && ((segments[1] === 'community' && method === 'PUT')
-            || (segments[1] === 'refresh-all' && method === 'POST')))
+          || (segments[0] === 'policy' && (((segments[1] === 'community' || segments[1] === 'community-source') && method === 'PUT')
+            || ((segments[1] === 'refresh-all' || segments[1] === 'pull-community') && method === 'POST')))
         if (bound && communityWrite) {
           const projects = manager.listProjects().filter(project => project.running)
           if (!projects.length || !projects.every(project => {
             const engine = manager.resolveHost(project.id)?.policyEngine
-            return !!engine && canManageFlags(engine, bound)
+            if (!engine) return false
+            if (segments[0] !== 'policy') return canManageFlags(engine, bound)
+            const repos = engine.activeRepoKeys()
+            return repos.length > 0 && repos.every(repo => engine.checkPanelAccess('policy.edit.org', bound, repo).allowed)
           })) throw new RouteError(403, '跨项目操作需要所有运行中项目的运维权限')
         }
 
@@ -1044,7 +1095,7 @@ export function registerCommunityHttp(
         const host = manager.resolveHost(projectId)
         if (!host) throw new RouteError(404, `Project "${projectId}" is not running or does not exist`)
         await host.ready
-        const table = routes(host)
+        const table = routes(host, manager, projectId)
         const route = match(table, method, segments)
         if (!route) throw new RouteError(404, 'Unknown operation')
 
@@ -1056,7 +1107,7 @@ export function registerCommunityHttp(
           const parsed = z.object({
             yaml: z.string().max(256 * 1024),
             expectedRevision: z.number().int().positive().optional(),
-          }).parse(await body())
+          }).parse(await body(512 * 1024))
           json(res, 200, manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
           return
         }
@@ -1065,7 +1116,7 @@ export function registerCommunityHttp(
           if (!host.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
           const decision = host.policyEngine.checkPanelAccess('policy.edit.org', operator)
           if (!decision.allowed) throw new RouteError(403, decision.reason)
-          json(res, 200, await manager.refreshAllBaselines())
+          json(res, 200, await manager.refreshAllBaselines(projectId))
           return
         }
         let cachedRaw: Buffer | undefined

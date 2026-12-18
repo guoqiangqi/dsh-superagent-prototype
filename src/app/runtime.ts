@@ -558,7 +558,7 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => {
-        const base = settingsPolicy(store.settings(), sources)
+        const base = settingsPolicy(store.settings(), sources, (source, cell) => policyEngine.sourceAdmissionOff(source, cell))
         return {
           ...base,
           revalidate: (mandate: Parameters<typeof base.revalidate>[0]) => {

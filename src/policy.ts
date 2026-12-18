@@ -212,7 +212,7 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
   return effects
 }
 /** Build the active Policy for gating incoming Triggers and revalidating existing Ticket Mandates. */
-export function settingsPolicy(settings: Settings, sources: SourceScope): Policy {
+export function settingsPolicy(settings: Settings, sources: SourceScope, admissionOff?: (source: string, cell: AdmissionCell) => boolean): Policy {
   const version = policyVersion(settings)
   const mode = settings.eval.mode
   /** Gate non-human triggers: only listed bots (as inferred candidates) and senderless system/CI events may pass; other bots are rejected. */
@@ -229,7 +229,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       return { admissible: true, strength: 'inferred', basis }
     }
     const cell = 'unlistedUnaddressed' as const
-    if (admissionOf(settings, trigger.source, scope.row, cell) !== 'inferred' || mode === 'off') {
+    if (admissionOff?.(trigger.source, cell) || admissionOf(settings, trigger.source, scope.row, cell) !== 'inferred' || mode === 'off') {
       return { admissible: false, reason: 'admission_ignored' }
     }
     return { admissible: true, strength: 'inferred', basis: { ...recorded, via: 'admission', cell, observation: { mode } } }
@@ -244,6 +244,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       const recorded = { source: trigger.source, scope: trigger.meta, ...row === undefined ? {} : { row }, ...allowed ? { sender: senderName(allowed) } : {} }
       if (allowed && trigger.addressed) return { admissible: true, strength: 'explicit', basis: { ...recorded, via: 'addressed', addressed: trigger.addressed } }
       const cell = admissionCell(!!allowed, !!trigger.addressed)!
+      if (admissionOff?.(trigger.source, cell)) return { admissible: false, reason: 'admission_ignored' }
       // Unaddressed messages only use the admission table when the Source observes all messages in that scope.
       const receivable = !!trigger.addressed || (scope.listened && scope.observed)
       const admission = receivable ? admissionOf(settings, trigger.source, row, cell) : 'ignore'

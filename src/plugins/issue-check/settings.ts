@@ -9,6 +9,8 @@ const ModelChoiceSchema = z.object({
 }).strict()
 
 export const IssueCheckSettingsSchema = z.object({
+  requiredSections: z.array(z.string()).optional(),
+  autoComment: z.boolean().optional(),
   enabled: z.boolean().default(false),
   /** Model override for issue checks; `null` inherits the DSH default model. */
   model: ModelChoiceSchema.nullable().default(null),

@@ -68,10 +68,10 @@ it('reads the permission for the exact platform actor, not a roster mention, cac
 
 it('the live switch enforces fresh high-risk grants even in observe mode, failing closed on revocation or errors', async () => {
   const { engine, forge, permission, writes } = createHost()
-  expect(engine.wrapForge(forge)).toBe(forge)
+  const gated = engine.wrapForge(forge)
+  expect(gated).not.toBe(forge)
   expect(permission).not.toHaveBeenCalled()
   engine.updateFeatureFlags({ livePlatformPermissionCheck: true })
-  const gated = engine.wrapForge(forge)
   const run = (actor: string) => engine.withExplicitMandate(actor, { targetNumber: 15 }, () => gated.closeIssue(15))
   await run('alice')
   permission.mockResolvedValueOnce(false)

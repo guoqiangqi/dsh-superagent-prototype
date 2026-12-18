@@ -56,9 +56,11 @@ export interface SnapshotDomainPayloads {
     readonly ownersMap: ReadonlyMap<string, readonly string[]>
     readonly trustedBots: ReadonlySet<string>
     readonly candidateCommitters: readonly CandidateCommitterRecord[]
+    readonly communityRoster?: import('../types/index.ts').CompiledPolicy['admission']['communityRoster']
     readonly sigRoster?: ResolvedRepoSigRoster
   }
   readonly orchestration: {
+    readonly slotPlugins?: import('../types/index.ts').CompiledPolicy['orchestration']['slotPlugins']
     readonly floorPlugins: ReadonlySet<string>
     readonly plugins: Readonly<Record<string, { readonly enabled: boolean; readonly config: Readonly<Record<string, unknown>> }>>
     /** Note: hashes structural spec/skill definition + path + enforcement; baselineCommitSha is tracked separately on snapshot. */
@@ -89,6 +91,8 @@ export interface SnapshotDomainPayloadsV2 {
   readonly serviceEgress: CompiledServiceRules['egress']
   readonly businessWorkflow: CompiledBusinessRules['workflow']
   readonly businessGovernance: {
+    readonly plugins?: SnapshotDomainPayloads['orchestration']['plugins']
+    readonly slotPlugins?: SnapshotDomainPayloads['orchestration']['slotPlugins']
     readonly review: CompiledBusinessRules['review']
     readonly dedup: CompiledBusinessRules['dedup']
     readonly issue: CompiledBusinessRules['issue']

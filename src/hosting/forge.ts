@@ -32,6 +32,9 @@ export class ForgeError extends Error {
 
 /** One issue or pull request, in the shape the workflow and checkers read across hosts. */
 export interface ForgeItem {
+  milestone?: { title: string } | null
+  additions?: number
+  deletions?: number
   number: number
   title: string
   body: string | null

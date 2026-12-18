@@ -18,12 +18,13 @@ import { reviewEgress } from '../gates/gate3-egress.ts'
 import { authorizeAction, resolveActorRole } from '../gates/rbac-auth.ts'
 import {
   DEFAULT_L_ORG_BASELINE,
-  parseCommunityPolicyYaml,
+  parseCommunityPolicyYaml, resolveCommunityRoster,
   type LOrgBaseline,
 } from '../schema/l-org.ts'
 import { PolicyInvariantError } from '../schema/l-sys.ts'
 import {
   exportPolicyYaml,
+  normalizePolicyInput,
   parsePolicyYaml,
   type AnyRepoPolicyInput,
   type PolicyV2Input,
@@ -58,7 +59,7 @@ import type {
   RuntimeCircuitBreaker,
 } from '../types/index.ts'
 import { InMemoryCircuitBreaker } from './circuit-breaker.ts'
-import type { ProtectedBaselineReader } from './loader.ts'
+import { RepoPolicyPaths, type ProtectedBaselineReader } from './loader.ts'
 import { InMemoryPolicyStateStore, type PolicyStateStore } from './state-store.ts'
 
 export interface BaselineSourceFetcher {
@@ -80,6 +81,7 @@ export interface PolicyEngineCoreOptions {
   readonly initialSigRosterBundle?: SigRosterBundle
   readonly stateStore?: PolicyStateStore
   readonly circuitBreaker?: RuntimeCircuitBreaker
+  readonly validateCompiled?: (compiled: CompiledPolicy) => void
   readonly baselineFetcher?: BaselineSourceFetcher
   readonly defaultRefreshTimeoutMs?: number
   /** When true, `applyPanelPatch` verifies operator holds `maintainer` or `admin` role in current compiled policy. */
@@ -123,17 +125,34 @@ async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
-export class PolicyEngineCore implements PolicyEnginePort {
+export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePort {
   private readonly defaultRepoKey: string
   private readonly defaultBranch: string
   private sourceMode: PolicySourceMode
   private orgBaseline: LOrgBaseline
   private compiler: SafePolicyCompiler
+  private readonly validateCompiled?: PolicyEngineCoreOptions['validateCompiled']
   private readonly stateStore: PolicyStateStore
   private readonly circuitBreaker: RuntimeCircuitBreaker
   private readonly baselineFetcher?: BaselineSourceFetcher
   private readonly defaultRefreshTimeoutMs: number
   private readonly enforcePanelOperatorAuth: boolean
+
+  private readonly generations = new Map<string, number>()
+  private readonly imported = new Set<string>()
+
+  private invalidate(repoKey: string): void {
+    this.generations.set(repoKey, (this.generations.get(repoKey) ?? 0) + 1)
+  }
+
+  override setRepoPolicyPath(repoKey: string, path: string): void {
+    super.setRepoPolicyPath(repoKey, path)
+    this.invalidate(repoKey)
+  }
+
+  getRepoSourceKind(repoKey = this.defaultRepoKey): 'imported' | 'git' | 'none' {
+    return this.imported.has(repoKey) ? 'imported' : this.getRepoYaml(repoKey) ? 'git' : 'none'
+  }
 
   private readonly compiledByRepo = new Map<string, CompiledPolicy>()
   private readonly repoYamlByRepo = new Map<string, string | undefined>()
@@ -145,6 +164,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
   private readonly listeners = new Set<(event: PolicyChangeEvent) => void>()
 
   constructor(options: PolicyEngineCoreOptions) {
+    super()
     this.defaultRepoKey = options.defaultRepoKey
     this.defaultBranch = options.defaultBranch ?? 'main'
     this.sourceMode = options.sourceMode ?? 'hybrid'
@@ -152,6 +172,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
     this.compiler = new SafePolicyCompiler(this.orgBaseline)
     this.stateStore = options.stateStore ?? new InMemoryPolicyStateStore()
     this.circuitBreaker = options.circuitBreaker ?? new InMemoryCircuitBreaker(this.orgBaseline.defaultCircuitCooldownMs)
+    this.validateCompiled = options.validateCompiled
     this.baselineFetcher = options.baselineFetcher
     this.defaultRefreshTimeoutMs = options.defaultRefreshTimeoutMs ?? 10_000
     this.enforcePanelOperatorAuth = options.enforcePanelOperatorAuth ?? false
@@ -224,15 +245,19 @@ export class PolicyEngineCore implements PolicyEnginePort {
   }
 
   private persistSnapshot(repoKey: string, compiled: CompiledPolicy): void {
+    this.saveSnapshot(repoKey, compiled, this.repoYamlByRepo.get(repoKey))
+    this.stateStore.saveCompiledLkg?.(repoKey, compiled)
+  }
+
+  private saveSnapshot(repoKey: string, compiled: CompiledPolicy, yaml?: string): void {
     const owners = this.ownersContentByRepo.get(repoKey)
     const roster = this.externalRosterByRepo.get(repoKey)
-    this.stateStore.saveCompiledLkg?.(repoKey, compiled)
     this.stateStore.saveSnapshot({
       repoKey,
       snapshot: compiled.snapshot,
       effectiveYaml: exportPolicyYaml(compiled),
-      ...(this.repoYamlByRepo.has(repoKey) ? { baseline: {
-        yaml: this.repoYamlByRepo.get(repoKey), sig: this.sigBundleByRepo.get(repoKey),
+      ...(yaml !== undefined || this.repoYamlByRepo.has(repoKey) ? { baseline: {
+        yaml, sig: this.sigBundleByRepo.get(repoKey),
         owners: owners instanceof Map ? Object.fromEntries(owners) : owners,
         externalRoster: roster instanceof Map ? Object.fromEntries(roster) : roster,
       } } : {}),
@@ -393,6 +418,13 @@ export class PolicyEngineCore implements PolicyEnginePort {
   // P4 — Single-Flight Refresh & Domain-Level Change Subscription
   // ==========================================================================
 
+  /** Reserve the publication order before asynchronous branch resolution. */
+  beginRefresh(key: string): () => boolean {
+    this.invalidate(key)
+    const generation = this.generations.get(key)
+    return () => generation === this.generations.get(key)
+  }
+
   refreshBaseline(req: PolicyRefreshRequest): Promise<PolicyRefreshResult> {
     if (req.isUnmergedPrHeadRef) {
       return Promise.reject(new PolicyInvariantError(
@@ -401,7 +433,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
       ))
     }
 
-    const flightKey = `${req.repoKey}@${req.targetBranch}@${req.baselineCommitSha}`
+    const flightKey = `${this.generations.get(req.repoKey)}:${req.repoKey}@${req.targetBranch}@${req.baselineCommitSha}`
     // Force bypasses stale caches, never an identical refresh already reading the same revision.
     const existingFlight = this.inFlightRefreshes.get(flightKey)
     if (existingFlight) return existingFlight
@@ -417,6 +449,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
   }
 
   private async executeRefresh(req: PolicyRefreshRequest, timeoutMs: number): Promise<PolicyRefreshResult> {
+    const gen = this.generations.get(req.repoKey)
     const previous = this.compiledByRepo.get(req.repoKey) ?? this.restoreProtectedBaseline(req.repoKey)
 
     try {
@@ -426,7 +459,10 @@ export class PolicyEngineCore implements PolicyEnginePort {
         `Policy baseline refresh(${req.repoKey}@${req.baselineCommitSha})`,
       )
 
+      if (gen !== this.generations.get(req.repoKey)) throw new Error('过期拉取已丢弃')
+      if (fetched.yamlText !== undefined && !fetched.yamlText.trim()) throw new Error('远端策略文件为空')
       const compiledResult = this.compiler.compileFromYaml({
+        validateCompiled: this.validateCompiled,
         repoKey: req.repoKey,
         targetBranch: req.targetBranch,
         baselineCommitSha: req.baselineCommitSha,
@@ -435,10 +471,11 @@ export class PolicyEngineCore implements PolicyEnginePort {
         ownersFilesContent: fetched.ownersFilesContent,
         externalRosterFilesContent: fetched.externalRosterFilesContent,
         sigRosterBundle: fetched.sigRosterBundle,
-        sourceMode: this.sourceMode,
+        sourceMode: fetched.yamlText && this.sourceMode === 'sa-panel' ? 'hybrid' : this.sourceMode,
       })
 
       if (!compiledResult.usedFallback) {
+        if (!fetched.retainedImport) this.imported.delete(req.repoKey)
         this.repoYamlByRepo.set(req.repoKey, fetched.yamlText)
         this.ownersContentByRepo.set(req.repoKey, fetched.ownersFilesContent)
         this.externalRosterByRepo.set(req.repoKey, fetched.externalRosterFilesContent)
@@ -452,13 +489,17 @@ export class PolicyEngineCore implements PolicyEnginePort {
 
       return Object.freeze({
         compiled: compiledResult.policy,
-        usedFallback: compiledResult.usedFallback,
+        usedFallback: compiledResult.usedFallback || !!fetched.retainedImport,
+        ...(fetched.retainedImport ? { error: new Error('远端未找到 ' + this.getRepoPolicyPath(req.repoKey) + '，保留本地导入') } : {}),
         changed: changedDomains.length > 0,
         changedDomains,
         ...(compiledResult.error ? { error: compiledResult.error } : {}),
       })
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err))
+      if (gen !== this.generations.get(req.repoKey)) {
+        return { compiled: this.getCompiled(req.repoKey), changed: false, changedDomains: [], usedFallback: true, error }
+      }
       // Dual-tier LKG fail-safe: 1) in-memory LKG -> 2) persisted store LKG -> 3) pure L-Sys + L-Org baseline
       const lkg = this.compiledByRepo.get(req.repoKey) ?? previous
         ?? this.compiler.getLastKnownGood(req.repoKey)
@@ -513,6 +554,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
   }
 
   private async fetchBaselineMaterials(req: PolicyRefreshRequest): Promise<{
+    readonly retainedImport?: boolean
     readonly yamlText?: string
     readonly ownersFilesContent?: Map<string, string>
     readonly externalRosterFilesContent?: Map<string, string>
@@ -520,16 +562,35 @@ export class PolicyEngineCore implements PolicyEnginePort {
   }> {
     const fetcher = this.baselineFetcher
     if (!fetcher) {
+      if (this.imported.has(req.repoKey)) throw new Error('尚未配置 Git 读取器，保留本地导入')
       return {
         yamlText: this.repoYamlByRepo.get(req.repoKey),
       }
     }
 
+    const policyPath = this.getRepoPolicyPath(req.repoKey)
     const yamlText = fetcher.reader
-      ? await fetcher.reader.readFileAtProtectedSha('.community-workflow/policy.yaml', req.baselineCommitSha)
+      ? await fetcher.reader.readFileAtProtectedSha(policyPath, req.baselineCommitSha)
       : undefined
 
-    const ownersPaths = fetcher.ownersCandidatePaths ?? ['OWNERS', 'MAINTAINERS']
+    const retainedImport = yamlText === undefined && this.imported.has(req.repoKey)
+    return { ...await this.readRosters(req, retainedImport ? this.getRepoYaml(req.repoKey) : yamlText), retainedImport }
+  }
+
+  private async readRosters(req: PolicyRefreshRequest, yamlText?: string) {
+    const fetcher = this.baselineFetcher!
+    const parsed = yamlText ? parsePolicyYaml(yamlText) : undefined
+    const rbac = normalizePolicyInput(parsed).v2.service?.rbac
+    const defaults = this.orgBaseline.defaults?.service?.rbac
+    // Reject untrusted external references before the first roster read.
+    if (parsed) compilePolicy({ ...req, repoPolicy: parsed, orgBaseline: this.orgBaseline })
+    const ownersPaths = new Set([...(fetcher.ownersCandidatePaths ?? ['OWNERS', 'MAINTAINERS']),
+      ...(rbac?.owners_files ?? this.orgBaseline.ownersFiles)])
+    const refs = [rbac?.maintainers_file ?? defaults?.maintainers_file, rbac?.owners_file ?? defaults?.owners_file]
+    for (const ref of refs) if (ref && !ref.includes(':')) ownersPaths.add(ref)
+    for (const path of ownersPaths) {
+      if (/[:@]/.test(path)) throw new PolicyInvariantError('L_SYS_UNSAFE_OWNERS_PATH', 'Invalid local roster path: ' + path)
+    }
     const ownersFilesContent = new Map<string, string>()
     if (fetcher.reader) {
       for (const path of ownersPaths) {
@@ -541,19 +602,11 @@ export class PolicyEngineCore implements PolicyEnginePort {
     }
 
     const externalRosterFilesContent = new Map<string, string>()
-    if (fetcher.loadExternalRosterFile && yamlText) {
-      const parsed = parsePolicyYaml(yamlText)
-      if (parsed.version === 2) {
-        const refs = [
-          parsed.service?.rbac?.maintainers_file,
-          parsed.service?.rbac?.owners_file,
-        ].filter((r): r is string => typeof r === 'string' && r.includes(':'))
-        for (const ref of refs) {
-          const content = await fetcher.loadExternalRosterFile(ref)
-          if (content !== undefined) {
-            externalRosterFilesContent.set(ref, content)
-          }
-        }
+    if (fetcher.loadExternalRosterFile) {
+      for (const ref of refs) {
+        if (!ref?.includes(':')) continue
+        const content = await fetcher.loadExternalRosterFile(ref)
+        if (content !== undefined) externalRosterFilesContent.set(ref, content)
       }
     }
 
@@ -563,8 +616,8 @@ export class PolicyEngineCore implements PolicyEnginePort {
 
     return {
       yamlText,
-      ownersFilesContent: ownersFilesContent.size > 0 ? ownersFilesContent : undefined,
-      externalRosterFilesContent: externalRosterFilesContent.size > 0 ? externalRosterFilesContent : undefined,
+      ownersFilesContent: fetcher.reader ? ownersFilesContent : undefined,
+      externalRosterFilesContent: fetcher.loadExternalRosterFile ? externalRosterFilesContent : undefined,
       sigRosterBundle,
     }
   }
@@ -592,27 +645,15 @@ export class PolicyEngineCore implements PolicyEnginePort {
 
   validateCandidateYaml(yamlText: string, repoKey?: string): PolicyValidationResult {
     const key = this.resolveRepoKey(repoKey)
-    const current = this.getCompiled(key)
     try {
-      const parsed = parsePolicyYaml(yamlText)
-      // Validate candidate `.community-workflow/policy.yaml` without letting `sa-panel` overlay mask candidate fields.
-      const preview = compilePolicy({
-        repoKey: key,
-        targetBranch: current.snapshot.targetBranch,
-        baselineCommitSha: current.snapshot.baselineCommitSha,
-        sourceMode: this.sourceMode === 'sa-panel' ? 'hybrid' : this.sourceMode,
-        repoPolicy: parsed,
-        panelOverlay: this.sourceMode === 'repo-strict' ? undefined : this.panelOverlayByRepo.get(key),
-        ownersFilesContent: this.ownersContentByRepo.get(key),
-        externalRosterFilesContent: this.externalRosterByRepo.get(key),
-        sigRosterBundle: this.sigBundleByRepo.get(key),
-        orgBaseline: this.orgBaseline,
-      })
+      if (!yamlText.trim()) throw new Error('仓库策略不能为空')
+      const preview = this.compileCandidate(key, yamlText, this.orgBaseline)
       return Object.freeze({
         valid: true,
         errors: Object.freeze([]),
         warnings: preview.warnings,
         previewSnapshot: preview.snapshot,
+        previewYaml: exportPolicyYaml(preview),
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -631,6 +672,66 @@ export class PolicyEngineCore implements PolicyEnginePort {
   /** Returns the raw `.community-workflow/policy.yaml` text last loaded from the repository's protected branch, if present. */
   getRepoYaml(repoKey?: string): string | undefined {
     return this.repoYamlByRepo.get(this.resolveRepoKey(repoKey))
+  }
+
+  private compileCandidate(key: string, yaml: string | undefined, org: LOrgBaseline, materials?: Awaited<ReturnType<PolicyEngineCore['readRosters']>>) {
+    const current = this.getCompiled(key).snapshot
+    const parsed = yaml === undefined ? undefined : parsePolicyYaml(yaml)
+    const sig = materials?.sigRosterBundle ?? this.sigBundleByRepo.get(key)
+    const roster = resolveCommunityRoster(org, normalizePolicyInput(parsed).v2.service?.rbac)
+    const expectedRepo = roster?.repo ?? org.defaultRosterConfig.repo
+    const candidate = compilePolicy({
+      repoKey: key, targetBranch: current.targetBranch, baselineCommitSha: current.baselineCommitSha,
+      repoPolicy: parsed, sourceMode: yaml && this.sourceMode === 'sa-panel' ? 'hybrid' : this.sourceMode,
+      panelOverlay: this.panelOverlayByRepo.get(key), orgBaseline: org,
+      ownersFilesContent: materials?.ownersFilesContent ?? this.ownersContentByRepo.get(key),
+      externalRosterFilesContent: materials?.externalRosterFilesContent ?? this.externalRosterByRepo.get(key),
+      sigRosterBundle: sig?.sourceRepo.toLowerCase() === expectedRepo.toLowerCase() ? sig : undefined,
+    })
+    this.validateCompiled?.(candidate)
+    return candidate
+  }
+
+  importRepoYaml(input: { repoKey?: string; yamlText: string; sourceKind?: 'git' | 'imported' },
+    persist?: (candidate: CompiledPolicy, save: () => void) => void,
+  ): CompiledPolicy {
+    const key = this.resolveRepoKey(input.repoKey)
+    if (!input.yamlText.trim()) throw new Error('仓库策略不能为空')
+    const previous = this.getCompiled(key)
+    const next = this.compileCandidate(key, input.yamlText, this.orgBaseline)
+    const save = () => this.saveSnapshot(key, next, input.yamlText)
+    if (persist) persist(next, save)
+    else save()
+    this.invalidate(key)
+    if (input.sourceKind === 'git') this.imported.delete(key)
+    else this.imported.add(key)
+    this.repoYamlByRepo.set(key, input.yamlText)
+    this.compiledByRepo.set(key, next)
+    this.compiler.seedLastKnownGood(key, next)
+    this.stateStore.saveCompiledLkg?.(key, next)
+    this.emitPolicyChange(key, previous, next)
+    return next
+  }
+
+  private publish(key: string, previous: CompiledPolicy, next: CompiledPolicy): void {
+    this.compiledByRepo.set(key, next)
+    this.compiler.seedLastKnownGood(key, next)
+    this.persistSnapshot(key, next)
+    this.emitPolicyChange(key, previous, next)
+  }
+
+  async refreshImportedRosters(key: string): Promise<void> {
+    if (!this.baselineFetcher) return
+    const gen = this.generations.get(key)
+    const yaml = this.getRepoYaml(key)
+    const { targetBranch, baselineCommitSha } = this.getSnapshot(key)
+    const materials = await this.readRosters({ repoKey: key, targetBranch, baselineCommitSha }, yaml)
+    if (this.generations.get(key) !== gen || this.getRepoYaml(key) !== yaml) return
+    const next = this.compileCandidate(key, yaml, this.orgBaseline, materials)
+    if (materials.ownersFilesContent) this.ownersContentByRepo.set(key, materials.ownersFilesContent)
+    if (materials.externalRosterFilesContent) this.externalRosterByRepo.set(key, materials.externalRosterFilesContent)
+    if (materials.sigRosterBundle) this.sigBundleByRepo.set(key, materials.sigRosterBundle)
+    this.publish(key, this.getCompiled(key), next)
   }
 
   applyPanelPatch(input: {
@@ -708,6 +809,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
     for (const [repoKey, prev] of this.compiledByRepo.entries()) {
       const repoYaml = this.repoYamlByRepo.get(repoKey)
       const compiledResult = this.compiler.compileFromYaml({
+        validateCompiled: this.validateCompiled,
         repoKey,
         targetBranch: prev.snapshot.targetBranch,
         baselineCommitSha: prev.snapshot.baselineCommitSha,
@@ -716,7 +818,7 @@ export class PolicyEngineCore implements PolicyEnginePort {
         ownersFilesContent: this.ownersContentByRepo.get(repoKey),
         externalRosterFilesContent: this.externalRosterByRepo.get(repoKey),
         sigRosterBundle: this.sigBundleByRepo.get(repoKey),
-        sourceMode: mode,
+        sourceMode: repoYaml && mode === 'sa-panel' ? 'hybrid' : mode,
       })
       this.compiledByRepo.set(repoKey, compiledResult.policy)
       this.persistSnapshot(repoKey, compiledResult.policy)
@@ -728,32 +830,45 @@ export class PolicyEngineCore implements PolicyEnginePort {
    * Hot-reloads community-level `L-Org` baseline from `community-policy.yaml`
    * and recompiles all tracked repositories atomically, emitting P4 `onPolicyChanged` events.
    */
+  previewOrgBaseline(communityYamlText: string) {
+    const nextOrg = parseCommunityPolicyYaml(communityYamlText, DEFAULT_L_ORG_BASELINE)
+    const policies = new Map<string, CompiledPolicy>()
+    for (const key of this.compiledByRepo.keys()) {
+      policies.set(key, this.compileCandidate(key, this.getRepoYaml(key), nextOrg))
+    }
+    return { nextOrg, policies }
+  }
+
+  captureCommunityRollback(): () => void {
+    const org = this.orgBaseline
+    const compiler = this.compiler
+    const policies = new Map(this.compiledByRepo)
+    return () => {
+      this.orgBaseline = org
+      this.compiler = compiler
+      for (const [key, compiled] of policies) {
+        const previous = this.compiledByRepo.get(key)
+        if (previous === compiled) continue
+        this.invalidate(key)
+        this.compiledByRepo.set(key, compiled)
+        this.persistSnapshot(key, compiled)
+        this.emitPolicyChange(key, previous, compiled)
+      }
+    }
+  }
+
   updateOrgBaselineFromYaml(communityYamlText: string): {
     readonly ok: boolean
     readonly orgBaseline?: LOrgBaseline
     readonly error?: string
   } {
     try {
-      const nextOrg = parseCommunityPolicyYaml(communityYamlText, DEFAULT_L_ORG_BASELINE)
+      const { nextOrg, policies } = this.previewOrgBaseline(communityYamlText)
       this.orgBaseline = nextOrg
       this.compiler = new SafePolicyCompiler(nextOrg)
-
-      for (const [repoKey, prev] of this.compiledByRepo.entries()) {
-        const repoYaml = this.repoYamlByRepo.get(repoKey)
-        const compiledResult = this.compiler.compileFromYaml({
-          repoKey,
-          targetBranch: prev.snapshot.targetBranch,
-          baselineCommitSha: prev.snapshot.baselineCommitSha,
-          yamlText: repoYaml,
-          panelOverlay: this.panelOverlayByRepo.get(repoKey),
-          ownersFilesContent: this.ownersContentByRepo.get(repoKey),
-          externalRosterFilesContent: this.externalRosterByRepo.get(repoKey),
-          sigRosterBundle: this.sigBundleByRepo.get(repoKey),
-          sourceMode: this.sourceMode,
-        })
-        this.compiledByRepo.set(repoKey, compiledResult.policy)
-        this.persistSnapshot(repoKey, compiledResult.policy)
-        this.emitPolicyChange(repoKey, prev, compiledResult.policy)
+      for (const [key, next] of policies) {
+        this.invalidate(key)
+        this.publish(key, this.getCompiled(key), next)
       }
 
       return Object.freeze({ ok: true, orgBaseline: nextOrg })

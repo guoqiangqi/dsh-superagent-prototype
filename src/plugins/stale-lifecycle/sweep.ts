@@ -22,7 +22,7 @@ const DAY_MS = 86_400_000
  * Always requires a prior warning before closing so contributors get a fair grace window.
  */
 export function evaluateStale(input: {
-  item: CorpusItem
+  item: CorpusItem & { milestone?: { title: string } | null }
   state?: StaleStateRecord
   checkFailedLabel: string
   settings: StaleSettings
@@ -31,6 +31,9 @@ export function evaluateStale(input: {
   const { item, state, checkFailedLabel, settings, nowMs = Date.now() } = input
   if (item.state !== 'open') return { action: 'none', inactiveDays: 0, reason: 'not-open' }
 
+  if (item.milestone && settings.exemptMilestones?.includes(item.milestone.title)) {
+    return { action: 'none', inactiveDays: 0, reason: 'exempt-milestone' }
+  }
   const exemptLower = new Set(settings.exemptLabels.map(l => l.toLowerCase()))
   if (item.labels.some(l => exemptLower.has(l.toLowerCase()))) {
     return { action: 'none', inactiveDays: 0, reason: 'exempt-label' }
@@ -72,6 +75,7 @@ export function evaluateStale(input: {
   // Stage 2: Close after the grace window (`closeDays - warnDays`, min 1 day) elapses since `warnedAt` without subsequent activity.
   // Measuring from `warnedMs` avoids the deadlock where our own warning label/comment refreshes `item.updatedAt` on GitHub/GitCode.
   if (hasActiveWarning && nowMs - warnedMs >= graceDays * DAY_MS) {
+    if (item.pull && settings.closePr === false) return { action: 'none', inactiveDays, reason: 'pr-close-disabled' }
     const elapsedDays = Math.max(inactiveDays, warnDays + Math.floor((nowMs - warnedMs) / DAY_MS))
     const reason = isCheckFailed
       ? `规范检查未通过且提醒后超过 ${graceDays} 天未补充信息`

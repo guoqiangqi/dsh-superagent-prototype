@@ -3,6 +3,8 @@
  * Lets Policy Center UI and PolicyInheritanceBar show exact inherited baseline, explicit override,
  * effective compiled value, origin tier, and whether L-Sys/L-Org/Circuit clamped the repo/panel value.
  */
+import { compilePolicy } from '../compiler/merge.ts'
+import { canonicalPlugins, effectivePolicyDocument, type PolicyV2 } from '../schema/policy-v2.ts'
 import type { LOrgBaseline } from '../schema/l-org.ts'
 import type { CompiledPolicy, PolicyOriginLayer } from '../types/index.ts'
 
@@ -14,6 +16,7 @@ export interface PolicyFieldComparison {
   readonly override?: unknown
   readonly origin: PolicyOriginLayer
   readonly clamped: boolean
+  readonly clampedHint?: string
 }
 
 function stableEqual(a: unknown, b: unknown): boolean {
@@ -27,6 +30,8 @@ export function computePolicyFieldComparisons(
   compiled: CompiledPolicy,
   org: LOrgBaseline,
   rawRepoOrPanel?: {
+    readonly includeDefaults?: boolean
+    readonly parsedRepoV2?: PolicyV2
     readonly guardEnabled?: boolean
     readonly guardBurst?: number
     readonly requireCiForMerge?: boolean
@@ -36,6 +41,44 @@ export function computePolicyFieldComparisons(
   const prov = compiled.provenance
   const floors = org.lockedFloors
   const out: PolicyFieldComparison[] = []
+
+  if (rawRepoOrPanel?.parsedRepoV2 || rawRepoOrPanel?.includeDefaults) {
+    const raw = rawRepoOrPanel.parsedRepoV2
+    const fallback = effectivePolicyDocument(compilePolicy({
+      repoKey: compiled.snapshot.repoKey, targetBranch: compiled.snapshot.targetBranch,
+      baselineCommitSha: compiled.snapshot.baselineCommitSha, orgBaseline: org,
+    }))
+    const read = (root: unknown, field: string): unknown => (field.startsWith('service.rbac.permissions.')
+      ? ['service', 'rbac', 'permissions', field.slice('service.rbac.permissions.'.length)]
+      : field.split('.')).reduce<unknown>(
+      (value, part) => (value as Record<string, unknown> | undefined)?.[part], root)
+    const doc = effectivePolicyDocument(compiled)
+    const pluginIds: Record<string, string> = {
+      'service.ingress.guard.enabled': 'intake-guard', 'business.dedup.enabled': 'intake-dedup',
+      'business.issue.check.enabled': 'issue-check', 'business.issue.auto_responder.enabled': 'auto-responder',
+      'business.issue.triage_label.enabled': 'triage-label', 'business.stale.enabled': 'stale',
+      'business.review.enabled': 'review', 'business.ci_doctor.enabled': 'ci-doctor', 'business.pr_check.enabled': 'pr-check',
+    }
+    const plugins = canonicalPlugins(raw?.business?.plugins)
+    const fields = new Set([...Object.keys(prov), 'service.rbac.community_roster', 'service.rbac.candidate_committers',
+      'service.egress.attention.module_fallbacks', 'business.verification.rules', 'business.skills_and_specs',
+      'business.slot_plugins', 'business.plugins', 'business.issue.triage_label.label_rules'])
+    for (const field of fields) {
+      if (field.startsWith('orchestration.')) continue
+      const effective = read(doc, field)
+      const inherited = read(org.defaults, field) ?? read(fallback, field)
+      const pluginId = pluginIds[field]
+      const override = read(raw, field) ?? (pluginId ? plugins[pluginId]?.enabled : undefined)
+      const origin = override !== undefined ? 'l-repo-yaml' : prov[field] ?? 'l-org'
+      const clamped = override !== undefined && (prov[field] === 'l-org' || prov[field] === 'l-sys')
+        && !stableEqual(override, effective)
+      out.push({ field, module: field.split('.').at(-2)!, effective, inherited, override, origin, clamped,
+        ...(clamped ? { clampedHint: (prov[field] === 'l-sys' ? '系统红线' : '社区硬底线') + '钳制' } : {}) })
+    }
+    if (raw) return out
+    const panel = computePolicyFieldComparisons(compiled, org, { ...rawRepoOrPanel, includeDefaults: false })
+    return out.map(value => panel.find(item => item.field === value.field && item.clamped) ?? value)
+  }
 
   const add = (
     field: string,
