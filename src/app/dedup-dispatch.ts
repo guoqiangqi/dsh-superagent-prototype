@@ -210,6 +210,11 @@ export class DedupDispatch {
   private async once(forge: Forge, number: number, pull: boolean, config: DedupSettings, preloaded?: ForgeItem): Promise<DedupRunOutcome> {
     const item = preloaded ?? await forge.load(number, pull, this.signal)
     if (item.state !== 'open') return { verdict: 'accept', blocked: false }
+    // PRs launched directly by SA from an approved Issue (e.g. assisted-fix) are already bound to their origin Issue;
+    // only externally opened contributor PRs need pre-intake dedup analysis.
+    if (pull && forge.login && item.user?.login && item.user.login.toLowerCase() === forge.login.toLowerCase()) {
+      return { verdict: 'accept', blocked: false }
+    }
     const labels = (item.labels ?? []).map(label => label.name)
     if (labels.some(name => name.toLowerCase() === OVERRIDE_LABEL)) return { verdict: 'accept', blocked: false }
 
@@ -283,10 +288,11 @@ export class DedupDispatch {
     await this.sync.ensureFresh(forge, config.lookbackLimit, this.signal)
 
     const rawCandidates = this.corpus.searchHybrid(forge.source, forge.repository, current)
-    // Never treat a closed flood/rate-limited rejection, an already-closed duplicate child,
-    // or a non-open PR (`closed` or already `merged`) as a canonical PR dedup target.
+    // Keep dedup same-kind (Issue↔Issue, open PR↔open PR), and never treat a closed
+    // flood/rate-limited rejection, an already-closed duplicate child, or a non-open PR as a canonical target.
     const dupLabelLower = config.duplicateLabel.toLowerCase()
     const candidates = rawCandidates.filter(c => {
+      if (c.item.pull !== current.pull) return false
       if (c.item.pull && c.item.state !== 'open') return false
       if (c.item.state !== 'open' && c.item.labels.some(l => {
         const low = l.toLowerCase()

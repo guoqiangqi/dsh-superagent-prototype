@@ -104,7 +104,11 @@ export function issueVerificationPrompt(input: {
     '   - "needs_more_info": 现有证据不足以判定有效性。',
     '2. 若提供了源码片段，给出简明、准确的只读源码归因（root_cause 与 suspect_files）；严禁编造未在上下文中出现的文件路径或 PR 编号。',
     ...(sourceSnippets.length === 0
-      ? ['3. 当前未附仓内只读源码/文档片段；若原帖本身已给出明确的文件路径、章节/行号、参数名及清晰可核验的问题差异或复现条件（足以供维护者对照主干确认并开展分诊），应判为 "valid"（confidence 可为 "medium"）并在 summary 中注明待维护者对照主干核验；仅当原帖自身缺少关键定位信息、复现条件或描述空泛时才判为 "needs_more_info"。']
+      ? [
+          isDocumentationIssue(current)
+            ? '3. 当前未附仓内只读源码/文档片段：对于文档类反馈，必须同时具备（a）具体的文档章节/行号或原文片段引用，以及（b）明确的权威对照依据（如对应接口文档章节/行号或算子源码函数/校验白名单），才可判为 "valid"（confidence 可为 "medium"）并在 summary 中注明待维护者对照主干核验；若原帖仅泛泛提及某文档“似乎缺少/不够全”或明确表示具体行号、原文片段或接口文档/实现对照依据尚未核对补充，必须判为 "needs_more_info" 并提示作者补充文档原文行号及接口文档/源码对照依据。'
+            : '3. 当前未附仓内只读源码/文档片段；若原帖本身已给出明确的文件路径、章节/行号、参数名及清晰可核验的问题差异或复现条件（足以供维护者对照主干确认并开展分诊），应判为 "valid"（confidence 可为 "medium"）并在 summary 中注明待维护者对照主干核验；仅当原帖自身缺少关键定位信息、复现条件或描述空泛时才判为 "needs_more_info"。',
+        ]
       : []),
     ...(isDocumentationIssue(current) ? [DOCUMENTATION_GUIDANCE] : []),
     '只输出一个 JSON 对象，格式如下：',

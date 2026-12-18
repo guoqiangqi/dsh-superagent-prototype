@@ -2590,6 +2590,22 @@ export function createSaPolicyEngineBridgeGatewayHost(
         return out
       }
 
+      const approvedAssistedFixIssues = new Set<number>()
+      try {
+        const activeRepoLower = options.getRepository().trim().toLowerCase()
+        for (const d of options.policyEngine.listDrafts('approved', 200)) {
+          if (activeRepoLower && d.repoKey && d.repoKey.toLowerCase() !== activeRepoLower) continue
+          const isAssistedFix = d.draftId.startsWith('draft_assisted_fix_')
+            || d.kind === 'push_branch'
+            || d.payload?.op === 'startAssistedFix'
+          if (!isAssistedFix) continue
+          const num = Number(d.payload?.targetNumber ?? d.payload?.number)
+          if (Number.isSafeInteger(num) && num > 0 && !Boolean(d.payload?.isPull ?? d.payload?.pull)) {
+            approvedAssistedFixIssues.add(num)
+          }
+        }
+      } catch { /* best-effort lookup */ }
+
       const cards: MaintainerInboxCard[] = []
       const seenTargetKeys = new Set<string>()
       for (const t of openTickets) {
@@ -2607,6 +2623,11 @@ export function createSaPolicyEngineBridgeGatewayHost(
         const primaryCorpus = matchingCorpus.find(ci => ci.number === primaryNum)
         // Drop static decision card immediately once the underlying community Issue/PR is closed or merged!
         if (isTargetKnownClosed(extracted.kind, primaryNum) || isTerminalState(primaryCorpus?.state)) continue
+        // A running single-Issue assisted-fix worker ticket (launched after Maintainer approved `draft_assisted_fix_*`)
+        // is already executing a Maintainer-approved fix; never synthesize a redundant `root_cause_dedup` card for it.
+        if (!isPull && extracted.numbers.length === 1 && !primaryCorpus?.labels.includes('duplicate')) {
+          if (approvedAssistedFixIssues.has(primaryNum) || /^code\s+#\d+\b/i.test(t.title ?? '')) continue
+        }
         // A running worker ticket is not a reviewer-selection decision once the platform already has an assignee.
         // Real competing-PR choices are synthesized later from overlapping open PRs.
         if (isPull && extracted.numbers.length === 1) {

@@ -61,7 +61,8 @@ function resolveProvenance(
 }
 
 const ready = (config: GitcodeConfig): boolean => !!(config.repository && config.token && config.login)
-const deleted = (error: unknown): boolean => error instanceof GitcodeError && error.status === 410
+const deleted = (error: unknown): boolean =>
+  error instanceof GitcodeError && (error.status === 410 || (error.status === 404 && /not\s*found/i.test(error.message)))
 
 interface RawUser { login?: string; type?: string }
 interface RawIssue {

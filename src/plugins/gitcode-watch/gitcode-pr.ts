@@ -162,7 +162,9 @@ export async function linkGitcodePull(ctx: SourceContext, client: GitcodeClient,
   const body = linkedBody(current.body, issue)
   if (body) await client.json('PATCH', `pulls/${number}`, { body })
   const forge = new GitcodeForge(client, agent)
-  const people = (await forge.load(issue, false)).assignees.map(person => person.login)
+  const people = await forge.load(issue, false)
+    .then(item => item.assignees.map(person => person.login))
+    .catch(() => [] as string[])
   const have = new Set((current.assignees ?? []).flatMap(person => person.login ? [person.login.toLowerCase()] : []))
   for (const login of people) {
     if (!login || sameName(login, agent) || have.has(login.toLowerCase())) continue
@@ -185,11 +187,13 @@ export async function settleMergedGitcodeIssues(ctx: SourceContext, client: Gitc
       if (!follow.own || follow.closed?.outcome !== 'merged') continue
       const number = gitcodePullNumber(follow.thread)
       if (!number || number === issue || ctx.state.get(KV.gitcode.settled(String(number))) === issue) continue
-      const pull = await client.get<GitcodePullRow>(`pulls/${number}`, signal)
-      if ((pull.state ?? '').toLowerCase() !== 'merged') continue
-      await linkGitcodePull(ctx, client, ticket, number, agent)
-      await forge.closeIssue(issue, 'completed', signal)
-      ctx.state.set(KV.gitcode.settled(String(number)), issue)
+      try {
+        const pull = await client.get<GitcodePullRow>(`pulls/${number}`, signal)
+        if ((pull.state ?? '').toLowerCase() !== 'merged') continue
+        await linkGitcodePull(ctx, client, ticket, number, agent)
+        await forge.closeIssue(issue, 'completed', signal).catch(() => {})
+        ctx.state.set(KV.gitcode.settled(String(number)), issue)
+      } catch { /* ignore deleted PR/Issue during settlement */ }
     }
   }
 }
@@ -201,7 +205,7 @@ async function closeOrigins(ctx: SourceContext, client: GitcodeClient, number: n
     if (!follow?.own) continue
     const issue = originIssue(ctx, ticket)
     if (!issue || issue === number || ctx.state.get(KV.gitcode.settled(String(number))) === issue) continue
-    await forge.closeIssue(issue, 'completed')
+    await forge.closeIssue(issue, 'completed').catch(() => {})
     ctx.state.set(KV.gitcode.settled(String(number)), issue)
   }
 }

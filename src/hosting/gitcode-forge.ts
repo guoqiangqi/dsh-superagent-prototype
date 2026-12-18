@@ -224,18 +224,42 @@ export class GitcodeForge implements Forge {
   }
   async setLabels(number: number, add: string, remove: string, signal?: AbortSignal, pull = false): Promise<void> {
     const base = `${pull ? 'pulls' : 'issues'}/${number}/labels`
-    if (add) {
-      try { await this.client.json('POST', base, [add], signal) }
-      catch (error) {
-        if (!(error instanceof GitcodeError) || (error.status !== 404 && error.status !== 422)) throw error
-        await this.client.json('POST', 'labels', { name: add, color: 'ededed' }, signal)
-        await this.client.json('POST', base, [add], signal)
+    const retryTransient = async (op: () => Promise<void>) => {
+      const delays = [1_200, 2_500]
+      for (let attempt = 0; ; attempt++) {
+        try { await op(); return }
+        catch (error) {
+          const transient = error instanceof GitcodeError && (error.status === 429 || error.status >= 500)
+          if (!transient || attempt >= delays.length || signal?.aborted) throw error
+          await new Promise(resolve => setTimeout(resolve, delays[attempt]))
+        }
       }
     }
-    if (remove) {
-      try { await this.client.remove(`${base}/${encodeURIComponent(remove)}`, signal) }
-      catch (error) { if (!(error instanceof GitcodeError) || error.status !== 404) throw error }
+    const addList = add ? add.split(',').map(s => s.trim()).filter(Boolean) : []
+    const removeList = remove ? remove.split(',').map(s => s.trim()).filter(Boolean) : []
+    const doAdd = async () => {
+      if (!addList.length) return
+      await retryTransient(async () => {
+        try { await this.client.json('POST', base, addList, signal) }
+        catch (error) {
+          if (!(error instanceof GitcodeError) || (error.status !== 404 && error.status !== 422)) throw error
+          for (const label of addList) {
+            await this.client.json('POST', 'labels', { name: label, color: 'ededed' }, signal).catch(() => {})
+          }
+          await this.client.json('POST', base, addList, signal)
+        }
+      })
     }
+    const doRemove = async () => {
+      if (!removeList.length) return
+      await Promise.all(removeList.map(label => retryTransient(async () => {
+        try { await this.client.remove(`${base}/${encodeURIComponent(label)}`, signal) }
+        catch (error) { if (!(error instanceof GitcodeError) || error.status !== 404) throw error }
+      })))
+    }
+    // Execute add and remove concurrently so paired state transitions (e.g. +issue-check-passed / -issue-check-failed)
+    // apply together without leaving stale conflicting labels behind on transient 429s.
+    await Promise.all([doAdd(), doRemove()])
   }
   async closeIssue(number: number, _reason: 'completed' | 'not_planned' = 'not_planned', signal?: AbortSignal): Promise<void> {
     try {

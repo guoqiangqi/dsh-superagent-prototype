@@ -693,12 +693,22 @@ export class CommunityDispatch {
     }
 
     // Hypothesis != Decision guardrail: only apply verdict label on high confidence; lower confidence remains advisory comment only.
+    // Always clear stale negative verdict labels (e.g. `needs-confirmation`) once a re-verified Issue reaches `valid`.
+    const currentLabelSet = new Set(current.labels.map(l => l.toLowerCase()))
+    const allVerdictLabels = ['confirmed', 'verified', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
     if (draft.confidence === 'high') {
       const addLabel = verdictLabel(draft.verdict)
-      const staleVerdictLabels = ['verified', 'needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
-        .filter(l => l.toLowerCase() !== addLabel.toLowerCase())
+      const staleToRemove = allVerdictLabels
+        .filter(l => l !== addLabel.toLowerCase() && currentLabelSet.has(l))
         .join(',')
-      await forge.setLabels(current.number, addLabel, staleVerdictLabels, this.signal).catch(() => {})
+      await forge.setLabels(current.number, addLabel, staleToRemove, this.signal).catch(() => {})
+    } else if (draft.verdict === 'valid') {
+      const staleNegative = ['needs-confirmation', 'already-fixed', 'out-of-scope', 'invalid', 'question', 'needs-more-info']
+        .filter(l => currentLabelSet.has(l))
+        .join(',')
+      if (staleNegative) {
+        await forge.setLabels(current.number, '', staleNegative, this.signal).catch(() => {})
+      }
     }
     if (publishStandalone) {
       const comments = await forge.comments(current.number, false, this.signal).catch(() => [] as ForgeComment[])
