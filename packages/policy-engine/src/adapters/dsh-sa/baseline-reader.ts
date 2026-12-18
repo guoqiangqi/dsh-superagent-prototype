@@ -132,6 +132,13 @@ export class ForgeCommunityRosterLoader {
     }
   }
 
+  /** Let the policy engine verify its own persisted grants before using a fallback. */
+  async loadCurrentBundle(sha: string, force = false): Promise<SigRosterBundle> {
+    const result = await this.loadBundle(sha, force)
+    if (result.error) throw result.error
+    return result.bundle
+  }
+
   async loadBundle(communityCommitSha: string, force = false): Promise<{
     readonly bundle: SigRosterBundle
     readonly usedCachedOrLkg: boolean
@@ -180,6 +187,8 @@ export class ForgeCommunityRosterLoader {
       const bundle: SigRosterBundle = Object.freeze({
         sourceRepo: this.communityForge.repository,
         sourceBranch: this.branch,
+        sigsDir: this.sigsDir,
+        orgInfoPath: this.orgInfoPath,
         rosterCommitSha: sha,
         orgMaintainers: Object.freeze([...parsedOrg.orgMaintainers]),
         sigs: Object.freeze(loadedSigs),

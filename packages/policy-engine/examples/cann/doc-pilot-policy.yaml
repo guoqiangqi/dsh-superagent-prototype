@@ -1,0 +1,24 @@
+# cann/doc 或 cann/community 的仓库级试点。与社区级业务文件分开存放。
+version: 2
+service:
+  egress:
+    scenarios:
+      issue_missing_info: shadow
+      pr_incremental_review: draft
+      stale_lifecycle: off
+business:
+  workflow: {require_ci_for_merge: false}  # 需 PMC 同意试点范围，平台必需检查照常执行
+  review:
+    enabled: true
+    checklist: [链接可用, 示例可复现, 中英文术语一致]
+  pr_check:
+    enabled: true
+    allowed_title_pattern: '^(docs|fix)(\(.+\))?: .+'
+  verification:
+    # 仅纯文档变更豁免策略中的验证任务。混合改动仍检查，平台必需检查保持不变。
+    doc_only_exempt_globs: ['docs/**', '**/*.md']
+    rules:
+      - id: mixed-doc-check
+        target_branches: [master, main]
+        paths: ['src/**', 'scripts/**', '.community-workflow/**']
+        required_ci_jobs: [doc-lint]  # 替换为仓内已有任务名

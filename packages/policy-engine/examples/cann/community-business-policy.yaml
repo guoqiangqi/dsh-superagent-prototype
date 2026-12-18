@@ -1,0 +1,27 @@
+# cann/community 受保护分支。社区运营与 SIG 核对名册和质量要求，再交 PMC 评审。
+version: 2
+kind: CommunityBusinessPolicy
+community_name: CANN
+allowed_roster_repos: [cann/community]
+default_roster:
+  enabled: true
+  repo: cann/community
+  branch: master
+  sigs_dir: CANN/sigs
+  org_info_path: CANN/org-info.yaml
+  strict_case_gitcode_id: true
+locked_floors:
+  floor_plugins: [pr-check]
+  floor_skills: [issue-precheck-skill, pr-precheck-skill]
+  # 文档试点允许按路径豁免。PMC 要求全仓必过时改为 true。
+  require_ci_for_merge: false
+  max_egress_mode: draft
+defaults:
+  business:
+    workflow: {require_ci_for_merge: true, max_auto_reviewers: 2}
+    pr_check: {enabled: true, conflict_warning: true}
+    issue:
+      check: {enabled: true, required_sections: [问题描述], auto_comment: false}
+    review:
+      enabled: true
+      checklist: [变更范围, 验证方法]

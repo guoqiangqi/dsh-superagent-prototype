@@ -1,8 +1,9 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { CommunitySource } from '../kv.ts'
+import type { CommunitySource, CommunitySync } from '../kv.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {
   ActionAuthDecision,
+  CommunityPolicyScope,
   CircuitCappedMode,
   CircuitRecord,
   CircuitTargetKey,
@@ -74,16 +75,16 @@ export interface Api {
   'GET policy/access': { query?: { operator?: string }; response: PolicyAccessSnapshot }
   'GET policy/effective': { query?: { operator?: string; repo?: string }; response: PolicyEffectiveView }
   'PUT policy/source-mode': { body: { sourceMode?: PolicySourceMode; gate3Enforced?: boolean; expectedRevision?: number }; response: PolicyEffectiveView }
-  'POST policy/validate': { body: { yaml: string; repoKey?: string; level?: 'community' | 'repo' }; response: PolicyValidationResult & { standardYaml?: string; previewYaml?: string } }
-  'PUT policy/community-source': { body: Pick<CommunitySource, 'repo' | 'branch' | 'path'>; response: { ok: boolean; source: CommunitySource } }
-  'POST policy/pull-community': { body?: Pick<CommunitySource, 'repo' | 'branch' | 'path'> | Record<string, never>; response: { ok: boolean; error?: string; effective?: PolicyEffectiveView } }
+  'POST policy/validate': { body: { yaml: string; repoKey?: string; level?: 'community' | 'community-service' | 'community-business' | 'repo' }; response: PolicyValidationResult & { standardYaml?: string; previewYaml?: string } }
+  'PUT policy/community-source': { body: Pick<CommunitySource, 'repo' | 'branch' | 'path'> & { scope?: CommunityPolicyScope }; response: { ok: boolean; source: CommunitySource } }
+  'POST policy/pull-community': { body?: Pick<CommunitySource, 'repo' | 'branch' | 'path'> & { scope?: CommunityPolicyScope } | { scope?: CommunityPolicyScope }; response: { ok: boolean; error?: string; effective?: PolicyEffectiveView } }
   'PUT policy/repo-path': { body: { repoKey?: string; policyPath: string; refresh?: boolean }; response: { ok: boolean; error?: string; effective: PolicyEffectiveView } }
   'POST policy/import-repo-yaml': { body: { repoKey?: string; yaml: string; expectedRevision?: number; operatorLogin?: string }; response: PanelPatchResult }
   'POST policy/apply-yaml': { body: { yaml: string; operatorLogin?: string; expectedRevision?: number; repoKey?: string }; response: PanelPatchResult }
   'POST policy/apply-patch': { body: { patch: Record<string, unknown>; operatorLogin?: string; expectedRevision?: number; repoKey?: string }; response: PanelPatchResult }
-  'PUT policy/community': { body: { yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView; propagatedProjects?: readonly string[] } }
+  'PUT policy/community': { body: { scope?: CommunityPolicyScope; yaml: string; expectedRevision?: number }; response: { ok: boolean; errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; currentRevision?: number; error?: string; effective?: PolicyEffectiveView; propagatedProjects?: readonly string[] } }
   'POST policy/refresh': { body?: { repoKey?: string; targetBranch?: string; baselineCommitSha?: string; force?: boolean }; response: { usedFallback: boolean; changed: boolean; changedDomains: readonly string[]; effective: PolicyEffectiveView; error?: string } }
-  'POST policy/refresh-all': { response: { communitySync?: { ok: boolean; error?: string }; items: ReadonlyArray<{ id: string; repoKey: string; platform?: 'github' | 'gitcode'; found: boolean; changed: boolean; usedFallback: boolean; error?: string }> } }
+  'POST policy/refresh-all': { response: { communitySync?: CommunitySync; items: ReadonlyArray<{ id: string; repoKey: string; platform?: 'github' | 'gitcode'; found: boolean; changed: boolean; usedFallback: boolean; error?: string }> } }
   'POST policy/sync-settings': { response: { ok: boolean; effective: PolicyEffectiveView } }
   'POST policy/simulate-rbac': { body: { login: string; action: PolicyAction; repoKey?: string; authorLogin?: string; changedPaths?: string[]; isQuarantined?: boolean; isHuman?: boolean }; response: ActionAuthDecision }
   'POST policy/decide': { body: PolicyDecisionRequest; response: PolicyDecisionResult }

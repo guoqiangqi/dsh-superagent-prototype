@@ -62,7 +62,7 @@ import { resolveAnalysisModel } from '../analysis/judge.ts'
 import { CommunityDispatch } from './community-dispatch.ts'
 import { DedupDispatch } from './dedup-dispatch.ts'
 import { IssueCheckDispatch } from './issue-check-dispatch.ts'
-import { PolicyEngineBridge, type DraftResolutionEvent } from './policy-engine-bridge.ts'
+import { PolicyEngineBridge, type PolicyEngineBridgeOptions, type DraftResolutionEvent } from './policy-engine-bridge.ts'
 import { WorkflowDispatch } from './workflow-dispatch.ts'
 import { classifyModules, classifyReviewComment, judgeIntent, readMention } from './intent.ts'
 import { classify } from '../workflow/task.ts'
@@ -126,6 +126,8 @@ export class Runtime extends Service implements SourceHost {
       serviceName?: string
       beforeInit?: (runtime: Runtime) => void
       initialCommunityYaml?: string
+      initialCommunityLayers?: PolicyEngineBridgeOptions['initialCommunityLayers']
+      initialCommunitySources?: PolicyEngineBridgeOptions['initialCommunitySources']
       isChildRuntime?: boolean
       forwardPrimaryRelay?: (requestId: string, payload: string) => void
       resolveProjectMcpTarget?: (selector: string) => Record<string, unknown> | undefined
@@ -393,6 +395,8 @@ export class Runtime extends Service implements SourceHost {
         },
         health: board.claim('policy-engine', { state: 'starting', detail: 'Initializing policy engine' }),
         log: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        initialCommunityLayers: options.initialCommunityLayers,
+        initialCommunitySources: options.initialCommunitySources,
         ...(options.initialCommunityYaml ? { initialCommunityYaml: options.initialCommunityYaml } : {}),
         ...(options.isChildRuntime ? { isChildRuntime: true } : {}),
       })

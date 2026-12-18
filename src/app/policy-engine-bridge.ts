@@ -20,10 +20,13 @@ import {
   evaluatePolicyDecision,
   exportCommunityPolicyYaml,
   ForgeCommunityRosterLoader,
+  RosterRefreshError,
   fromSaSettingsV2,
   isSafeRepoRelativePath,
   normalizePolicyInput, resolveCommunityRoster,
-  parseCommunityPolicyYaml,
+  compileCommunityBaselineFromLayers, replaceCommunityLayer,
+  exportCommunityBusinessPolicyYaml, exportCommunityServicePolicyYaml,
+  type CommunityPolicyLayers, type CommunityPolicyScope,
   parsePolicyYaml,
   PolicyGatedForge,
   PriorityIngressDispatcher,
@@ -82,7 +85,7 @@ import {
 import { stringify as stringifyYaml } from 'yaml'
 import type { Forge, ForgeComment, ForgeItem, ForgeRegistry, ForgeSource } from '../hosting/forge.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { KV, type CommunitySource } from '../kv.ts'
+import { KV, communityKeys, communityScopes, type CommunitySource, type CommunitySources, type CommunitySync } from '../kv.ts'
 import { SettingsSchema, type Settings } from '../policy.ts'
 import type { GovernanceFeatureFlags } from './governance-feature-flags.ts'
 import { GovernanceSlotAdapters, mergeWithGovernance, type ThirdPartyPluginManifest } from './governance-slot-adapters.ts'
@@ -138,6 +141,9 @@ export interface PolicyEffectiveView {
   readonly effectiveYaml: string
   readonly communityPolicy?: CommunitySource
   readonly communityYaml: string
+  readonly communitySources: { service: CommunitySource; business: CommunitySource }
+  readonly communityServiceYaml: string
+  readonly communityBusinessYaml: string
   /** Repository-level `.community-workflow/policy.yaml` GitOps sync status (maintained by repo maintainers via PRs). */
   readonly repoPolicy: {
     readonly path: string
@@ -263,6 +269,8 @@ export interface PolicyEngineBridgeOptions {
   readonly initialGate3Enforced?: boolean
   /** Shared community-level `community-policy.yaml` injected by `CommunityManager` across all repos. */
   readonly initialCommunityYaml?: string
+  readonly initialCommunityLayers?: CommunityPolicyLayers
+  readonly initialCommunitySources?: CommunitySources
   /** True for non-default child runtimes under `CommunityManager` so process-level shared guards are not duplicated. */
   readonly isChildRuntime?: boolean
   /** Optional write-through hook invoked after an approved draft successfully mutates the platform (e.g. to refresh corpus labels/state immediately). */
@@ -413,7 +421,7 @@ export class PolicyEngineBridge {
   private revision: number
   private sourceMode: PolicySourceMode
   private gate3Enforced: boolean
-  private communityYaml: string
+  private communityLayers: CommunityPolicyLayers
   private panelOverlayRaw: PolicyV2Input
   private readonly lastRepoSyncAtByRepo = new Map<string, string>()
   private readonly lastRepoSyncErrorByRepo = new Map<string, string | undefined>()
@@ -480,20 +488,26 @@ export class PolicyEngineBridge {
     // takes precedence over panel fallback settings, while Manager's L-Org community-policy.yaml clamps all repos.
     this.sourceMode = options.store.get(KV.policyEngine.sourceMode) ?? options.initialSourceMode ?? 'hybrid'
     this.gate3Enforced = options.store.get(KV.policyEngine.gate3Enforced) ?? options.initialGate3Enforced ?? false
-    const injectedCommunity = options.initialCommunityYaml?.trim()
-    this.communityYaml = injectedCommunity ? options.initialCommunityYaml! : (options.store.get(KV.policyEngine.communityYaml) ?? '')
-    if (injectedCommunity && injectedCommunity !== (options.store.get(KV.policyEngine.communityYaml) ?? '').trim()) {
-      options.store.set(KV.policyEngine.communityYaml, this.communityYaml)
+    this.communityLayers = options.initialCommunityLayers ?? (options.initialCommunityYaml?.trim()
+      ? { combinedYaml: options.initialCommunityYaml }
+      : {
+          combinedYaml: this.store.get(KV.policyEngine.communityYaml) || undefined,
+          serviceYaml: this.store.get(KV.policyEngine.communityServiceYaml),
+          businessYaml: this.store.get(KV.policyEngine.communityBusinessYaml),
+        })
+    let orgBaseline: LOrgBaseline
+    try {
+      orgBaseline = compileCommunityBaselineFromLayers(this.communityLayers)
+    } catch (err) {
+      this.log('policy-engine: ignoring invalid persisted community policy: ' + String(err))
+      this.communityLayers = {}
+      orgBaseline = DEFAULT_L_ORG_BASELINE
     }
-
-    let orgBaseline: LOrgBaseline = DEFAULT_L_ORG_BASELINE
-    if (this.communityYaml.trim()) {
-      try {
-        orgBaseline = parseCommunityPolicyYaml(this.communityYaml, DEFAULT_L_ORG_BASELINE)
-      } catch (err) {
-        this.log(`policy-engine: ignoring invalid persisted community-policy.yaml: ${err instanceof Error ? err.message : String(err)}`)
-      }
+    if (options.initialCommunityLayers || options.initialCommunityYaml) this.persistLayers(this.communityLayers)
+    if (options.initialCommunitySources) {
+      for (const scope of communityScopes) this.setCommunitySource(options.initialCommunitySources[scope], scope)
     }
+    if (this.communityLayers.serviceYaml && this.communityLayers.businessYaml) this.store.delete(KV.policyEngine.communitySource)
 
     const initialSettings = options.store.settings()
     const repoKey = this.currentRepoKey()
@@ -1236,16 +1250,7 @@ export class PolicyEngineBridge {
     const rosterSha = req.baselineCommitSha.startsWith('protected:')
       ? `sig-roster:${branch}`
       : req.baselineCommitSha
-    try {
-      const loaded = await loader.loadBundle(rosterSha, req.force)
-      if (loaded.error) {
-        this.log(`policy-engine: sig_roster load used LKG for ${sourceRepo}: ${loaded.error.message}`)
-      }
-      return loaded.bundle
-    } catch (err) {
-      this.log(`policy-engine: sig_roster load failed for ${sourceRepo}: ${err instanceof Error ? err.message : String(err)}`)
-      return undefined
-    }
+    return loader.loadCurrentBundle(rosterSha, req.force)
   }
 
   private toLegacySettingsLike(settings: Settings, key = this.currentRepoKey()): Parameters<typeof fromSaSettingsV2>[0] {
@@ -2051,7 +2056,11 @@ export class PolicyEngineBridge {
       business: eff.compiled.business,
       effectiveYaml: eff.effectiveYaml,
       communityPolicy: this.communitySource(),
-      communityYaml: this.communityYaml.trim() ? this.communityYaml : exportCommunityPolicyYaml(org),
+      communityYaml: this.communityLayers.serviceYaml || this.communityLayers.businessYaml
+        ? exportCommunityPolicyYaml(org) : this.communityLayers.combinedYaml ?? exportCommunityPolicyYaml(org),
+      communitySources: { service: this.communitySource('service'), business: this.communitySource('business') },
+      communityServiceYaml: this.communityLayers.serviceYaml ?? exportCommunityServicePolicyYaml(org),
+      communityBusinessYaml: this.communityLayers.businessYaml ?? exportCommunityBusinessPolicyYaml(org),
       repoPolicy: (() => {
         const rawYaml = this.service.core.getRepoYaml(repoKey)
         const found = Boolean(rawYaml && rawYaml.trim())
@@ -2434,11 +2443,35 @@ export class PolicyEngineBridge {
     this.repoMutationGen.set(repo, (this.repoMutationGen.get(repo) ?? 0) + 1)
   }
 
+  private recordAppliedPath(repoKey: string, path?: string): void {
+    const key = KV.policyEngine.lastAppliedRepoPolicyPath
+    const paths = this.store.get(key) ?? {}
+    const repo = repoKey.toLowerCase()
+    if (paths[repo] === path) return
+    if (path) paths[repo] = path
+    else delete paths[repo]
+    if (Object.keys(paths).length) this.store.set(key, paths)
+    else this.store.delete(key)
+  }
+
   private policyPaths(repoKey: string) {
-    return { repoPolicyPath: this.service.core.getRepoPolicyPath(repoKey), communityPolicyPath: this.communitySource().path }
+    const repoPolicyPath = this.service.core.getRepoPolicyPath(repoKey)
+    const previous = this.store.get(KV.policyEngine.lastAppliedRepoPolicyPath)?.[repoKey.toLowerCase()]
+    const protectedPolicyPaths = communityScopes.flatMap(scope => {
+      const source = this.communitySource(scope)
+      return source.lastApplied ? [source.path, source.lastApplied.path] : [source.path]
+    })
+    protectedPolicyPaths.push(repoPolicyPath)
+    if (previous) protectedPolicyPaths.push(previous)
+    return { repoPolicyPath, protectedPolicyPaths }
   }
 
   setRepoPolicyPath(path: string, repoKey = this.currentRepoKey()): void {
+    // Preserve the active Git path for installations predating separate path tracking.
+    if (this.service.core.getRepoSourceKind(repoKey) === 'git'
+      && !this.store.get(KV.policyEngine.lastAppliedRepoPolicyPath)?.[repoKey.toLowerCase()]) {
+      this.recordAppliedPath(repoKey, this.service.core.getRepoPolicyPath(repoKey))
+    }
     this.service.core.setRepoPolicyPath(repoKey, path)
     this.advance(repoKey)
     this.store.set(KV.policyEngine.repoYamlPaths, {
@@ -2456,6 +2489,7 @@ export class PolicyEngineBridge {
       const revision = this.revision + 1
       const compiled = this.service.core.importRepoYaml({ repoKey, yamlText }, (candidate, save) => {
         this.store.atomic(() => {
+          this.recordAppliedPath(repoKey)
           this.store.set(KV.policyEngine.importedRepoYamls, {
             ...this.store.get(KV.policyEngine.importedRepoYamls), [repoKey.toLowerCase()]: { yaml: yamlText, importedAt, operatorLogin },
           })
@@ -2484,24 +2518,76 @@ export class PolicyEngineBridge {
       .catch(error => this.log('policy-engine: 名册刷新失败，保留已有名册 ' + String(error)))
   }
 
-  communitySource(): CommunitySource {
-    return this.store.get(KV.policyEngine.communitySource) ?? {
-      path: '.community-workflow/community-policy.yaml', sourceKind: this.communityYaml.trim() ? 'imported' : 'builtin',
+  private persistLayers(layers: CommunityPolicyLayers) {
+    for (const scope of communityScopes) {
+      const key = communityKeys[scope].yaml
+      const yaml = layers[`${scope}Yaml`]
+      if (yaml === undefined) this.store.delete(key)
+      else this.store.set(key, yaml)
+    }
+    this.communityLayers = layers
+  }
+
+  communitySource(scope: CommunityPolicyScope = 'combined'): CommunitySource {
+    const file = scope === 'combined' ? 'community-policy' : 'community-' + scope + '-policy'
+    return this.store.get(communityKeys[scope].source) ?? {
+      path: '.community-workflow/' + file + '.yaml',
+      sourceKind: this.communityLayers[`${scope}Yaml`] ? 'imported' : 'builtin',
     }
   }
 
-  private communityGeneration = 0
-  setCommunitySource(source: CommunitySource): void {
-    this.communityGeneration++
-    this.store.set(KV.policyEngine.communitySource, source)
+  private communityGenerationByScope = { combined: 0, service: 0, business: 0 }
+
+  setCommunitySource(source: CommunitySource | undefined, scope: CommunityPolicyScope = 'combined'): void {
+    const key = communityKeys[scope].source
+    if (source) this.store.set(key, source)
+    else this.store.delete(key)
+    this.communityGenerationByScope[scope]++
+  }
+
+  captureSourceRollback(scope: CommunityPolicyScope) {
+    const key = communityKeys[scope].source
+    const previous = this.store.get(key)
+    return () => {
+      if (previous === undefined) this.store.delete(key)
+      else this.store.set(key, previous)
+    }
+  }
+
+  async refreshCommunitySources(
+    pull: (scope: CommunityPolicyScope) => Promise<{ ok: boolean; error?: string }> =
+      scope => this.pullCommunity(undefined, undefined, scope, undefined, true),
+    sources?: CommunitySources,
+  ): Promise<CommunitySync | undefined> {
+    const dual = this.communityLayers.serviceYaml && this.communityLayers.businessYaml
+    const configured = communityScopes.filter(scope => !(dual && scope === 'combined')
+      && (sources ? sources[scope] : this.communitySource(scope))?.repo)
+    if (!configured.length) return undefined
+    const result: CommunitySync = { ok: true }
+    const errors: string[] = []
+    const sync = async (scope: CommunityPolicyScope) => {
+      const { ok, error } = await pull(scope)
+      result[scope] = { ok, error }
+      if (!ok) errors.push(scope + ' · ' + (error ?? '拉取失败'))
+    }
+    if (configured.includes('combined')) await sync('combined')
+    await Promise.all(configured.filter(scope => scope !== 'combined').map(sync))
+    return errors.length ? { ...result, ok: false, error: errors.join('，') } : result
   }
 
   async pullCommunity(
-    save: (source: CommunitySource) => void = source => this.setCommunitySource(source),
-    broadcast: (yaml: string) => { ok: boolean; error?: string } = yaml => this.updateCommunityPolicyYaml(yaml, undefined, 'git'),
+    save: (source: CommunitySource) => void = source => this.setCommunitySource(source, scope),
+    broadcast: ((yaml: string) => { ok: boolean; error?: string }) | undefined = undefined,
+    scope: CommunityPolicyScope = 'combined',
+    current: () => boolean = () => true,
+    refreshAll = false,
+    source = this.communitySource(scope),
   ) {
-    const source = this.communitySource()
-    const gen = ++this.communityGeneration
+    const generations = this.communityGenerationByScope
+    const gen = ++generations[scope]
+    const { service, business } = generations
+    const isCurrent = () => current() && gen === generations[scope]
+      && (scope !== 'combined' || (service === generations.service && business === generations.business))
     let broadcasting = false
     try {
       if (!source.repo) throw new Error('请先配置社区仓库')
@@ -2509,15 +2595,16 @@ export class PolicyEngineBridge {
       if (!forge) throw new Error('社区仓库不可用')
       const path = forge.repository.toLowerCase() === source.repo.toLowerCase() ? source.path : source.repo + ':' + source.path
       const yaml = await forge.readFile(path, source.branch)
-      if (gen !== this.communityGeneration) return { ok: false, error: '过期拉取已丢弃' }
+      if (!isCurrent()) return { ok: false, error: '过期拉取已丢弃' }
       if (!yaml?.trim()) throw new Error('远端未找到有效社区策略文件 ' + path)
       broadcasting = true
-      const result = broadcast(yaml)
+      const result = broadcast ? broadcast(yaml) : this.updateCommunityPolicyYaml(yaml, undefined, 'git', scope,
+        this.previewCommunity(yaml, undefined, scope, replaceCommunityLayer(this.communityLayers, scope, yaml, refreshAll), refreshAll))
       if (!result.ok) throw new Error(result.error)
       return { ok: true, effective: this.effectiveView() }
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err)
-      if (gen === this.communityGeneration || broadcasting) {
+      if (isCurrent() || broadcasting) {
         try { save({ ...source, error }) }
         catch (failure) { return { ok: false, error: error + '，同步状态保存失败 ' + String(failure) } }
       }
@@ -2525,29 +2612,40 @@ export class PolicyEngineBridge {
     }
   }
 
-  previewCommunity(yaml: string, repoKey = this.currentRepoKey()) {
+  previewCommunity(yaml: string, repoKey = this.currentRepoKey(), scope: CommunityPolicyScope = 'combined',
+    layers = replaceCommunityLayer(this.communityLayers, scope, yaml), refreshAll = false) {
     if (!yaml.trim()) throw new Error('社区策略不能为空')
     for (const key of this.activeRepoKeys()) this.getCompiled(key)
     this.getCompiled(repoKey)
-    const { policies, nextOrg } = this.service.core.previewOrgBaseline(yaml)
-    return { policy: policies.get(repoKey)!, standardYaml: exportCommunityPolicyYaml(nextOrg) }
+    const preview = this.service.core.previewOrgBaseline(compileCommunityBaselineFromLayers(layers))
+    const standardYaml = scope === 'combined' ? exportCommunityPolicyYaml(preview.nextOrg)
+      : scope === 'service' ? exportCommunityServicePolicyYaml(compileCommunityBaselineFromLayers({ serviceYaml: yaml }))
+      : exportCommunityBusinessPolicyYaml(compileCommunityBaselineFromLayers({ businessYaml: yaml }))
+    return { policy: preview.policies.get(repoKey)!, standardYaml, preview, layers, refreshAll }
   }
 
   communityRollback() {
     const restore = this.service.core.captureCommunityRollback()
-    const yaml = this.communityYaml
-    const source = this.communitySource()
+    const layers = this.communityLayers
+    const keys = [KV.policyEngine.revision, ...communityScopes.flatMap(scope => Object.values(communityKeys[scope]))]
+    const records = keys.map(key => [key, this.store.get<unknown>(key)] as const)
     const settings = this.store.settings()
     const revision = this.revision
     return () => {
-      this.communityYaml = yaml
-      restore()
-      this.store.set(KV.policyEngine.communityYaml, yaml)
-      this.setCommunitySource(source)
+      this.communityLayers = layers
       this.revision = revision
-      this.store.set(KV.policyEngine.revision, revision)
-      this.store.saveSettings(settings)
-      for (const key of this.activeRepoKeys()) this.syncCompiledSlotPlugins(this.getCompiled(key))
+      const failures: string[] = []
+      const attempt = (name: string, action: () => void) => {
+        try { action() } catch (err) { failures.push(name + ' · ' + String(err)) }
+      }
+      attempt('策略快照', restore)
+      for (const [key, value] of records) attempt(key, () => {
+        if (value === undefined) this.store.delete(key)
+        else this.store.set<unknown>(key, value)
+      })
+      attempt('项目设置', () => this.store.saveSettings(settings))
+      for (const key of this.activeRepoKeys()) attempt(key, () => this.syncCompiledSlotPlugins(this.getCompiled(key)))
+      if (failures.length) throw new Error('回滚失败 · ' + failures.join('，'))
     }
   }
 
@@ -2555,36 +2653,48 @@ export class PolicyEngineBridge {
     yamlText: string,
     expectedRevision?: number,
     sourceKind: 'imported' | 'git' = 'imported',
+    scope: CommunityPolicyScope = 'combined',
+    prepared?: ReturnType<PolicyEngineBridge['previewCommunity']>,
+    authoritativeSource?: CommunitySource,
   ): { readonly ok: boolean; readonly errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'; readonly currentRevision?: number; readonly error?: string; readonly effective?: PolicyEffectiveView } {
     const conflict = this.revisionConflictError(expectedRevision)
     if (conflict) {
       return { ok: false, errorCode: 'REVISION_CONFLICT', currentRevision: this.revision, error: conflict }
     }
-    try { this.previewCommunity(yamlText) }
+    try { prepared ??= this.previewCommunity(yamlText, undefined, scope) }
     catch (err) { return { ok: false, errorCode: 'VALIDATION_FAILED', error: String(err) } }
     const rollback = this.communityRollback()
     try {
-      const res = this.service.core.updateOrgBaselineFromYaml(yamlText)
-      if (!res.ok) throw new Error(res.error)
+      this.service.core.commitOrgBaseline(prepared.preview)
       for (const key of this.activeRepoKeys()) {
         this.advance(key)
         this.syncCompiledSlotPlugins(this.getCompiled(key))
       }
-      this.setCommunitySource({ ...this.communitySource(), sourceKind, syncedAt: new Date().toISOString(), error: undefined })
-      this.communityYaml = yamlText
-      this.store.set(KV.policyEngine.communityYaml, yamlText)
+      const source = authoritativeSource ?? this.communitySource(scope)
+      const { repo, branch, path } = source
+      this.persistLayers(prepared.layers)
+      this.setCommunitySource({
+        ...source, sourceKind, syncedAt: new Date().toISOString(), error: undefined,
+        lastApplied: sourceKind === 'git' && repo ? { repo, branch, path } : undefined,
+      }, scope)
+      if (scope === 'combined' && !prepared.refreshAll) {
+        for (const side of ['service', 'business'] as const) this.setCommunitySource(undefined, side)
+      } else if (prepared.layers.serviceYaml && prepared.layers.businessYaml) {
+        this.setCommunitySource(undefined, 'combined')
+      }
       this.syncEffectiveToStore()
       this.bumpRevision()
-      this.updateHealth(`Community L-Org reloaded (${res.orgBaseline?.communityName ?? 'default'}, rev #${this.revision})`)
+      this.updateHealth(`Community L-Org reloaded (${prepared.preview.nextOrg.communityName ?? 'default'}, rev #${this.revision})`)
       return { ok: true, currentRevision: this.revision, effective: this.effectiveView() }
     } catch (err) {
       // Atomic rollback of L-Org baseline on persistence error.
-      rollback()
+      let message = err instanceof Error ? err.message : String(err)
+      try { rollback() } catch (failure) { message += '，' + String(failure) }
       return {
         ok: false,
         errorCode: 'VALIDATION_FAILED',
         currentRevision: this.revision,
-        error: `Atomic rollback triggered: ${err instanceof Error ? err.message : String(err)}`,
+        error: 'Atomic rollback triggered: ' + message,
       }
     }
   }
@@ -2773,7 +2883,9 @@ export class PolicyEngineBridge {
       }),
     )
     if (!current() || gen !== this.repoMutationGen.get(repoKey)) return stale()
-    if (!res.usedFallback) {
+    const repoApplied = !res.usedFallback || res.error instanceof RosterRefreshError
+    if (repoApplied) {
+      this.recordAppliedPath(repoKey, refreshCtx.fetchedYaml ? this.service.core.getRepoPolicyPath(repoKey) : undefined)
       const imports = this.store.get(KV.policyEngine.importedRepoYamls)
       if (imports?.[repoKey.toLowerCase()]) {
         delete imports[repoKey.toLowerCase()]
@@ -2783,11 +2895,11 @@ export class PolicyEngineBridge {
     const nowIso = new Date().toISOString()
     this.lastRepoSyncAtByRepo.set(repoKey, nowIso)
     this.lastRepoSyncErrorByRepo.set(repoKey, res.usedFallback && res.error ? res.error.message : undefined)
-    const repoYamlChanged = !res.usedFallback && prevYaml !== refreshCtx.fetchedYaml
-    if (res.changed && !res.usedFallback) {
+    const repoYamlChanged = repoApplied && prevYaml !== refreshCtx.fetchedYaml
+    if (res.changed && repoApplied) {
       this.recordPathBDiffIfChanged(repoKey, prevCompiled, this.service.getCompiled(repoKey), nowIso)
     }
-    if (!res.usedFallback) {
+    if (repoApplied) {
       this.syncCompiledSlotPlugins(this.service.getCompiled(repoKey))
     }
     // Only project back to Store.settings() when remote `.community-workflow/policy.yaml` actually appeared,

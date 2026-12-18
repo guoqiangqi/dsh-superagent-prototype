@@ -5,6 +5,7 @@
  */
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { z } from 'zod'
+import { isSafeRepoRelativePath } from './l-sys.ts'
 import {
   EGRESS_MODES,
   type CommunityRole,
@@ -21,6 +22,7 @@ import {
   canonicalPlugins,
   DEFAULT_RBAC_PERMISSIONS,
   ServiceRulesBlockSchema,
+  ServiceRbacBlockSchema,
 } from './policy-v2.ts'
 import { RepoPolicyParseError } from './repo-policy.ts'
 
@@ -326,6 +328,9 @@ const LoginSchema = z
   .trim()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}$/, 'Invalid login format')
 
+const RosterPathSchema = z.string().trim().min(1).max(300)
+  .refine(path => isSafeRepoRelativePath(path) && !/[:@\x00-\x1f\x7f]/.test(path), 'Unsafe roster path')
+
 export const CommunityPolicySchema = z
   .object({
     version: z.literal(2).default(2),
@@ -344,8 +349,8 @@ export const CommunityPolicySchema = z
         enabled: z.boolean().optional(),
         repo: RepoSlugSchema.optional(),
         branch: z.string().trim().min(1).max(120).optional(),
-        sigs_dir: z.string().trim().min(1).max(300).optional(),
-        org_info_path: z.string().trim().min(1).max(300).optional(),
+        sigs_dir: RosterPathSchema.optional(),
+        org_info_path: RosterPathSchema.optional(),
         strict_case_gitcode_id: z.boolean().optional(),
       })
       .strict()
@@ -375,14 +380,35 @@ export const CommunityPolicySchema = z
 export type CommunityPolicyInput = z.input<typeof CommunityPolicySchema>
 export type CommunityPolicy = z.output<typeof CommunityPolicySchema>
 
-/**
- * Parses a community-level `community-policy.yaml` and compiles it into an `LOrgBaseline`
- * layered on top of `base` (defaults to `DEFAULT_L_ORG_BASELINE`).
- */
-export function parseCommunityPolicyYaml(
-  yamlContent: string,
-  base: LOrgBaseline = DEFAULT_L_ORG_BASELINE,
-): LOrgBaseline {
+export type CommunityPolicyScope = 'combined' | 'service' | 'business'
+export interface CommunityPolicyLayers {
+  readonly combinedYaml?: string
+  readonly serviceYaml?: string
+  readonly businessYaml?: string
+}
+
+const floors = CommunityPolicySchema.shape.locked_floors.unwrap()
+export const CommunityServicePolicySchema = CommunityPolicySchema
+  .omit({ allowed_roster_repos: true, default_roster: true })
+  .extend({
+    kind: z.enum(['CommunityServicePolicy', 'CommunityPolicy']).optional(),
+    locked_floors: floors.omit({ floor_skills: true }).optional(),
+    defaults: z.object({
+      service: ServiceRulesBlockSchema.extend({
+        rbac: ServiceRbacBlockSchema.omit({ community_roster: true }).optional(),
+      }).optional(),
+    }).strict().optional(),
+  })
+
+export const CommunityBusinessPolicySchema = CommunityPolicySchema.extend({
+  kind: z.enum(['CommunityBusinessPolicy', 'CommunityPolicy']).optional(),
+  locked_floors: floors.omit({ locked_admins: true, enforce_guard_enabled: true, max_burst_limit_per_10m: true }).optional(),
+  defaults: z.object({ business: BusinessRulesBlockSchema.optional() }).strict().optional(),
+})
+
+const schemas = { combined: CommunityPolicySchema, service: CommunityServicePolicySchema, business: CommunityBusinessPolicySchema }
+
+function parseLayer(yamlContent: string, scope: CommunityPolicyScope): CommunityPolicy {
   let raw: unknown
   try {
     raw = parseYaml(yamlContent)
@@ -390,18 +416,80 @@ export function parseCommunityPolicyYaml(
     throw new RepoPolicyParseError(`Invalid YAML syntax in community-policy.yaml: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (raw === null || raw === undefined) {
-    if (yamlContent.trim()) throw new RepoPolicyParseError('社区策略必须包含 YAML 映射')
-    return base
+    throw new RepoPolicyParseError('社区策略必须包含 YAML 映射')
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new RepoPolicyParseError('community-policy.yaml root must be a YAML mapping object')
   }
-  const parsed = CommunityPolicySchema.safeParse(raw)
+  const parsed = schemas[scope].safeParse(raw)
   if (!parsed.success) {
     const issues = parsed.error.issues.map(i => `${i.path.join('.') || '<root>'}: ${i.message}`)
     throw new RepoPolicyParseError(`Invalid community-policy.yaml schema: ${issues.join('; ')}`, issues)
   }
-  return buildLOrgBaselineFromCommunityPolicy(parsed.data, base)
+  return { ...parsed.data, kind: 'CommunityPolicy' }
+}
+
+export function parseCommunityPolicyYaml(yaml: string, base = DEFAULT_L_ORG_BASELINE) {
+  return buildLOrgBaselineFromCommunityPolicy(parseLayer(yaml, 'combined'), base)
+}
+
+export function replaceCommunityLayer(current: CommunityPolicyLayers, scope: CommunityPolicyScope, yaml: string,
+  refreshAll = false): CommunityPolicyLayers {
+  // A batch refresh updates the remaining legacy half without dropping a successfully migrated side.
+  if (scope === 'combined') return Object.freeze({ ...(refreshAll ? current : {}), combinedYaml: yaml })
+  const next = { ...current, [scope + 'Yaml']: yaml }
+  if (next.serviceYaml !== undefined && next.businessYaml !== undefined) delete next.combinedYaml
+  return Object.freeze(next)
+}
+
+function anyTrue(...values: (boolean | undefined)[]) {
+  return values.includes(true) ? true : values.includes(false) ? false : undefined
+}
+
+export function compileCommunityBaselineFromLayers(layers: CommunityPolicyLayers, base = DEFAULT_L_ORG_BASELINE): LOrgBaseline {
+  const { combinedYaml, serviceYaml, businessYaml } = layers
+  if (serviceYaml === undefined && businessYaml === undefined) {
+    return combinedYaml === undefined ? base : parseCommunityPolicyYaml(combinedYaml, base)
+  }
+  const legacy = combinedYaml !== undefined && (serviceYaml === undefined || businessYaml === undefined)
+    ? parseLayer(combinedYaml, 'combined') : undefined
+  const service = serviceYaml === undefined ? legacy : parseLayer(serviceYaml, 'service')
+  const business = businessYaml === undefined ? legacy : parseLayer(businessYaml, 'business')
+  const sf = service?.locked_floors
+  const bf = business?.locked_floors
+  const builtIn = base.lockedFloors
+  const modes = [builtIn?.maxEgressMode, sf?.max_egress_mode, bf?.max_egress_mode]
+  const burst = [builtIn?.maxBurstLimitPer10m, sf?.max_burst_limit_per_10m].filter((v): v is number => v !== undefined)
+  // The embedded roster belongs to the legacy business layer, even when service migrates first.
+  const svc = service?.defaults?.service
+  const inherited = businessYaml === undefined ? legacy?.defaults?.service?.rbac?.community_roster : undefined
+  const rbac = inherited ? { ...svc?.rbac, community_roster: inherited } : svc?.rbac && { ...svc.rbac }
+  if (rbac && !inherited) delete rbac.community_roster
+  return buildLOrgBaselineFromCommunityPolicy({
+    version: 2,
+    community_name: business?.community_name ?? service?.community_name,
+    metadata: business?.metadata ?? service?.metadata,
+    allowed_roster_repos: business?.allowed_roster_repos,
+    default_roster: business?.default_roster,
+    defaults: { service: rbac ? { ...svc, rbac } : svc, business: business?.defaults?.business },
+    locked_floors: {
+      floor_plugins: [...(builtIn?.floorPlugins ?? []), ...(sf?.floor_plugins ?? []), ...(bf?.floor_plugins ?? [])],
+      floor_skills: bf?.floor_skills,
+      max_egress_mode: EGRESS_MODES.find(mode => modes.includes(mode)),
+      max_burst_limit_per_10m: burst.length ? Math.min(...burst) : undefined,
+      require_ci_for_merge: anyTrue(builtIn?.requireCiForMerge, sf?.require_ci_for_merge, bf?.require_ci_for_merge),
+      enforce_guard_enabled: anyTrue(builtIn?.enforceGuardEnabled, sf?.enforce_guard_enabled),
+      locked_admins: sf?.locked_admins,
+    },
+  }, base)
+}
+
+export function parseCommunityServicePolicyYaml(serviceYaml: string, base = DEFAULT_L_ORG_BASELINE) {
+  return compileCommunityBaselineFromLayers({ serviceYaml }, base)
+}
+
+export function parseCommunityBusinessPolicyYaml(businessYaml: string, base = DEFAULT_L_ORG_BASELINE) {
+  return compileCommunityBaselineFromLayers({ businessYaml }, base)
 }
 
 export function buildLOrgBaselineFromCommunityPolicy(
@@ -413,7 +501,7 @@ export function buildLOrgBaselineFromCommunityPolicy(
 
   const floorPlugins = [
     ...new Set([
-      ...base.floorPlugins,
+      ...base.floorPlugins.map(canonicalPluginId),
       ...(policy.locked_floors?.floor_plugins ?? []).map(canonicalPluginId),
     ]),
   ]
@@ -663,8 +751,8 @@ export function buildLOrgBaselineFromCommunityPolicy(
  * Serializes an `LOrgBaseline` into clean, section-commented `community-policy.yaml` (version: 2)
  * suitable for structured UI export, Git review, and lossless round-tripping via `parseCommunityPolicyYaml()`.
  */
-export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
-  const doc: Record<string, unknown> = {
+function communityDocument(org: LOrgBaseline): CommunityPolicy {
+  return {
     version: 2,
     kind: 'CommunityPolicy',
     ...(org.communityName ? { community_name: org.communityName } : {}),
@@ -688,11 +776,33 @@ export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
       ...(org.lockedFloors?.enforceGuardEnabled !== undefined ? { enforce_guard_enabled: org.lockedFloors.enforceGuardEnabled } : {}),
       ...(org.lockedFloors?.lockedAdmins ? { locked_admins: [...org.lockedFloors.lockedAdmins] } : {}),
     },
+    metadata: org.metadata,
+    defaults: org.defaults,
   }
+}
 
-  if (org.metadata) doc.metadata = org.metadata
-  if (org.defaults) doc.defaults = org.defaults
+export function exportCommunityServicePolicyYaml(org: LOrgBaseline): string {
+  const { allowed_roster_repos, default_roster, ...doc } = communityDocument(org)
+  const service = doc.defaults?.service
+  if (service?.rbac) {
+    const { community_roster, ...rbac } = service.rbac
+    doc.defaults = { service: { ...service, rbac } }
+  } else doc.defaults = { service }
+  delete doc.locked_floors?.floor_skills
+  return stringifyYaml(CommunityServicePolicySchema.parse({ ...doc, kind: 'CommunityServicePolicy' }))
+}
 
+export function exportCommunityBusinessPolicyYaml(org: LOrgBaseline): string {
+  const doc = communityDocument(org)
+  doc.defaults = { business: doc.defaults?.business }
+  delete doc.locked_floors?.locked_admins
+  delete doc.locked_floors?.max_burst_limit_per_10m
+  delete doc.locked_floors?.enforce_guard_enabled
+  return stringifyYaml(CommunityBusinessPolicySchema.parse({ ...doc, kind: 'CommunityBusinessPolicy' }))
+}
+
+export function exportCommunityPolicyYaml(org: LOrgBaseline): string {
+  const doc = communityDocument(org)
   return [
     '# ============================================================================',
     '# community-policy.yaml — Community-Level Policy Baseline (L-Org · v2)',

@@ -1,5 +1,5 @@
 import { HEAD, BASE, CANDIDATE, FINAL, mockCi, readCommit } from './ci-fixture.ts'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -83,6 +83,211 @@ describe('Policy Engine × SuperAgent end-to-end integration (Phases 2–4)', ()
       const d = dirs.pop()
       if (d) rmSync(d, { recursive: true, force: true })
     }
+  })
+
+  it.each(['service', 'business'] as const)('migrates combined through %s, survives restart, then retires the old file', first => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const open = () => {
+      const store = new Store(join(dir, 'orchestrator.sqlite'))
+      const engine = new PolicyEngineBridge({ store, getRepository: () => 'cann/doc' })
+      return { engine, close: () => { engine.dispose(); store.close() } }
+    }
+    const layers = {
+      service: 'locked_floors: {locked_admins: [new], max_egress_mode: draft}',
+      business: 'defaults: {business: {review: {max_files: 12}}}',
+    }
+    const old = 'locked_floors: {locked_admins: [old], max_egress_mode: shadow}\ndefaults: {business: {review: {max_files: 26}}}'
+    const a = open()
+    expect(a.engine.updateCommunityPolicyYaml(old).ok).toBe(true)
+    expect(a.engine.updateCommunityPolicyYaml(layers[first], undefined, 'imported', first).ok).toBe(true)
+    a.close()
+    const b = open()
+    expect(b.engine.effectiveView().orgBaseline.lockedFloors).toMatchObject({
+      maxEgressMode: 'shadow', lockedAdmins: [first === 'service' ? 'new' : 'old'],
+    })
+    expect(b.engine.businessRules().review.maxFiles).toBe(first === 'business' ? 12 : 26)
+    const second = first === 'business' ? 'service' : 'business'
+    expect(b.engine.updateCommunityPolicyYaml(layers[second], undefined, 'imported', second).ok).toBe(true)
+    b.close()
+    const c = open()
+    onTestFinished(c.close)
+    expect(c.engine.effectiveView()).toMatchObject({ communityServiceYaml: layers.service, communityBusinessYaml: layers.business,
+      orgBaseline: { lockedFloors: { maxEgressMode: 'draft', lockedAdmins: ['new'] } } })
+    expect(c.engine.businessRules().review.maxFiles).toBe(12)
+    expect(c.engine.updateCommunityPolicyYaml(old).ok).toBe(true)
+    expect(c.engine.effectiveView().communityYaml).toBe(old)
+    expect(c.engine.businessRules().review.maxFiles).toBe(26)
+  })
+
+  function openBridge(dir: string, raw: Forge) {
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const engine = new PolicyEngineBridge({ store, getRepository: () => raw.repository, initialSourceMode: 'hybrid',
+      getForges: () => new ForgeRegistry({ github: () => raw }) })
+    return { engine, close: () => { engine.dispose(); store.close() } }
+  }
+
+  it('retains only verified SIG grants on a first directory error after restart and revokes withdrawn grants', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    let status = 'ok'
+    const raw = makeFakeForge({
+      async readFile(path) {
+        if (path.endsWith('policy.yaml')) return 'version: 2\nbusiness: {review: {max_files: 17}}'
+        if (path.includes('sig-info.yaml')) return 'name: sig-ops\nmaintainers: [{gitcode_id: old}]\nrepositories: [{repo: [cann/ops-nn]}]'
+      },
+      async listDirectory() {
+        if (status === 'fail') throw new Error('directory unavailable')
+        return status === 'empty' ? [] : [{ name: 'sig-ops', path: 'CANN/sigs/sig-ops', type: 'dir' }]
+      },
+    })
+    const role = (engine: PolicyEngineBridge) => engine.resolveActorRole({ login: 'old', isHuman: true }).role
+    const a = openBridge(dir, raw)
+    const enabled = 'default_roster: {enabled: true}'
+    expect(a.engine.updateCommunityPolicyYaml(enabled).ok).toBe(true)
+    await a.engine.refreshBaseline({ force: true })
+    expect(role(a.engine)).toBe('maintainer')
+    a.close()
+    status = 'fail'
+    const b = openBridge(dir, raw)
+    onTestFinished(b.close)
+    expect(role(b.engine)).toBe('maintainer')
+    const degraded = await b.engine.refreshBaseline({ force: true })
+    expect(role(b.engine)).toBe('maintainer')
+    expect(degraded.error?.message).toContain('directory unavailable')
+    expect(degraded.usedFallback).toBe(true)
+    status = 'empty'
+    await b.engine.refreshBaseline({ force: true })
+    expect(role(b.engine)).toBe('contributor')
+    status = 'ok'
+    await b.engine.refreshBaseline({ force: true })
+    expect(role(b.engine)).toBe('maintainer')
+    status = 'fail'
+    expect(b.engine.updateCommunityPolicyYaml('default_roster: {enabled: true, branch: next}').ok).toBe(true)
+    expect((await b.engine.refreshBaseline({ force: true })).error?.message).toContain('directory unavailable')
+    expect(role(b.engine)).toBe('contributor')
+    status = 'ok'
+    expect(b.engine.updateCommunityPolicyYaml(enabled).ok).toBe(true)
+    await b.engine.refreshBaseline({ force: true })
+    expect(role(b.engine)).toBe('maintainer')
+    expect(b.engine.updateCommunityPolicyYaml('version: 2').ok).toBe(true)
+    expect(role(b.engine)).toBe('contributor')
+    expect(b.engine.businessRules().review.maxFiles).toBe(17)
+  })
+
+  it('protects both repo paths at G0 after a failed switch and across restart until removal', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const old = 'cfg/old-a.yaml'
+    const next = 'cfg/new-b.yaml'
+    const raw = makeFakeForge({ readFile: async path => path === old ? 'version: 2' : path === next ? 'version: 99' : undefined })
+    const check = (engine: PolicyEngineBridge) => {
+      for (const path of [old, next]) {
+        expect(engine.evaluateToolGuard({ name: 'edit', arguments: { path } })).toBeTruthy()
+        expect(engine.decide({ trigger: 'command.mention', actorLogin: 'author', toolName: 'edit', toolArguments: { path } })
+          .gateChain).toContainEqual(expect.objectContaining({ gate: 'G0_TOOL_GUARD', passed: false }))
+      }
+    }
+    const a = openBridge(dir, raw)
+    a.engine.setRepoPolicyPath(old)
+    expect((await a.engine.refreshBaseline({ force: true })).usedFallback).toBe(false)
+    a.engine.setRepoPolicyPath(next)
+    expect((await a.engine.refreshBaseline({ force: true })).usedFallback).toBe(true)
+    check(a.engine)
+    a.close()
+    const b = openBridge(dir, raw)
+    onTestFinished(b.close)
+    check(b.engine)
+    b.engine.setRepoPolicyPath('cfg/absent.yaml')
+    expect((await b.engine.refreshBaseline({ force: true })).usedFallback).toBe(false)
+    expect(b.engine.evaluateToolGuard({ name: 'edit', arguments: { path: old } })).toBeUndefined()
+  })
+
+  it.each(['service', 'business'] as const)('rejects a late combined pull after a new %s import', async scope => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    let release!: (yaml: string) => void
+    const { engine, close } = openBridge(dir, makeFakeForge({ readFile: () => new Promise(resolve => { release = resolve }) }))
+    onTestFinished(close)
+    engine.setCommunitySource({ repo: 'cann/community', path: 'legacy.yaml', sourceKind: 'builtin' })
+    const pending = engine.pullCommunity(undefined, undefined, 'combined')
+    const yaml = 'community_name: new'
+    expect(engine.updateCommunityPolicyYaml(yaml, undefined, 'imported', scope).ok).toBe(true)
+    release('community_name: old')
+    expect(await pending).toMatchObject({ ok: false, error: '过期拉取已丢弃' })
+    expect(engine.effectiveView().orgBaseline.communityName).toBe('new')
+  })
+
+  it('commits independent reads in completion order, rejects stale reads and retains last applied locations', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const reads: ((text: string) => void)[] = []
+    const raw = makeFakeForge({ readFile: () => new Promise<string>(resolve => reads.push(resolve)) })
+    const engine = new PolicyEngineBridge({ store, getRepository: () => raw.repository,
+      getForges: () => new ForgeRegistry({ github: () => raw }) })
+    onTestFinished(() => { engine.dispose(); store.close() })
+    for (const scope of ['service', 'business'] as const) engine.setCommunitySource({
+      repo: 'cann/' + scope, path: scope + '.yaml', sourceKind: 'builtin',
+    }, scope)
+    const stale = engine.pullCommunity(undefined, undefined, 'service')
+    const sync = engine.refreshCommunitySources()
+    reads[2]!('defaults: {business: {review: {max_files: 9}}}')
+    reads[1]!('locked_floors: {max_burst_limit_per_10m: 3}')
+    expect(await sync).toMatchObject({ ok: true, service: { ok: true }, business: { ok: true } })
+    reads[0]!('version: 2')
+    expect(await stale).toMatchObject({ ok: false })
+    expect(engine.businessRules().review.maxFiles).toBe(9)
+    engine.setCommunitySource({ ...engine.communitySource('service'), path: 'new.yaml' }, 'service')
+    const partial = engine.refreshCommunitySources()
+    reads[3]!('null')
+    reads[4]!('defaults: {business: {review: {max_files: 15}}}')
+    expect(await partial).toMatchObject({ ok: false, service: { ok: false }, business: { ok: true } })
+    expect(engine.communitySource('service')).toMatchObject({ path: 'new.yaml', error: expect.any(String), lastApplied: { path: 'service.yaml' } })
+    expect(engine.effectiveView().orgBaseline.lockedFloors?.maxBurstLimitPer10m).toBe(3)
+    expect(engine.businessRules().review.maxFiles).toBe(15)
+  })
+
+  it('keeps migrated service LKG when the legacy half refreshes and service fails', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const raw = makeFakeForge({ readFile: async path => path.endsWith('old.yaml') ? 'community_name: updated' : 'null' })
+    const engine = new PolicyEngineBridge({ store, getRepository: () => raw.repository,
+      getForges: () => new ForgeRegistry({ github: () => raw }) })
+    onTestFinished(() => { engine.dispose(); store.close() })
+    engine.setCommunitySource({ repo: 'cann/community', path: 'old.yaml', sourceKind: 'builtin' })
+    expect(engine.updateCommunityPolicyYaml('community_name: old').ok).toBe(true)
+    const service = 'locked_floors: {max_burst_limit_per_10m: 2}'
+    engine.setCommunitySource({ repo: 'cann/infrastructure', path: 'new.yaml', sourceKind: 'builtin' }, 'service')
+    expect(engine.updateCommunityPolicyYaml(service, undefined, 'imported', 'service').ok).toBe(true)
+    expect(await engine.refreshCommunitySources()).toMatchObject({ ok: false, combined: { ok: true }, service: { ok: false } })
+    expect(engine.effectiveView()).toMatchObject({ communityServiceYaml: service,
+      orgBaseline: { communityName: 'updated', lockedFloors: { maxBurstLimitPer10m: 2 } } })
+  })
+
+  it('routes a pilot Issue through the actual dispatcher and suppresses external writes', async () => {
+    const dir = createTempDir()
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const raw = makeFakeForge({ repository: 'cann/doc' })
+    const engine = new PolicyEngineBridge({ store, getRepository: () => raw.repository, initialGate3Enforced: true })
+    onTestFinished(() => { engine.dispose(); store.close() })
+    const example = (name: string) => {
+      const standalone = new URL('../packages/policy-engine/examples/cann/' + name + '.yaml', import.meta.url)
+      const monorepo = new URL('../../packages/policy-engine/examples/cann/' + name + '.yaml', import.meta.url)
+      return readFileSync(existsSync(standalone) ? standalone : monorepo, 'utf8')
+    }
+    expect(engine.updateCommunityPolicyYaml(example('infra-service-policy'), undefined, 'imported', 'service').ok).toBe(true)
+    expect(engine.updateCommunityPolicyYaml(example('community-business-policy'), undefined, 'imported', 'business').ok).toBe(true)
+    expect(engine.importRepoYaml(example('doc-pilot-policy'), 'owner').ok).toBe(true)
+    const forge = engine.wrapForge(raw)
+    const checker = new IssueCheckDispatch(new Context(), () => ({} as Commands), store, () => store.settings(),
+      new AbortController().signal, () => {}, undefined, new ForgeRegistry({ github: () => forge }))
+    await checker.run(55)
+    expect(raw.postedComments).toEqual([])
+    expect(raw.addedLabels).toEqual([])
+    expect(engine.auditView().shadows.length).toBeGreaterThan(0)
   })
 
   it('restores the exact first strict snapshot including startup pause, without recompiling an empty baseline', () => {
@@ -454,6 +659,15 @@ locked_floors:
     expect((await write('POST', 'pull-community', loc)).ok).toBe(true)
     expect(readFile).toHaveBeenCalledWith('cann/community:governance/org.yml', 'stable')
     expect(bridge.communitySource().sourceKind).toBe('git')
+    expect((await write('POST', 'pull-community', {})).ok).toBe(true)
+    expect((await write('PUT', 'community-source', { ...loc, scope: 'service' })).ok).toBe(true)
+    expect((await write('POST', 'pull-community', { scope: 'service' })).ok).toBe(true)
+    expect((await write('POST', 'pull-community', { scope: 'business', repo: loc.repo })).status).toBe(400)
+    expect((await write('POST', 'validate', { level: 'community-business', yaml: 'defaults: {service: {}}' })).valid).toBe(false)
+    expect((await write('POST', 'validate', { level: 'community-service', yaml: 'kind: CommunityServicePolicy' })).valid).toBe(true)
+    expect((await write('PUT', 'community', { scope: 'business', yaml: 'kind: CommunityBusinessPolicy' })).ok).toBe(true)
+    expect(bridge.effectiveView().communityBusinessYaml).toBe('kind: CommunityBusinessPolicy')
+    expect((await write('POST', 'pull-community', loc)).ok).toBe(true)
     expect((await write('PUT', 'repo-path', { repoKey, policyPath: 'cfg/local.yaml', refresh: true })).ok).toBe(true)
     expect(bridge.businessRules().review.maxFiles).toBe(25)
     files.delete('cann/community:governance/org.yml')
@@ -875,7 +1089,7 @@ locked_floors:
     store2.close()
   })
 
-  it('broadcasts L-Org across all CommunityManager repos, clones policy overlay via cloneFrom, and isolates child tool-guard registration', async () => {
+  function managerFixture(raw?: Forge) {
     const rootDir = createTempDir()
     dirs.push(rootDir)
     const ctx = new Context()
@@ -896,17 +1110,20 @@ locked_floors:
     }
     const bridges = new Map<string, PolicyEngineBridge>()
 
-    const manager = new CommunityManager(ctx, machine, () => {}, {
+    const startManager = () => new CommunityManager(ctx, machine, () => {}, {
       runtimeFactory: (_c, m, _restart, extra) => {
         const store = new Store(join(m.stateDir, 'orchestrator.sqlite'))
         const bridge = new PolicyEngineBridge({
           ctx: mockHostCtx as never,
+          getForges: raw ? () => new ForgeRegistry({ github: () => raw }) : undefined,
           store,
           getRepository: () => {
             const gh = store.settings().sources.github?.config.repository
             return typeof gh === 'string' && gh.trim() ? gh.trim() : 'org/default'
           },
           initialCommunityYaml: extra?.initialCommunityYaml,
+          initialCommunityLayers: extra?.initialCommunityLayers,
+          initialCommunitySources: extra?.initialCommunitySources,
           isChildRuntime: extra?.isChildRuntime,
         })
         bridges.set(m.stateDir, bridge)
@@ -936,9 +1153,96 @@ locked_floors:
       },
     })
 
+    return { rootDir, bridges, startManager, registrations: () => toolGuardRegistrations }
+  }
+
+  it('isolates persistent project failures during broadcast and source rollback', async () => {
+    const { rootDir, startManager } = managerFixture()
+    const manager = startManager()
+    await manager.ready
+    onTestFinished(() => manager.stop())
+    await manager.createProject({ id: 'second', name: 'Second', githubRepository: 'cann/doc' })
+    const first = manager.defaultRuntime().store
+    const second = manager.resolveHost('second')!.store
+    const source = { repo: 'cann/infrastructure', path: 'old.yaml', sourceKind: 'builtin' as const }
+    manager.saveCommunitySource(source, 'service')
+    const yaml = 'community_name: original'
+    expect(manager.broadcastCommunityPolicyYaml(yaml, undefined, 'default', 'imported', 'service').ok).toBe(true)
+    const old = first.get(KV.policyEngine.communityServiceSource)
+    const files = ['community-policy-sources.json', 'community-service-policy.yaml'].map(name => join(rootDir, name))
+    const contents = () => files.map(file => readFileSync(file, 'utf8'))
+    const before = contents()
+    const revision = first.get(KV.policyEngine.revision)
+    const set = second.set.bind(second)
+    const failure = vi.spyOn(second, 'set').mockImplementation((key, value) => {
+      if (key === KV.policyEngine.communityServiceSource) throw new Error('persistent storage failure')
+      set(key, value)
+    })
+    expect(() => manager.saveCommunitySource({ ...source, path: 'broken.yaml' }, 'service')).toThrow(/persistent storage failure/)
+    for (const store of [first, second]) expect(store.get(KV.policyEngine.communityServiceSource)).toEqual(old)
+    expect(contents()).toEqual(before)
+    const result = manager.broadcastCommunityPolicyYaml('community_name: rejected', undefined, 'default', 'imported', 'service')
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/second.*persistent storage failure/) })
+    failure.mockRestore()
+    for (const id of ['default', 'second']) {
+      const host = manager.resolveHost(id)!
+      expect(host.store.get(KV.policyEngine.communityServiceYaml)).toBe(yaml)
+      expect(host.store.get(KV.policyEngine.communityServiceSource)).toEqual(old)
+      expect(host.policyEngine!.effectiveView().orgBaseline.communityName).toBe('original')
+    }
+    expect(first.get(KV.policyEngine.revision)).toBe(revision)
+    expect(contents()).toEqual(before)
+  })
+
+  it('uses manager locations for stale children and rejects a delayed combined read across projects', async () => {
+    let release!: (yaml: string) => void
+    const readFile = vi.fn(async (path: string) => path.endsWith('legacy.yaml')
+      ? new Promise<string>(resolve => { release = resolve }) : 'community_name: current')
+    const { startManager } = managerFixture(makeFakeForge({ readFile }))
+    const manager = startManager()
+    await manager.ready
+    onTestFinished(() => manager.stop())
+    await manager.createProject({ id: 'second', name: 'Second', githubRepository: 'cann/doc' })
+    const source = { repo: 'cann/community', path: 'legacy.yaml', sourceKind: 'builtin' as const }
+    manager.saveCommunitySource(source)
+    const pending = manager.pullCommunity('second', 'combined')
+    const service = 'community_name: new'
+    expect(manager.broadcastCommunityPolicyYaml(service, undefined, 'default', 'imported', 'service').ok).toBe(true)
+    release('community_name: stale')
+    expect(await pending).toMatchObject({ ok: false, error: '过期拉取已丢弃' })
+    const child = manager.resolveHost('second')!.policyEngine!
+    expect(child.effectiveView().communityServiceYaml).toBe(service)
+    manager.saveCommunitySource({ ...source, path: 'current.yaml' }, 'business')
+    child.setCommunitySource({ ...source, path: 'wrong.yaml' }, 'business')
+    expect(await manager.pullCommunity('second', 'business')).toMatchObject({ ok: true })
+    expect(readFile.mock.calls.at(-1)?.[0]).toContain('current.yaml')
+    expect(child.communitySource('business')).toMatchObject({ path: 'current.yaml', lastApplied: { path: 'current.yaml' } })
+  })
+
+  it('ignores retired combined disk and KV sources on dual-layer startup and refresh-all', async () => {
+    const readFile = vi.fn(async (_path: string) => undefined)
+    const { startManager, rootDir } = managerFixture(makeFakeForge({ readFile }))
+    for (const side of ['service', 'business']) writeFileSync(join(rootDir, 'community-' + side + '-policy.yaml'), 'version: 2')
+    const obsolete = join(rootDir, 'community-policy-source.json')
+    writeFileSync(obsolete, '{invalid')
+    const store = new Store(join(rootDir, 'orchestrator.sqlite'))
+    store.set(KV.policyEngine.communitySource, { repo: 'cann/community', path: 'old.yaml', sourceKind: 'git' })
+    store.close()
+    const manager = startManager()
+    await manager.ready
+    onTestFinished(() => manager.stop())
+    expect(manager.defaultRuntime().store.get(KV.policyEngine.communitySource)).toBeUndefined()
+    expect((await manager.refreshAllBaselines()).communitySync).toBeUndefined()
+    expect(readFile.mock.calls.some(([path]) => path.endsWith('old.yaml'))).toBe(false)
+    expect(readFileSync(obsolete, 'utf8')).toBe('{invalid')
+  })
+
+  it('broadcasts L-Org across all CommunityManager repos, clones policy overlay via cloneFrom, and isolates child tool-guard registration', async () => {
+    const { rootDir, bridges, startManager, registrations } = managerFixture()
+    let manager = startManager()
     await manager.ready
     const defaultBridge = bridges.get(rootDir)!
-    expect(toolGuardRegistrations).toBe(1)
+    expect(registrations()).toBe(1)
 
     // Configure custom L-Repo policy overlay & mode on default project
     defaultBridge.setSourceMode('hybrid')
@@ -958,7 +1262,7 @@ locked_floors:
     })
     expect(opsProject.policy).toMatchObject({ sourceMode: 'hybrid', activeCircuits: 0, pendingDrafts: 0 })
     // Child runtime must NOT duplicate process-level ctx.tools.guard registration
-    expect(toolGuardRegistrations).toBe(1)
+    expect(registrations()).toBe(1)
 
     const opsBridge = bridges.get(join(rootDir, 'projects', 'ops-nn'))!
     expect(opsBridge.getSourceMode()).toBe('hybrid')
@@ -990,6 +1294,23 @@ locked_floors:
     expect(defaultBridge.getCompiled()).toBe(original)
     expect(existsSync(join(rootDir, 'community-policy.yaml'))).toBe(false)
     expect(existsSync(join(rootDir, 'community-policy-source.json'))).toBe(false)
+
+    const deleted = vi.spyOn(manager.defaultRuntime().store, 'delete')
+    const broken = vi.spyOn(manager, 'saveCommunitySource').mockImplementationOnce((source, scope) => {
+      originalSave(source, scope)
+      throw new Error('failed after writing split metadata')
+    })
+    expect(manager.broadcastCommunityPolicyYaml('version: 2', undefined, 'default', 'imported', 'service').ok).toBe(false)
+    broken.mockRestore()
+    for (const key of [KV.policyEngine.communityServiceYaml, KV.policyEngine.communityServiceSource, KV.policyEngine.communityYaml,
+      KV.policyEngine.communitySource, KV.policyEngine.communityBusinessYaml, KV.policyEngine.communityBusinessSource]) {
+      expect(deleted).toHaveBeenCalledWith(key)
+      expect(manager.defaultRuntime().store.get<unknown>(key)).toBeUndefined()
+    }
+    deleted.mockRestore()
+    for (const file of ['community-service-policy.yaml', 'community-business-policy.yaml', 'community-policy-sources.json']) {
+      expect(existsSync(join(rootDir, file))).toBe(false)
+    }
 
     // Wire registerCommunityHttp and update L-Org from child repo context (`x-orchestrator-project: ops-nn`)
     type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -1056,7 +1377,36 @@ locked_floors:
     await manager.createProject({ id: 'sdk-go', name: 'Go SDK', githubRepository: 'cann/sdk-go' })
     const goBridge = bridges.get(join(rootDir, 'projects', 'sdk-go'))!
     expect(goBridge.serviceRules().ingress.guard.burstLimitPer10m).toBe(3)
-    expect(toolGuardRegistrations).toBe(1)
+    expect(registrations()).toBe(1)
+
+    const service = 'locked_floors: {max_burst_limit_per_10m: 4}'
+    const business = 'locked_floors: {max_egress_mode: draft}'
+    expect((await callCommunityHttp('PUT', 'policy/community-source', { ...location, scope: 'service' })).body.ok).toBe(true)
+    expect((await callCommunityHttp('POST', 'policy/pull-community', { scope: 'service' }, 'ops-nn')).body.ok).toBe(false)
+    expect(opsBridge.communitySource('service').error).toBeTruthy()
+    for (const [scope, yaml] of [['service', service], ['business', business]]) {
+      expect((await callCommunityHttp('PUT', 'policy/community', { scope, yaml }, 'ops-nn')).body.ok).toBe(true)
+      expect(readFileSync(join(rootDir, 'community-' + scope + '-policy.yaml'), 'utf8')).toBe(yaml)
+    }
+    expect(existsSync(sharedFile)).toBe(false)
+    expect(goBridge.effectiveView().communityServiceYaml).toBe(service)
+    expect(defaultBridge.effectiveView().communityBusinessYaml).toBe(business)
+    await manager.stop()
+    manager = startManager()
+    await manager.ready
+    registerCommunityHttp(httpCtx as never, manager)
+    for (const id of ['default', 'ops-nn', 'sdk-go']) {
+      const restored = manager.resolveHost(id)!.policyEngine!
+      expect(restored.effectiveView()).toMatchObject({ communityServiceYaml: service, communityBusinessYaml: business })
+      expect(restored.communitySource('service')).toMatchObject(location)
+    }
+    await manager.updateProject('sdk-go', { enabled: false })
+    expect((await callCommunityHttp('PUT', 'policy/community', { yaml: 'version: 2' })).body.ok).toBe(true)
+    await manager.updateProject('sdk-go', { enabled: true })
+    const restarted = bridges.get(join(rootDir, 'projects', 'sdk-go'))!
+    expect(restarted.effectiveView().orgBaseline.lockedFloors?.maxBurstLimitPer10m).toBeUndefined()
+    expect(restarted.communitySource('service').repo).toBeUndefined()
+    expect(existsSync(join(rootDir, 'community-policy-sources.json'))).toBe(false)
 
     await manager.stop()
   })
@@ -1092,6 +1442,8 @@ locked_floors:
           },
           getForges: () => forges,
           initialCommunityYaml: extra?.initialCommunityYaml,
+          initialCommunityLayers: extra?.initialCommunityLayers,
+          initialCommunitySources: extra?.initialCommunitySources,
           isChildRuntime: extra?.isChildRuntime,
         })
         bridges.set(m.stateDir, bridge)

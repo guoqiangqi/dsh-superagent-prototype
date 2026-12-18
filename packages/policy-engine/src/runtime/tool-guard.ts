@@ -23,6 +23,7 @@ export interface MonotonicToolGuardInput {
   readonly targetBranch?: string
   readonly repoPolicyPath?: string
   readonly communityPolicyPath?: string
+  readonly protectedPolicyPaths?: readonly string[]
   readonly effectivePolicy: CompiledPolicy
 }
 
@@ -39,6 +40,8 @@ const MUTATING_TOOLS = new Set([...SHELL_TOOLS, ...FILE_WRITE_TOOLS])
 const PROTECTED_POLICY_PATHS = [
   '.community-workflow/policy.yaml',
   '.community-workflow/policy.yml',
+  'community-service-policy.yaml',
+  'community-business-policy.yaml',
   'community-policy.yaml',
   'community-policy.yml',
   'owners',
@@ -113,7 +116,7 @@ export function evaluateMonotonicToolGuard(input: MonotonicToolGuardInput): Mono
   }
 
   const paths = [...PROTECTED_POLICY_PATHS]
-  for (const path of [input.repoPolicyPath, input.communityPolicyPath]) {
+  for (const path of [input.repoPolicyPath, input.communityPolicyPath, ...(input.protectedPolicyPaths ?? [])]) {
     if (path) paths.push(normalizePath(path))
   }
 

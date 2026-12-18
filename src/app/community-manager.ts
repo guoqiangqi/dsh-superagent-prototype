@@ -2,10 +2,10 @@
 import { unlinkSync, renameSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { isSafeRepoPolicyPath, parseCommunityPolicyYaml } from '@community-workflows/policy-engine'
+import { isSafeRepoPolicyPath, compileCommunityBaselineFromLayers, replaceCommunityLayer, type CommunityPolicyLayers, type CommunityPolicyScope } from '@community-workflows/policy-engine'
 import { z } from 'zod'
 import type { Machine } from '../deployment.ts'
-import { KV, type CommunitySource } from '../kv.ts'
+import { KV, communityKeys, communityScopes, type CommunitySource, type CommunitySources, type CommunitySync } from '../kv.ts'
 import { sourceContext } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import type { HttpHost } from './http.ts'
@@ -19,6 +19,11 @@ export const CommunityLocation = z.object({
     !v.includes('..') && !v.endsWith('.') && v.split('/').every(p => p && !p.startsWith('.') && !p.endsWith('.lock'))).optional(),
   path: z.string().max(300).refine(isSafeRepoPolicyPath).regex(/^[\w./-]+$/),
 }).strict()
+
+const SourceSchema = CommunityLocation.extend({
+  sourceKind: z.enum(['git', 'imported', 'builtin']), syncedAt: z.string().optional(), error: z.string().optional(),
+  lastApplied: CommunityLocation.extend({ repo: CommunityLocation.shape.repo.unwrap() }).optional(),
+})
 
 function replaceFile(path: string, content: string) {
   writeFileSync(path + '.tmp', content, { mode: 0o600 })
@@ -123,10 +128,12 @@ export interface UpdateProjectInput {
  */
 export class CommunityManager {
   private readonly registryPath: string
-  private readonly communityPolicyPath: string
+  private readonly layerFiles: Record<CommunityPolicyScope, string>
   private readonly sourceFile: string
-  private sharedSource?: CommunitySource
-  private communityPolicyYaml = ''
+  private readonly sourcesFile: string
+  private sharedSources: CommunitySources = {}
+  private layers: CommunityPolicyLayers = {}
+  private communityGenerationByScope = { combined: 0, service: 0, business: 0 }
   private projects: CommunityProject[] = []
   private readonly runtimes = new Map<string, Runtime>()
   private readonly sourceLoops = new Map<string, Map<string, { controller: AbortController; task: Promise<void>; unregister?: () => void }>>()
@@ -144,53 +151,106 @@ export class CommunityManager {
         ctx: Context,
         machine: Machine,
         restart: () => void,
-        extra?: { initialCommunityYaml?: string; isChildRuntime?: boolean; forwardPrimaryRelay?: (requestId: string, payload: string) => void },
+        extra?: { initialCommunityYaml?: string; initialCommunityLayers?: CommunityPolicyLayers; initialCommunitySources?: CommunitySources; isChildRuntime?: boolean; forwardPrimaryRelay?: (requestId: string, payload: string) => void },
       ) => Runtime
     } = {},
   ) {
     mkdirSync(rootMachine.stateDir, { recursive: true, mode: 0o700 })
     this.registryPath = join(rootMachine.stateDir, 'projects.json')
-    this.communityPolicyPath = join(rootMachine.stateDir, 'community-policy.yaml')
-    this.sourceFile = join(rootMachine.stateDir, 'community-policy-source.json')
-    if (existsSync(this.sourceFile)) {
-      this.sharedSource = CommunityLocation.extend({
-        sourceKind: z.enum(['git', 'imported', 'builtin']), syncedAt: z.string().optional(), error: z.string().optional(),
-      }).parse(JSON.parse(readFileSync(this.sourceFile, 'utf8')))
+    this.layerFiles = {
+      combined: join(rootMachine.stateDir, 'community-policy.yaml'),
+      service: join(rootMachine.stateDir, 'community-service-policy.yaml'),
+      business: join(rootMachine.stateDir, 'community-business-policy.yaml'),
     }
-    this.communityPolicyYaml = this.loadSharedCommunityPolicyYaml()
+    this.sourceFile = join(rootMachine.stateDir, 'community-policy-source.json')
+    this.sourcesFile = join(rootMachine.stateDir, 'community-policy-sources.json')
+    for (const scope of communityScopes) {
+      const path = this.layerFiles[scope]
+      if (existsSync(path)) this.layers = replaceCommunityLayer(this.layers, scope, readFileSync(path, 'utf8'))
+    }
+    compileCommunityBaselineFromLayers(this.layers)
+    if (!this.dual && existsSync(this.sourceFile)) {
+      this.sharedSources.combined = SourceSchema.parse(JSON.parse(readFileSync(this.sourceFile, 'utf8')))
+    }
+    if (existsSync(this.sourcesFile)) {
+      Object.assign(this.sharedSources, z.object({ service: SourceSchema.optional(), business: SourceSchema.optional() })
+        .strict().parse(JSON.parse(readFileSync(this.sourcesFile, 'utf8'))))
+    }
     this.projects = this.loadRegistry()
     this.ready = this.bootAll()
   }
 
-  private loadSharedCommunityPolicyYaml(): string {
-    if (existsSync(this.communityPolicyPath)) {
-      try {
-        const text = readFileSync(this.communityPolicyPath, 'utf8')
-        if (text.trim()) {
-          parseCommunityPolicyYaml(text)
-          return text
-        }
-      } catch { /* fall through */ }
+  private get dual() {
+    return !!(this.layers.serviceYaml && this.layers.businessYaml)
+  }
+
+  private persistLayers(layers: CommunityPolicyLayers) {
+    for (const scope of communityScopes) {
+      const path = this.layerFiles[scope]
+      const yaml = layers[`${scope}Yaml`]
+      if (yaml !== undefined) replaceFile(path, yaml)
+      else if (existsSync(path)) unlinkSync(path)
     }
-    return ''
+    this.layers = layers
   }
 
-  private saveSharedCommunityPolicyYaml(yamlText: string): void {
-    replaceFile(this.communityPolicyPath, yamlText)
-    this.communityPolicyYaml = yamlText
+  private captureSharedState(paths: string[]) {
+    const layers = this.layers
+    const sources = this.sharedSources
+    const files = paths.map(path => ({ path, text: existsSync(path) ? readFileSync(path, 'utf8') : undefined }))
+    const projects: { id: string; restore: () => void }[] = []
+    const rollback = (cause: unknown) => {
+      this.layers = layers
+      this.sharedSources = sources
+      const failures: string[] = []
+      for (const { id, restore } of projects.reverse()) {
+        try { restore() } catch (err) { failures.push(id + ' · ' + String(err)) }
+      }
+      for (const { path, text } of files) {
+        try {
+          if (text === undefined) {
+            if (existsSync(path)) unlinkSync(path)
+          } else if (!existsSync(path) || readFileSync(path, 'utf8') !== text) replaceFile(path, text)
+        } catch (err) { failures.push(path + ' · ' + String(err)) }
+      }
+      return String(cause) + (failures.length ? '，未能恢复 · ' + failures.join('，') : '')
+    }
+    return { projects, rollback }
   }
 
-  saveCommunitySource(source: CommunitySource): void {
-    replaceFile(this.sourceFile, JSON.stringify(source))
-    this.sharedSource = source
-    for (const [id] of this.runtimes) this.resolveHost(id)?.policyEngine?.setCommunitySource(source)
+  saveCommunitySource(source: CommunitySource, scope: CommunityPolicyScope = 'combined'): void {
+    const sources = { ...this.sharedSources, [scope]: source }
+    const file = scope === 'combined' ? this.sourceFile : this.sourcesFile
+    const undo = this.captureSharedState([file])
+    const engines = [...this.runtimes.keys()].flatMap(id => {
+      const engine = this.resolveHost(id)?.policyEngine
+      if (!engine) return []
+      undo.projects.push({ id, restore: engine.captureSourceRollback(scope) })
+      return [engine]
+    })
+    try {
+      replaceFile(file, JSON.stringify(scope === 'combined' ? source : { service: sources.service, business: sources.business }))
+      for (const engine of engines) engine.setCommunitySource(source, scope)
+      this.sharedSources = sources
+      this.communityGenerationByScope[scope]++
+    } catch (err) {
+      throw new Error(undo.rollback(err), { cause: err })
+    }
   }
 
-  async pullCommunity(id = DEFAULT_PROJECT_ID) {
+  async pullCommunity(id = DEFAULT_PROJECT_ID, scope: CommunityPolicyScope = 'combined', refreshAll = false) {
     const engine = this.resolveHost(id)?.policyEngine
     if (!engine) return { ok: false, error: '策略引擎未就绪' }
-    return engine.pullCommunity(source => this.saveCommunitySource(source),
-      yaml => this.broadcastCommunityPolicyYaml(yaml, undefined, id, 'git'))
+    const source = this.sharedSources[scope]
+    if (!source?.repo) return { ok: false, error: '请先配置社区仓库' }
+    const generations = this.communityGenerationByScope
+    const gen = ++generations[scope]
+    const { service, business } = generations
+    return engine.pullCommunity(source => this.saveCommunitySource(source, scope),
+      yaml => this.broadcastCommunityPolicyYaml(yaml, undefined, id, 'git', scope, refreshAll), scope,
+      () => gen === generations[scope] && engine === this.resolveHost(id)?.policyEngine
+        && (scope !== 'combined' || (service === generations.service && business === generations.business)),
+      refreshAll, source)
   }
 
   private loadRegistry(): CommunityProject[] {
@@ -336,7 +396,9 @@ export class CommunityManager {
       : undefined
 
     const extraPolicyOpts = {
-      ...(this.communityPolicyYaml.trim() ? { initialCommunityYaml: this.communityPolicyYaml } : {}),
+      initialCommunityYaml: this.layers.combinedYaml,
+      initialCommunityLayers: project.id !== DEFAULT_PROJECT_ID || Object.keys(this.layers).length ? this.layers : undefined,
+      initialCommunitySources: project.id !== DEFAULT_PROJECT_ID || Object.keys(this.sharedSources).length ? this.sharedSources : undefined,
       ...(project.id !== DEFAULT_PROJECT_ID ? { isChildRuntime: true } : {}),
       ...(forwardPrimaryRelay ? { forwardPrimaryRelay } : {}),
     }
@@ -349,7 +411,6 @@ export class CommunityManager {
         ...(project.id !== DEFAULT_PROJECT_ID ? { serviceName: `orchestrator:${project.id}:${++this.spawnSeq}`, beforeInit } : {}),
       })
     this.runtimes.set(project.id, runtime)
-    if (this.sharedSource) this.resolveHost(project.id)?.policyEngine?.setCommunitySource(this.sharedSource)
 
     if (project.id === DEFAULT_PROJECT_ID) {
       // Cordis source plugins (e.g. dsh-superagent-github / dsh-superagent-gitcode) mount AFTER the
@@ -453,14 +514,23 @@ export class CommunityManager {
     if (primary && primary.enabled) {
       const rt = this.spawnRuntime(primary)
       await rt.ready
-      // Migrate existing single-repo community-policy.yaml from default SQLite into shared <rootStateDir>/community-policy.yaml.
-      if (!this.communityPolicyYaml.trim()) {
-        const persisted = rt.store?.get?.(KV.policyEngine.communityYaml)?.trim()
-        if (persisted) {
-          try {
-            parseCommunityPolicyYaml(persisted)
-            this.saveSharedCommunityPolicyYaml(persisted)
-          } catch { /* ignore invalid legacy yaml */ }
+      // Only the primary can migrate a pre-manager SQLite installation.
+      if (!Object.keys(this.layers).length) {
+        let migrated: CommunityPolicyLayers = {}
+        for (const scope of communityScopes) {
+          const yaml = rt.store?.get?.(communityKeys[scope].yaml)
+          if (yaml?.trim()) migrated = replaceCommunityLayer(migrated, scope, yaml)
+        }
+        if (Object.keys(migrated).length) {
+          compileCommunityBaselineFromLayers(migrated)
+          this.persistLayers(migrated)
+        }
+      }
+      if (!Object.keys(this.sharedSources).length) {
+        for (const scope of communityScopes) {
+          if (this.dual && scope === 'combined') continue
+          const source = rt.store?.get?.(communityKeys[scope].source)
+          if (source) this.saveCommunitySource(source, scope)
         }
       }
     }
@@ -484,6 +554,8 @@ export class CommunityManager {
     expectedRevision?: number,
     originProjectId: string = DEFAULT_PROJECT_ID,
     sourceKind: 'imported' | 'git' = 'imported',
+    scope: CommunityPolicyScope = 'combined',
+    refreshAll = false,
   ): {
     readonly ok: boolean
     readonly errorCode?: 'REVISION_CONFLICT' | 'VALIDATION_FAILED'
@@ -492,9 +564,10 @@ export class CommunityManager {
     readonly effective?: PolicyEffectiveView
     readonly propagatedProjects?: readonly string[]
   } {
-    // 1. Validate YAML syntax & schema before mutating any repository.
+    // Synchronous commit point: rebase the completed read on the latest other layer.
+    const layers = replaceCommunityLayer(this.layers, scope, yamlText, refreshAll)
     try {
-      parseCommunityPolicyYaml(yamlText)
+      compileCommunityBaselineFromLayers(layers)
     } catch (err) {
       return { ok: false, errorCode: 'VALIDATION_FAILED', error: err instanceof Error ? err.message : String(err) }
     }
@@ -510,35 +583,36 @@ export class CommunityManager {
       }
     }
 
-    const previous = this.communityPolicyYaml
-    const previousSource = this.sharedSource
     const propagated: string[] = []
-    const undo: Array<() => void> = []
-    const files = [this.communityPolicyPath, this.sourceFile].map(path => ({
-      path, text: existsSync(path) ? readFileSync(path, 'utf8') : undefined,
-    }))
+    const undo = this.captureSharedState([...Object.values(this.layerFiles), this.sourceFile, this.sourcesFile])
     try {
-      const engines = [...this.runtimes.keys()].map(id => ({ id, engine: this.resolveHost(id)?.policyEngine }))
-      for (const { engine } of engines) engine?.previewCommunity(yamlText)
-      for (const { engine } of engines) if (engine) undo.push(engine.communityRollback())
-      for (const { id, engine } of engines) {
+      const engines = [...this.runtimes.keys()].map(id => {
+        const engine = this.resolveHost(id)?.policyEngine
+        const prepared = engine?.previewCommunity(yamlText, undefined, scope, layers, refreshAll)
+        return { id, engine, prepared }
+      })
+      for (const { id, engine } of engines) if (engine) undo.projects.push({ id, restore: engine.communityRollback() })
+      for (const { id, engine, prepared } of engines) {
         if (!engine) continue
-        const res = engine.updateCommunityPolicyYaml(yamlText, undefined, sourceKind)
-        if (!res.ok) throw new Error(res.error)
+        const res = engine.updateCommunityPolicyYaml(yamlText, undefined, sourceKind, scope, prepared, this.sharedSources[scope])
+        if (!res.ok) throw new Error(id + ' · ' + res.error)
         propagated.push(id)
       }
-      this.saveSharedCommunityPolicyYaml(yamlText)
-      if (originHost?.policyEngine) this.saveCommunitySource(originHost.policyEngine.communitySource())
-    } catch (err) {
-      for (const rollback of undo.reverse()) rollback()
-      this.communityPolicyYaml = previous
-      this.sharedSource = previousSource
-      for (const { path, text } of files) {
-        if (text === undefined) {
-          if (existsSync(path)) unlinkSync(path)
-        } else if (!existsSync(path) || readFileSync(path, 'utf8') !== text) replaceFile(path, text)
+      this.persistLayers(layers)
+      if (scope === 'combined' && !refreshAll) {
+        this.sharedSources = {}
+        if (existsSync(this.sourcesFile)) unlinkSync(this.sourcesFile)
+      } else if (layers.serviceYaml && layers.businessYaml) {
+        this.sharedSources = { ...this.sharedSources, combined: undefined }
+        if (existsSync(this.sourceFile)) unlinkSync(this.sourceFile)
       }
-      return { ok: false, errorCode: 'VALIDATION_FAILED', error: String(err) }
+      const source = originHost?.policyEngine?.communitySource(scope)
+      if (source) {
+        if (scope === 'combined') this.saveCommunitySource(source)
+        else this.saveCommunitySource(source, scope)
+      }
+    } catch (err) {
+      return { ok: false, errorCode: 'VALIDATION_FAILED', error: undo.rollback(err) }
     }
     return {
       ok: true,
@@ -553,7 +627,7 @@ export class CommunityManager {
    * from each running repository's protected branch in parallel.
    */
   async refreshAllBaselines(origin = DEFAULT_PROJECT_ID): Promise<{
-    readonly communitySync?: { ok: boolean; error?: string }
+    readonly communitySync?: CommunitySync
     readonly items: ReadonlyArray<{
       readonly id: string
       readonly repoKey: string
@@ -564,7 +638,8 @@ export class CommunityManager {
       readonly error?: string
     }>
   }> {
-    const communitySync = this.sharedSource?.repo ? await this.pullCommunity(origin) : undefined
+    const engine = this.resolveHost(origin)?.policyEngine
+    const communitySync = await engine?.refreshCommunitySources(scope => this.pullCommunity(origin, scope, true), this.sharedSources)
     const entries = [...this.runtimes.entries()]
     const nested = await Promise.all(entries.map(async ([id, rt]) => {
       const engine = rt.policyEngine ?? (typeof rt.httpHost === 'function' ? rt.httpHost()?.policyEngine : undefined)
@@ -762,10 +837,7 @@ export class CommunityManager {
             }
           }
           store.saveSettings({ ...base, sources: clonedSources })
-          // Inherit shared community-level L-Org policy and, when cloning, also copy Policy Engine mode/gate3/overlay.
-          if (this.communityPolicyYaml.trim()) {
-            store.set(KV.policyEngine.communityYaml, this.communityPolicyYaml)
-          }
+          // Inject the authoritative shared layers at runtime, including explicitly absent layers.
           if (sourceRt) {
             const srcMode = sourceRt.store.get(KV.policyEngine.sourceMode)
             const srcGate3 = sourceRt.store.get(KV.policyEngine.gate3Enforced)

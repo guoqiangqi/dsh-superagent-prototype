@@ -43,6 +43,7 @@ export interface PolicyDecisionRequest {
   readonly ticketTakenOver?: boolean
   readonly repoPolicyPath?: string
   readonly communityPolicyPath?: string
+  readonly protectedPolicyPaths?: readonly string[]
   readonly toolName?: string
   readonly toolArguments?: unknown
 }
@@ -202,6 +203,7 @@ export function evaluatePolicyDecision(
     const toolDecision = evaluateMonotonicToolGuard({
       repoPolicyPath: request.repoPolicyPath,
       communityPolicyPath: request.communityPolicyPath,
+      protectedPolicyPaths: request.protectedPolicyPaths,
       toolName: request.toolName,
       arguments: request.toolArguments,
       takenOver: request.ticketTakenOver,

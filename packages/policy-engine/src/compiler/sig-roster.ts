@@ -51,6 +51,8 @@ export interface ParsedSigInfo {
 export interface SigRosterBundle {
   readonly sourceRepo: string
   readonly sourceBranch: string
+  readonly sigsDir?: string
+  readonly orgInfoPath?: string
   readonly rosterCommitSha: string
   readonly orgMaintainers: readonly string[]
   readonly sigs: readonly ParsedSigInfo[]

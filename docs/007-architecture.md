@@ -439,6 +439,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/plugins/feishu-watch/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/plugins/feishu-watch/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
+| `src/client/composer-resize.ts` | Vertical resize handle and compact layout for the chat composer |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |

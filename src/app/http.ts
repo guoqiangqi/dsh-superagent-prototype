@@ -321,14 +321,26 @@ async function reviewCriterion(engine: PolicyEngineBridge | undefined,
 
 type CommunityRoutes = Partial<Pick<CommunityManager, 'broadcastCommunityPolicyYaml' | 'refreshAllBaselines' | 'saveCommunitySource' | 'pullCommunity'>>
 
+const Scope = z.enum(['combined', 'service', 'business']).optional()
+const ScopedLocation = z.lazy(() => CommunityLocation.extend({ scope: Scope }))
+const CommunityPull = z.union([ScopedLocation, z.object({ scope: Scope }).strict()])
+const CommunityUpdate = z.object({
+  yaml: z.string().max(256 * 1024),
+  expectedRevision: z.number().int().positive().optional(),
+  scope: Scope,
+}).strict()
+
 function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string): Routes {
   const { store } = runtime
-  const saveLocation = (input: unknown) => {
-    const location = CommunityLocation.parse(input)
-    const { sourceKind, syncedAt } = runtime.policyEngine!.communitySource()
-    const source = { ...location, sourceKind, syncedAt }
-    if (manager?.saveCommunitySource) manager.saveCommunitySource(source)
-    else runtime.policyEngine!.setCommunitySource(source)
+  const saveLocation = ({ scope, ...location }: z.infer<typeof ScopedLocation>) => {
+    const previous = runtime.policyEngine!.communitySource(scope)
+    const { sourceKind, syncedAt, repo, path, branch } = previous
+    const lastApplied = previous.lastApplied ?? (sourceKind === 'git' && repo ? { repo, path, branch } : undefined)
+    const source = { ...location, sourceKind, syncedAt, lastApplied }
+    if (manager?.saveCommunitySource) {
+      if (scope) manager.saveCommunitySource(source, scope)
+      else manager.saveCommunitySource(source)
+    } else runtime.policyEngine!.setCommunitySource(source, scope)
     return source
   }
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -475,23 +487,25 @@ function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string
       const engine = runtime.policyEngine
       if (!engine) throw new RouteError(404, 'Policy engine is not mounted')
       const req = z.object({ yaml: z.string().max(256 * 1024), repoKey: z.string().trim().min(1).max(200).optional(),
-        level: z.enum(['community', 'repo']).optional() }).parse(await body(512 * 1024))
+        level: z.enum(['community', 'community-service', 'community-business', 'repo']).optional() }).parse(await body(512 * 1024))
       const key = req.repoKey ? boundRepo(engine, req.repoKey) : undefined
-      if (req.level !== 'community') return engine.validateCandidateYaml(req.yaml, key)
+      if (!req.level || req.level === 'repo') return engine.validateCandidateYaml(req.yaml, key)
       try {
-        const { policy, standardYaml } = engine.previewCommunity(req.yaml, key)
+        const { policy, standardYaml } = engine.previewCommunity(req.yaml, key,
+          req.level === 'community-service' ? 'service' : req.level === 'community-business' ? 'business' : 'combined')
         return { valid: true, errors: [], warnings: policy.warnings, previewSnapshot: policy.snapshot, previewYaml: exportPolicyYaml(policy), standardYaml }
       } catch (err) { return { valid: false, errors: [String(err)], warnings: [] } }
     },
     'PUT policy/community-source': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
-      return { ok: true, source: saveLocation(await body()) }
+      return { ok: true, source: saveLocation(ScopedLocation.parse(await body())) }
     },
     'POST policy/pull-community': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
-      const input = await body()
-      if (input && Object.keys(input).length) saveLocation(input)
-      return manager?.pullCommunity ? manager.pullCommunity(projectId) : runtime.policyEngine!.pullCommunity()
+      const input = CommunityPull.parse((await body()) ?? {})
+      if ('path' in input) saveLocation(input)
+      return manager?.pullCommunity ? manager.pullCommunity(projectId, input.scope)
+        : runtime.policyEngine!.pullCommunity(undefined, undefined, input.scope)
     },
     'PUT policy/repo-path': async ({ body, operator }) => {
       const req = z.object({ repoKey: z.string().optional(), policyPath: z.string().max(300).refine(isSafeRepoPolicyPath),
@@ -531,11 +545,9 @@ function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string
     },
     'PUT policy/community': async ({ body, operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
-      const req = z.object({
-        yaml: z.string().max(256 * 1024),
-        expectedRevision: z.number().int().positive().optional(),
-      }).parse(await body(512 * 1024))
-      return runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision)
+      const req = CommunityUpdate.parse(await body(512 * 1024))
+      return req.scope ? runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision, 'imported', req.scope)
+        : runtime.policyEngine!.updateCommunityPolicyYaml(req.yaml, req.expectedRevision)
     },
     'POST policy/refresh': async ({ body, operator }) => {
       // Only the server can identify the protected baseline; never load a caller-selected PR ref.
@@ -555,7 +567,7 @@ function routes(runtime: HttpHost, manager?: CommunityRoutes, projectId?: string
     },
     'POST policy/refresh-all': async ({ operator }) => {
       requirePolicyAccess('policy.edit.org', operator)
-      const communitySync = runtime.policyEngine!.communitySource().repo ? await runtime.policyEngine!.pullCommunity() : undefined
+      const communitySync = await runtime.policyEngine!.refreshCommunitySources()
       const bindings = runtime.policyEngine!.boundRepoBindings()
       if (bindings.length > 1) {
         const items = await Promise.all(bindings.map(async b => {
@@ -1104,11 +1116,10 @@ export function registerCommunityHttp(
           if (!host.policyEngine) throw new RouteError(404, 'Policy engine is not mounted')
           const decision = host.policyEngine.checkPanelAccess('policy.edit.org', operator)
           if (!decision.allowed) throw new RouteError(403, decision.reason)
-          const parsed = z.object({
-            yaml: z.string().max(256 * 1024),
-            expectedRevision: z.number().int().positive().optional(),
-          }).parse(await body(512 * 1024))
-          json(res, 200, manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
+          const parsed = CommunityUpdate.parse(await body(512 * 1024))
+          json(res, 200, parsed.scope
+            ? manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId, 'imported', parsed.scope)
+            : manager.broadcastCommunityPolicyYaml(parsed.yaml, parsed.expectedRevision, projectId))
           return
         }
         // Multi-repo GitOps sync: Manager pulls `.community-workflow/policy.yaml` across ALL running repositories.

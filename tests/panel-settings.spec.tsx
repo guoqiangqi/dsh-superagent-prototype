@@ -322,3 +322,32 @@ it('policy center splits cleanly into two top sections (Rule Config & Decision B
   expect(text()).toContain(zh.policyCenterDecisionLogTitle)
   expect(document.querySelector(`select[aria-label="${zh.policyCenterInspectRepoLabel}"]`)).toBeTruthy()
 })
+
+it('uses the returned revision after a failed repository path change', async () => {
+  await mount()
+  await click(tab(zh['tab.policy-center']))
+  await type(field<HTMLInputElement>('仓库 YAML 路径'), 'missing.yaml')
+  await click(document.querySelector<HTMLElement>('[data-source="repo"] button')!)
+  expect(text()).toContain('file missing')
+  await click(find(zh.policyCenterTabYaml, 'button'))
+  await click(find('导入当前仓库', 'button'))
+  expect(server.requests.find(r => r.path === 'policy/import-repo-yaml')?.body).toMatchObject({ expectedRevision: 87 })
+})
+
+it('sends independent source scopes and validates each community editor', async () => {
+  await mount()
+  await click(tab(zh['tab.policy-center']))
+  expect(all('.dt-policy-source').map(row => row.getAttribute('data-source'))).toEqual(['service', 'business', 'repo'])
+  for (const [scope, name, repo] of [['service', '服务', 'cann/infrastructure'], ['business', '业务', 'cann/community']] as const) {
+    await type(field<HTMLInputElement>(name + '层仓库'), repo)
+    await click(document.querySelector<HTMLElement>('[data-source="' + scope + '"] button')!)
+    expect(server.requests.filter(r => r.path === 'policy/pull-community').at(-1)?.body).toMatchObject({ scope, repo })
+  }
+  await click(find(zh.policyCenterTabYaml, 'button'))
+  for (const [scope, name] of [['service', '服务'], ['business', '业务']]) {
+    await click(find('校验' + name + ' YAML', 'button'))
+    expect(server.requests.filter(r => r.path === 'policy/validate').at(-1)?.body).toMatchObject({ level: 'community-' + scope })
+    await click(find('导入' + name + '层并广播', 'button'))
+    expect(server.requests.filter(r => r.path === 'policy/community').at(-1)?.body).toMatchObject({ scope })
+  }
+})

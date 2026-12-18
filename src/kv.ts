@@ -1,9 +1,16 @@
+import type { CommunityPolicyScope } from '@community-workflows/policy-engine'
+
+export type CommunitySources = Partial<Record<CommunityPolicyScope, CommunitySource>>
+export type CommunitySyncResult = { ok: boolean; error?: string }
+export type CommunitySync = CommunitySyncResult & Partial<Record<CommunityPolicyScope, CommunitySyncResult>>
+
 export interface CommunitySource {
   repo?: string
   branch?: string
   path: string
   sourceKind: 'git' | 'imported' | 'builtin'
   syncedAt?: string
+  lastApplied?: { repo: string; branch?: string; path: string }
   error?: string
 }
 
@@ -132,7 +139,12 @@ export const KV = {
   /** Policy Engine: authoritative source mode, community-level L-Org YAML, persisted panel overlay YAML, Gate ③ enforcement switch, feature flags, and optimistic revision counter. */
   policyEngine: {
     sourceMode: record<'sa-panel' | 'hybrid' | 'repo-strict'>('policy-engine-source-mode'),
+    communityServiceYaml: record<string>('policy-engine-community-service-yaml'),
+    communityBusinessYaml: record<string>('policy-engine-community-business-yaml'),
+    communityServiceSource: record<CommunitySource>('policy-engine-community-service-source'),
+    communityBusinessSource: record<CommunitySource>('policy-engine-community-business-source'),
     communitySource: record<CommunitySource>('policy-engine-community-source'),
+    lastAppliedRepoPolicyPath: record<Record<string, string>>('policy-engine-last-applied-repo-policy-path'),
     repoYamlPaths: record<Record<string, string>>('policy-engine-repo-yaml-paths'),
     importedRepoYamls: record<Record<string, { yaml: string; importedAt: string; operatorLogin: string }>>('policy-engine-imported-repo-yamls'),
     communityYaml: record<string>('policy-engine-community-yaml'),
@@ -143,3 +155,10 @@ export const KV = {
     revision: record<number>('policy-engine-revision'),
   },
 }
+
+export const communityKeys = {
+  combined: { yaml: KV.policyEngine.communityYaml, source: KV.policyEngine.communitySource },
+  service: { yaml: KV.policyEngine.communityServiceYaml, source: KV.policyEngine.communityServiceSource },
+  business: { yaml: KV.policyEngine.communityBusinessYaml, source: KV.policyEngine.communityBusinessSource },
+}
+export const communityScopes = ['combined', 'service', 'business'] as const

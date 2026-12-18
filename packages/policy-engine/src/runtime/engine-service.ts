@@ -62,6 +62,8 @@ import { InMemoryCircuitBreaker } from './circuit-breaker.ts'
 import { RepoPolicyPaths, type ProtectedBaselineReader } from './loader.ts'
 import { InMemoryPolicyStateStore, type PolicyStateStore } from './state-store.ts'
 
+export class RosterRefreshError extends Error {}
+
 export interface BaselineSourceFetcher {
   readonly reader?: ProtectedBaselineReader
   readonly loadExternalRosterFile?: (ref: string) => Promise<string | undefined>
@@ -196,6 +198,7 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
 
     this.panelOverlayByRepo.set(this.defaultRepoKey, options.initialPanelOverlay)
     if (this.restoreProtectedBaseline(this.defaultRepoKey)) return
+    const initialSig = this.matchingRoster(this.orgBaseline, options.initialRepoPolicy, options.initialSigRosterBundle, true)
     const initialCompiled = compilePolicy({
       repoKey: this.defaultRepoKey,
       targetBranch: this.defaultBranch,
@@ -205,14 +208,14 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
       panelOverlay: options.initialPanelOverlay,
       ownersFilesContent: options.initialOwnersFilesContent,
       externalRosterFilesContent: options.initialExternalRosterFilesContent,
-      sigRosterBundle: options.initialSigRosterBundle,
+      sigRosterBundle: initialSig,
       orgBaseline: this.orgBaseline,
     })
 
     this.compiledByRepo.set(this.defaultRepoKey, initialCompiled)
     this.ownersContentByRepo.set(this.defaultRepoKey, options.initialOwnersFilesContent)
     this.externalRosterByRepo.set(this.defaultRepoKey, options.initialExternalRosterFilesContent)
-    this.sigBundleByRepo.set(this.defaultRepoKey, options.initialSigRosterBundle)
+    this.sigBundleByRepo.set(this.defaultRepoKey, initialSig)
     this.compiler.seedLastKnownGood(this.defaultRepoKey, initialCompiled)
     this.persistSnapshot(this.defaultRepoKey, initialCompiled)
   }
@@ -221,35 +224,53 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
     return repoKey ?? this.defaultRepoKey
   }
 
+  private matchingRoster(org: LOrgBaseline, parsed: AnyRepoPolicyInput | undefined, sig?: SigRosterBundle, initial = false) {
+    if (!sig) return undefined
+    const roster = resolveCommunityRoster(org, normalizePolicyInput(parsed).v2.service?.rbac)
+    const fallback = org.defaultRosterConfig
+    const repo = (roster?.repo ?? fallback.repo).toLowerCase()
+    if ((!roster && !initial) || roster?.enabled === false || !org.allowedRosterRepos.some(r => r.toLowerCase() === repo)
+      || sig.sourceRepo.toLowerCase() !== repo || sig.sourceBranch !== (roster?.branch ?? fallback.branch)
+      || ((!initial || sig.sigsDir !== undefined) && sig.sigsDir !== (roster?.sigs_dir ?? fallback.sigsDir))
+      || ((!initial || sig.orgInfoPath !== undefined) && sig.orgInfoPath !== (roster?.org_info_path ?? fallback.orgInfoPath))) return undefined
+    return sig
+  }
+
   private restoreProtectedBaseline(repoKey: string): CompiledPolicy | undefined {
     if (this.sourceMode === 'sa-panel') return undefined
     try {
       const saved = this.stateStore.getLatestSnapshot(repoKey)
       const baseline = saved?.baseline
       if (!saved || !baseline || saved.repoKey !== repoKey) return undefined
+      const repoPolicy = baseline.yaml === undefined ? undefined : parsePolicyYaml(baseline.yaml)
+      const sig = this.matchingRoster(this.orgBaseline, repoPolicy, baseline.sig)
       const compiled = compilePolicy({
         repoKey, targetBranch: saved.snapshot.targetBranch, baselineCommitSha: saved.snapshot.baselineCommitSha,
-        repoPolicy: baseline.yaml === undefined ? undefined : parsePolicyYaml(baseline.yaml),
+        repoPolicy,
         panelOverlay: this.panelOverlayByRepo.get(repoKey), sourceMode: this.sourceMode,
         ownersFilesContent: baseline.owners, externalRosterFilesContent: baseline.externalRoster,
-        sigRosterBundle: baseline.sig, orgBaseline: this.orgBaseline,
+        sigRosterBundle: sig, orgBaseline: this.orgBaseline,
       })
       this.repoYamlByRepo.set(repoKey, baseline.yaml)
       this.ownersContentByRepo.set(repoKey, baseline.owners)
       this.externalRosterByRepo.set(repoKey, baseline.externalRoster)
-      this.sigBundleByRepo.set(repoKey, baseline.sig)
+      this.sigBundleByRepo.set(repoKey, sig)
       this.compiledByRepo.set(repoKey, compiled)
       this.compiler.seedLastKnownGood(repoKey, compiled)
+      if (baseline.sig && !sig) {
+        // A failed cache rewrite must not discard an already recompiled repository policy.
+        try { this.persistSnapshot(repoKey, compiled) } catch { /* Recheck the old snapshot on the next boot. */ }
+      }
       return compiled
     } catch { return undefined }
   }
 
   private persistSnapshot(repoKey: string, compiled: CompiledPolicy): void {
-    this.saveSnapshot(repoKey, compiled, this.repoYamlByRepo.get(repoKey))
+    this.saveSnapshot(repoKey, compiled, this.repoYamlByRepo.get(repoKey), this.sigBundleByRepo.get(repoKey))
     this.stateStore.saveCompiledLkg?.(repoKey, compiled)
   }
 
-  private saveSnapshot(repoKey: string, compiled: CompiledPolicy, yaml?: string): void {
+  private saveSnapshot(repoKey: string, compiled: CompiledPolicy, yaml: string | undefined, sig: SigRosterBundle | undefined): void {
     const owners = this.ownersContentByRepo.get(repoKey)
     const roster = this.externalRosterByRepo.get(repoKey)
     this.stateStore.saveSnapshot({
@@ -257,7 +278,7 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
       snapshot: compiled.snapshot,
       effectiveYaml: exportPolicyYaml(compiled),
       ...(yaml !== undefined || this.repoYamlByRepo.has(repoKey) ? { baseline: {
-        yaml, sig: this.sigBundleByRepo.get(repoKey),
+        yaml, sig,
         owners: owners instanceof Map ? Object.fromEntries(owners) : owners,
         externalRoster: roster instanceof Map ? Object.fromEntries(roster) : roster,
       } } : {}),
@@ -489,7 +510,8 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
 
       return Object.freeze({
         compiled: compiledResult.policy,
-        usedFallback: compiledResult.usedFallback || !!fetched.retainedImport,
+        usedFallback: compiledResult.usedFallback || !!fetched.retainedImport || !!fetched.rosterError,
+        ...(fetched.rosterError ? { error: fetched.rosterError } : {}),
         ...(fetched.retainedImport ? { error: new Error('远端未找到 ' + this.getRepoPolicyPath(req.repoKey) + '，保留本地导入') } : {}),
         changed: changedDomains.length > 0,
         changedDomains,
@@ -555,6 +577,7 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
 
   private async fetchBaselineMaterials(req: PolicyRefreshRequest): Promise<{
     readonly retainedImport?: boolean
+    readonly rosterError?: RosterRefreshError
     readonly yamlText?: string
     readonly ownersFilesContent?: Map<string, string>
     readonly externalRosterFilesContent?: Map<string, string>
@@ -610,15 +633,22 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
       }
     }
 
-    const sigRosterBundle = fetcher.loadSigRosterBundle
-      ? await fetcher.loadSigRosterBundle(req)
-      : this.sigBundleByRepo.get(req.repoKey)
-
+    let sigRosterBundle = this.sigBundleByRepo.get(req.repoKey)
+    let rosterError: RosterRefreshError | undefined
+    if (fetcher.loadSigRosterBundle) {
+      try {
+        // An empty response revokes grants. Only a failed read can fall back to the verified snapshot.
+        sigRosterBundle = await fetcher.loadSigRosterBundle(req)
+      } catch (cause) {
+        rosterError = new RosterRefreshError('名册读取失败，已降级运行 · ' + String(cause), { cause })
+      }
+    }
     return {
       yamlText,
       ownersFilesContent: fetcher.reader ? ownersFilesContent : undefined,
       externalRosterFilesContent: fetcher.loadExternalRosterFile ? externalRosterFilesContent : undefined,
-      sigRosterBundle,
+      rosterError,
+      sigRosterBundle: this.matchingRoster(this.orgBaseline, parsed, sigRosterBundle),
     }
   }
 
@@ -647,7 +677,7 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
     const key = this.resolveRepoKey(repoKey)
     try {
       if (!yamlText.trim()) throw new Error('仓库策略不能为空')
-      const preview = this.compileCandidate(key, yamlText, this.orgBaseline)
+      const { policy: preview } = this.compileCandidate(key, yamlText, this.orgBaseline)
       return Object.freeze({
         valid: true,
         errors: Object.freeze([]),
@@ -677,19 +707,17 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
   private compileCandidate(key: string, yaml: string | undefined, org: LOrgBaseline, materials?: Awaited<ReturnType<PolicyEngineCore['readRosters']>>) {
     const current = this.getCompiled(key).snapshot
     const parsed = yaml === undefined ? undefined : parsePolicyYaml(yaml)
-    const sig = materials?.sigRosterBundle ?? this.sigBundleByRepo.get(key)
-    const roster = resolveCommunityRoster(org, normalizePolicyInput(parsed).v2.service?.rbac)
-    const expectedRepo = roster?.repo ?? org.defaultRosterConfig.repo
+    const sig = this.matchingRoster(org, parsed, materials ? materials.sigRosterBundle : this.sigBundleByRepo.get(key))
     const candidate = compilePolicy({
       repoKey: key, targetBranch: current.targetBranch, baselineCommitSha: current.baselineCommitSha,
       repoPolicy: parsed, sourceMode: yaml && this.sourceMode === 'sa-panel' ? 'hybrid' : this.sourceMode,
       panelOverlay: this.panelOverlayByRepo.get(key), orgBaseline: org,
       ownersFilesContent: materials?.ownersFilesContent ?? this.ownersContentByRepo.get(key),
       externalRosterFilesContent: materials?.externalRosterFilesContent ?? this.externalRosterByRepo.get(key),
-      sigRosterBundle: sig?.sourceRepo.toLowerCase() === expectedRepo.toLowerCase() ? sig : undefined,
+      sigRosterBundle: sig,
     })
     this.validateCompiled?.(candidate)
-    return candidate
+    return { policy: candidate, sig }
   }
 
   importRepoYaml(input: { repoKey?: string; yamlText: string; sourceKind?: 'git' | 'imported' },
@@ -698,13 +726,14 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
     const key = this.resolveRepoKey(input.repoKey)
     if (!input.yamlText.trim()) throw new Error('仓库策略不能为空')
     const previous = this.getCompiled(key)
-    const next = this.compileCandidate(key, input.yamlText, this.orgBaseline)
-    const save = () => this.saveSnapshot(key, next, input.yamlText)
+    const { policy: next, sig } = this.compileCandidate(key, input.yamlText, this.orgBaseline)
+    const save = () => this.saveSnapshot(key, next, input.yamlText, sig)
     if (persist) persist(next, save)
     else save()
     this.invalidate(key)
     if (input.sourceKind === 'git') this.imported.delete(key)
     else this.imported.add(key)
+    this.sigBundleByRepo.set(key, sig)
     this.repoYamlByRepo.set(key, input.yamlText)
     this.compiledByRepo.set(key, next)
     this.compiler.seedLastKnownGood(key, next)
@@ -727,11 +756,12 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
     const { targetBranch, baselineCommitSha } = this.getSnapshot(key)
     const materials = await this.readRosters({ repoKey: key, targetBranch, baselineCommitSha }, yaml)
     if (this.generations.get(key) !== gen || this.getRepoYaml(key) !== yaml) return
-    const next = this.compileCandidate(key, yaml, this.orgBaseline, materials)
+    const { policy: next, sig } = this.compileCandidate(key, yaml, this.orgBaseline, materials)
     if (materials.ownersFilesContent) this.ownersContentByRepo.set(key, materials.ownersFilesContent)
     if (materials.externalRosterFilesContent) this.externalRosterByRepo.set(key, materials.externalRosterFilesContent)
-    if (materials.sigRosterBundle) this.sigBundleByRepo.set(key, materials.sigRosterBundle)
+    this.sigBundleByRepo.set(key, sig)
     this.publish(key, this.getCompiled(key), next)
+    if (materials.rosterError) throw materials.rosterError
   }
 
   applyPanelPatch(input: {
@@ -830,19 +860,23 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
    * Hot-reloads community-level `L-Org` baseline from `community-policy.yaml`
    * and recompiles all tracked repositories atomically, emitting P4 `onPolicyChanged` events.
    */
-  previewOrgBaseline(communityYamlText: string) {
-    const nextOrg = parseCommunityPolicyYaml(communityYamlText, DEFAULT_L_ORG_BASELINE)
+  previewOrgBaseline(input: string | LOrgBaseline) {
+    const nextOrg = typeof input === 'string' ? parseCommunityPolicyYaml(input) : input
+    const rosters = new Map<string, SigRosterBundle | undefined>()
     const policies = new Map<string, CompiledPolicy>()
     for (const key of this.compiledByRepo.keys()) {
-      policies.set(key, this.compileCandidate(key, this.getRepoYaml(key), nextOrg))
+      const { policy, sig } = this.compileCandidate(key, this.getRepoYaml(key), nextOrg)
+      policies.set(key, policy)
+      rosters.set(key, sig)
     }
-    return { nextOrg, policies }
+    return { nextOrg, policies, rosters }
   }
 
   captureCommunityRollback(): () => void {
     const org = this.orgBaseline
     const compiler = this.compiler
     const policies = new Map(this.compiledByRepo)
+    const rosters = new Map(this.sigBundleByRepo)
     return () => {
       this.orgBaseline = org
       this.compiler = compiler
@@ -850,10 +884,21 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
         const previous = this.compiledByRepo.get(key)
         if (previous === compiled) continue
         this.invalidate(key)
+        this.sigBundleByRepo.set(key, rosters.get(key))
         this.compiledByRepo.set(key, compiled)
         this.persistSnapshot(key, compiled)
         this.emitPolicyChange(key, previous, compiled)
       }
+    }
+  }
+
+  commitOrgBaseline({ nextOrg, policies, rosters }: ReturnType<PolicyEngineCore['previewOrgBaseline']>) {
+    this.orgBaseline = nextOrg
+    this.compiler = new SafePolicyCompiler(nextOrg)
+    for (const [key, next] of policies) {
+      this.invalidate(key)
+      this.sigBundleByRepo.set(key, rosters.get(key))
+      this.publish(key, this.getCompiled(key), next)
     }
   }
 
@@ -863,14 +908,9 @@ export class PolicyEngineCore extends RepoPolicyPaths implements PolicyEnginePor
     readonly error?: string
   } {
     try {
-      const { nextOrg, policies } = this.previewOrgBaseline(communityYamlText)
-      this.orgBaseline = nextOrg
-      this.compiler = new SafePolicyCompiler(nextOrg)
-      for (const [key, next] of policies) {
-        this.invalidate(key)
-        this.publish(key, this.getCompiled(key), next)
-      }
-
+      const preview = this.previewOrgBaseline(communityYamlText)
+      this.commitOrgBaseline(preview)
+      const { nextOrg } = preview
       return Object.freeze({ ok: true, orgBaseline: nextOrg })
     } catch (err) {
       return Object.freeze({

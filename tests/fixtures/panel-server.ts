@@ -312,6 +312,16 @@ const ticketOf = (id: string) =>
   [...server.tickets.open, ...server.person, ...server.tickets.ended].find(ticket => ticket.id === id) ?? server.ticketDetails[id]
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
+const communityFields = {
+  communitySources: {
+    service: { path: '.community-workflow/community-service-policy.yaml', sourceKind: 'builtin' },
+    business: { path: '.community-workflow/community-business-policy.yaml', sourceKind: 'builtin' },
+  },
+  communityServiceYaml: 'version: 2\nkind: CommunityServicePolicy\n',
+  communityBusinessYaml: 'version: 2\nkind: CommunityBusinessPolicy\n',
+  communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+} as const
+
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'GET health': { answer: () => ({ ready: true, components: { runtime: 'ready' }, errors: {} }) },
@@ -430,7 +440,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-    communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+    ...communityFields,
     repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
     orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
@@ -449,7 +459,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
     business: {} as never,
     effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-    communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
+    ...communityFields,
     repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
     orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
     warnings: [], activeCircuits: [], pendingDraftCount: 0,
@@ -457,7 +467,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST policy/validate': { body: true, answer: () => ({ valid: true, errors: [], warnings: [] }) },
   'PUT policy/community-source': { body: true, answer: ({ body }) => ({ ok: true, source: { ...body, sourceKind: 'builtin' } }) },
   'POST policy/pull-community': { body: 'optional', answer: () => ({ ok: true }) },
-  'PUT policy/repo-path': { body: true, answer: ({ body }) => ({ ok: body.policyPath !== 'missing.yaml', error: body.policyPath === 'missing.yaml' ? 'file missing' : undefined, effective: ROUTES['GET policy/effective'].answer({ params: {} as never, query: {}, body: undefined as never }) as ApiResponse<'GET policy/effective'> }) },
+  'PUT policy/repo-path': { body: true, answer: ({ body }) => {
+    const effective = ROUTES['GET policy/effective'].answer({ params: {} as never, query: {}, body: undefined as never }) as ApiResponse<'GET policy/effective'>
+    return body.policyPath === 'missing.yaml'
+      ? { ok: false, error: 'file missing', effective: { ...effective, revision: 87 } }
+      : { ok: true, effective }
+  } },
   'POST policy/import-repo-yaml': { body: true, answer: () => ({ ok: true, revision: 2 }) },
   'POST policy/apply-yaml': { body: true, answer: () => ({ ok: true, revision: 2 }) },
   'POST policy/apply-patch': { body: true, answer: () => ({ ok: true, revision: 2 }) },
@@ -478,8 +493,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       service: { rbac: { admins: [], maintainers: [], trustedBots: [], ownersFiles: ['OWNERS'], strictCaseId: true, permissions: {} as never }, ingress: {} as never, egress: {} as never },
       business: {} as never,
       effectiveYaml: 'version: 2\nkind: RepoPolicy\n', communityYaml: 'version: 2\nkind: CommunityPolicy\n',
-      communityPolicy: { path: '.community-workflow/community-policy.yaml', sourceKind: 'builtin' },
-    repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
+      ...communityFields,
+      repoPolicy: { sourceKind: 'git', path: '.community-workflow/policy.yaml', found: true, branch: 'main', commitSha: 'panel:test', syncedAt: '2026-12-08T00:00:00Z', rawYaml: 'version: 2\nkind: RepoPolicy\n' },
       orgBaseline: { communityName: 'default-community', allowedRosterRepos: ['cann/community'], lockedFloors: { floorPlugins: ['intake-guard'], enforceGuardEnabled: true, lockedAdmins: [] } },
       warnings: [], activeCircuits: [], pendingDraftCount: 0,
     },

@@ -22,6 +22,13 @@ import { policyCenterRoute, settingsRoute, type SettingsGroup } from './route.ts
 import { useOptionalSettings } from './settings-kit.tsx'
 
 type EffectiveData = ApiResponse<'GET policy/effective'>
+const yamlNames = { service: '服务', business: '业务', combined: '社区', repo: '仓库' }
+const sourceTitles = {
+  service: '社区服务层 · L-Org / infra (service)',
+  business: '社区业务层 · L-Org / community (business)',
+  repo: '代码仓库级 · L-Repo',
+}
+type YamlTarget = keyof typeof yamlNames
 type AuditData = ApiResponse<'GET policy/audit'>
 type CriterionQueue = ApiResponse<'GET policy/criteria'>
 type ValidateData = ApiResponse<'POST policy/validate'>
@@ -411,15 +418,10 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
-  const [communityYaml, setCommunityYaml] = useState('')
-  const [communityRepo, setCommunityRepo] = useState('')
-  const [branch, setBranch] = useState('')
-  const [communityPath, setCommunityPath] = useState('')
+  const [locations, setLocations] = useState<EffectiveData['communitySources']>()
   const [repoPath, setRepoPath] = useState('')
-  const [level, setLevel] = useState<'community' | 'repo'>('repo')
-
-  // YAML workbench
-  const [candidateYaml, setCandidateYaml] = useState('')
+  const [level, setLevel] = useState<YamlTarget>('repo')
+  const [drafts, setDrafts] = useState({ service: '', business: '', combined: '', repo: '' })
   const [validation, setValidation] = useState<ValidateData>()
   const [showYamlDiff, setShowYamlDiff] = useState(false)
 
@@ -474,14 +476,12 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       setAudit(aud)
       setCriteria(pending)
       setProjects(list.items)
-      setCommunityRepo(eff.communityPolicy?.repo ?? '')
-      setBranch(eff.communityPolicy?.branch ?? '')
-      setCommunityPath(eff.communityPolicy?.path ?? '.community-workflow/community-policy.yaml')
+      setLocations(eff.communitySources)
       setRepoPath(eff.repoPolicy.path)
       setValidation(undefined)
       setShowYamlDiff(false)
-      setCandidateYaml(eff.repoPolicy?.rawYaml || eff.effectiveYaml)
-      setCommunityYaml(eff.communityYaml)
+      setDrafts({ combined: eff.communityYaml, service: eff.communityServiceYaml, business: eff.communityBusinessYaml,
+        repo: eff.repoPolicy.rawYaml || eff.effectiveYaml })
     } catch (err) {
       if (request !== requestId.current) return
       setCriteria(undefined)
@@ -544,7 +544,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
         body: { ...patch, ...(effective ? { expectedRevision: effective.revision } : {}) },
       })
       setEffective(next)
-      setCandidateYaml(next.repoPolicy?.rawYaml || next.effectiveYaml)
       setNotice(t('policyCenterSaved'))
       await reload(inspectedProject)
     } catch (err) {
@@ -563,7 +562,6 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       })
       if (res.usedFallback) throw new Error(res.error || '回退上次有效快照')
       setEffective(res.effective)
-      setCandidateYaml(res.effective.repoPolicy?.rawYaml || res.effective.effectiveYaml)
       setNotice(`${t('policyCenterRefreshed')} (${res.changedDomains.join(', ') || '无变更'})`)
       await reload(inspectedProject, undefined, inspectedRepoKey)
     } catch (err) {
@@ -577,20 +575,22 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       const res = await call('POST policy/refresh-all', { project: inspectedProject })
       const found = res.items.filter(item => item.found).length
       const issues = [res.communitySync?.error, ...res.items.map(item => item.error)].filter(Boolean)
-      setNotice([t('policyCenterRefreshAllDone', { count: res.items.length, found }), ...issues].join(' · '))
-      if (!issues.length) await reload(inspectedProject)
+      await reload(inspectedProject)
+      setNotice(t('policyCenterRefreshAllDone', { count: res.items.length, found }))
+      if (issues.length) setError('部分同步失败 · ' + issues.join(' · '))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally { setBusy(false) }
   }
 
   const repoKey = inspectedRepoKey ?? effective?.repoKey
-  const applyYaml = async (org: boolean, yaml: string) => {
+  const applyYaml = async (target: YamlTarget, yaml: string) => {
     setBusy(true); setError(''); setNotice('')
     try {
       const expectedRevision = effective?.revision
-      if (org) {
-        const res = await call('PUT policy/community', { project: inspectedProject, body: { yaml, expectedRevision } })
+      if (target !== 'repo') {
+        const res = await call('PUT policy/community', { project: inspectedProject,
+          body: { yaml, expectedRevision, scope: target === 'combined' ? undefined : target } })
         if (!res.ok) throw new Error(res.error)
         setNotice(res.propagatedProjects?.length
           ? t('policyCenterCommunityPropagated', { count: res.propagatedProjects.length, projects: res.propagatedProjects.join(', ') })
@@ -604,30 +604,35 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     } catch (err) { setError(String(err)) } finally { setBusy(false) }
   }
 
-  const pull = async (org: boolean) => {
+  const pull = async (target: keyof typeof sourceTitles) => {
+    const location = target === 'repo' ? undefined : locations?.[target]
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = org
+      const res = target !== 'repo' && location
         ? await call('POST policy/pull-community', { project: inspectedProject, body: {
-            repo: communityRepo.trim(), branch: branch.trim() || undefined, path: communityPath.trim(),
+            scope: target, repo: location.repo?.trim(), branch: location.branch?.trim() || undefined, path: location.path.trim(),
           } })
         : await call('PUT policy/repo-path', { project: inspectedProject, body: { repoKey, policyPath: repoPath.trim(), refresh: true } })
-      if (!res.ok) throw new Error(res.error)
+      if (!res.ok) {
+        if (target !== 'repo') await reload()
+        else if (res.effective) setEffective(res.effective)
+        throw new Error(res.error)
+      }
       await reload()
-      setNotice(!org && !res.effective?.repoPolicy.found ? '远端未找到仓库 YAML，沿用社区兜底' : '路径已保存，策略已同步')
+      setNotice(target === 'repo' && !res.effective?.repoPolicy.found ? '远端未找到仓库 YAML，沿用社区兜底' : '路径已保存，策略已同步')
     } catch (err) { setError(String(err)) } finally { setBusy(false) }
   }
 
-  const updateText = (org: boolean, text: string) => {
-    if (org) setCommunityYaml(text)
-    else setCandidateYaml(text)
-    setLevel(org ? 'community' : 'repo')
+  const updateText = (target: YamlTarget, text: string) => {
+    setDrafts(previous => ({ ...previous, [target]: text }))
+    setLevel(target)
     setValidation(undefined)
     setShowYamlDiff(false)
   }
 
-  const picker = (org: boolean, immediate: boolean) => {
-    const name = org ? '社区' : '仓库'
+  const picker = (target: YamlTarget, immediate: boolean) => {
+    const org = target !== 'repo'
+    const name = yamlNames[target]
     return <label className="dt-btn dt-btn-sm dt-btn-outline dt-policy-picker">
       {immediate ? '导入本地' : '载入'}{name} YAML
       <input type="file" accept=".yaml,.yml" disabled={busy || (immediate && !(org ? canEditOrg : canEditRepo))}
@@ -639,19 +644,20 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
           try {
             if (!/\.ya?ml$/i.test(file.name) || file.size > 256 * 1024) throw new Error('请选择不超过 256 KiB 的 YAML 文件')
             const text = await file.text()
-            if (immediate) await applyYaml(org, text)
-            else updateText(org, text)
+            if (immediate) await applyYaml(target, text)
+            else updateText(target, text)
           } catch (err) { setError(String(err)) } finally { setBusy(false) }
         }} />
     </label>
   }
 
-  const validateYaml = async (org: boolean, action: 'validate' | 'diff' | 'export') => {
+  const validateYaml = async (target: YamlTarget, action: 'validate' | 'diff' | 'export') => {
     setBusy(true); setError('')
     try {
-      const target = org ? 'community' : 'repo'
+      const org = target !== 'repo'
       const result = await call('POST policy/validate', { project: inspectedProject, body: {
-        level: target, repoKey, yaml: org ? communityYaml : candidateYaml,
+        level: target === 'combined' ? 'community' : target === 'repo' ? 'repo' : `community-${target}`,
+        repoKey, yaml: drafts[target],
       } })
       setLevel(target)
       setValidation(result)
@@ -660,7 +666,7 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       if (action === 'export' && text && result.valid) {
         const link = document.createElement('a')
         link.href = URL.createObjectURL(new Blob([text], { type: 'application/yaml' }))
-        link.download = org ? 'community-policy.yaml' : 'policy.yaml'
+        link.download = target === 'repo' ? 'policy.yaml' : target === 'combined' ? 'community-policy.yaml' : `community-${target}-policy.yaml`
         link.click()
         URL.revokeObjectURL(link.href)
       }
@@ -1244,27 +1250,41 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
       <section className="dt-block dt-form dt-policy-sources">
         <h3 className="dt-block-title">YAML 策略源路径与一键导入</h3>
         {renderControlPlaneBar()}
-        {([true, false] as const).map(org => {
-          const source = org ? effective.communityPolicy : effective.repoPolicy
+        {locations && (['service', 'business', 'repo'] as const).map(target => {
+          const org = target !== 'repo'
+          const source = org ? effective.communitySources[target] : effective.repoPolicy
+          const location = org ? locations[target] : undefined
           const disabled = busy || !(org ? canEditOrg : canEditRepo)
-          return <div key={String(org)} className="dt-policy-source" data-source={org ? 'community' : 'repo'}>
+          const name = yamlNames[target]
+          const update = (field: 'repo' | 'branch' | 'path', value: string) => {
+            if (org) setLocations({ ...locations, [target]: { ...location, [field]: value } })
+            else setRepoPath(value)
+          }
+          const applied = org && effective.communitySources[target].lastApplied
+          return <div key={target} className="dt-policy-source" data-source={target}>
             <div className="dt-actions">
-              <strong>{org ? '社区级 · L-Org' : '仓库级 · L-Repo'}</strong>
-              <span className="dt-tag" data-tone={source?.sourceKind === 'git' ? 'success' : 'info'}>
-                {source?.sourceKind === 'git' ? 'Git 同步' : source?.sourceKind === 'imported' ? '本地导入' : org ? '内置默认' : '沿用社区兜底'}
+              <strong>{sourceTitles[target]}</strong>
+              <span className="dt-tag" data-tone={source.error ? 'danger' : source.sourceKind === 'git' ? 'success' : 'info'}>
+                {source.error ? '同步失败' : source.sourceKind === 'git' ? 'Git 同步' : source.sourceKind === 'imported' ? '本地导入'
+                  : org ? effective.communityPolicy?.sourceKind === 'builtin' ? '内置默认' : '沿用合并文件' : '沿用社区兜底'}
               </span>
               <span className="dt-hint">{org ? '应用到所有运行仓库' : activeRepoLabel}</span>
-              {source?.error && <span className="dt-error">{source.error}</span>}
+              {source.error && <span className="dt-error">{source.error}</span>}
+              {applied && (source.error || applied.path !== location?.path || applied.repo !== location.repo || applied.branch !== location.branch)
+                && <span className="dt-hint">上次生效 {applied.repo} · {applied.branch || '默认分支'} · {applied.path}</span>}
             </div>
-            <div className="dt-actions">
-              {org && <>
-                <input aria-label="社区仓库" placeholder="owner/repo" value={communityRepo} disabled={disabled} onChange={e => setCommunityRepo(e.target.value)} />
-                <input className="dt-policy-branch" aria-label="社区分支" placeholder="默认分支" value={branch} disabled={disabled} onChange={e => setBranch(e.target.value)} />
+            <div className="dt-actions dt-policy-fields">
+              {location && <>
+                <input aria-label={name + '层仓库'} placeholder={target === 'service' ? 'cann/infrastructure' : 'cann/community'}
+                  value={location.repo ?? ''} disabled={disabled} onChange={e => update('repo', e.target.value)} />
+                <input className="dt-policy-branch" aria-label={name + '层分支'} placeholder="默认分支" value={location.branch ?? ''}
+                  disabled={disabled} onChange={e => update('branch', e.target.value)} />
               </>}
-              <input className="dt-policy-path" aria-label={org ? '社区 YAML 路径' : '仓库 YAML 路径'} value={org ? communityPath : repoPath}
-                disabled={disabled} onChange={e => (org ? setCommunityPath : setRepoPath)(e.target.value)} />
-              <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={disabled || (org && !communityRepo.trim())} onClick={() => void pull(org)}>保存路径并拉取</button>
-              {picker(org, true)}
+              <input className="dt-policy-path" aria-label={name + ' YAML 路径'} value={location?.path ?? repoPath}
+                disabled={disabled} onChange={e => update('path', e.target.value)} />
+              <button type="button" className="dt-btn dt-btn-sm dt-btn-primary"
+                disabled={disabled || (org && !location?.repo?.trim())} onClick={() => void pull(target)}>保存路径并拉取</button>
+              {picker(target, true)}
             </div>
           </div>
         })}
@@ -1571,29 +1591,29 @@ export function PolicyCenterPage({ focus, initialTab }: { focus?: string; initia
     {/* ===================================================================== */}
     {/* SECTION 1 · RULE CONFIG: DUAL YAML WORKBENCH                          */}
     {/* ===================================================================== */}
-    {effective && primarySection === 'rules' && ruleSubTab === 'yaml' && (['community', 'repo'] as const).map(target => {
-      const org = target === 'community'
-      const yaml = org ? communityYaml : candidateYaml
+    {effective && primarySection === 'rules' && ruleSubTab === 'yaml' && (['service', 'business', 'combined', 'repo'] as const).map(target => {
+      const org = target !== 'repo'
+      const yaml = drafts[target]
       const result = target === level ? validation : undefined
       const diff = showYamlDiff && result?.previewYaml ? computeLineDiff(effective.effectiveYaml, result.previewYaml) : undefined
       return <section key={target} className="dt-form dt-block">
         <div className="dt-head">
-          <h3 className="dt-block-title">{org ? '社区策略 · 全仓广播' : '仓库策略 · ' + activeRepoLabel}</h3>
+          <h3 className="dt-block-title">{target === 'combined' ? '合并社区 YAML · 导入将替换双源配置' : target === 'repo' ? '仓库策略 · ' + activeRepoLabel : sourceTitles[target]}</h3>
           <span className="dt-hint">快照 {effective.snapshot.snapshotId}</span>
         </div>
-        <textarea rows={14} className="dt-pre" aria-label={org ? '社区 YAML' : '仓库 YAML'} disabled={busy}
-          value={yaml} onChange={e => updateText(org, e.target.value)} />
+        <textarea rows={14} className="dt-pre" aria-label={yamlNames[target] + ' YAML'} disabled={busy}
+          value={yaml} onChange={e => updateText(target, e.target.value)} />
         <div className="dt-actions">
-          {picker(org, false)}
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'validate')}>
-            {org ? '校验社区 YAML' : t('policyCenterValidateYaml')}
+          {picker(target, false)}
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(target, 'validate')}>
+            {org ? '校验' + yamlNames[target] + ' YAML' : t('policyCenterValidateYaml')}
           </button>
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'diff')}>对比生效 Diff</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(target, 'diff')}>对比生效 Diff</button>
           <button type="button" className="dt-btn dt-btn-sm dt-btn-primary" disabled={busy || !(org ? canEditOrg : canEditRepo)}
-            onClick={() => void applyYaml(org, yaml)}>{org ? '导入并广播全仓' : '导入当前仓库'}</button>
-          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(org, 'export')}>导出标准 v2 YAML</button>
+            onClick={() => void applyYaml(target, yaml)}>{target === 'combined' ? '导入并广播全仓' : org ? '导入' + yamlNames[target] + '层并广播' : '导入当前仓库'}</button>
+          <button type="button" className="dt-btn dt-btn-sm dt-btn-outline" disabled={busy} onClick={() => void validateYaml(target, 'export')}>导出标准 v2 YAML</button>
           {!org && effective.repoPolicy.rawYaml && <button type="button" className="dt-btn dt-btn-sm dt-btn-outline"
-            onClick={() => updateText(false, effective.repoPolicy.rawYaml!)}>{t('policyCenterLoadRawRepoYaml')}</button>}
+            onClick={() => updateText('repo', effective.repoPolicy.rawYaml!)}>{t('policyCenterLoadRawRepoYaml')}</button>}
         </div>
         {result && <div className="dt-section">
           <span className="dt-tag" data-tone={result.valid ? 'success' : 'danger'}>{result.valid ? '校验通过 (VALID)' : '校验未通过 (INVALID)'}</span>

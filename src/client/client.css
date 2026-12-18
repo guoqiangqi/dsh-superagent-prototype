@@ -483,7 +483,15 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-policy-source .dt-actions { flex-wrap: wrap; }
 .dt-policy-source input:not([type=file]), .dt-policy-sources select { box-sizing: border-box; min-width: 0; height: 32px; padding: 0 9px; font: inherit; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 7px; }
 .dt-policy-source input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
-.dt-policy-source input { flex: 1 1 232px; }
+.dt-policy-source input { flex: 1 1 160px; }
+.dt-policy-source .dt-policy-fields { display: grid; grid-template-columns: minmax(142px, 1fr) minmax(86px, .55fr) minmax(240px, 2fr) auto auto; gap: 8px; }
+.dt-policy-fields input:not([type=file]) { width: 100%; }
+.dt-policy-source[data-source="repo"] .dt-policy-path { grid-column: span 3; }
+.dt-policy-sources { container-type: inline-size; }
+@container (max-width: 820px) {
+  .dt-policy-source .dt-policy-fields { display: flex; flex-wrap: wrap; }
+  .dt-policy-source .dt-policy-fields input.dt-policy-path { flex-basis: 100%; }
+}
 .dt-policy-source input.dt-policy-branch { flex: 0 1 90px; }
 .dt-policy-source input.dt-policy-path { flex: 2 1 260px; font-family: monospace; }
 .dt-policy-source .dt-btn { height: 32px; box-sizing: border-box; }

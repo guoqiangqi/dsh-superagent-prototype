@@ -1,0 +1,25 @@
+# cann/infrastructure 受保护分支。由平台维护者核对账号和限流，再交 PMC 评审。
+version: 2
+kind: CommunityServicePolicy
+community_name: CANN
+locked_floors:
+  floor_plugins: [intake-guard]
+  enforce_guard_enabled: true
+  max_burst_limit_per_10m: 10
+  max_egress_mode: draft
+  # 试点前填入经 PMC 确认的真实登录名，勿给示例账号授权。
+  locked_admins: []
+defaults:
+  service:
+    rbac:
+      owners_files: [OWNERS, MAINTAINERS]
+      strict_case_id: true
+    ingress:
+      eval_mode: observe
+      guard: {enabled: true, burst_limit_per_10m: 5, duplicate_window_minutes: 60}
+    egress:
+      require_human_approval_for_high_risk: true
+      scenarios:
+        issue_missing_info: shadow
+        pr_incremental_review: shadow
+        stale_lifecycle: off
